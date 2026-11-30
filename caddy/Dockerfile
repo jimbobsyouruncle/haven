@@ -3,7 +3,7 @@
 # no DNS providers, and the Caddyfile refuses to load without them.
 ARG CADDY_VERSION=2.11.9
 # Docker Official Image index for 2.11.9-builder-alpine.
-FROM caddy@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b AS builder
+FROM caddy@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS builder
 
 ARG CADDY_VERSION
 ARG CLOUDFLARE_DNS_VERSION=v0.2.4
