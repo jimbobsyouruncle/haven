@@ -3,7 +3,7 @@
 # no DNS providers, and the Caddyfile refuses to load without them.
 ARG CADDY_VERSION=2.11.9
 # Docker Official Image index for 2.11.9-builder-alpine.
-FROM caddy@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS builder
+FROM caddy@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b AS builder
 
 ARG CADDY_VERSION
 ARG CLOUDFLARE_DNS_VERSION=v0.2.4
@@ -14,7 +14,7 @@ RUN xcaddy build "v${CADDY_VERSION}" \
       --with github.com/caddy-dns/rfc2136@${RFC2136_DNS_VERSION}
 
 # Docker Official Image index for 2.11.9-alpine.
-FROM caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+FROM caddy@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
 ARG CADDY_VERSION
 COPY --from=builder /usr/bin/caddy /usr/bin/caddy
 RUN version="$(caddy version)" \
