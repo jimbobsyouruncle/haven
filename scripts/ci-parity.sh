@@ -57,7 +57,6 @@
 #                                              builds ./caddy and runs docker
 #     Compose schema check                     requires `docker compose`
 #     Validate status/Caddyfile parses         runs caddy:2.11-alpine in docker
-#     Validate TLS-on render with real Caddy   docker build + real Caddy
 #
 #   A step that matches neither the default rule nor this table fails the run as
 #   UNCLASSIFIED GATE. That is deliberate: a new static gate must be classified
@@ -351,9 +350,6 @@ ci_owned_reason() {
       ;;
     "Validate status/Caddyfile parses")
       printf '%s' "runs caddy:2.11-alpine in docker"
-      ;;
-    "Validate TLS-on render with real Caddy")
-      printf '%s' "docker build plus a real Caddy container"
       ;;
     *)
       return 1
