@@ -360,7 +360,7 @@ fi
 echo
 echo "== (d) the template unit is never enabled and never started =="
 if grep -E '^(enable|start|restart|stop|disable)[[:space:]]' "$SYSTEMCTL_ARGV" \
-     | grep -q 'haven-deploy'; then
+     | grep 'haven-deploy' >/dev/null; then
   bad "(d) systemctl was asked to enable/start/stop a haven-deploy unit"
   grep -E '^(enable|start|restart|stop|disable)[[:space:]]' "$SYSTEMCTL_ARGV" | sed 's/^/      /' >&2
 else

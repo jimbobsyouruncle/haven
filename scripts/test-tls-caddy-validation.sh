@@ -669,7 +669,7 @@ if awk -v ld="$B77_LD" '
      inside && $0 == "}"                  { inside = 0 }
      inside
    ' "$ON_FILE" \
-   | grep -qE 'reverse_proxy|handle|handle_path|root \*|file_server'; then
+   | grep -E 'reverse_proxy|handle|handle_path|root \*|file_server' >/dev/null; then
   fail "B77: a port-80 site in the TLS render still carries application content"
 else
   pass "B77: no port-80 site in the TLS render carries application content"

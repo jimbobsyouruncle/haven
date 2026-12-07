@@ -465,7 +465,7 @@ fi
 # root-owned unless it is handed to the stack identity like project/ and
 # conversations/. A root-owned file fails doctor's workspace check and turns the
 # deploy red; chown is stubbed here, so assert the CODE, not the resulting owner.
-if grep -F 'chown -R' "$REPO/install.sh" | grep -qF '.sandbox-gitconfig'; then
+if grep -F 'chown -R' "$REPO/install.sh" | grep -F '.sandbox-gitconfig' >/dev/null; then
   ok "install.sh hands .sandbox-gitconfig to the stack owner"
 else
   bad "install.sh leaves .sandbox-gitconfig root-owned (doctor fails the workspace check)"
@@ -496,7 +496,7 @@ rc=0
 run_install ok "$WORK/fw-fresh.log" "$SYSD" "$INSTALL_ARGV" "$ROOT_PATH" || rc=$?
 check "root run with the firewall unit exits 0" "0" "$rc"
 
-if grep -F -- "-m 0644" "$INSTALL_ARGV" | grep -qF "$APP/deploy/$UNIT $UNIT_INSTALLED.tmp"; then
+if grep -F -- "-m 0644" "$INSTALL_ARGV" | grep -F "$APP/deploy/$UNIT $UNIT_INSTALLED.tmp" >/dev/null; then
   ok "install recorded -m 0644 of the unit into the scratch unit dir"
 else
   bad "install did not record a -m 0644 copy of the unit into the scratch unit dir"
@@ -528,7 +528,7 @@ if grep -qxF "is-enabled $UNIT" "$SYSTEMCTL_ARGV"; then
 else
   bad "systemctl is-enabled $UNIT was not run"
 fi
-if grep -E '^(enable|start|restart|disable) ' "$SYSTEMCTL_ARGV" | grep -q -- '--now'; then
+if grep -E '^(enable|start|restart|disable) ' "$SYSTEMCTL_ARGV" | grep -- '--now' >/dev/null; then
   bad "the firewall unit was enabled with --now (rules must not be re-applied here)"
 else
   ok "the firewall unit was enabled without --now"
@@ -548,7 +548,7 @@ if grep -Eq '(^|[[:space:]])sudo([[:space:]]|$)' "$INSTALL_ARGV" "$SYSTEMCTL_ARG
 else
   ok "no sudo in any recorded install/systemctl argv"
 fi
-if firewall_sudo | grep -q .; then
+if firewall_sudo | grep . >/dev/null; then
   bad "the firewall step shelled out through sudo"
   firewall_sudo | sed 's/^/      sudo /' >&2
 else
@@ -615,7 +615,7 @@ if [[ -e "$UNIT_INSTALLED" ]]; then
 else
   ok "the non-root run wrote no unit file"
 fi
-if firewall_sudo | grep -q .; then
+if firewall_sudo | grep . >/dev/null; then
   bad "the non-root run shelled out through sudo for the firewall step"
   firewall_sudo | sed 's/^/      sudo /' >&2
 else

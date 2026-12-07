@@ -75,7 +75,7 @@ printf 'ACME_CA=https://acme-v02.api.letsencrypt.org/directory\nLOCAL_DOMAIN=tls
 
 out="$(bash "$DRY_RUN" --env-file "$PROD_ENV" --compose-file "$COMPOSE" --cert-root "$WORK/certs" 2>&1)"; rc=$?
 assert_exit "production ACME_CA, full run" 2 "$rc"
-if printf '%s\n' "$out" | grep -qi 'production'; then
+if printf '%s\n' "$out" | grep -i 'production' >/dev/null; then
   ok "production refusal names the problem"
 else
   bad "production refusal did not name the problem"
@@ -107,7 +107,7 @@ MISSING_ROOT="$WORK/no-such-cert-root"
 
 out="$(bash "$DRY_RUN" --check-only --env-file "$STAGING_ENV" --compose-file "$COMPOSE" --cert-root "$MISSING_ROOT" 2>&1)"; rc=$?
 assert_exit "staging ACME_CA, missing cert root, --check-only" 1 "$rc"
-if printf '%s\n' "$out" | grep -qi 'certificate root'; then
+if printf '%s\n' "$out" | grep -i 'certificate root' >/dev/null; then
   ok "the staging check-only run reports the missing certificate root"
 else
   bad "the staging check-only run did not report the missing certificate root"

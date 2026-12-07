@@ -551,7 +551,7 @@ ok "open-webui: limit ${WEBUI_MEM_LIMIT}"
 ROOT_SRC="$(findmnt -n -o SOURCE / 2>/dev/null || echo '')"
 case "$ROOT_SRC" in
   *mmcblk*)
-    if lsblk -dno NAME 2>/dev/null | grep -q '^nvme'; then
+    if lsblk -dno NAME 2>/dev/null | grep '^nvme' >/dev/null; then
       warn "An NVMe drive is installed, but this Pi booted from the SD card."
       warn "Everything will run at SD speed while the SSD sits idle."
       warn "Fix: sudo raspi-config -> Advanced Options -> Boot Order -> NVMe/USB"
@@ -2086,7 +2086,7 @@ if EFFECTIVE_CTX="$(docker exec ollama sh -c 'printf "%s" "${OLLAMA_CONTEXT_LENG
   if [[ "$EFFECTIVE_CTX" != "$OLLAMA_CONTEXT_LENGTH" ]]; then
     warn "Ollama did not receive OLLAMA_CONTEXT_LENGTH. Context will be 4096."
     event "context_length_not_applied" "requested=${OLLAMA_CONTEXT_LENGTH}"
-  elif docker exec ollama ollama --version 2>/dev/null | grep -qE '\b0\.([0-9]|1[01])\.'; then
+  elif docker exec ollama ollama --version 2>/dev/null | grep -E '\b0\.([0-9]|1[01])\.' >/dev/null; then
     warn "Ollama ${OLLAMA_IMAGE:-pinned} predates OLLAMA_CONTEXT_LENGTH support."
     warn "The variable is set but ignored; every model runs at 4096 tokens."
     warn "Fix: set OLLAMA_IMAGE to a current release in .env and re-run ./install.sh"
@@ -2516,7 +2516,7 @@ install_backup_scheduler() {
   # Linger requires root. Do not invoke sudo from this installer because that
   # would make non-interactive deployments dependent on sudo policy.
   if command -v loginctl >/dev/null 2>&1; then
-    if loginctl show-user "$USER" 2>/dev/null | grep -q '^Linger=yes$'; then
+    if loginctl show-user "$USER" 2>/dev/null | grep '^Linger=yes$' >/dev/null; then
       ok "Linger enabled; user timers continue after logout and across boot."
     else
       warn "Linger is disabled; user timers may stop when no user session exists."
