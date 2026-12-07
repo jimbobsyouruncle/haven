@@ -239,7 +239,7 @@ if start_proxy "${NS}-on" "$SCRATCH/on/Caddyfile" && wait_ready "${NS}-on"; then
 
   # Never redirect to a LOCAL_DOMAIN name: jarvis.lan has no certificate.
   loc="$(http_probe "${NS}-on" "jarvis.lan" "/" | cut -f2)"
-  if printf '%s' "$loc" | grep -q 'jarvis\.lan'; then
+  if printf '%s' "$loc" | grep 'jarvis\.lan' >/dev/null; then
     fail "TLS-on redirected to a LOCAL_DOMAIN name: ${loc}"
   else
     pass "TLS-on never redirects to a LOCAL_DOMAIN name (Location: ${loc:-none})"
@@ -305,7 +305,7 @@ fi
 
 # (e) both containers stayed up.
 for n in "${NS}-on" "${NS}-off"; do
-  if docker inspect -f '{{.State.Running}}' "$n" 2>/dev/null | grep -q true; then
+  if docker inspect -f '{{.State.Running}}' "$n" 2>/dev/null | grep true >/dev/null; then
     pass "$n stayed up"
   else
     fail "$n is not running"

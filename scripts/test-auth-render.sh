@@ -140,13 +140,13 @@ else
 fi
 # The login endpoint must be reachable WITHOUT the gate; it is a plain handle.
 if awk '/^[[:space:]]*handle \/auth\* \{/{f=1} f{print} f&&/^[[:space:]]*\}$/{exit}' "$WORK/on" \
-     | grep -qE 'import auth|forward_auth'; then
+     | grep -E 'import auth|forward_auth' >/dev/null; then
   fail "the /auth* handle is gated (the login endpoint must be reachable)"
 else
   pass "the /auth* handle is NOT gated (login endpoint reachable)"
 fi
 if awk '/^[[:space:]]*handle \/auth\* \{/{f=1} f{print} f&&/^[[:space:]]*\}$/{exit}' "$WORK/on" \
-     | grep -q '^[[:space:]]*import trusted_only'; then
+     | grep '^[[:space:]]*import trusted_only' >/dev/null; then
   pass "the /auth* handle imports trusted_only (LAN + tailnet only)"
 else
   fail "the /auth* handle does not import trusted_only"
@@ -165,7 +165,7 @@ fi
 
 # The gate must not sit inside `handle /health` (the open uptime endpoint).
 if awk '/^[[:space:]]*handle \/health \{/{f=1} f{print} f&&/^[[:space:]]*\}$/{exit}' "$WORK/on" \
-     | grep -q 'import auth'; then
+     | grep 'import auth' >/dev/null; then
   fail "the gate is present inside handle /health (must stay open)"
 else
   pass "handle /health is NOT gated (uptime monitor stays open)"
@@ -184,7 +184,7 @@ else
 fi
 
 if awk '/^http:\/\/\{\$TLS_DOMAIN\}, http:\/\/\*\.\{\$TLS_DOMAIN\} \{/{f=1} f{print} f&&/^\}$/{exit}' "$WORK/on" \
-     | grep -q 'import auth'; then
+     | grep 'import auth' >/dev/null; then
   fail "the gate is present in the http->https redirect block"
 else
   pass "the http->https redirect block is NOT gated"
@@ -293,7 +293,7 @@ fi
 
 # The warning string install.sh emits in this exact combination, kept verbatim.
 EXPECTED_WARNING="WARNING: AUTH_ENABLED is on but TLS is off — the login gate applies only to the TLS HTTPS sites; nothing is gated until TLS is enabled."
-if tls_auth_without_tls_warning 2>&1 | grep -qF -- "$EXPECTED_WARNING"; then
+if tls_auth_without_tls_warning 2>&1 | grep -F -- "$EXPECTED_WARNING" >/dev/null; then
   pass "the auth-without-TLS warning is emitted verbatim"
 else
   fail "the auth-without-TLS warning was not emitted verbatim"

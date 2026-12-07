@@ -640,7 +640,7 @@ have "the self-check says so plainly" "$(cat "$WORK/misordered.log")" "ordering 
 # ---------------------------------------------------------------------------
 echo
 echo "== loopback is untouched =="
-if grep -E '(^| )-i lo' "$S1/rules" | grep -qv '! -i lo'; then
+if grep -E '(^| )-i lo' "$S1/rules" | grep -v '! -i lo' >/dev/null; then
   bad "a generated rule matches loopback as input"
 else
   ok "no generated rule matches -i lo"

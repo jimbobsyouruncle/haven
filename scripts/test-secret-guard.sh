@@ -101,7 +101,7 @@ echo "== block paths =="
 run_guard '{"hook_event_name":"pre_tool_call","tool_name":"read_file","tool_input":{"path":"/root/.hermes/profiles/default/.env"}}'
 check "secret-file argument: exit code is 0" "0" "$GUARD_RC"
 check "secret-file argument: decision is block" "block" "$(jq -r '.action // ""' "$GUARD_OUT")"
-if jq -r '.message // ""' "$GUARD_OUT" | grep -q 'secret material'; then
+if jq -r '.message // ""' "$GUARD_OUT" | grep 'secret material' >/dev/null; then
   ok "secret-file argument: message names secret material"
 else
   bad "secret-file argument: message did not name secret material"
@@ -110,7 +110,7 @@ fi
 run_guard '{"hook_event_name":"pre_tool_call","tool_name":"terminal","tool_input":{"command":"printenv"}}'
 check "env dump command: exit code is 0" "0" "$GUARD_RC"
 check "env dump command: decision is block" "block" "$(jq -r '.action // ""' "$GUARD_OUT")"
-if jq -r '.message // ""' "$GUARD_OUT" | grep -q 'enumeration'; then
+if jq -r '.message // ""' "$GUARD_OUT" | grep 'enumeration' >/dev/null; then
   ok "env dump command: message names enumeration"
 else
   bad "env dump command: message did not name enumeration"
@@ -119,7 +119,7 @@ fi
 run_guard '{"hook_event_name":"pre_tool_call","tool_name":"terminal","tool_input":{"command":"cat /srv/app/secret-store"}}'
 check "secret-harvest shell command: exit code is 0" "0" "$GUARD_RC"
 check "secret-harvest shell command: decision is block" "block" "$(jq -r '.action // ""' "$GUARD_OUT")"
-if jq -r '.message // ""' "$GUARD_OUT" | grep -q 'harvest secrets'; then
+if jq -r '.message // ""' "$GUARD_OUT" | grep 'harvest secrets' >/dev/null; then
   ok "secret-harvest shell command: message names harvesting"
 else
   bad "secret-harvest shell command: message did not name harvesting"
@@ -735,7 +735,7 @@ for transport_case in host docker; do
     check "six-profile $transport_case declaration: $profile" "1" \
       "$(jq '.hooks.pre_tool_call | length' "$DATA/profiles/$profile/config.yaml")"
   done
-  if find "$DATA" -name '*allowlist*' | grep -q .; then
+  if find "$DATA" -name '*allowlist*' | grep . >/dev/null; then
     bad "installer wrote consent for $transport_case"
   else
     ok "installer did not write per-profile consent for $transport_case"

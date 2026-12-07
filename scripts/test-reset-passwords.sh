@@ -649,7 +649,7 @@ check "the rewritten Hermes config is mode 0600" "600" \
 
 # --- the password itself is nowhere ---------------------------------------
 check "the password is not in stdout or stderr" "none" \
-  "$(if output_of happy | grep -qF -- "$PASSWORD"; then echo found; else echo none; fi)"
+  "$(if output_of happy | grep -F -- "$PASSWORD" >/dev/null; then echo found; else echo none; fi)"
 check "the password is not in any captured argv" "none" \
   "$(if grep -qF -- "$PASSWORD" "$STATE/argv.log"; then echo found; else echo none; fi)"
 check "the password is not in any file under the test tree" "none" \
@@ -995,7 +995,7 @@ printf '%s\n\n' "$PASSWORD" > "${WORK}/tty-emptysecond.in"
 run_reset_tty emptysecondtty "${WORK}/tty-emptysecond.in"
 check "exit status is 2" "2" "$RUN_RC"
 check "the mismatch is reported" "yes" \
-  "$(if output_of emptysecondtty | grep -q 'the two passwords do not match'; then echo yes; else echo no; fi)"
+  "$(if output_of emptysecondtty | grep 'the two passwords do not match' >/dev/null; then echo yes; else echo no; fi)"
 
 # ---------------------------------------------------------------------------
 # 15. Subprocess output is scrubbed: a hostile helper cannot leak a secret
@@ -1010,7 +1010,7 @@ STUB_BCRYPT_ECHO_PASSWORD=""
 export STUB_BCRYPT_ECHO_PASSWORD
 check "exit status is 0" "0" "$RUN_RC"
 check "the password is not in the script's stdout or stderr" "none" \
-  "$(if output_of leakpw | grep -qF -- "$PASSWORD"; then echo found; else echo none; fi)"
+  "$(if output_of leakpw | grep -F -- "$PASSWORD" >/dev/null; then echo found; else echo none; fi)"
 check "the auth leg still applied" "yes" \
   "$(if grep -q 'auth gate  *applied' "${LOGS}/leakpw.out"; then echo yes; else echo no; fi)"
 check "the webui leg still applied" "yes" \
@@ -1029,7 +1029,7 @@ STUB_HERMES_ECHO_SENTINEL=""
 export STUB_HERMES_ECHO_SENTINEL
 check "exit status is 0" "0" "$RUN_RC"
 check "the sentinel hash is not in the script's stdout or stderr" "none" \
-  "$(if output_of leakhash | grep -qF -- "$SENTINEL_HASH"; then echo found; else echo none; fi)"
+  "$(if output_of leakhash | grep -F -- "$SENTINEL_HASH" >/dev/null; then echo found; else echo none; fi)"
 check "the Hermes leg still applied" "yes" \
   "$(if grep -q 'Hermes dashboard  *applied' "${LOGS}/leakhash.out"; then echo yes; else echo no; fi)"
 check "the auth leg still applied" "yes" \
