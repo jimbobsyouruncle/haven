@@ -130,6 +130,15 @@ jobs:
           fi
           sudo -n bash scripts/test-provision-persona.sh
 
+      - name: Persona app declaration and launcher fixtures
+        if: steps.components.outputs.full == 'true'
+        # Offline. Checks unsafe app declarations are refused, a second
+        # compatible app needs no core change, and deployment reconcile keeps
+        # running services. Root only provides a private /run mount namespace.
+        run: |
+          python3 scripts/test-persona-app-check.py
+          sudo -n bash scripts/test-persona-launcher.sh
+
       - name: Repository identity tests
         if: steps.components.outputs.full == 'true'
         # Offline selector validation and embedded alias consistency.
@@ -257,6 +266,14 @@ jobs:
         # event=check_failed lines count the same way. The harness fails against
         # a doctor.sh that counts lines.
         run: bash scripts/test-doctor-backup-counts.sh
+
+      - name: Doctor declared-persona tests
+        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        # Offline. RUNS doctor.sh against synthetic declarations and backup
+        # logs: stopped apps and uncovered persona data warn once, while hosts
+        # without declarations and declarations newer than the last capture
+        # raise no alarm.
+        run: bash scripts/test-doctor-personas.sh
 
       - name: Doctor sandbox-firewall tests
         if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'

@@ -10,6 +10,9 @@ fi
 echo "==> Render and reconcile Haven at $1"
 HAVEN_DESIRED_DEPLOY=1 bash ./install.sh --non-interactive
 
+echo '==> Reconcile declared personas'
+bash ./scripts/persona-reconcile.sh
+
 echo '==> Verify sandbox firewall policy'
 bash ./scripts/sandbox-firewall.sh check
 

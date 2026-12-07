@@ -72,6 +72,7 @@ case "$1" in
   inspect)
     # $* == inspect -f {{.State.Status}} <name>
     name="${@: -1}"
+    if [[ "$3" == '{{.State.Paused}}' ]]; then echo true; exit 0; fi
     case "${RUNNING_NAMES:-}" in
       *"${name}"*) echo running ;;
       *) echo exited ;;
@@ -81,6 +82,7 @@ case "$1" in
   unpause) [[ "${2:-}" != "${FAIL_UNPAUSE:-}" ]] ;;
   ps)
     if [[ "$*" == *haven-canvas* ]]; then printf '%s' "${CANVAS_WRITERS:-}"
+    elif [[ "$*" == *com.docker.compose.project* ]]; then printf '%b' "${PERSONA_PS:-}"
     else printf '%s\n' "${STILL_PAUSED:-}"; fi ;;
   exec)
     # ollama list -> a header plus one model name
@@ -289,6 +291,20 @@ assert "privileged writer ignores a control path environment override" test ! -e
 run_helper "${BASE_ENV[@]}" -- pause
 assert "pause replaces a stale link within the trusted directory" test ! -L "$RUN_DIR/paused"
 assert "outside record is untouched" grep -qx sentinel "$OUTSIDE/record"
+
+# h) running declared persona containers are paused by Compose label and only
+#    the recorded IDs are resumed. Other projects and odd labels are ignored.
+rm -rf "$RUN_DIR"
+PERSONA_ENV=("${BASE_ENV[@]}" 'PERSONA_PS=aaaaaaaaaaaa haven-persona-alpha\nbbbbbbbbbbbb haven\ncccccccccccc haven-persona-../x\n')
+run_helper "${PERSONA_ENV[@]}" -- pause
+assert "pause pauses a declared persona container" grep -qx 'pause aaaaaaaaaaaa' "$DOCKER_LOG"
+assert "pause ignores other Compose projects" bash -c "! grep -Eq '^pause (bbbbbbbbbbbb|cccccccccccc)' '$DOCKER_LOG'"
+assert "pause records only the persona container" test "$(cat "$RUN_DIR/persona-paused")" = aaaaaaaaaaaa
+run_helper "${PERSONA_ENV[@]}" -- unpause
+assert "unpause resumes the recorded persona container" grep -qx 'unpause aaaaaaaaaaaa' "$DOCKER_LOG"
+assert "unpause clears the persona record" test ! -e "$RUN_DIR/persona-paused"
+run_helper "${PERSONA_ENV[@]}" BACKUP_NO_PAUSE=1 -- pause
+assert "BACKUP_NO_PAUSE also leaves personas running" bash -c "! grep -q '^pause aaaa' '$DOCKER_LOG'"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

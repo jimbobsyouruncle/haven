@@ -44,12 +44,45 @@ Schema and storage changes can make an older application revision incompatible w
 
 Keep one operator-reviewed, credential-free declaration per additional persona.
 Use these literal settings in order. The third line is optional and defaults to `true`.
+`PERSONA_APPS` lists enabled apps, comma-separated. Each must have a reviewed
+definition in [persona-apps](../persona-apps/README.md).
 
 ```dotenv
 PERSONA_ID=research
 PERSONA_APPS=hermes
 PERSONA_INTERNET=true
 ```
+
+### Deployment reconciliation
+
+Save each declaration as root-owned `/etc/haven/personas/<PERSONA_ID>.env`,
+mode `0644`, in a root-owned `0755` directory. The file name must match
+`PERSONA_ID`. Each owner-merge deployment provisions and reconciles every
+declaration after `install.sh`. Compose recreates only changed or newly enabled
+services, removes the containers of disabled apps and starts stopped ones after
+the persona firewall is verified. Running, unchanged services and other
+personas keep running. A persona network that must be replaced, for example
+when FileBrowser is first enabled, restarts that persona only. A failed
+persona fails the deployment after the others have been reconciled.
+
+To change a persona, edit its declaration and run the same reconciliation now
+or wait for the next deployment:
+
+```bash
+sudo ./scripts/provision-persona.sh --declaration < /etc/haven/personas/research.env
+sudo ./scripts/persona-hermes.sh reconcile < /etc/haven/personas/research.env
+```
+
+- **Enable** an app by adding it to `PERSONA_APPS`. Provisioning creates its
+  private directory.
+- **Update** an app by merging a changed definition or image pin. The next
+  deployment recreates only that service.
+- **Disable** an app by removing it from the list. Its container is removed;
+  its directory and the shared projects folder stay.
+- **Disable the persona** with `PERSONA_APPS=`. Reconciliation stops and removes
+  its containers and keeps its identity, storage and network.
+- **Remove** a declaration file only after disabling it. Deployment ignores
+  personas without a declaration and never deletes data.
 
 Run these commands from a trusted checkout as the host administrator. The first
 reserves a stable non-root UID/GID and creates private state and project
@@ -63,16 +96,14 @@ sudo ./scripts/provision-persona.sh --declaration --check < research.env
 
 Set `PERSONA_APPS=` to disable provisioning through the declaration. A disabled
 declaration check validates its syntax and reports it disabled. The account,
-reserved IDs, and data remain in place for re-enabling. Shut down a running
-declared Hermes instance with the command below before clearing the app list.
-Automatic deployment reconciliation is tracked in
-[#298](https://github.com/jimbobsyouruncle/haven/issues/298).
+reserved IDs, and data remain in place for re-enabling.
 Existing Canvas and Hermes use their current setup and deployment paths.
 
 ### Running a declared Hermes instance
 
-The root-only launcher checks the provisioned identity and storage, then
-starts Hermes on one private bridge after the host firewall is verified.
+The root-only launcher checks the provisioned identity and storage and the
+declared app definitions, then starts the enabled apps on one private bridge
+after the host firewall is verified.
 Containers on the same persona bridge can communicate freely. Internet-enabled
 personas use public IPv4 via the host's public uplink. Local host services,
 other Docker bridges, other personas, and Docker-published port forwarding
@@ -90,7 +121,8 @@ updated file before reapplying so the policy survives restart. A mode change
 reapplies firewall rules and recreates the persona's containers while
 retaining their addresses, state, projects and identity reservations. The
 first start after upgrading from an internal bridge replaces that bridge.
-Teardown also retains the persona's data.
+Teardown also retains the persona's data. Persona apps stay stopped after a
+host restart until the next deployment or `reconcile` reapplies the firewall.
 
 ```bash
 next="$(mktemp ./research.env.XXXXXXXX)"

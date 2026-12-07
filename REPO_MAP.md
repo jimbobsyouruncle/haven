@@ -138,8 +138,6 @@
 - hermes/Dockerfile
 - hermes/README.md - hermes/ — Hermes Agent system orchestrator
 - hermes/docker-compose.hermes.yml - Passed through from the env file so the image's hermes uid/gid match
-- hermes/docker-compose.persona.yml - Restart is operator-gated so a daemon/host restart cannot race the firewall.
-- hermes/filebrowser.yaml
 ## hermes/agent-hooks
 
 - hermes/agent-hooks/secret-guard.py - pre_tool_call guard: treat the model as adversarial.
@@ -175,6 +173,16 @@
 - openwebui/runpod_core.py
 - openwebui/runpod_pipe.py - title: RunPod vLLM (Tailscale, on-demand)
 - openwebui/test_refactor.py - Behavioural checks for the core/wrapper split.
+## persona-apps
+
+- persona-apps/README.md - Persona app definitions
+## persona-apps/files
+
+- persona-apps/files/compose.yml - Haven persona app: FileBrowser Quantum. Paths are relative to persona-apps/.
+- persona-apps/files/filebrowser.yaml
+## persona-apps/hermes
+
+- persona-apps/hermes/compose.yml - Haven persona app: Hermes. Paths are relative to persona-apps/.
 ## runpod
 
 - runpod/README.md - runpod/ — Cloud Inference Plane
@@ -199,8 +207,10 @@
 - scripts/deploy-trigger.sh
 - scripts/generate-agent-context.py - Generate Haven's architectural maps with the pinned shared generator.
 - scripts/no-masked-literals-baseline.txt
+- scripts/persona-app-check.py - Check enabled persona app definitions against Haven's persona boundary.
 - scripts/persona-firewall.py - Apply Haven's existing bridge-firewall model to a persona network.
-- scripts/persona-hermes.sh - Manage one provisioned Hermes Compose project from a trusted operator declaration.
+- scripts/persona-hermes.sh - Manage one provisioned persona Compose project from a trusted operator declaration.
+- scripts/persona-reconcile.sh - Reconcile every operator-reviewed persona declaration during normal deployment.
 - scripts/provision-persona.sh - Provision and verify a dedicated Haven persona identity and storage as root.
 - scripts/prune-conversations.sh - FILE: scripts/prune-conversations.sh
 - scripts/prune-docker-cache.sh - FILE: scripts/prune-docker-cache.sh
@@ -238,6 +248,7 @@
 - scripts/test-doctor-backup-counts.sh - FILE: scripts/test-doctor-backup-counts.sh
 - scripts/test-doctor-backup-probe.sh - Offline regression guard for doctor.sh's backup-repository probe.
 - scripts/test-doctor-lease-less.sh - FILE: scripts/test-doctor-lease-less.sh
+- scripts/test-doctor-personas.sh - FILE: scripts/test-doctor-personas.sh
 - scripts/test-doctor-proxy-b77.sh - FILE: scripts/test-doctor-proxy-b77.sh
 - scripts/test-doctor-resolv-conf.sh - FILE: scripts/test-doctor-resolv-conf.sh
 - scripts/test-doctor-runpod-key.sh - FILE: scripts/test-doctor-runpod-key.sh
@@ -250,7 +261,9 @@
 - scripts/test-install-auth-env-leak.sh - FILE: scripts/test-install-auth-env-leak.sh
 - scripts/test-install-health.sh - FILE: scripts/test-install-health.sh
 - scripts/test-install-tailscale-migration.sh - FILE: scripts/test-install-tailscale-migration.sh
+- scripts/test-persona-app-check.py - Offline checks for persona app declarations (scripts/persona-app-check.py).
 - scripts/test-persona-hermes.sh - Run on the disposable ARM runner beside the existing Hermes smoke container.
+- scripts/test-persona-launcher.sh - Offline launcher and deployment-reconcile checks for declared persona apps.
 - scripts/test-persona-network.sh - Run only on a disposable CI Docker host. The firewall remains until teardown
 - scripts/test-provision-persona.sh - Run as root in a disposable environment. Account mutations use only fixtures.
 - scripts/test-prune-conversations.sh - FILE: scripts/test-prune-conversations.sh

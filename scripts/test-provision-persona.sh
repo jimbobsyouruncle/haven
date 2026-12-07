@@ -136,6 +136,10 @@ for invalid in \
   $'PERSONA_ID=../escape\nPERSONA_APPS=hermes' \
   $'PERSONA_ID=canvas\nPERSONA_APPS=hermes' \
   $'PERSONA_ID=alpha\nPERSONA_APPS=unknown' \
+  $'PERSONA_ID=alpha\nPERSONA_APPS=hermes,hermes' \
+  $'PERSONA_ID=alpha\nPERSONA_APPS=hermes,projects' \
+  $'PERSONA_ID=alpha\nPERSONA_APPS=hermes,../files' \
+  $'PERSONA_ID=alpha\nPERSONA_APPS=hermes,' \
   $'PERSONA_ID=alpha\nPERSONA_APPS=\nPERSONA_APPS=hermes' \
   $'PERSONA_ID=alpha\nPERSONA_APPS=$(exit 0)' \
   'PERSONA_ID=alpha'; do
@@ -170,7 +174,8 @@ if declare_persona alpha hermes,files --check; then
   echo 'Unexpected success without companion storage.' >&2
   exit 1
 fi
-alpha_files="${alpha/ data_dir=/ apps=hermes,files data_dir=}"
+[[ "$alpha" == *' apps=hermes data_dir='* ]]
+alpha_files="${alpha/ apps=hermes / apps=hermes,files }"
 [[ "$(declare_persona alpha hermes,files)" == "$alpha_files" ]]
 [[ "$(declare_persona alpha hermes,files --check)" == "$alpha_files" ]]
 [[ "$(stat -c '%u:%g:%a' -- "$data/alpha_data/files")" == "$alpha_uid:$alpha_gid:700" ]]
@@ -183,6 +188,25 @@ before="$(stat -c '%i:%z' "$data/.persona-identities" "$data/alpha_data/persona"
 [[ "$(declare_persona alpha hermes)" == "$alpha" ]]
 [[ "$(stat -c '%i:%z' "$data/.persona-identities" "$data/alpha_data/persona")" == "$before" ]]
 [[ "$(cat "$data/alpha_data/persona/state")" == 'keep this' ]]
+# Disabling a companion keeps its private directory, which still passes checks.
+[[ -d "$data/alpha_data/files" ]]
+[[ "$(declare_persona alpha hermes --check)" == "$alpha" ]]
+# Every other app owns a private directory named after it; Hermes owns persona.
+[[ "$(declare_persona beta files)" == "${beta/ apps=hermes / apps=files }" ]]
+[[ "$(stat -c '%u:%g:%a' -- "$data/beta_data/files")" == "$beta_uid:$beta_gid:700" ]]
+# Unexpected names and foreign ownership in persona storage are still refused.
+mkdir -m 0700 "$data/beta_data/Unexpected"
+if declare_persona beta hermes --check; then
+  echo 'Unexpected success with an unexpected storage entry.' >&2
+  exit 1
+fi
+rmdir "$data/beta_data/Unexpected"
+mkdir -m 0700 "$data/beta_data/stray"
+if declare_persona beta hermes --check; then
+  echo 'Unexpected success with root-owned app storage.' >&2
+  exit 1
+fi
+rmdir "$data/beta_data/stray"
 
 printf 'Persona provisioning fixtures passed.\n'
 

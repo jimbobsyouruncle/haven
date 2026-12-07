@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Reconcile every operator-reviewed persona declaration during normal deployment.
+# Each persona is provisioned idempotently, then its enabled apps are brought to
+# the declared state. Other personas and the main Haven stack are not restarted.
+set -euo pipefail
+export LC_ALL=C
+umask 077
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+declarations="${HAVEN_PERSONA_DECLARATIONS:-/etc/haven/personas}"
+(( EUID == 0 )) || { printf 'persona-reconcile: run as root.\n' >&2; exit 1; }
+
+if [[ ! -e "$declarations" && ! -L "$declarations" ]]; then
+  printf 'No persona declarations at %s.\n' "$declarations"
+  exit 0
+fi
+# Declarations select storage and apps, so only root may change them.
+trusted() {
+  [[ ! -L "$1" && "$(stat -c '%u' -- "$1")" == 0 ]] &&
+    (( (8#$(stat -c '%a' -- "$1") & 022) == 0 ))
+}
+if [[ ! -d "$declarations" ]] || ! trusted "$declarations"; then
+  printf 'persona-reconcile: %s must be a root-controlled directory.\n' "$declarations" >&2
+  exit 1
+fi
+
+failed=()
+shopt -s nullglob
+for file in "$declarations"/*.env; do
+  name="${file##*/}"
+  name="${name%.env}"
+  if ! { [[ -f "$file" ]] && trusted "$file" && [[ "$(stat -c '%h' -- "$file")" == 1 ]]; }; then
+    printf 'persona %s: declaration must be a root-controlled regular file.\n' "$name" >&2
+    failed+=("$name")
+    continue
+  fi
+  # One declaration per persona: the file name must match its PERSONA_ID.
+  if [[ "$(head -n 1 -- "$file")" != "PERSONA_ID=$name" ]]; then
+    printf 'persona %s: file name does not match PERSONA_ID.\n' "$name" >&2
+    failed+=("$name")
+    continue
+  fi
+  if "$script_dir/provision-persona.sh" --declaration < "$file" >/dev/null &&
+     "$script_dir/persona-hermes.sh" reconcile < "$file"; then
+    printf 'persona %s: reconciled\n' "$name"
+  else
+    printf 'persona %s: reconcile failed\n' "$name" >&2
+    failed+=("$name")
+  fi
+done
+
+if (( ${#failed[@]} )); then
+  printf 'persona-reconcile: failed for %s\n' "${failed[*]}" >&2
+  exit 1
+fi

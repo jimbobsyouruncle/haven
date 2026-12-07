@@ -20,7 +20,7 @@ if [[ "$persona" == --declaration ]]; then
   # Read literal settings from stdin. Never evaluate an operator declaration as shell.
   declaration="$(awk -F= '
     NR == 1 && /^PERSONA_ID=[a-z][a-z0-9-]*$/ { id = $2; next }
-    NR == 2 && /^PERSONA_APPS=(hermes(,files)?)?$/ { apps = $2; next }
+    NR == 2 && /^PERSONA_APPS=([a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*)?$/ { apps = $2; next }
     NR == 3 && /^PERSONA_INTERNET=(true|false)$/ { internet = $2; next }
     { exit 1 }
     END {
@@ -34,9 +34,23 @@ if [[ "$persona" == --declaration ]]; then
   [[ "$persona" != canvas ]] || die "Use the existing setup path for Canvas."
 fi
 persona_valid_name "$persona" || die "Use a non-reserved lowercase persona name."
-if [[ "$1" == --declaration && -z "$apps" ]]; then
-  printf 'persona=%s disabled\n' "$persona"
-  exit 0
+app_dirs=()
+if [[ "$1" == --declaration ]]; then
+  # Each enabled app needs a reviewed definition. Hermes keeps its established
+  # persona directory; every other app owns one private directory named after it.
+  declare -A seen_app=()
+  IFS=, read -r -a enabled_apps <<< "$apps"
+  for app in "${enabled_apps[@]}"; do
+    [[ "$app" =~ ^[a-z][a-z0-9-]{0,15}$ && "$app" != persona && "$app" != projects &&
+       ! -v 'seen_app[$app]' && -f "$script_dir/../persona-apps/$app/compose.yml" ]] ||
+      die "Declare each app once, using a reviewed persona-apps definition."
+    seen_app[$app]=1
+    if [[ "$app" != hermes ]]; then app_dirs+=("$app"); fi
+  done
+  if [[ -z "$apps" ]]; then
+    printf 'persona=%s disabled\n' "$persona"
+    exit 0
+  fi
 fi
 
 account="haven-$persona"
@@ -161,28 +175,28 @@ if exists "$state"; then
   require_unmounted "$state"
   shopt -s nullglob dotglob
   for entry in "$state"/*; do
-    case "${entry##*/}" in
-      persona|projects|files)
-        [[ -d "$entry" && ! -L "$entry" && "$(metadata "$entry")" == "$uid:$gid:700" ]] ||
-          die "Unsafe persona child directory."
-        require_unmounted "$entry"
-        ;;
-      settings-key.recovered)
-        [[ "$persona" == canvas && -f "$entry" && ! -L "$entry" &&
-           "$(stat -c '%u:%g:%a:%h' -- "$entry")" == 0:0:600:1 ]] ||
-          die "Unexpected entry in persona data directory."
-        ;;
-      *) die "Unexpected entry in persona data directory." ;;
-    esac
+    name="${entry##*/}"
+    if [[ "$name" == settings-key.recovered ]]; then
+      [[ "$persona" == canvas && -f "$entry" && ! -L "$entry" &&
+         "$(stat -c '%u:%g:%a:%h' -- "$entry")" == 0:0:600:1 ]] ||
+        die "Unexpected entry in persona data directory."
+    # Directories of disabled apps are retained, so accept any app-shaped name.
+    elif [[ "$name" =~ ^[a-z][a-z0-9-]{0,15}$ ]]; then
+      [[ -d "$entry" && ! -L "$entry" && "$(metadata "$entry")" == "$uid:$gid:700" ]] ||
+        die "Unsafe persona child directory."
+      require_unmounted "$entry"
+    else
+      die "Unexpected entry in persona data directory."
+    fi
   done
 fi
 
 if [[ -n "$check" ]]; then
   [[ -n "$user" && -n "$group" && -d "$state/persona" && -d "$state/projects" ]] ||
     die "Persona provisioning is incomplete."
-  if [[ "${apps:-}" == hermes,files && ! -d "$state/files" ]]; then
-    die "FileBrowser storage is missing. Provision this declaration first."
-  fi
+  for app in "${app_dirs[@]}"; do
+    [[ -d "$state/$app" ]] || die "Storage for app $app is missing. Provision this declaration first."
+  done
 else
   stage=""
   cleanup() {
@@ -211,7 +225,7 @@ else
       --home-dir /nonexistent --shell "$shell" -- "$account"
   fi
   directories=("$state" "$state/persona" "$state/projects")
-  if [[ "${apps:-}" == hermes,files ]]; then directories+=("$state/files"); fi
+  for app in "${app_dirs[@]}"; do directories+=("$state/$app"); done
   for entry in "${directories[@]}"; do
     if ! exists "$entry"; then
       [[ -n "$stage" ]] || make_stage
@@ -229,7 +243,7 @@ else
   exec bash "$script_dir/provision-persona.sh" "$persona" --check
 fi
 printf 'persona=%s uid=%s gid=%s' "$persona" "$uid" "$gid"
-if [[ "${apps:-}" == hermes,files ]]; then printf ' apps=hermes,files'; fi
+if [[ -n "${apps:-}" ]]; then printf ' apps=%s' "$apps"; fi
 if [[ "$1" == --declaration && -n "$internet" ]]; then
   printf ' internet=%s' "$internet"
 fi

@@ -1227,7 +1227,16 @@ canvas_env="$TMPROOT/canvas-stack.env"
 printf 'CANVAS_ENABLED=on\nCANVAS_UID=23456\nCANVAS_GID=23456\nCANVAS_STATE_KEY=%s\n' "$fixture_key" > "$canvas_env"
 touch "$CONTROL_DRY/canvas-ready"
 export PERSONA_FIXTURE_RECORD="$REPO/.persona-identities"
-printf 'canvas:997:997\nretired:996:996\n' > "$PERSONA_FIXTURE_RECORD"
+printf 'canvas:997:997\nretired:996:996\nalpha:995:995\n' > "$PERSONA_FIXTURE_RECORD"
+# A declared persona with Hermes, the shared projects folder and one companion.
+export PERSONA_FIXTURE_ROOT="$REPO/alpha_data"
+mkdir -m 0700 "$PERSONA_FIXTURE_ROOT" "$PERSONA_FIXTURE_ROOT/persona" \
+  "$PERSONA_FIXTURE_ROOT/projects" "$PERSONA_FIXTURE_ROOT/notes"
+mkwal "$PERSONA_FIXTURE_ROOT/persona/state.db" 3
+printf 'shared\n' > "$PERSONA_FIXTURE_ROOT/projects/shared.txt"
+printf 'companion\n' > "$PERSONA_FIXTURE_ROOT/notes/app.txt"
+ln -s "$CONF/repo-password" "$PERSONA_FIXTURE_ROOT/projects/outside-link"
+touch "$CONTROL_DRY/persona-paused"
 chmod 600 "$PERSONA_FIXTURE_RECORD"
 cat > "$STUB/stat" <<'EOF'
 #!/usr/bin/env bash
@@ -1236,6 +1245,9 @@ case "${*: -1}" in
   "$CANVAS_FIXTURE_ROOT") [[ "$2" == '%u:%a' ]] && { echo 0:700; exit; } ;;
   "$CANVAS_FIXTURE_ROOT/persona"|"$CANVAS_FIXTURE_ROOT/projects")
     [[ "$2" == '%u:%g:%a' ]] && { echo 23456:23456:700; exit; } ;;
+  "$PERSONA_FIXTURE_ROOT") [[ "$2" == '%u:%g:%a' ]] && { echo 0:0:700; exit; } ;;
+  "$PERSONA_FIXTURE_ROOT/persona"|"$PERSONA_FIXTURE_ROOT/projects"|"$PERSONA_FIXTURE_ROOT/notes")
+    [[ "$2" == '%u:%g:%a' ]] && { echo 995:995:700; exit; } ;;
 esac
 exec /usr/bin/stat "$@"
 EOF
@@ -1265,8 +1277,27 @@ assert "Canvas default workspace is staged" cmp -s \
 assert "Canvas confined symlinks are retained" test -L "$STAGE/files/canvas_data/projects/internal-link"
 assert "Canvas symlinks cannot capture backup credentials" test ! -L "$STAGE/files/canvas_data/projects/outside-link"
 assert "Canvas capture makes no Docker call" test ! -s "$DOCKER_LOG"
+assert "Declared persona capture is recorded" \
+  grep -Eq '^persona_capture +: complete \(alpha; paused\)$' "$STAGE/MANIFEST.txt"
+assert "Declared persona Hermes state is staged" test -f "$STAGE/files/personas/alpha/persona/state.db-wal"
+assert "Declared persona shared folder is staged" cmp -s \
+  "$PERSONA_FIXTURE_ROOT/projects/shared.txt" "$STAGE/files/personas/alpha/projects/shared.txt"
+assert "Declared persona companion app state is staged" cmp -s \
+  "$PERSONA_FIXTURE_ROOT/notes/app.txt" "$STAGE/files/personas/alpha/notes/app.txt"
+assert "Persona symlinks cannot capture backup credentials" test ! -L "$STAGE/files/personas/alpha/projects/outside-link"
+assert "Staged persona trees are private" test "$(stat -c %a "$STAGE/files/personas/alpha/notes/app.txt")" = 600
+assert "Retired personas without storage are skipped" test ! -e "$STAGE/files/personas/retired"
 # shellcheck disable=SC2016 # Arguments are passed to the child shell.
 assert "Canvas key is omitted from output" bash -c '! grep -Fq -- "$1" "$2"' _ "$fixture_key" "$TMPROOT/out"
+
+# A persona child that the provisioner would reject is never staged silently.
+mkdir -m 0700 "$PERSONA_FIXTURE_ROOT/stray"
+run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only
+check "Unexpected persona storage ownership makes the snapshot incomplete" 3 "$RUN_RC"
+assert "Incomplete persona capture is recorded" grep -Eq '^persona_capture +: incomplete ' "$STAGE/MANIFEST.txt"
+rmdir "$PERSONA_FIXTURE_ROOT/stray"
+run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only
+check "Canvas cold capture succeeds again without backup credentials" 0 "$RUN_RC"
 
 CANVAS_CAPTURE="$TMPROOT/canvas-capture"
 cp -a "$STAGE" "$CANVAS_CAPTURE"

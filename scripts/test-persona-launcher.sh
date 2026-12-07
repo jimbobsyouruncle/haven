@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# Offline launcher and deployment-reconcile checks for declared persona apps.
+# Docker, the persona firewall and the provisioner are stubbed in a scratch
+# copy; the real launcher, reconcile entry point and app checker run. A private
+# mount namespace gives the launcher its own /run lock directory.
+set -euo pipefail
+scripts="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "${HAVEN_LAUNCHER_TEST_NS:-}" != 1 ]]; then
+  ns=(unshare --mount)
+  (( EUID == 0 )) || ns=(unshare --map-root-user --mount)
+  # shellcheck disable=SC2016 # Expanded by the child shell.
+  exec "${ns[@]}" env HAVEN_LAUNCHER_TEST_NS=1 bash -c \
+    'mount --make-rprivate / && mount -t tmpfs tmpfs /run && exec bash "$0"' "${BASH_SOURCE[0]}"
+fi
+
+scratch="$(mktemp -d)"
+trap 'rm -rf -- "$scratch"' EXIT
+root="$scratch/tree"
+mkdir -p "$root/scripts" "$root/hermes" "$scratch/bin"
+cp "$scripts/persona-hermes.sh" "$scripts/persona-reconcile.sh" "$scripts/persona-app-check.py" "$root/scripts/"
+cp -r "$scripts/../persona-apps" "$root/persona-apps"
+mkdir "$root/persona-apps/notes"
+# A synthetic owner-selected app: adding it needs no change outside persona-apps/.
+cat > "$root/persona-apps/notes/compose.yml" <<'EOF'
+services:
+  notes:
+    image: example.invalid/notes:1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+EOF
+log="$root/scripts/calls.log"
+
+# Stub: echo the verified identity of a literal declaration.
+cat > "$root/scripts/provision-persona.sh" <<'EOF'
+#!/usr/bin/env bash
+input="$(cat)"
+id="$(sed -n '1s/^PERSONA_ID=//p' <<< "$input")"
+apps="$(sed -n '2s/^PERSONA_APPS=//p' <<< "$input")"
+printf 'provision %s\n' "$*" >> "$(dirname "$0")/calls.log"
+if [[ -z "$apps" ]]; then printf 'persona=%s disabled\n' "$id"; exit; fi
+printf 'persona=%s uid=995 gid=995 apps=%s data_dir=/srv/haven\n' "$id" "$apps"
+EOF
+
+cat > "$root/scripts/persona-firewall.py" <<'EOF'
+import pathlib, sys
+here = pathlib.Path(__file__).parent
+with open(here / "calls.log", "a") as log:
+    log.write("firewall " + " ".join(sys.argv[1:]) + "\n")
+control = here / "firewall-fail-once"
+if control.exists():
+    control.unlink()
+    sys.exit("Persona firewall: network setup failed (stub)")
+if len(sys.argv) == 4:
+    offset = int(sys.argv[3]) * 8 + 2
+    print((here / "firewall-ip").read_text().strip() if (here / "firewall-ip").exists()
+          else f"10.231.{offset // 256}.{offset % 256}")
+EOF
+
+# Docker stub: emit Compose-shaped JSON for the selected app files and log
+# every other call. It never contacts a daemon.
+cat > "$scratch/bin/docker" <<EOF
+#!/usr/bin/env bash
+log="$log"
+args=" \$* "
+if [[ "\$args" == *" config --format json "* ]]; then
+  exec python3 -IB "$scratch/bin/compose-config.py" "\$@"
+fi
+if [[ "\$args" == *" ps "* ]]; then printf 'abc123\n'; exit; fi
+printf 'docker %s\n' "\$*" >> "\$log"
+EOF
+cat > "$scratch/bin/compose-config.py" <<'EOF'
+import json, os, re, sys
+argv = sys.argv[1:]
+files = [argv[i + 1] for i, value in enumerate(argv) if value == "--file"]
+apps_dir = argv[argv.index("--project-directory") + 1]
+data, user = os.environ["PERSONA_DATA_DIR"], f"{os.environ['PERSONA_UID']}:{os.environ['PERSONA_GID']}"
+def bind(source, target, **extra):
+    return {"type": "bind", "source": source, "target": target,
+            "bind": {"create_host_path": False}, **extra}
+base = {"user": user, "security_opt": ["no-new-privileges:true"], "cap_drop": ["ALL"], "restart": "no"}
+services = {}
+for path in files:
+    app = path.split("/")[-2]
+    if app == "hermes":
+        services[app] = dict(base, build={"context": os.path.join(apps_dir, "../hermes")},
+                             networks={"persona": None},
+                             volumes=[bind(data + "/persona", "/root/.hermes"), bind(data + "/projects", "/w")])
+    elif app == "files":
+        services[app] = dict(base, image="x@sha256:" + "b" * 64,
+                             networks={"persona": {"ipv4_address": os.environ["PERSONA_FILES_IP"]}},
+                             volumes=[bind(data + "/files", "/d"),
+                                      bind(apps_dir + "/files/filebrowser.yaml", "/c", read_only=True)])
+    else:
+        text = open(path).read()
+        image = re.search(r"image: (\S+)", text).group(1)
+        services[app] = dict(base, image=image, networks={"persona": None},
+                             volumes=[bind(data + "/" + app, "/d")])
+        if "privileged" in text:
+            services[app]["privileged"] = True
+print(json.dumps({"name": os.environ["PERSONA_NETWORK"], "services": services,
+                  "networks": {"persona": {"name": os.environ["PERSONA_NETWORK"], "external": True}}}))
+EOF
+chmod +x "$root/scripts/"*.sh "$scratch/bin/docker"
+export PATH="$scratch/bin:$PATH"
+
+pass=0
+check() { # <label> <command...>
+  if "${@:2}"; then pass=$((pass + 1)); printf 'PASS: %s\n' "$1"
+  else printf 'FAIL: %s\n' "$1" >&2; printf -- '--- calls\n' >&2; cat "$log" >&2; exit 1; fi
+}
+launch() { # <verb> <declaration>
+  : > "$log"
+  printf '%b' "$2" | "$root/scripts/persona-hermes.sh" "$1" > "$scratch/out" 2>&1
+}
+calls() { grep -c -- "$1" "$log" || true; }
+first_line() { grep -n -m1 -- "$1" "$log" | cut -d: -f1; }
+
+second='PERSONA_ID=alpha\nPERSONA_APPS=hermes,notes\n'
+check "a second app reconciles without core changes" launch reconcile "$second"
+check "reconcile keeps running services (no compose down)" test "$(calls ' down')" = 0
+check "reconcile verifies the firewall before starting apps" \
+  test "$(first_line '^firewall haven-persona-alpha true$')" -lt "$(first_line ' up ')"
+check "each enabled app definition is selected" \
+  grep -q -- "--file $root/persona-apps/hermes/compose.yml --file $root/persona-apps/notes/compose.yml up --build --detach --remove-orphans hermes notes" "$log"
+check "the shared project is unchanged" grep -q -- '--project-name haven-persona-alpha' "$log"
+
+check "up stops the project before the firewall" launch up "$second"
+check "up starts from a stopped project" \
+  test "$(first_line ' down --remove-orphans')" -lt "$(first_line '^firewall ')"
+
+touch "$root/scripts/firewall-fail-once"
+check "reconcile replaces the network only after stopping the project" launch reconcile "$second"
+check "network replacement stops, then reapplies the firewall" \
+  test "$(calls '^firewall ')" = 2 -a "$(first_line ' down ')" -lt "$(first_line ' up ')"
+
+check "disabling an app removes only its container" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes\n'
+check "the disabled app is removed as an orphan" grep -q -- 'up --build --detach --remove-orphans hermes$' "$log"
+
+check "FileBrowser keeps its reserved address" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,files\n'
+check "the firewall reserves the address from the persona UID" grep -qx 'firewall haven-persona-alpha true 995' "$log"
+# UID 995 reserves offset 995*8+2 in the persona companion range.
+files_ip="10.231.$(( (995 * 8 + 2) / 256 )).$(( (995 * 8 + 2) % 256 ))"
+check "the Caddy route line is unchanged" grep -qx "Caddy route: import persona_files alpha $files_ip" "$scratch/out"
+printf '10.231.%s.%s\n' 0 2 > "$root/scripts/firewall-ip"
+if launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,files\n'; then check "an unexpected reserved address is refused" false; fi
+check "an unexpected reserved address starts nothing" test "$(calls ' up ')" = 0
+rm "$root/scripts/firewall-ip"
+
+printf 'privileged: true\n' >> "$root/persona-apps/notes/compose.yml"
+if launch reconcile "$second"; then check "an unsafe definition is refused" false; fi
+check "an unsafe definition is refused before the firewall" test "$(calls '^firewall ')" = 0
+check "an unsafe definition starts nothing" test "$(calls ' up ')" = 0
+sed -i '/privileged/d' "$root/persona-apps/notes/compose.yml"
+
+check "a disabled persona reconciles by stopping its containers" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=\n'
+check "disabled persona containers are stopped and removed" grep -q ' rm abc123$' "$log"
+check "disabling never touches the firewall" test "$(calls '^firewall ')" = 0
+if launch up 'PERSONA_ID=alpha\nPERSONA_APPS=\n'; then check "a disabled persona cannot be started" false; fi
+
+# Deployment reconcile: every declaration, isolated failures, safe inputs.
+decl="$scratch/personas"
+export HAVEN_PERSONA_DECLARATIONS="$decl"
+check "no declaration directory is a no-op" "$root/scripts/persona-reconcile.sh"
+mkdir -m 0755 "$decl"
+printf 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,notes\n' > "$decl/alpha.env"
+printf 'PERSONA_ID=other\nPERSONA_APPS=hermes\n' > "$decl/beta.env"
+printf 'PERSONA_ID=gamma\nPERSONA_APPS=hermes\n' > "$decl/gamma.env"
+chmod 0644 "$decl/"*.env
+: > "$log"
+if "$root/scripts/persona-reconcile.sh" > "$scratch/out" 2>&1; then check "a mismatched declaration fails deployment" false; fi
+check "valid personas still reconcile" grep -qx 'persona gamma: reconciled' "$scratch/out"
+check "the mismatched persona is named" grep -q 'persona beta: file name does not match PERSONA_ID' "$scratch/out"
+check "the mismatched declaration is never provisioned" test "$(calls 'project-name haven-persona-other')" = 0
+check "storage is provisioned before reconcile" grep -qx 'provision --declaration' "$log"
+rm "$decl/beta.env"
+chmod 0664 "$decl/gamma.env"
+if "$root/scripts/persona-reconcile.sh" > "$scratch/out" 2>&1; then check "a group-writable declaration is refused" false; fi
+check "a group-writable declaration is named" grep -q 'persona gamma: declaration must be a root-controlled regular file' "$scratch/out"
+chmod 0644 "$decl/gamma.env"
+check "root-controlled declarations reconcile" "$root/scripts/persona-reconcile.sh"
+chmod 0775 "$decl"
+if "$root/scripts/persona-reconcile.sh" > /dev/null 2>&1; then check "a writable declaration directory is refused" false; fi
+
+printf 'All %d persona launcher checks passed.\n' "$pass"
