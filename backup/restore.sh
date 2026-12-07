@@ -654,7 +654,7 @@ if [[ -d "$HOST_SRC" ]]; then
     hr
     read -r -p "  Re-pull them now? This needs bandwidth and time. [Y/n]: " _pull < /dev/tty
     if [[ "${_pull,,}" != "n" ]]; then
-      if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'ollama'; then
+      if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -x 'ollama' >/dev/null; then
         log "Starting Ollama..."
         # Existing container first; compose fallback covers a brand-new Pi.
         # Ollama is defined in the main file, so that file alone is enough.

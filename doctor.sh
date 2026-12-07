@@ -346,7 +346,7 @@ case "$ROOT_SRC" in
     # Catching this specific case is worth the extra check: an NVMe drive
     # present but not booted from means you paid for speed you are not
     # getting, and nothing else would ever tell you.
-    if lsblk -dno NAME 2>/dev/null | grep -q '^nvme'; then
+    if lsblk -dno NAME 2>/dev/null | grep '^nvme' >/dev/null; then
       fail "Booted from SD card even though an NVMe drive is installed" \
            "The SSD is idle while everything runs at SD speed. Fix the boot order: sudo raspi-config -> Advanced Options -> Boot Order -> NVMe/USB Boot"
     else
@@ -370,7 +370,7 @@ if [[ -n "$TOTAL_MB" ]]; then
   # board can load an 8B model but will still only manage 1-3 tokens/sec,
   # because every token requires reading every weight. Flag oversized models
   # explicitly, since "it fits in RAM" misleads people into choosing them.
-  if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx ollama; then
+  if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -x ollama >/dev/null; then
     BIG="$(docker exec ollama ollama list 2>/dev/null | awk 'NR>1 && $3+0 > 5 {print $1" ("$3$4")"}')"
     if [[ -n "$BIG" ]]; then
       warn "Large local model(s) installed: $(echo "$BIG" | tr '\n' ' ')" \
@@ -392,7 +392,7 @@ if command -v vcgencmd >/dev/null 2>&1; then
 fi
 
 # --- Storage health ---------------------------------------------------------
-if dmesg 2>/dev/null | grep -qiE 'mmcblk.*(i/o error|failed)'; then
+if dmesg 2>/dev/null | grep -iE 'mmcblk.*(i/o error|failed)' >/dev/null; then
   fail "Storage I/O errors found in the kernel log" \
        "Your SD card may be failing. Back up now and replace it, ideally with an SSD."
 fi
@@ -680,7 +680,7 @@ if docker info >/dev/null 2>&1; then
     # The gateway ("gateway run") is the long-lived process that drains the
     # kanban queue. Read-only host probe via docker top; never docker exec.
     if docker top hermes-agent 2>/dev/null \
-         | grep -Eq '(^|[[:space:]])(hermes[[:space:]]+)?gateway[[:space:]]+run([[:space:]]|$)'; then
+         | grep -E '(^|[[:space:]])(hermes[[:space:]]+)?gateway[[:space:]]+run([[:space:]]|$)' >/dev/null; then
       pass "Hermes gateway process is running inside hermes-agent"
     else
       warn "Hermes gateway process NOT running inside hermes-agent" \
@@ -695,10 +695,10 @@ if docker info >/dev/null 2>&1; then
     if [[ -z "$PID1_CODE_PATHS" ]]; then
       warn "Hermes WebUI code location could not be read" \
            "Could not read PID 1's mapped Python paths (container not running or no shell). Re-run when Hermes is up."
-    elif printf '%s\n' "$PID1_CODE_PATHS" | grep -q '/root/\.hermes'; then
+    elif printf '%s\n' "$PID1_CODE_PATHS" | grep '/root/\.hermes' >/dev/null; then
       warn "Hermes WebUI (PID 1) is running code from the data volume (/root/.hermes)" \
            "Inspect the running image digest, interpreter and backing mounts privately. If they differ from the approved pinned install, plan a controlled rebuild and recreate with rollback before changing the service."
-    elif printf '%s\n' "$PID1_CODE_PATHS" | grep -qvE '^/opt/hermes-agent/'; then
+    elif printf '%s\n' "$PID1_CODE_PATHS" | grep -vE '^/opt/hermes-agent/' >/dev/null; then
       warn "Hermes WebUI (PID 1) maps Python code outside the pinned install" \
            "Inspect the running image digest, interpreter and backing mounts privately."
     else
@@ -1272,7 +1272,7 @@ if (( OH_RUNNING )); then
     if command -v getfacl >/dev/null 2>&1; then
       ACL="$(getfacl -p "$OH_WS" 2>/dev/null)"
       if grep -q "^user:${OH_SB_UID}:rwx" <<<"$ACL" && grep -q "^default:user:${OH_SB_UID}:rwx" <<<"$ACL"; then
-        if grep -E "^user:${OH_SB_UID}:" <<<"$ACL" | grep -q '#effective'; then
+        if grep -E "^user:${OH_SB_UID}:" <<<"$ACL" | grep '#effective' >/dev/null; then
           fail "Workspace ACL for uid ${OH_SB_UID} is restricted by the ACL mask" \
                "Fix: sudo setfacl -R -m m::rwx ${OH_WS}"
         else
@@ -1286,7 +1286,7 @@ if (( OH_RUNNING )); then
       # Directories created before the ACL existed do not inherit it.
       MISSING=()
       while IFS= read -r d; do
-        getfacl -p "$d" 2>/dev/null | grep -q "^user:${OH_SB_UID}:rwx" || MISSING+=("$d")
+        getfacl -p "$d" 2>/dev/null | grep "^user:${OH_SB_UID}:rwx" >/dev/null || MISSING+=("$d")
       done < <(find "$OH_WS" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
       if (( ${#MISSING[@]} > 0 )); then
         fail "${#MISSING[@]} workspace folder(s) missing the sandbox ACL: $(printf '%s ' "${MISSING[@]:0:5}")" \
@@ -1584,10 +1584,10 @@ elif ! TS_HEALTH_TXT="$(printf '%s' "$TS_HEALTH_JSON" | jq -r '(.Health // [])[]
 elif [[ ! -r "$DOCTOR_RESOLV_CONF" ]]; then
   resolv_skip "${DOCTOR_RESOLV_CONF} is not readable"
 else
-  if printf '%s\n' "$TS_HEALTH_TXT" | grep -Fqi 'resolv.conf overwritten'; then
+  if printf '%s\n' "$TS_HEALTH_TXT" | grep -Fi 'resolv.conf overwritten' >/dev/null; then
     TS_RESOLV_WARNING=1
   fi
-  if head -n 5 "$DOCTOR_RESOLV_CONF" 2>/dev/null | grep -Fq 'resolv.conf(5) file generated by tailscale'; then
+  if head -n 5 "$DOCTOR_RESOLV_CONF" 2>/dev/null | grep -F 'resolv.conf(5) file generated by tailscale' >/dev/null; then
     RESOLV_TS_HEADER=1
   fi
   if (( TS_RESOLV_WARNING )) && (( RESOLV_TS_HEADER )); then
@@ -1644,7 +1644,7 @@ if [[ -f "${BACKUP_CONF}/r2.env" && -f "${BACKUP_CONF}/repo-password" ]]; then
     # out -- which means the nightly backup silently never happens. System mode
     # units run regardless of login, so this check applies to user mode only.
     if [[ "$BACKUP_MODE" != "system" ]] && command -v loginctl >/dev/null 2>&1; then
-      if loginctl show-user "$USER" 2>/dev/null | grep -q 'Linger=yes'; then
+      if loginctl show-user "$USER" 2>/dev/null | grep 'Linger=yes' >/dev/null; then
         pass "Linger enabled (backups run while logged out)"
       else
         fail "Linger is NOT enabled - backups will not run when you log out" \
@@ -1749,7 +1749,7 @@ else
   # Comment lines are dropped first, so only a real array entry can match.
   HERMES_EXCLUDES_TEXT="$(sed -n '/^HERMES_EXCLUDES=(/,/^)/p' "$DEPLOYED_BACKUP_SH" 2>/dev/null \
                           | grep -v '^[[:space:]]*#' || true)"
-  if printf '%s\n' "$HERMES_EXCLUDES_TEXT" | grep -Fq -- "'backups/'"; then
+  if printf '%s\n' "$HERMES_EXCLUDES_TEXT" | grep -F -- "'backups/'" >/dev/null; then
     pass "deployed backup.sh excludes backups/ from capture"
   else
     fail "deployed backup.sh does NOT exclude backups/ from capture" \

@@ -1318,7 +1318,7 @@ have "doctor.sh COMPOSE_CMD passes the layout env file" "$doctor_compose_cmd" \
 # shellcheck disable=SC2016  # the ${...} name is matched literally, not expanded
 have "doctor.sh COMPOSE_CMD passes the stack env file" "$doctor_compose_cmd" \
   '--env-file ${ENV_FILE}'
-if printf '%s\n' "$doctor_compose_cmd" | grep -qE -- '--env-file [^$]'; then
+if printf '%s\n' "$doctor_compose_cmd" | grep -E -- '--env-file [^$]' >/dev/null; then
   bad "doctor.sh COMPOSE_CMD has a hardcoded --env-file path"
 else
   ok "doctor.sh COMPOSE_CMD has no hardcoded --env-file path"

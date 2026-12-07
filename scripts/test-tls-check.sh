@@ -246,7 +246,7 @@ else
   else
     bad "90-day certificate days_to_expiry was '${days}', expected >= 80"
   fi
-  if printf '%s\n' "$out" | grep -q 'thresholds: warn<14d crit<7d'; then
+  if printf '%s\n' "$out" | grep 'thresholds: warn<14d crit<7d' >/dev/null; then
     ok "output states both thresholds"
   else
     bad "output does not state both thresholds"
@@ -261,7 +261,7 @@ else
       bad "--json did not parse or carried wrong values"
     fi
   else
-    if printf '%s' "$json_out" | grep -q '"overall": "ok"\|"overall":"ok"'; then
+    if printf '%s' "$json_out" | grep '"overall": "ok"\|"overall":"ok"' >/dev/null; then
       ok "--json looks like JSON (python3 absent, grep only)"
     else
       skipped "--json validation (python3 absent)"
@@ -277,7 +277,7 @@ else
   port10="$port"
   out="$(run_check "$port10" 2>&1)"; rc=$?
   assert_exit "10-day certificate" 1 "$rc"
-  if printf '%s\n' "$out" | grep -q 'warn'; then
+  if printf '%s\n' "$out" | grep 'warn' >/dev/null; then
     ok "10-day certificate is reported as warn"
   else
     bad "10-day certificate was not reported as warn"
@@ -304,7 +304,7 @@ if [[ -z "$port" ]]; then
 else
   out="$(run_check "$port" 2>&1)"; rc=$?
   assert_exit "5-day certificate" 2 "$rc"
-  if printf '%s\n' "$out" | grep -q 'critical'; then
+  if printf '%s\n' "$out" | grep 'critical' >/dev/null; then
     ok "5-day certificate is reported as critical"
   else
     bad "5-day certificate was not reported as critical"
@@ -393,7 +393,7 @@ if make_ca "$STAGING_CA_DIR" "Fake LE Intermediate X1 (STAGING)" \
     out="$(bash "$CHECK" --host "$HOSTNAME_TEST" --probe-addr "${LOOPBACK}:${port}" \
              --env-file "$PROD_ENV" --ca-file "$STAGING_CA_DIR/ca.crt" 2>&1)"; rc=$?
     assert_exit "staging issuer with ACME_CA=production" 3 "$rc"
-    if printf '%s\n' "$out" | grep -q 'staging issuer while ACME_CA is production'; then
+    if printf '%s\n' "$out" | grep 'staging issuer while ACME_CA is production' >/dev/null; then
       ok "staging issuer with a production CA names the mismatch"
     else
       bad "staging issuer with a production CA did not name the mismatch"
@@ -404,7 +404,7 @@ if make_ca "$STAGING_CA_DIR" "Fake LE Intermediate X1 (STAGING)" \
     out="$(bash "$CHECK" --host "$HOSTNAME_TEST" --probe-addr "${LOOPBACK}:${port}" \
              --env-file "$STAGING_ENV" --ca-file "$STAGING_CA_DIR/ca.crt" 2>&1)"; rc=$?
     assert_exit "staging issuer with ACME_CA=staging" 0 "$rc"
-    if printf '%s\n' "$out" | grep -q 'staging issuer while ACME_CA is production'; then
+    if printf '%s\n' "$out" | grep 'staging issuer while ACME_CA is production' >/dev/null; then
       bad "staging issuer with a staging CA still reported a production mismatch"
     else
       ok "staging issuer with a staging CA adds no failure"
@@ -439,7 +439,7 @@ OFF_ENV="$WORK/env-off"
 printf 'TLS_ENABLED=no\n' > "$OFF_ENV"
 out="$(bash "$CHECK" --quiet --env-file "$OFF_ENV" 2>&1)"; rc=$?
 assert_exit "TLS disabled" 3 "$rc"
-if printf '%s\n' "$out" | grep -q 'SKIPPED'; then
+if printf '%s\n' "$out" | grep 'SKIPPED' >/dev/null; then
   ok "TLS disabled prints SKIPPED"
 else
   bad "TLS disabled did not print SKIPPED"
