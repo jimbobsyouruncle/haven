@@ -158,7 +158,13 @@ def main():
         mutated("named volumes are rejected",
                 add_volume({"type": "volume", "source": "notes", "target": "/v"}))
         mutated("host path creation is rejected",
-                add_volume({"type": "bind", "source": str(data / "notes"), "target": "/d"}))
+                add_volume({"type": "bind", "source": str(data / "notes"), "target": "/d",
+                            "bind": {"create_host_path": True}}))
+        compact = document(copy.deepcopy(second))
+        for volume in compact["services"]["notes"]["volumes"]:
+            del volume["bind"]
+        expect("Compose output that omits create_host_path: false is accepted", True,
+               "hermes,notes", compact)
         mutated("bind propagation is rejected",
                 add_volume(bind(data / "notes", "/d") | {"bind": {"create_host_path": False,
                                                                   "propagation": "rshared"}}))

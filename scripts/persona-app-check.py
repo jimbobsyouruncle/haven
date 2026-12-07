@@ -77,8 +77,10 @@ def check_volume(app, volume, data):
         return
     if kind != "bind" or unexpected(volume, BIND_KEYS):
         raise Rejected(f"app {app} may use only persona bind mounts and tmpfs")
+    # Compose omits create_host_path when false. The launcher has already
+    # verified that every allowed persona directory exists.
     bind = volume.get("bind") or {}
-    if unexpected(bind, {"create_host_path"}) or bind.get("create_host_path") is not False:
+    if unexpected(bind, {"create_host_path"}) or bind.get("create_host_path") is True:
         raise Rejected(f"app {app} bind mounts must not create host paths")
     raw = volume.get("source") or ""
     source = Path(os.path.normpath(raw))

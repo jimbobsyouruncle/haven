@@ -18,7 +18,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 root="$scratch/tree"
 mkdir -p "$root/scripts" "$root/hermes" "$scratch/bin"
 cp "$scripts/persona-hermes.sh" "$scripts/persona-reconcile.sh" "$scripts/persona-app-check.py" "$root/scripts/"
-cp -r "$scripts/../persona-apps" "$root/persona-apps"
+cp -R "$scripts/../persona-apps" "$root/persona-apps"
 mkdir "$root/persona-apps/notes"
 # A synthetic owner-selected app: adding it needs no change outside persona-apps/.
 cat > "$root/persona-apps/notes/compose.yml" <<'EOF'

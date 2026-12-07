@@ -71,7 +71,7 @@ case "$me" in
       *".State.Status"*) echo running; exit 0 ;;
       *".State.Health"*) echo none; exit 0 ;;
       *"RestartCount"*)  echo 0; exit 0 ;;
-      *"PortBindings"*)  printf '%s:3001 [IP_ADDRESS]:3001 ' "$BRIDGE_IP"; exit 0 ;;
+      *"PortBindings"*)  printf '%s:3001 192.0.2.10:3001 ' "$BRIDGE_IP"; exit 0 ;;
       *"println ."*)
         printf '%s\n' 'SANDBOX_HOST_PORT=3001' \
           'SANDBOX_CONTAINER_URL_PATTERN=http://example.test:{port}' \
@@ -103,14 +103,14 @@ case "$me" in
   findmnt) echo '/dev/nvme0n1p2' ;;
   nvme|lsblk|vcgencmd|getent) exit 1 ;;
   dmesg|ip) exit 0 ;;
-  hostname) for a in "$@"; do [[ "$a" == "-I" ]] && { echo '[IP_ADDRESS] '; exit 0; }; done; echo host ;;
+  hostname) for a in "$@"; do [[ "$a" == "-I" ]] && { echo '192.0.2.10 '; exit 0; }; done; echo host ;;
   uname) for a in "$@"; do [[ "$a" == "-m" ]] && { echo aarch64; exit 0; }; done; echo Linux ;;
   nproc) echo 4 ;;
   tailscale)
     for a in "$@"; do
       case "$a" in
         status) echo '{"BackendState":"Running","Peer":{}}'; exit 0 ;;
-        ip) echo '[IP_ADDRESS]'; exit 0 ;;
+        ip) echo '192.0.2.10'; exit 0 ;;
       esac
     done
     exit 0 ;;
@@ -122,7 +122,7 @@ chmod +x "$BIN/stub"
 # The host-side bind doctor.sh expects when it reads the port bindings. Taken
 # from doctor.sh itself so the stub can never drift from the real check.
 BRIDGE_IP="$(sed -n "s/.*\"\$BINDINGS\" == \*\"\([^:\"]*\):\\\${OH_PORT}\".*/\1/p" "$DOCTOR" | head -1)"
-BRIDGE_IP="${BRIDGE_IP:-[IP_ADDRESS]}"
+BRIDGE_IP="${BRIDGE_IP:-192.0.2.10}"
 for n in docker curl jq getfacl iptables df findmnt nvme lsblk dmesg vcgencmd \
          hostname getent uname nproc tailscale systemctl journalctl sqlite3 \
          rsync restic mountpoint ip; do
