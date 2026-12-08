@@ -24,14 +24,14 @@ Your RunPod prompts travel over an encrypted private network. The cloud server k
 
 - Conversations, documents, embeddings, and agent memories live on your hardware and never leave it.
 - A 32-billion-parameter coding model on demand, typically a few dollars a month rather than a fixed subscription.
-- Optional fallback to OpenRouter for fast, serverless cloud inference without cold boots.
+- Optional fallback to OpenRouter for fast, serverless cloud inference without cold boots, for ordinary chat. See [current and target guarantees](#inference-and-recovery-current-and-target-guarantees) for sensitive and restricted work.
 - Autonomous workflow orchestration and persistent long-term memory via Hermes Agent.
 - No public ports and no port forwarding. The proxy is the one listener that faces the
   LAN and the tailnet: port 80 always, plus port 443 when TLS is on. Nothing is
   published to the internet unless you forward it yourself.
 - Push to `main` and your Pi updates itself, without ever touching your data.
 - Streamlined local DNS: `yourdomain.com` for chat, `hermes.` for orchestration, and `status.` for health. OpenHands stays off the proxy — you reach it through an SSH tunnel.
-- Nightly encrypted backups to Cloudflare R2 covering chats, documents, vectors, memories, connections, pipes, and settings — a failed disk is an inconvenience, not a catastrophe.
+- Nightly (03:15) encrypted backups to Cloudflare R2 covering chats, documents, vectors, memories, connections, pipes, and settings — a failed disk is an inconvenience, not a catastrophe. The Haven recovery targets are [not yet met](#inference-and-recovery-current-and-target-guarantees).
 
 ---
 
@@ -821,6 +821,19 @@ Claims are only worth what enforces them. Each one below maps to a specific mech
 | No internet-inbound ports are exposed | The proxy listens on 80 always and 443 only with TLS; hostname routing stays inside Caddy, and with TLS on port 80 is redirect-only | `status/Caddyfile`, `docker-compose.yml` |
 | The status page cannot leak credentials | It is given none — no `.env`, no API keys | `docker-compose.yml`, `status/app.py` |
 | Backups are unreadable by Cloudflare | restic encrypts on the Pi before upload; R2 stores ciphertext only | `backup/backup.sh` |
+
+### Inference and recovery: current and target guarantees
+
+These rows separate what the deployment does today from approved Haven targets.
+A target here is a requirement that has not been verified yet.
+
+| Topic | What applies | Status |
+|---|---|---|
+| Ordinary chat | Pick any configured model: local Ollama, the RunPod pipe, or the optional OpenRouter fallback. Prompts sent to OpenRouter fall under its privacy policy | Current. You choose the model |
+| Sensitive chat | Use the local model on the Pi. RunPod writes nothing down, but the provider runs the hardware ([threat model](SECURITY.md#threat-model)). Do not pick OpenRouter | Advice only. Nothing stops you choosing another model |
+| Restricted agent work (private or restricted repositories and content) | Every model-bearing operation must use the approved dedicated RunPod deployment, fail closed, with no fallback to another provider. See [ADR-0001](docs/haven/adr/0001-project-scoped-coder.md), [architecture §4.1](docs/haven/ARCHITECTURE.md#41-authorization-and-inference-policy) and [`AGENTS.md`](AGENTS.md#inference-and-privacy-checks) | Owner-approved target. Enforced routing is **not** implemented or verified. Until it is, queue or stop restricted work. Do not fall back to another provider |
+| Backup schedule (recovery point) | `haven-backup.timer` (user mode) or `backup/system/haven-backup-capture.timer` (system mode) runs once a day at 03:15 local time. Start is delayed by up to 15 minutes at random, and a run missed while the Pi was off starts after the next boot. Up to about a day of changes can be lost. A first-Sunday-of-the-month check verifies repository integrity. See [`backup/README.md`](backup/README.md) | Current |
+| Recovery objectives | Target recovery point of up to four hours (RPO) and recovery time of up to eight hours (RTO), per the [migration gates](docs/haven/MIGRATION.md#component-migration-checks) | Target only. The nightly schedule cannot meet the RPO, and no timed restore has shown the RTO |
 
 ---
 
