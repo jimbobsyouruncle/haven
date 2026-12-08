@@ -24,8 +24,9 @@
 #   containers for a point-in-time capture and reading docker's own facts.
 #
 # WHAT IT WILL NOT DO:
-#   * It pauses legacy containers. Canvas alone uses a cold copy, with
-#     stop/start delegated to its firewall-verified systemd supervisor.
+#   * It pauses legacy containers and running declared persona containers
+#     (Compose projects named haven-persona-*). Canvas alone uses a cold copy,
+#     with stop/start delegated to its firewall-verified systemd supervisor.
 #   * It takes NO path and NO container name from its arguments. The only
 #     argument it accepts is the verb above; the container list is the fixed
 #     APP_CONTAINERS set below.
@@ -136,6 +137,36 @@ release_canvas() {
   fi
 }
 
+# Persona projects are found by their Compose label, never from an argument.
+# The record lists container IDs so unpause touches only what was paused here.
+pause_personas() {
+  local record="${CONTROL_RUN_DIR}/persona-paused" id project
+  rm -f -- "$record"
+  [[ "${BACKUP_NO_PAUSE:-0}" != "1" ]] || return 0
+  : > "$record"
+  while read -r id project; do
+    [[ "$id" =~ ^[0-9a-f]{12,64}$ && "$project" =~ ^haven-persona-[a-z][a-z0-9-]*$ ]] || continue
+    printf '%s\n' "$id" >> "$record"
+    docker pause "$id" >/dev/null 2>&1 || log "Docker pause failed for a persona container."
+  done < <(docker ps --filter status=running \
+             --format '{{.ID}} {{.Label "com.docker.compose.project"}}' 2>/dev/null || true)
+}
+
+resume_personas() {
+  local record="${CONTROL_RUN_DIR}/persona-paused" id failed=0
+  trusted_run_dir && [[ -f "$record" && ! -L "$record" ]] || return 0
+  while read -r id; do
+    [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] || continue
+    if [[ "$(docker inspect -f '{{.State.Paused}}' "$id" 2>/dev/null)" == true ]] &&
+       ! docker unpause "$id" >/dev/null 2>&1; then
+      log "Could not resume persona container ${id}. Run: docker unpause ${id}"
+      failed=1
+    fi
+  done < "$record"
+  (( failed )) || rm -f -- "$record"
+  return "$failed"
+}
+
 # An empty record tells capture to use SQLite's online backup. During this
 # pre-start command the record also tells ExecStopPost whether a pause was
 # attempted, including when systemd interrupts an in-flight Docker command.
@@ -149,6 +180,8 @@ cmd_pause() {
   if [[ ! -L "$paused_file" && -f "$paused_file" && -s "$paused_file" ]]; then
     resume_apps
   fi
+  resume_personas || true
+  pause_personas
   rm -f -- "$paused_file"
   : > "$paused_file"
   if [[ "${BACKUP_NO_PAUSE:-0}" == "1" ]]; then
@@ -204,6 +237,7 @@ cmd_unpause() {
     rm -f -- "$paused_file"
     rm -rf -- "${CONTROL_RUN_DIR}/host-info"
   fi
+  resume_personas || cleanup_rc=1
   release_canvas backup || cleanup_rc=1
   return "$cleanup_rc"
 }

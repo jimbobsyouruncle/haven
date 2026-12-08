@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+# ---------------------------------------------------------------------------
+# FILE: scripts/test-doctor-personas.sh
+# PURPOSE (plain English):
+#   Proves doctor.sh's declared-persona checks by RUNNING doctor.sh against
+#   synthetic declarations, Docker answers and backup logs. Fully OFFLINE: no
+#   Docker, no network, no root. Host commands are stubbed on PATH.
+#
+#   Proven here, each against a baseline run with no declarations:
+#     (1) no declarations -> no Personas section and no new warning;
+#     (2) a disabled declaration -> information only;
+#     (3) enabled apps running and covered by a newer complete capture -> passes;
+#     (4) an enabled app that is not running -> exactly one extra warning;
+#     (5) a declaration newer than the last capture -> no false alarm;
+#     (6) a capture that omits the persona, or is incomplete -> one warning.
+#
+# USAGE:
+#   bash scripts/test-doctor-personas.sh [path-to-doctor.sh]
+# ---------------------------------------------------------------------------
+set -uo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+
+DOCTOR="${1:-$REPO_ROOT/doctor.sh}"
+if [[ ! -f "$DOCTOR" ]]; then
+  echo "FAIL: doctor.sh not found: $DOCTOR" >&2
+  exit 2
+fi
+
+for t in mktemp stat date git bash timeout sort wc; do
+  command -v "$t" >/dev/null 2>&1 || { echo "FAIL: ${t} is required" >&2; exit 2; }
+done
+REAL_JQ="$(command -v jq || true)"
+
+WORK="$(mktemp -d)"
+trap 'chmod -R u+rwX "$WORK" 2>/dev/null; rm -rf -- "$WORK"' EXIT
+
+PASS=0
+FAILURES=0
+pass() { PASS=$((PASS + 1)); echo "PASS: $1"; }
+fail() { echo "FAIL: $1" >&2; FAILURES=$((FAILURES + 1)); }
+
+BIN="$WORK/bin"
+APPD="$WORK/app"
+CRED="$WORK/cred"
+mkdir -p "$BIN" "$APPD/scripts/lib" "$CRED" "$WORK/home" "$WORK/ws" "$WORK/ohstate"
+
+# --- PATH stubs -------------------------------------------------------------
+# One dispatcher, linked under every name doctor.sh probes. Each branch pins a
+# fixed answer so an unrelated check can never flip between runs and move the
+# exit code or the summary counts the comparisons rely on.
+cat > "$BIN/stub" <<'STUB'
+#!/usr/bin/env bash
+trap '' PIPE
+me="$(basename "$0")"
+case "$me" in
+  docker)
+    for a in "$@"; do [[ "$a" == "info" ]] && exit 0; done
+    for a in "$@"; do [[ "$a" == "network" ]] && exit 1; done
+    tmpl=""; prev=""
+    for a in "$@"; do [[ "$prev" == "-f" ]] && tmpl="$a"; prev="$a"; done
+    case "$*" in
+      *"com.docker.compose.project=haven-persona-"*) printf '%b' "${PERSONA_RUNNING:-}"; exit 0 ;;
+      *"top hermes-agent"*)  echo '7 hermes gateway run'; exit 0 ;;
+      *"exec hermes-agent"*) exit 1 ;;
+    esac
+    case "$tmpl" in
+      *".Mounts"*)       echo 'false'; exit 0 ;;
+      *".Config.User"*)  echo '10001'; exit 0 ;;
+      *".State.Status"*) echo running; exit 0 ;;
+      *".State.Health"*) echo none; exit 0 ;;
+      *"RestartCount"*)  echo 0; exit 0 ;;
+      *"PortBindings"*)  printf '%s:3001 192.0.2.10:3001 ' "$BRIDGE_IP"; exit 0 ;;
+      *"println ."*)
+        printf '%s\n' 'SANDBOX_HOST_PORT=3001' \
+          'SANDBOX_CONTAINER_URL_PATTERN=http://example.test:{port}' \
+          'OH_PERMITTED_CORS_ORIGINS_0=http://localhost:3001'
+        exit 0 ;;
+    esac
+    exit 1 ;;
+  curl)
+    url="${*: -1}"
+    case "$url" in
+      *":11434/api/tags") printf '%s' '{"models":[{"name":"llama3.2:3b"}]}'; exit 0 ;;
+      *":3000/health") exit 0 ;;
+      *":3001/"*) exit 0 ;;
+      *"/health") exit 0 ;;
+    esac
+    exit 7 ;;
+  jq)
+    prog=""
+    for a in "$@"; do
+      case "$a" in -*) continue ;; *) prog="$a"; break ;; esac
+    done
+    case "$prog" in
+      *'has("items")'*|*'@tsv'*|*'next_page_id'*) exit 0 ;;
+      *) exec "$REAL_JQ" "$@" ;;
+    esac ;;
+  getfacl) printf 'user:10001:rwx\ndefault:user:10001:rwx\n'; exit 0 ;;
+  iptables) printf '%s\n' '-P INPUT ACCEPT' '-A DOCKER-USER -j RETURN'; exit 0 ;;
+  df) printf 'Use%%\n 41%%\n' ;;
+  findmnt) echo '/dev/nvme0n1p2' ;;
+  nvme|lsblk|vcgencmd|getent) exit 1 ;;
+  dmesg|ip) exit 0 ;;
+  hostname) for a in "$@"; do [[ "$a" == "-I" ]] && { echo '192.0.2.10 '; exit 0; }; done; echo host ;;
+  uname) for a in "$@"; do [[ "$a" == "-m" ]] && { echo aarch64; exit 0; }; done; echo Linux ;;
+  nproc) echo 4 ;;
+  tailscale)
+    for a in "$@"; do
+      case "$a" in
+        status) echo '{"BackendState":"Running","Peer":{}}'; exit 0 ;;
+        ip) echo '192.0.2.10'; exit 0 ;;
+      esac
+    done
+    exit 0 ;;
+  systemctl|journalctl|sqlite3|rsync|restic|mountpoint) exit 1 ;;
+  *) exit 0 ;;
+esac
+STUB
+chmod +x "$BIN/stub"
+# The host-side bind doctor.sh expects when it reads the port bindings. Taken
+# from doctor.sh itself so the stub can never drift from the real check.
+BRIDGE_IP="$(sed -n "s/.*\"\$BINDINGS\" == \*\"\([^:\"]*\):\\\${OH_PORT}\".*/\1/p" "$DOCTOR" | head -1)"
+BRIDGE_IP="${BRIDGE_IP:-192.0.2.10}"
+for n in docker curl jq getfacl iptables df findmnt nvme lsblk dmesg vcgencmd \
+         hostname getent uname nproc tailscale systemctl journalctl sqlite3 \
+         rsync restic mountpoint ip; do
+  ln -sf "$BIN/stub" "$BIN/$n"
+done
+
+# --- scratch app ------------------------------------------------------------
+cp "$REPO_ROOT/scripts/lib/haven-env.sh" "$APPD/scripts/lib/"
+cp "$DOCTOR" "$APPD/doctor.sh"
+chmod +x "$APPD/doctor.sh"
+
+# Credentials: doctor.sh only reaches the failure count when it sees the pair.
+printf 'ACCOUNT_ID=fixture\n' > "$CRED/r2.env"
+printf 'fixture\n' > "$CRED/repo-password"
+chmod 600 "$CRED/r2.env" "$CRED/repo-password"
+
+chmod 700 "$WORK/ohstate"
+( cd "$WORK/ws" && git init -q && touch .keep ) >/dev/null 2>&1
+
+# Minimal env so the Configuration checks pass rather than fail. Placeholders
+# only; none is a real credential and none is printed.
+cat > "$APPD/.env" <<EOF
+WEBUI_SECRET_KEY=fixture
+RUNPOD_API_KEY=fixture
+RUNPOD_POD_ID=fixture
+PEER_HOSTNAME=fixture
+OPENROUTER_API_KEY=fixture
+OPENHANDS_WORKSPACE=$WORK/ws
+OPENHANDS_SANDBOX_HOST=example.test
+OPENHANDS_STATE_DIR=$WORK/ohstate
+EOF
+chmod 600 "$APPD/.env"
+
+DECL="$WORK/personas"
+mkdir -p "$DECL"
+TS_OLD="$(date -u -d '3 hours ago' +%Y-%m-%dT%H:%M:%SZ)"
+TS_NEW="$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)"
+LOG="$WORK/backup.log"
+
+summary_count() { # <outfile> <passed|warning|failure>
+  sed -n "s/.*[^0-9]\\([0-9][0-9]*\\) $2(s).*/\\1/p" "$1" | tail -1
+}
+
+# run_doctor <tag> <declarations dir>. Sets OUT, WARNED, FAILED.
+run_doctor() {
+  OUT="$WORK/out.$1"
+  (
+    cd "$APPD" || exit 1
+    PATH="$BIN:$PATH" HOME="$WORK/home" SHELL=/bin/bash USER=fixture \
+    REAL_JQ="$REAL_JQ" BRIDGE_IP="$BRIDGE_IP" PERSONA_RUNNING="${PERSONA_RUNNING:-}" \
+    HAVEN_APP_DIR="$APPD" HAVEN_ENV_FILE="$APPD/.env" \
+    HAVEN_DATA_DIR="$APPD" HAVEN_LOG_DIR="$APPD" HAVEN_WORK_DIR="$APPD" \
+    HAVEN_HERMES_DATA_DIR="$APPD/hermes_data" HAVEN_PERSONA_DECLARATIONS="$2" \
+    HAVEN_BACKUP_CRED_DIR="$CRED" BACKUP_LOG="$LOG" \
+    timeout 120 bash "$APPD/doctor.sh" --no-cloud
+  ) > "$OUT" 2>&1
+  WARNED="$(summary_count "$OUT" warning)"; WARNED="${WARNED:-0}"
+  FAILED="$(summary_count "$OUT" failure)"; FAILED="${FAILED:-0}"
+}
+expect() { # <label> <extra warnings> <pattern or ''>
+  if [[ "$WARNED" == "$((BASE_WARNED + $2))" && "$FAILED" == "$BASE_FAILED" ]]; then
+    pass "$1: $2 extra warning(s), no new failure"
+  else
+    fail "$1: warnings ${WARNED}/${BASE_WARNED}, failures ${FAILED}/${BASE_FAILED}"
+  fi
+  if [[ -z "$3" ]] || grep -q -- "$3" "$OUT"; then
+    pass "$1: reports '${3:-baseline}'"
+  else
+    fail "$1: missing '$3'"
+  fi
+}
+capture() { # <ts> <status> <personas>
+  printf 'EVENT ts=%s event=backup_success detail=stub\n' "$1" > "$LOG"
+  printf 'EVENT ts=%s event=persona_capture status=%s personas=%s consistency=paused\n' "$1" "$2" "$3" >> "$LOG"
+}
+declare_alpha() { # <apps> <declaration time>
+  printf 'PERSONA_ID=alpha\nPERSONA_APPS=%s\n' "$1" > "$DECL/alpha.env"
+  touch -d "$2" "$DECL/alpha.env"
+}
+
+echo "== Running doctor.sh declared-persona tests =="
+capture "$TS_NEW" complete alpha
+run_doctor base "$WORK/absent"
+BASE_WARNED=$WARNED; BASE_FAILED=$FAILED
+if grep -q '^Personas' "$OUT" || grep -q 'Persona alpha' "$OUT"; then
+  fail "none: a host without declarations shows a Personas section"
+else
+  pass "none: no Personas section without declarations"
+fi
+
+declare_alpha '' '4 hours ago'
+run_doctor disabled "$DECL"
+expect "disabled" 0 "Persona alpha is disabled"
+
+declare_alpha hermes,notes '4 hours ago'
+PERSONA_RUNNING='hermes\nnotes\n' run_doctor healthy "$DECL"
+expect "healthy" 0 "Persona alpha apps running: hermes,notes"
+expect "healthy coverage" 0 "Persona alpha data included in the latest backup capture"
+
+PERSONA_RUNNING='hermes\n' run_doctor stopped "$DECL"
+expect "stopped app" 1 "Persona alpha apps not running: notes"
+
+declare_alpha hermes,notes '30 minutes ago'
+PERSONA_RUNNING='hermes\nnotes\n' run_doctor new "$DECL"
+expect "new declaration" 0 "not yet in a backup capture"
+
+declare_alpha hermes,notes '4 hours ago'
+capture "$TS_NEW" complete beta
+PERSONA_RUNNING='hermes\nnotes\n' run_doctor omitted "$DECL"
+expect "omitted persona" 1 "Persona alpha data was not in the latest backup capture"
+
+capture "$TS_NEW" incomplete alpha
+PERSONA_RUNNING='hermes\nnotes\n' run_doctor incomplete "$DECL"
+expect "incomplete capture" 1 "Latest persona backup capture was incomplete"
+
+capture "$TS_OLD" complete alpha
+declare_alpha hermes,notes '2 hours ago'
+PERSONA_RUNNING='hermes\nnotes\n' run_doctor stale "$DECL"
+expect "declaration after capture" 0 "not yet in a backup capture"
+
+echo "---"
+if (( FAILURES != 0 )); then
+  echo "FAILURES: ${FAILURES}" >&2
+  exit 1
+fi
+echo "All declared-persona doctor assertions passed (${PASS})."
+exit 0

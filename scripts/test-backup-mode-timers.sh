@@ -109,6 +109,7 @@ exit 0
 EOF
 chmod +x "$APPD/install.sh"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$APPD/scripts/sandbox-firewall.sh"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$APPD/scripts/persona-reconcile.sh"
 
 run_doctor() { # mode
   : > "$SYSCTL_LOG"

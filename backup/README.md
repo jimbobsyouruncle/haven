@@ -52,6 +52,7 @@ Open WebUI stores essentially all of its state in SQLite, not in config files. T
 | Local edits to compose files and the pipe | `host/` |
 | Git commit and any uncommitted changes | `host/git-state.txt`, `host/uncommitted.patch` |
 | Agent Canvas persona state and projects | `files/canvas_data/{persona,projects}` and `env/canvas-state-key` in the encrypted system-mode snapshot |
+| Declared persona app data | `files/personas/<persona>/<dir>` in the encrypted system-mode snapshot; see [declared persona app data](#declared-persona-app-data) |
 
 ### Deliberately not covered
 
@@ -715,4 +716,43 @@ Run the provisioner for each persona to recreate its reserved identity,
 then run `--check` and follow the service-specific data recovery procedure.
 For Canvas, use the recovered UID/GID in the protected stack environment
 before restoring its state. The reservation record covers identities.
-Persona application data follows each service's backup policy.
+
+## Declared persona app data
+
+System-mode capture copies every app directory under each reserved persona's
+root, `$HAVEN_DATA_DIR/<persona>_data/<dir>`, to `files/personas/<persona>/<dir>`.
+This includes Hermes `persona`, the shared `projects` folder and each app's
+private directory, such as FileBrowser's `files`. It also includes the
+directories of disabled apps. Canvas keeps its own capture above. The root
+helper pauses running persona containers for the copy and resumes them
+afterwards. The manifest's `persona_capture` line and the
+`event=persona_capture` log entry record the status, the persona names and
+whether the copy was `paused` or `online`. Unexpected names, symlinks or
+ownership mark the run incomplete. The copy omits `node_modules/`,
+`__pycache__/` and `.cache/` directories. Snapshot files do not record owners.
+`env/persona-identities` supplies the UID/GID for a restore. Secrets an app
+keeps in its own directory, such as Hermes's `.env`, are inside the encrypted
+snapshot, so restore them only into the same persona.
+
+A full `restore.sh` leaves persona directories untouched. To restore one
+persona selectively, restore its subtree into a scratch directory, stop the
+persona, then copy it back with the reserved owner. For example, as root, for
+persona `research` with reserved `UID:GID` from `--check`, and the restic
+repository environment from [restoring](#restoring):
+
+```bash
+restic restore SNAPSHOT_ID --target "$SCRATCH" --include '/**/files/personas/research'
+sudo ./scripts/persona-hermes.sh down < /etc/haven/personas/research.env
+src=$(find "$SCRATCH" -type d -path '*/files/personas/research' -print -quit)
+for dir in "$src"/*/; do
+  name=$(basename "$dir")
+  rsync -a --chown=UID:GID --chmod=Du=rwx,Dgo=,Fu+rw,Fgo= -- "$dir" "$HAVEN_DATA_DIR/research_data/$name/"
+done
+sudo ./scripts/provision-persona.sh --declaration --check < /etc/haven/personas/research.env
+sudo ./scripts/persona-hermes.sh reconcile < /etc/haven/personas/research.env
+```
+
+The copy merges into the live directories and does not delete newer files.
+To return a directory exactly to the snapshot, move the live directory aside
+first and recreate it with `provision-persona.sh --declaration`. Restore a
+persona's data only into that persona. Then remove the scratch copy.

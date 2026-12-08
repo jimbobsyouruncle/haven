@@ -1238,6 +1238,50 @@ if [[ "$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_ENABLED)" == on ||
   event "canvas_capture" "status=$canvas_state"
 fi
 
+# Declared persona trees: every app directory under each reserved persona's
+# private root, named by the reservation record. Ownership is not stored; the
+# record restores it. The root helper pauses running persona containers.
+local persona_capture=absent persona_list="" persona_consistency=online
+local persona_name persona_uid persona_gid persona_root persona_child
+if [[ "$identity_capture" == incomplete ]]; then
+  persona_capture=incomplete
+elif [[ "$identity_capture" == complete ]]; then
+  if (( EXTERNAL_CONTROL )) && [[ -f "$CONTROL_RUN_DIR/persona-paused" && ! -L "$CONTROL_RUN_DIR/persona-paused" ]]; then
+    persona_consistency=paused
+  fi
+  while IFS=: read -r persona_name persona_uid persona_gid; do
+    persona_root="$HAVEN_DATA_DIR/${persona_name}_data"
+    [[ "$persona_name" != canvas ]] && [[ -e "$persona_root" || -L "$persona_root" ]] || continue
+    [[ "$persona_capture" == absent ]] && persona_capture=complete
+    persona_list+="${persona_list:+,}$persona_name"
+    [[ "$MODE" != dryrun ]] || continue
+    if [[ -L "$persona_root" || ! -d "$persona_root" ||
+          "$(stat -c '%u:%g:%a' -- "$persona_root" 2>/dev/null)" != 0:0:700 ]]; then
+      persona_capture=incomplete
+      continue
+    fi
+    while IFS= read -r -d '' persona_child; do
+      # The provisioner admits only app-shaped, persona-owned private directories.
+      if [[ ! "$persona_child" =~ ^[a-z][a-z0-9-]{0,15}$ || -L "$persona_root/$persona_child" ||
+            ! -d "$persona_root/$persona_child" ||
+            "$(stat -c '%u:%g:%a' -- "$persona_root/$persona_child" 2>/dev/null)" != "$persona_uid:$persona_gid:700" ]] ||
+         ! mkdir -p -- "$STAGING_DIR/files/personas/$persona_name/$persona_child" ||
+         ! rsync -ax --safe-links --no-devices --no-specials --no-owner --no-group \
+            --exclude='node_modules/' --exclude='__pycache__/' --exclude='.cache/' \
+            --chmod=Du=rwx,Dgo=,Fu+rw,Fgo= "$persona_root/$persona_child/" \
+            "$STAGING_DIR/files/personas/$persona_name/$persona_child/" >/dev/null 2>&1; then
+        persona_capture=incomplete
+      fi
+    done < <(find "$persona_root" -mindepth 1 -maxdepth 1 -printf '%f\0' 2>/dev/null)
+  done < "$identity_copy"
+fi
+if [[ "$persona_capture" == incomplete ]]; then
+  mark_incomplete "persona_capture_incomplete"
+  warn "Declared persona capture was unavailable or incomplete."
+fi
+[[ "$persona_capture" == absent ]] ||
+  event "persona_capture" "status=$persona_capture" "personas=${persona_list:-none}" "consistency=$persona_consistency"
+
 unpause_webui || die "Could not resume app containers after capture."
 [[ "$MODE" == "dryrun" ]] || ok "Capture complete; application services resumed."
 
@@ -1483,6 +1527,7 @@ databases_captured : ${DB_COUNT}
 persona_identities : ${identity_capture}
 canvas_capture     : ${canvas_state}
 canvas_owner       : $( [[ "$canvas_state" == complete ]] && printf '%s' "$canvas_ids" || printf '%s' n/a )
+persona_capture    : ${persona_capture} (${persona_list:-none}; ${persona_consistency})
 ollama_models      : ${OLLAMA_MODEL_COUNT:-0} (names only; weights not backed up)
 restic_version     : $(restic version 2>/dev/null | head -n1)
 layout             : repo-relative (v2)
@@ -1494,6 +1539,8 @@ databases/   Consistent SQLite snapshots, repo-relative, discovered at run time
 files/       Uploads, vector data, and the whole durable hermes_data tree
              (rebuildable/volatile content excluded), repo-relative.
              canvas_data/{persona,projects} is a cold copy when present.
+             personas/<persona>/<dir> copies each declared persona app tree;
+             ownership comes from persona-identities on restore.
 hermes/      Durable ~/.hermes state; runtime/cache content excluded.
 openhands/   ~/.openhands state; cache, temp, and logs excluded.
 host/        Compose files, scripts, Caddyfile, model list, host metadata.

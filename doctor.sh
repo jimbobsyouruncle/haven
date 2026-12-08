@@ -1760,6 +1760,83 @@ fi
 unset DEPLOYED_BACKUP_SH
 
 # ---------------------------------------------------------------------------
+# 7b. Declared personas
+#
+# Report only discrepancies an operator can act on: identity/storage that fails
+# the provisioner check, an enabled app that is not running, and declared data
+# that the newest backup capture did not cover. Nothing is reported when no
+# persona is declared, and a declaration newer than the last capture waits for
+# the next backup instead of warning.
+# ---------------------------------------------------------------------------
+PERSONA_DECLARATIONS="${HAVEN_PERSONA_DECLARATIONS:-/etc/haven/personas}"
+shopt -s nullglob
+PERSONA_FILES=("$PERSONA_DECLARATIONS"/*.env)
+shopt -u nullglob
+if (( ${#PERSONA_FILES[@]} )); then
+  section "Personas"
+  PERSONA_CAPTURE=""
+  if [[ -r "$BACKUP_LOG" ]]; then
+    PERSONA_CAPTURE="$(grep 'event=persona_capture ' "$BACKUP_LOG" 2>/dev/null | tail -1 || true)"
+  fi
+  PC_TS="$(grep -o 'ts=[^ ]*' <<< "$PERSONA_CAPTURE" | cut -d= -f2 || true)"
+  PC_STATUS="$(grep -o 'status=[a-z]*' <<< "$PERSONA_CAPTURE" | cut -d= -f2 || true)"
+  PC_LIST=",$(grep -o 'personas=[a-z0-9,-]*' <<< "$PERSONA_CAPTURE" | cut -d= -f2 || true),"
+  PC_EPOCH="$(date -d "${PC_TS:-@0}" +%s 2>/dev/null || echo 0)"
+  for PF in "${PERSONA_FILES[@]}"; do
+    PN="$(basename "$PF" .env)"
+    if [[ ! -r "$PF" ]]; then
+      info "Persona ${PN}: declaration not readable by this account; run doctor as root."
+      continue
+    fi
+    PAPPS="$(sed -n '2s/^PERSONA_APPS=//p' "$PF")"
+    if [[ -z "$PAPPS" ]]; then
+      info "Persona ${PN} is disabled; its storage is retained."
+      continue
+    fi
+    if (( EUID == 0 )); then
+      if "$SCRIPT_DIR/scripts/provision-persona.sh" --declaration --check < "$PF" >/dev/null 2>&1; then
+        pass "Persona ${PN} identity and storage verified"
+      else
+        fail "Persona ${PN} failed its identity and storage check" \
+             "Review: sudo ${SCRIPT_DIR}/scripts/provision-persona.sh --declaration --check < ${PF}"
+      fi
+    else
+      info "Persona ${PN}: run doctor as root to verify identity and storage."
+    fi
+    if PRUNNING="$(docker ps --filter "label=com.docker.compose.project=haven-persona-${PN}" \
+         --filter status=running --format '{{.Label "com.docker.compose.service"}}' 2>/dev/null)"; then
+      PMISSING=()
+      IFS=, read -r -a PAPP_LIST <<< "$PAPPS"
+      for PA in "${PAPP_LIST[@]}"; do
+        grep -qxF -- "$PA" <<< "$PRUNNING" || PMISSING+=("$PA")
+      done
+      if (( ${#PMISSING[@]} )); then
+        warn "Persona ${PN} apps not running: ${PMISSING[*]}" \
+             "Persona apps stay stopped after a host restart. Start them: sudo ${SCRIPT_DIR}/scripts/persona-hermes.sh reconcile < ${PF}"
+      else
+        pass "Persona ${PN} apps running: ${PAPPS}"
+      fi
+    else
+      info "Persona ${PN}: Docker is not readable by this account; app state not checked."
+    fi
+    PDECL_EPOCH="$(stat -c %Y -- "$PF" 2>/dev/null || echo 0)"
+    if [[ -z "$PERSONA_CAPTURE" || "$PDECL_EPOCH" -gt "$PC_EPOCH" ]]; then
+      info "Persona ${PN} is not yet in a backup capture; the next backup includes it."
+    elif [[ "$PC_LIST" != *",${PN},"* ]]; then
+      warn "Persona ${PN} data was not in the latest backup capture (${PC_TS})" \
+           "Persona storage is captured by the system-mode backup. Review: grep 'event=persona_capture' \"\$BACKUP_LOG\" | tail -3"
+    elif [[ "$PC_STATUS" != complete ]]; then
+      warn "Latest persona backup capture was ${PC_STATUS:-unknown} (${PC_TS})" \
+           "Review: grep 'event=persona_capture' \"\$BACKUP_LOG\" | tail -3"
+    else
+      pass "Persona ${PN} data included in the latest backup capture"
+    fi
+  done
+  unset PERSONA_CAPTURE PC_TS PC_STATUS PC_LIST PC_EPOCH PF PN PAPPS PRUNNING PMISSING PAPP_LIST PA PDECL_EPOCH
+fi
+unset PERSONA_DECLARATIONS PERSONA_FILES
+
+# ---------------------------------------------------------------------------
 # 8. Data
 # ---------------------------------------------------------------------------
 section "Data"

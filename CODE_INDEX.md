@@ -120,6 +120,8 @@
 - ensure_run_dir()
 - hold_canvas()
 - release_canvas()
+- pause_personas()
+- resume_personas()
 - cmd_pause()
 - resume_apps()
 - cmd_unpause()
@@ -264,14 +266,6 @@
 ## hermes/docker-compose.hermes.yml
 - hermes
 
-## hermes/docker-compose.persona.yml
-- hermes
-- files
-
-## hermes/filebrowser.yaml
-- http
-- server
-
 ## install.sh
 - tls_flag_value()
 - log()
@@ -395,6 +389,16 @@
   - def stream(self, *a, **k)
 - def sse(text, finish)
 - async def collect(lines, status)
+
+## persona-apps/files/compose.yml
+- files
+
+## persona-apps/files/filebrowser.yaml
+- http
+- server
+
+## persona-apps/hermes/compose.yml
+- hermes
 
 ## scripts/bootstrap.sh
 - log()
@@ -641,6 +645,19 @@
 - tls_check_dns()
 - tls_load_env_file_values()
 
+## scripts/persona-app-check.py
+- class Rejected(ValueError)
+- def present(value)
+- def unexpected(mapping, allowed)
+- def state_dir(app)
+- def definition(app)
+- def check_names(apps)
+- def within(path, root)
+- def check_volume(app, volume, data)
+- def check_service(app, service, uid, gid, data, files_ip)
+- def check(config, apps, uid, gid, data, network, files_ip)
+- def main(argv)
+
 ## scripts/persona-firewall.py
 - def network(name, bridge)
 - def policy(bridge, uplink, blocked, backend)
@@ -650,7 +667,10 @@
 - def prepare(name, internet, files_uid)
 
 ## scripts/persona-hermes.sh
-- (no symbols)
+- prepare_network()
+
+## scripts/persona-reconcile.sh
+- trusted()
 
 ## scripts/provision-persona.sh
 - die()
@@ -956,6 +976,15 @@
 - summary_count()
 - run_doctor()
 
+## scripts/test-doctor-personas.sh
+- pass()
+- fail()
+- summary_count()
+- run_doctor()
+- expect()
+- capture()
+- declare_alpha()
+
 ## scripts/test-doctor-proxy-b77.sh
 - pass()
 - fail()
@@ -1028,10 +1057,22 @@
 - env_value()
 - normalise()
 
+## scripts/test-persona-app-check.py
+- def bind(source, target, **extra)
+- def hardened(**service)
+- def configs(root, data)
+- def document(services)
+- def main()
+
 ## scripts/test-persona-hermes.sh
 - wait_for_webui()
 - verify_mounts()
 - container_id()
+
+## scripts/test-persona-launcher.sh
+- launch()
+- calls()
+- first_line()
 
 ## scripts/test-persona-network.sh
 - launch_http()
