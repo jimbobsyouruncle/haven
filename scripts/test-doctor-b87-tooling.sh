@@ -9,6 +9,11 @@
 #     A. the hermes-agent image must carry shellcheck. It is an apt package in
 #        the image's root layer, and the runtime uid cannot add it. A stale
 #        image therefore looks healthy while the shell lint silently cannot run.
+#        doctor.sh RUNS 'shellcheck --version' in the container: 'docker exec'
+#        needs an executable, so a builtin such as 'command -v' always fails.
+#        The docker stub therefore answers ONLY that exact argv, and every
+#        other exec fails as real docker does. A missing or unprobeable tool
+#        is a WARNING, so it never fails a deployment on its own.
 #     B. the DEPLOYED backup.sh must exclude backups/ from capture, otherwise a
 #        backup is captured into the next backup of itself.
 #
@@ -22,8 +27,13 @@
 #                                         this check
 #     A warn  container absent/stopped -> one warn, no pass, no fail
 #     A warn  docker erroring          -> one warn, no pass, no fail
-#     A fail  reachable, tool missing  -> one fail with the byte-exact message,
-#                                         and doctor.sh exits 2
+#     A warn  running, tool missing    -> one warn with the byte-exact message,
+#                                         no fail, zero failures, exit 1
+#     A       a doctor.sh that probes with 'command -v' never passes against
+#             the stub, so the stub cannot mask a non-executable probe
+#     D       the REAL scripts/deploy-remote.sh accepts the missing-tool
+#             warning (exit 0, ::warning::) and still rejects an independent
+#             hard failure in the same run (exit 2, ::error::)
 #     B pass  deployed file has entry  -> exactly one pass line, byte-exact
 #     B warn  file missing/unreadable  -> one warn, no pass, no fail
 #     B fail  readable, entry absent   -> one fail with the byte-exact message,
@@ -34,6 +44,7 @@
 #             assertions above are caused by the checks and not by the fixture.
 #
 #   Exit-code semantics are unchanged: fail drives exit 2, warn drives exit 1.
+#   Check A is warn-only, so it can drive exit 1 but never exit 2.
 #   The fixture host has unrelated warnings of its own, so "unchanged" is
 #   stated as a comparison with the stripped baseline where it matters and as
 #   the exact expected code where the check is the only failure.
@@ -94,6 +105,7 @@ mkdir -p "$BIN" "$APPD/scripts/lib" "$WORK/home" "$WORK/ws" "$WORK/ohstate"
 # byte, so they are written once here and compared with grep -Fx.
 MSG_A_PASS='shellcheck present in the hermes-agent container'
 MSG_B_PASS='deployed backup.sh excludes backups/ from capture'
+MSG_A_MISSING='shellcheck is NOT present in the hermes-agent container'
 
 # --- PATH stubs -------------------------------------------------------------
 # One dispatcher, linked under every name doctor.sh probes. Each branch pins a
@@ -112,13 +124,17 @@ case "$me" in
     for a in "$@"; do [[ "$prev" == "-f" ]] && tmpl="$a"; prev="$a"; done
     last="${*: -1}"
     case "$*" in
-      # Check A: the tool probe. FIX_SHELLCHECK=0 makes it report "not found".
-      *"exec hermes-agent command -v shellcheck"*)
-        [[ "${FIX_SHELLCHECK:-1}" == "1" ]] && { echo '/usr/bin/shellcheck'; exit 0; }
-        exit 1 ;;
       *"top hermes-agent"*)  echo '7 hermes gateway run'; exit 0 ;;
-      *"exec hermes-agent"*) exit 1 ;;
     esac
+    # Check A: only the exact executable probe can succeed. FIX_SHELLCHECK=0
+    # makes the binary absent. Any other exec -- 'command -v shellcheck'
+    # included -- fails the way real docker does when the first argument is
+    # not an executable in the container.
+    if [[ "$*" == "exec hermes-agent shellcheck --version" ]]; then
+      [[ "${FIX_SHELLCHECK:-1}" == "1" ]] && { echo 'ShellCheck - shell script analysis tool'; exit 0; }
+      exit 127
+    fi
+    [[ "${1:-}" == "exec" ]] && exit 127
     if [[ "$*" == *"name=oh-agent-server"* ]]; then
       [[ -n "${FIX_SANDBOXES:-}" ]] || exit 0
       tr ' ' '\n' <<<"$FIX_SANDBOXES"
@@ -216,7 +232,7 @@ chmod +x "$APPD/doctor.sh"
 # Only the code is stripped; the explanatory comments are harmless because they
 # contain none of the frozen messages.
 awk '
-  /^SHELLCHECK_PATH=/ { skipA=1 }
+  /^SHELLCHECK_RC=0$/ { skipA=1 }
   skipA && /^fi$/      { skipA=0; next }
   skipA                { next }
   /^DEPLOYED_BACKUP_SH=/ { skipB=1 }
@@ -282,23 +298,45 @@ OPENHANDS_STATE_DIR=$WORK/ohstate
 EOF
 chmod 600 "$APPD/.env"
 
-# run_doctor <tag> <doctor path> [env assignments...]
-# Sets RC and OUT.
-run_doctor() {
-  local tag="$1" doc="$2"
-  shift 2
+# run_fixture <tag> [env assignments...] -- <command...>
+# Runs the command in the scratch app with the stubbed PATH. Sets RC and OUT.
+run_fixture() {
+  local tag="$1"
+  shift
+  local -a assigns=()
+  while (( $# )) && [[ "$1" != "--" ]]; do assigns+=("$1"); shift; done
+  shift
   OUT="$WORK/out.$tag"
   (
     cd "$APPD" || exit 1
-    env "$@" \
+    env "${assigns[@]}" \
       PATH="$BIN:$PATH" HOME="$WORK/home" SHELL=/bin/bash \
       REAL_JQ="$REAL_JQ" BRIDGE_IP="$BRIDGE_IP" \
       HAVEN_APP_DIR="$APPD" HAVEN_ENV_FILE="$APPD/.env" \
       HAVEN_DATA_DIR="$APPD" HAVEN_LOG_DIR="$APPD" HAVEN_WORK_DIR="$APPD" \
       HAVEN_HERMES_DATA_DIR="$APPD/hermes_data" \
-      timeout 120 bash "$doc" --no-cloud
+      timeout 120 "$@"
   ) > "$OUT" 2>&1
   RC=$?
+}
+
+# run_doctor <tag> <doctor path> [env assignments...]
+run_doctor() {
+  local tag="$1" doc="$2"
+  shift 2
+  run_fixture "$tag" "$@" -- bash "$doc" --no-cloud
+}
+
+# count_kind <outfile> <glyph> <exact message>: how many report lines of ONE
+# kind (✓ pass, ! warn, ✗ fail) carry the message. Output is not a TTY, so it
+# carries no colour codes.
+count_kind() {
+  grep -Fxc -- "  $2 $3" "$1" || true
+}
+
+# failure_count <outfile>: the N of doctor.sh's "N failure(s)" summary.
+failure_count() {
+  sed -n 's/.* \([0-9][0-9]*\) failure(s).*/\1/p' "$1" | tail -1
 }
 
 # count_line <outfile> <exact message>: how many pass/fail lines carry it.
@@ -355,28 +393,51 @@ else
   fail "A warn: an erroring docker did not warn cleanly"
 fi
 
-# --- A fail: container reachable, tool missing ------------------------------
-run_doctor a_fail "$APPD/doctor.sh" FIX_SHELLCHECK=0 FIX_HERMES_RUNNING=true
-RC_A_FAIL=$RC
-if [[ "$(grep -c 'shellcheck is NOT present in the hermes-agent container' "$OUT")" == "1" ]]; then
-  pass "A fail: missing shellcheck produces exactly one fail"
+# --- A warn: container running, tool missing --------------------------------
+run_doctor a_missing "$APPD/doctor.sh" FIX_SHELLCHECK=0 FIX_HERMES_RUNNING=true
+RC_A_MISSING=$RC
+if [[ "$(count_kind "$OUT" '!' "$MSG_A_MISSING")" == "1" ]]; then
+  pass "A missing: a running container without shellcheck produces exactly one warn"
 else
-  fail "A fail: expected exactly one fail for a missing shellcheck"
+  fail "A missing: expected exactly one warn for a missing shellcheck"
 fi
-if [[ "$(count_line "$OUT" "$MSG_A_PASS")" == "0" ]]; then
-  pass "A fail: missing shellcheck produces no pass line"
+if [[ "$(count_kind "$OUT" '✗' "$MSG_A_MISSING")" == "0" ]] \
+   && [[ "$(count_line "$OUT" "$MSG_A_PASS")" == "0" ]]; then
+  pass "A missing: no fail and no pass line from this check"
 else
-  fail "A fail: missing shellcheck still produced a pass line"
+  fail "A missing: a missing shellcheck still failed or passed"
 fi
-if [[ "$RC_A_FAIL" == "2" ]]; then
-  pass "A fail: doctor.sh exits 2"
+if [[ "$(failure_count "$OUT")" == "0" ]]; then
+  pass "A missing: the summary counts zero failures"
 else
-  fail "A fail: doctor.sh exited ${RC_A_FAIL}, expected 2"
+  fail "A missing: the summary counts $(failure_count "$OUT") failure(s), expected 0"
+fi
+if [[ "$RC_A_MISSING" == "1" ]]; then
+  pass "A missing: doctor.sh exits 1 (warning), never 2"
+else
+  fail "A missing: doctor.sh exited ${RC_A_MISSING}, expected 1"
 fi
 if grep -q 'Check the running image against the approved digest' "$OUT"; then
-  pass "A fail: the remedy calls for checking the approved image digest"
+  pass "A missing: the remedy calls for checking the approved image digest"
 else
-  fail "A fail: the remedy omits the image digest check"
+  fail "A missing: the remedy omits the image digest check"
+fi
+
+# --- A: a builtin probe can never pass ---------------------------------------
+# The previous probe ran 'docker exec hermes-agent command -v shellcheck'. Real
+# docker cannot exec a shell builtin, and this stub must not pretend it can,
+# even with shellcheck installed.
+sed 's/docker exec hermes-agent shellcheck --version/docker exec hermes-agent command -v shellcheck/' \
+  "$APPD/doctor.sh" > "$APPD/doctor-legacy.sh"
+if grep -qF 'docker exec hermes-agent command -v shellcheck' "$APPD/doctor-legacy.sh"; then
+  run_doctor a_legacy "$APPD/doctor-legacy.sh" FIX_SHELLCHECK=1 FIX_HERMES_RUNNING=true
+  if [[ "$(count_line "$OUT" "$MSG_A_PASS")" == "0" ]]; then
+    pass "A legacy: a 'command -v' probe never passes, so the stub cannot mask it"
+  else
+    fail "A legacy: the stub accepted a non-executable 'command -v' probe"
+  fi
+else
+  fail "A legacy: could not build the 'command -v' variant of doctor.sh"
 fi
 
 # --- B pass -----------------------------------------------------------------
@@ -432,6 +493,57 @@ if [[ "$(count_line "$OUT" "$MSG_B_PASS")" == "0" ]] \
   pass "B comment-only: a mention inside a comment does not count as the entry"
 else
   fail "B comment-only: a comment mention was accepted as the entry"
+fi
+
+# --- D: the deploy wrapper's handling of Doctor severity ---------------------
+# The REAL scripts/deploy-remote.sh in a scratch checkout. Its render, persona
+# and firewall steps are no-op stubs (each has its own harness); its doctor.sh
+# hands off to the doctor.sh under test, so the deploy verdict is driven by
+# the real Doctor output for the fixture.
+DEPD="$WORK/deploy"
+mkdir -p "$DEPD/scripts"
+cp "$REPO_ROOT/scripts/deploy-remote.sh" "$DEPD/scripts/"
+for f in install.sh scripts/persona-reconcile.sh scripts/sandbox-firewall.sh; do
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$DEPD/$f"
+done
+printf '#!/usr/bin/env bash\nexec bash %q "$@"\n' "$APPD/doctor.sh" > "$DEPD/doctor.sh"
+chmod +x "$DEPD/doctor.sh" "$DEPD/install.sh" "$DEPD/scripts/"*.sh
+DEPLOY_SHA=""
+if ( cd "$DEPD" && git init -q && git add -A \
+       && git -c user.name=fixture -c user.email=fixture@example.invalid \
+            -c commit.gpgsign=false commit -qm fixture ) >/dev/null 2>&1; then
+  DEPLOY_SHA="$(git -C "$DEPD" rev-parse HEAD)"
+fi
+run_deploy() {
+  local tag="$1"
+  shift
+  run_fixture "$tag" "$@" -- bash "$DEPD/scripts/deploy-remote.sh" "$DEPLOY_SHA"
+}
+
+if [[ -z "$DEPLOY_SHA" ]]; then
+  fail "D: could not create the scratch deploy checkout"
+else
+  # Only the missing tool: Doctor warns, the deploy succeeds with a warning.
+  cp "$WORK/backup-with-entry.sh" "$APPD/backup/backup.sh"
+  run_deploy d_warn FIX_SHELLCHECK=0 FIX_HERMES_RUNNING=true
+  if [[ "$RC" == "0" ]] && grep -qFx '::warning::Doctor reported warnings' "$OUT" \
+     && ! grep -qF '::error::' "$OUT" \
+     && [[ "$(count_kind "$OUT" '!' "$MSG_A_MISSING")" == "1" ]]; then
+    pass "D warn: deploy-remote accepts the missing-shellcheck warning (exit 0)"
+  else
+    fail "D warn: deploy-remote exited ${RC} or did not report the warning"
+  fi
+
+  # The same missing tool plus an independent hard failure: still rejected.
+  cp "$WORK/backup-without-entry.sh" "$APPD/backup/backup.sh"
+  run_deploy d_fail FIX_SHELLCHECK=0 FIX_HERMES_RUNNING=true
+  if [[ "$RC" == "2" ]] && grep -qFx '::error::Doctor reported failures' "$OUT" \
+     && [[ "$(count_kind "$OUT" '✗' 'deployed backup.sh does NOT exclude backups/ from capture')" == "1" ]] \
+     && [[ "$(count_kind "$OUT" '!' "$MSG_A_MISSING")" == "1" ]]; then
+    pass "D fail: deploy-remote still rejects an independent hard failure (exit 2)"
+  else
+    fail "D fail: deploy-remote exited ${RC}; expected 2 with the hard failure reported"
+  fi
 fi
 
 # --- proof that the harness rejects a doctor.sh without the checks ----------

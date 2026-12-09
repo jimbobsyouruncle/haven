@@ -957,8 +957,12 @@
 ## scripts/test-doctor-b87-tooling.sh
 - pass()
 - fail()
+- run_fixture()
 - run_doctor()
+- count_kind()
+- failure_count()
 - count_line()
+- run_deploy()
 
 ## scripts/test-doctor-backup-counts.sh
 - pass()

@@ -303,6 +303,19 @@ jobs:
         # doctor.sh without the probe.
         run: bash scripts/test-doctor-sandbox-image.sh
 
+      - name: Doctor Hermes tooling and deployed-backup tests
+        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        # Offline. RUNS doctor.sh (a docker stub that answers only the exact
+        # 'exec hermes-agent shellcheck --version' argv) to prove the probe
+        # runs the binary: a working binary passes, a missing binary in a
+        # running container and an unavailable container each warn (exit 1,
+        # never 2), and a 'command -v' probe can never pass. Runs the real
+        # scripts/deploy-remote.sh to prove it accepts that warning and still
+        # rejects an independent hard failure. Also covers the deployed
+        # backup.sh backups/ exclusion check. The harness fails against a
+        # doctor.sh without the checks.
+        run: bash scripts/test-doctor-b87-tooling.sh
+
       - name: Sandbox firewall tests
         if: steps.components.outputs.full == 'true'
         # Offline. RUNS scripts/sandbox-firewall.sh against stubbed docker and
