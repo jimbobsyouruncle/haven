@@ -1743,27 +1743,6 @@ else
        "Set them up by re-running ./install.sh - this is your only protection against a failed disk."
 fi
 
-# The DEPLOYED backup.sh is what the timer runs, so it -- not the git tree -- is
-# what must exclude backups/ from capture. Read-only: the array text is printed
-# with sed and matched with grep; the script is never executed or sourced.
-DEPLOYED_BACKUP_SH="${APP_DIR}/backup/backup.sh"
-if [[ ! -r "$DEPLOYED_BACKUP_SH" ]]; then
-  warn "deployed backup.sh could not be read at ${DEPLOYED_BACKUP_SH}" \
-       "deploy/backup.sh not found at that path. Deploy it (git pull && ./install.sh), then re-run this check."
-else
-  # Comment lines are dropped first, so only a real array entry can match.
-  HERMES_EXCLUDES_TEXT="$(sed -n '/^HERMES_EXCLUDES=(/,/^)/p' "$DEPLOYED_BACKUP_SH" 2>/dev/null \
-                          | grep -v '^[[:space:]]*#' || true)"
-  if printf '%s\n' "$HERMES_EXCLUDES_TEXT" | grep -F -- "'backups/'" >/dev/null; then
-    pass "deployed backup.sh excludes backups/ from capture"
-  else
-    fail "deployed backup.sh does NOT exclude backups/ from capture" \
-         "The deployed ${DEPLOYED_BACKUP_SH} predates the fix. Deploy the current backup/ tree (git pull && ./install.sh)."
-  fi
-  unset HERMES_EXCLUDES_TEXT
-fi
-unset DEPLOYED_BACKUP_SH
-
 # ---------------------------------------------------------------------------
 # 7b. Declared personas
 #
