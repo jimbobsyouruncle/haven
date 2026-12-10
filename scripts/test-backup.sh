@@ -38,7 +38,9 @@
 #   t5) a systemd-path file at a bad mode dies with NO impossible chmod advice
 #   u1/u2) the backup log's mode is 0600 in user mode, 0640 in system mode
 #   v1/v2) --dry-run reaches its report and exits 0 (v1 fails on the base copy)
-#   w1/w2) backups/ is never captured into backups (self-recursion)
+#   w1-w3) a real --stage-only capture stages nothing from a top-level or nested
+#      backups/ (file and database traversals), keeps similarly named
+#      directories and their content, and still captures ordinary state
 #   x1) the OpenHands capture excludes v1_conversations/ and still stages .keys,
 #      openhands.db and settings.json (x1 fails on the base copy)
 #   y1/y2) a staging tree larger than 40 entries still reaches "Repository:"
@@ -999,63 +1001,55 @@ assert "case v2: fixed --dry-run uploaded nothing" \
   bash -c "[[ ! -d '$CAPTURE' ]]"
 
 # ---------------------------------------------------------------------------
-# Case w1: backups/ is never captured into backups (self-recursion).
+# Cases w1-w3: backups/ is never captured into backups (self-recursion).
 #
-# The exclude list is the ONE source for both rsync and find, so the three
-# assertions below cover the three consumers: the rsync argument list, the
-# bare-name prune list, and the real find invocation built from that list.
-# backup.sh runs on load, so its array and functions are extracted from the
-# file text with awk and sourced in isolation -- the pruning outcome is then
-# produced by the REAL hermes_rsync_excludes / hermes_prune_names bodies.
+# Behaviour, not source text: the REAL capture entry point (--stage-only) runs
+# over a synthetic hermes_data tree and the staged tree is inspected. The tree
+# has a top-level and two nested backups/ directories, plus similarly named
+# directories that MUST survive. Each backups/ holds a plain file AND a SQLite
+# database, because hermes_data is captured by two independent traversals:
+#   - rsync stages ordinary files under files/hermes_data/ (*.db excluded)
+#   - find discovers databases, snapshotted under databases/hermes_data/
+# so disabling the exclusion in either traversal leaks into the staged tree.
 # ---------------------------------------------------------------------------
-EXCLUDES_ONLY="$TMPROOT/excludes-only.sh"
-awk '/^HERMES_EXCLUDES=\(/ { print; inside=1; next }
-     inside && /^\)/      { print; inside=0; next }
-     inside               { print }
-     /^hermes_rsync_excludes\(\)/ { fn=1 }
-     fn                   { print }
-     fn && /^\}/          { fn=0 }
-     /^hermes_prune_names\(\)/ { fnn=1 }
-     fnn                  { print }
-     fnn && /^\}/         { fnn=0 }' "$BACKUP_SRC" > "$EXCLUDES_ONLY" 2>/dev/null || true
+W_WORK="$TMPROOT/w-work"
+W_STAGE="$W_WORK/.backup-staging"
+W_DATA="$REPO/hermes_data"
+rm -rf "$W_DATA" "$W_WORK"
+mkdir -p "$W_WORK" "$W_DATA/backups" "$W_DATA/profiles/p1/backups" \
+  "$W_DATA/workspace/proj/backups" "$W_DATA/backups-notes" "$W_DATA/profiles/p1/my-backups"
+for d in backups profiles/p1/backups workspace/proj/backups; do
+  printf 'archived copy\n' > "$W_DATA/$d/old.txt"
+  sqlite3 "$W_DATA/$d/snap.db" 'CREATE TABLE s(k); INSERT INTO s VALUES (1);'
+done
+printf 'keep me\n' > "$W_DATA/backups-notes/keep.txt"
+printf 'keep me too\n' > "$W_DATA/profiles/p1/my-backups/keep.txt"
+sqlite3 "$W_DATA/backups-notes/notes.db" 'CREATE TABLE n(k); INSERT INTO n VALUES (42);'
+sqlite3 "$W_DATA/state.db" 'CREATE TABLE s(k); INSERT INTO s VALUES (1);'
 
-if [[ -s "$EXCLUDES_ONLY" ]] && bash -c "source '$EXCLUDES_ONLY'" 2>/dev/null; then
-  RSYNC_EXCLUDES="$(bash -c "source '$EXCLUDES_ONLY'; hermes_rsync_excludes" | tr '\0' '\n')"
-  PRUNE_NAMES="$(bash -c "source '$EXCLUDES_ONLY'; hermes_prune_names" | tr '\0' '\n')"
-  assert "case w1: rsync exclusions contain --exclude=backups/" \
-    grep -qxF -- '--exclude=backups/' <<< "$RSYNC_EXCLUDES"
-  assert "case w1: hermes_prune_names emits backups" \
-    grep -qxF -- 'backups' <<< "$PRUNE_NAMES"
-  assert "case w1: hermes_prune_names does NOT emit backups-notes" \
-    bash -c "! grep -qxF -- 'backups-notes' <<< '$PRUNE_NAMES'"
-else
-  echo "SKIP: case w1: could not extract HERMES_EXCLUDES from backup.sh" >&2
-fi
-
-# w2: the real prune expression matches ONLY a directory named exactly
-# "backups". A sibling named backups-notes/ must survive.
-PRUNE_ROOT="$TMPROOT/prune-root"
-rm -rf "$PRUNE_ROOT"
-mkdir -p "$PRUNE_ROOT/backups" "$PRUNE_ROOT/backups-notes" "$PRUNE_ROOT/profiles/p1/backups"
-PRUNE_FIND_OUT="$TMPROOT/prune-find.out"
-if [[ -n "${PRUNE_NAMES:-}" ]]; then
-  PRUNE_ARGS=()
-  while IFS= read -r _n; do
-    [[ -z "$_n" ]] && continue
-    (( ${#PRUNE_ARGS[@]} )) && PRUNE_ARGS+=(-o)
-    PRUNE_ARGS+=(-name "$_n")
-  done <<< "$PRUNE_NAMES"
-  unset _n
-  find "$PRUNE_ROOT" \( "${PRUNE_ARGS[@]}" \) -prune -o -print > "$PRUNE_FIND_OUT" 2>/dev/null || true
-  assert "case w2: backups/ is pruned" \
-    bash -c "! grep -qxF '$PRUNE_ROOT/backups' '$PRUNE_FIND_OUT'"
-  assert "case w2: a nested backups/ is pruned too" \
-    bash -c "! grep -qxF '$PRUNE_ROOT/profiles/p1/backups' '$PRUNE_FIND_OUT'"
-  assert "case w2: backups-notes/ is NOT pruned" \
-    grep -qxF -- "$PRUNE_ROOT/backups-notes" "$PRUNE_FIND_OUT"
-else
-  echo "SKIP: case w2: prune names unavailable" >&2
-fi
+run_backup_env BACKUP_CONF_DIR="$EMPTYCONF" HAVEN_WORK_DIR="$W_WORK" BACKUP_NO_PAUSE=1 -- --non-interactive --stage-only
+check "case w1: capture over a tree with backups/ exits 0" 0 "$RUN_RC"
+W_FILES="$W_STAGE/files/hermes_data"
+W_DBS="$W_STAGE/databases/hermes_data"
+# w1: nothing from any backups/ directory is staged, by either traversal.
+for d in backups profiles/p1/backups workspace/proj/backups; do
+  assert "case w1: file traversal does not stage $d/" test ! -e "$W_FILES/$d"
+  assert "case w1: database discovery does not stage $d/" test ! -e "$W_DBS/$d"
+done
+assert "case w1: no directory named backups anywhere in staging" \
+  bash -c "[[ -z \"\$(find '$W_STAGE' -name backups -print -quit)\" ]]"
+# w2: similarly named directories survive both traversals, with their content.
+assert "case w2: backups-notes/keep.txt is staged intact" \
+  cmp -s "$W_DATA/backups-notes/keep.txt" "$W_FILES/backups-notes/keep.txt"
+assert "case w2: nested my-backups/keep.txt is staged intact" \
+  cmp -s "$W_DATA/profiles/p1/my-backups/keep.txt" "$W_FILES/profiles/p1/my-backups/keep.txt"
+assert "case w2: backups-notes/notes.db is snapshotted with its row" \
+  bash -c "[[ \"\$('$REAL_SQLITE3' '$W_DBS/backups-notes/notes.db' 'SELECT k FROM n')\" == 42 ]]"
+# w3: ordinary durable state alongside is still captured.
+assert "case w3: state.db is snapshotted" test -f "$W_DBS/state.db"
+assert "case w3: STATUS is complete" bash -c "grep -qx 'status=complete' '$W_STAGE/STATUS'"
+rm -rf "$W_WORK"
+unset W_WORK W_STAGE W_DATA W_FILES W_DBS
 
 # ---------------------------------------------------------------------------
 # Cases x1, y1/y2, z1-z3: the b87 follow-up defects.
