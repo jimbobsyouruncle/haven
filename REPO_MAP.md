@@ -174,6 +174,7 @@
 - openwebui/test_refactor.py - Behavioural checks for the core/wrapper split.
 ## persona-apps
 
+- persona-apps/GUIDE.md - Persona operator guide
 - persona-apps/README.md - Persona app definitions
 ## persona-apps/files
 
@@ -182,6 +183,9 @@
 ## persona-apps/hermes
 
 - persona-apps/hermes/compose.yml - Haven persona app: Hermes. Paths are relative to persona-apps/.
+## persona-apps/sample-web
+
+- persona-apps/sample-web/compose.yml - Haven persona app: a minimal synthetic WebUI. Paths are relative to persona-apps/.
 ## runpod
 
 - runpod/README.md - runpod/ — Cloud Inference Plane

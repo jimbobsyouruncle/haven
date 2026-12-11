@@ -1,5 +1,7 @@
 # Persona app definitions
 
+To create and run a persona, see the [operator guide](GUIDE.md).
+
 Each directory here is one reviewed application that a declared persona can
 enable with `PERSONA_APPS`. Adding a compatible app needs a new directory and a
 normal pull request. It needs no change to Haven's provisioning, launcher,
@@ -41,3 +43,6 @@ Persona state survives when apps are stopped, updated or disabled. Disabling an
 app removes its container and keeps `${PERSONA_DATA_DIR}/<app>`. The provisioner
 creates the app's private directory, and backups capture every directory under
 the persona root. See [declaring a persona](../deploy/README.md#declaring-an-additional-persona).
+
+`sample-web` is a minimal synthetic app that shows the pattern: one reviewed
+definition, a pinned image and a read-only bind of the shared folder.
