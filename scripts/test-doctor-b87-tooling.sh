@@ -5,7 +5,7 @@
 #   Proves the two B87 tooling checks in doctor.sh by RUNNING doctor.sh against
 #   a stubbed docker -- it does not grep the text of doctor.sh.
 #
-#   The two blind spots this change closes:
+#   The blind spot this check closes:
 #     A. the hermes-agent image must carry shellcheck. It is an apt package in
 #        the image's root layer, and the runtime uid cannot add it. A stale
 #        image therefore looks healthy while the shell lint silently cannot run.
@@ -14,8 +14,10 @@
 #        The docker stub therefore answers ONLY that exact argv, and every
 #        other exec fails as real docker does. A missing or unprobeable tool
 #        is a WARNING, so it never fails a deployment on its own.
-#     B. the DEPLOYED backup.sh must exclude backups/ from capture, otherwise a
-#        backup is captured into the next backup of itself.
+#
+#   The former check B (a grep of the deployed backup.sh for a 'backups/'
+#   entry) was retired: scripts/test-backup.sh cases w1-w3 now prove the
+#   exclusion by running the real capture, independent of source spelling.
 #
 #   Fully OFFLINE. No Docker, no network, no root. The docker stub answers from
 #   fixture variables, and the host commands doctor.sh probes are stubbed on
@@ -33,13 +35,9 @@
 #             the stub, so the stub cannot mask a non-executable probe
 #     D       the REAL scripts/deploy-remote.sh accepts the missing-tool
 #             warning (exit 0, ::warning::) and still rejects an independent
-#             hard failure in the same run (exit 2, ::error::)
-#     B pass  deployed file has entry  -> exactly one pass line, byte-exact
-#     B warn  file missing/unreadable  -> one warn, no pass, no fail
-#     B fail  readable, entry absent   -> one fail with the byte-exact message,
-#                                         and doctor.sh exits 2
-#     B       an entry that appears ONLY inside a comment does not count
-#     -       the same run against the same doctor.sh with both blocks removed
+#             hard failure (an env file at the wrong mode) in the same run
+#             (exit 2, ::error::)
+#     -       the same run against the same doctor.sh with the block removed
 #             produces NONE of these messages, which is what proves the
 #             assertions above are caused by the checks and not by the fixture.
 #
@@ -104,7 +102,6 @@ mkdir -p "$BIN" "$APPD/scripts/lib" "$WORK/home" "$WORK/ws" "$WORK/ohstate"
 # The frozen pass messages. A downstream reconciler matches these byte for
 # byte, so they are written once here and compared with grep -Fx.
 MSG_A_PASS='shellcheck present in the hermes-agent container'
-MSG_B_PASS='deployed backup.sh excludes backups/ from capture'
 MSG_A_MISSING='shellcheck is NOT present in the hermes-agent container'
 
 # --- PATH stubs -------------------------------------------------------------
@@ -227,17 +224,14 @@ cp "$REPO_ROOT/scripts/lib/haven-env.sh" "$APPD/scripts/lib/"
 cp "$DOCTOR" "$APPD/doctor.sh"
 chmod +x "$APPD/doctor.sh"
 
-# Baseline: the same doctor.sh with both NEW code blocks removed, so a message
-# that still appeared would be coming from something other than these checks.
+# Baseline: the same doctor.sh with the check's code block removed, so a message
+# that still appeared would be coming from something other than this check.
 # Only the code is stripped; the explanatory comments are harmless because they
 # contain none of the frozen messages.
 awk '
   /^SHELLCHECK_RC=0$/ { skipA=1 }
   skipA && /^fi$/      { skipA=0; next }
   skipA                { next }
-  /^DEPLOYED_BACKUP_SH=/ { skipB=1 }
-  skipB && /^unset DEPLOYED_BACKUP_SH$/ { skipB=0; next }
-  skipB                { next }
   { print }
 ' "$APPD/doctor.sh" > "$APPD/doctor-base.sh"
 chmod +x "$APPD/doctor-base.sh"
@@ -245,40 +239,9 @@ chmod +x "$APPD/doctor-base.sh"
 if ! grep -qF "$MSG_A_PASS" "$APPD/doctor.sh"; then
   fail "the doctor.sh under test has no shellcheck check (unpatched base)"
 fi
-if ! grep -qF "$MSG_B_PASS" "$APPD/doctor.sh"; then
-  fail "the doctor.sh under test has no deployed-backup.sh check (unpatched base)"
-fi
-if grep -qF "$MSG_A_PASS" "$APPD/doctor-base.sh" || grep -qF "$MSG_B_PASS" "$APPD/doctor-base.sh"; then
+if grep -qF "$MSG_A_PASS" "$APPD/doctor-base.sh"; then
   fail "could not build the baseline: a check body survived the strip"
 fi
-
-# A deployed backup.sh fixture with the entry, one without it, and one that
-# mentions 'backups/' only inside a comment. Fixtures are tiny and secret-free.
-mkdir -p "$APPD/backup"
-cat > "$WORK/backup-with-entry.sh" <<'EOF'
-#!/usr/bin/env bash
-HERMES_EXCLUDES=(
-  'tools/' 'logs/'
-  # Backups are never captured into backups (self-recursion).
-  'backups/'
-  '*.db'
-)
-EOF
-cat > "$WORK/backup-without-entry.sh" <<'EOF'
-#!/usr/bin/env bash
-HERMES_EXCLUDES=(
-  'tools/' 'logs/'
-  '*.db'
-)
-EOF
-cat > "$WORK/backup-comment-only.sh" <<'EOF'
-#!/usr/bin/env bash
-# NOTE: 'backups/' must never be captured into a backup of itself.
-HERMES_EXCLUDES=(
-  'tools/' 'logs/'
-  '*.db'
-)
-EOF
 
 ( cd "$WORK/ws" && git init -q && touch .keep ) >/dev/null 2>&1
 chmod 700 "$WORK/ohstate"
@@ -440,61 +403,6 @@ else
   fail "A legacy: could not build the 'command -v' variant of doctor.sh"
 fi
 
-# --- B pass -----------------------------------------------------------------
-cp "$WORK/backup-with-entry.sh" "$APPD/backup/backup.sh"
-run_doctor b_pass "$APPD/doctor.sh" FIX_SHELLCHECK=1 FIX_HERMES_RUNNING=true
-RC_B_PASS=$RC
-if [[ "$(count_line "$OUT" "$MSG_B_PASS")" == "1" ]]; then
-  pass "B pass: exactly one byte-exact pass line"
-else
-  fail "B pass: expected exactly one pass line, got $(count_line "$OUT" "$MSG_B_PASS")"
-fi
-if [[ "$RC_B_PASS" == "$RC_BASE" ]]; then
-  pass "B pass: exit code matches the check-free baseline (${RC_BASE})"
-else
-  fail "B pass: exit code ${RC_B_PASS} differs from the baseline (${RC_BASE})"
-fi
-
-# --- B warn: deployed file missing ------------------------------------------
-rm -f "$APPD/backup/backup.sh"
-run_doctor b_missing "$APPD/doctor.sh" FIX_SHELLCHECK=1 FIX_HERMES_RUNNING=true
-if [[ "$(grep -c 'deployed backup.sh could not be read at' "$OUT")" == "1" ]]; then
-  pass "B warn: a missing file produces exactly one warn"
-else
-  fail "B warn: expected exactly one warn for a missing file"
-fi
-if [[ "$(count_line "$OUT" "$MSG_B_PASS")" == "0" ]] \
-   && [[ "$(grep -c 'deployed backup.sh does NOT exclude' "$OUT")" == "0" ]]; then
-  pass "B warn: a missing file produces no pass and no fail"
-else
-  fail "B warn: a missing file still passed or failed"
-fi
-
-# --- B fail: readable, entry absent -----------------------------------------
-cp "$WORK/backup-without-entry.sh" "$APPD/backup/backup.sh"
-run_doctor b_fail "$APPD/doctor.sh" FIX_SHELLCHECK=1 FIX_HERMES_RUNNING=true
-RC_B_FAIL=$RC
-if [[ "$(grep -c 'deployed backup.sh does NOT exclude backups/ from capture' "$OUT")" == "1" ]]; then
-  pass "B fail: a missing entry produces exactly one fail"
-else
-  fail "B fail: expected exactly one fail for a missing entry"
-fi
-if [[ "$RC_B_FAIL" == "2" ]]; then
-  pass "B fail: doctor.sh exits 2"
-else
-  fail "B fail: doctor.sh exited ${RC_B_FAIL}, expected 2"
-fi
-
-# --- B: the entry must be an array element, not a comment -------------------
-cp "$WORK/backup-comment-only.sh" "$APPD/backup/backup.sh"
-run_doctor b_comment "$APPD/doctor.sh" FIX_SHELLCHECK=1 FIX_HERMES_RUNNING=true
-if [[ "$(count_line "$OUT" "$MSG_B_PASS")" == "0" ]] \
-   && [[ "$(grep -c 'deployed backup.sh does NOT exclude' "$OUT")" == "1" ]]; then
-  pass "B comment-only: a mention inside a comment does not count as the entry"
-else
-  fail "B comment-only: a comment mention was accepted as the entry"
-fi
-
 # --- D: the deploy wrapper's handling of Doctor severity ---------------------
 # The REAL scripts/deploy-remote.sh in a scratch checkout. Its render, persona
 # and firewall steps are no-op stubs (each has its own harness); its doctor.sh
@@ -524,7 +432,6 @@ if [[ -z "$DEPLOY_SHA" ]]; then
   fail "D: could not create the scratch deploy checkout"
 else
   # Only the missing tool: Doctor warns, the deploy succeeds with a warning.
-  cp "$WORK/backup-with-entry.sh" "$APPD/backup/backup.sh"
   run_deploy d_warn FIX_SHELLCHECK=0 FIX_HERMES_RUNNING=true
   if [[ "$RC" == "0" ]] && grep -qFx '::warning::Doctor reported warnings' "$OUT" \
      && ! grep -qF '::error::' "$OUT" \
@@ -534,11 +441,13 @@ else
     fail "D warn: deploy-remote exited ${RC} or did not report the warning"
   fi
 
-  # The same missing tool plus an independent hard failure: still rejected.
-  cp "$WORK/backup-without-entry.sh" "$APPD/backup/backup.sh"
+  # The same missing tool plus an independent hard failure (an env file that
+  # is not mode 600): still rejected.
+  chmod 644 "$APPD/.env"
   run_deploy d_fail FIX_SHELLCHECK=0 FIX_HERMES_RUNNING=true
+  chmod 600 "$APPD/.env"
   if [[ "$RC" == "2" ]] && grep -qFx '::error::Doctor reported failures' "$OUT" \
-     && [[ "$(count_kind "$OUT" '✗' 'deployed backup.sh does NOT exclude backups/ from capture')" == "1" ]] \
+     && [[ "$(count_kind "$OUT" '✗' 'env file permissions are 644, expected 600')" == "1" ]] \
      && [[ "$(count_kind "$OUT" '!' "$MSG_A_MISSING")" == "1" ]]; then
     pass "D fail: deploy-remote still rejects an independent hard failure (exit 2)"
   else
@@ -550,9 +459,8 @@ fi
 # The baseline above is exactly that doctor.sh. A harness that passes against
 # it would prove nothing, so re-run the message assertions against it.
 run_doctor base_assert "$APPD/doctor-base.sh" FIX_SHELLCHECK=1 FIX_HERMES_RUNNING=true
-if [[ "$(count_line "$OUT" "$MSG_A_PASS")" == "0" ]] \
-   && [[ "$(count_line "$OUT" "$MSG_B_PASS")" == "0" ]]; then
-  pass "unpatched doctor.sh: neither check produces a message, so the assertions bite"
+if [[ "$(count_line "$OUT" "$MSG_A_PASS")" == "0" ]]; then
+  pass "unpatched doctor.sh: the check produces no message, so the assertions bite"
 else
   fail "unpatched doctor.sh: a check message appeared without the check code"
 fi
