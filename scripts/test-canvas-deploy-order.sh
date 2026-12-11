@@ -223,8 +223,13 @@ else
   systemctl start "$FIXTURE_UNIT" || true
   sleep 1
   check "(c) an explicit start is skipped while held" "inactive" "$(state)"
-  check "(c) a skipped start is not a unit failure" "exec-condition" \
-    "$(systemctl show -p Result --value "$FIXTURE_UNIT")"
+  # systemd reports a start skipped by ExecCondition as Result=success, never
+  # as a failure the backup resume or the installer would act on.
+  result="$(systemctl show -p Result --value "$FIXTURE_UNIT")"
+  case "$result" in
+    success|exec-condition) ok "(c) a skipped start is not a unit failure ($result)" ;;
+    *) bad "(c) a skipped start is not a unit failure (got '$result')" ;;
+  esac
   if real canvas_stop_for_start; then ok "(c) stop and release succeed"; else bad "(c) stop and release failed"; fi
   check "(c) the drop-in is gone" "absent" \
     "$([[ -e "/run/systemd/system/$FIXTURE_UNIT.d/50-haven-deploy-hold.conf" ]] && echo present || echo absent)"
