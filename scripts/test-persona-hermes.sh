@@ -9,7 +9,7 @@ persona="hermes-ci"
 project="haven-persona-$persona"
 declaration="$scratch/persona.env"
 printf 'HAVEN_DATA_DIR=%s\n' "$scratch" > "$HAVEN_ENV_FILE"
-printf 'PERSONA_ID=%s\nPERSONA_APPS=hermes,files\nPERSONA_INTERNET=false\n' "$persona" > "$declaration"
+printf 'PERSONA_ID=%s\nPERSONA_APPS=hermes,files,sample-web\nPERSONA_INTERNET=false\n' "$persona" > "$declaration"
 
 cleanup() {
   "$script_dir/persona-hermes.sh" down < "$declaration" || true
@@ -50,7 +50,8 @@ container_id() {
 "$script_dir/persona-hermes.sh" up < "$declaration"
 first="$(container_id hermes)"
 files="$(container_id files)"
-[[ -n "$files" ]]
+sample="$(container_id sample-web)"
+[[ -n "$files" && -n "$sample" ]]
 wait_for_webui "$first"
 wait_for_webui "$first" http://files:8080/health
 wait_for_webui hermes-nonroot-smoke
@@ -59,6 +60,13 @@ verify_mounts "$first"
 docker exec "$first" sh -c 'printf retained >/root/.hermes/persona-smoke'
 docker exec "$first" sh -c 'printf shared >/root/workspace/persona-shared'
 [[ "$(docker exec "$files" cat /folder/persona-shared)" == shared ]]
+# The synthetic second app serves the shared folder read-only on the persona bridge.
+wait_for_webui "$first" http://sample-web:8000/persona-shared
+[[ "$(docker exec "$first" curl --fail --silent http://sample-web:8000/persona-shared)" == shared ]]
+if docker exec "$sample" sh -c ': >/shared/sample-web-write' 2>/dev/null; then
+  printf 'sample-web could write the shared folder\n' >&2
+  exit 1
+fi
 docker exec "$files" sh -c 'printf companion >/folder/persona-shared'
 [[ "$(docker exec "$first" cat /root/workspace/persona-shared)" == companion ]]
 docker exec hermes-nonroot-smoke test ! -e /root/.hermes/persona-smoke
@@ -70,3 +78,10 @@ verify_mounts "$second"
 [[ "$(docker exec "$second" cat /root/.hermes/persona-smoke)" == retained ]]
 [[ "$(docker exec "$(container_id files)" cat /folder/persona-shared)" == companion ]]
 wait_for_webui hermes-nonroot-smoke
+
+# Disabling the second app removes only its container and keeps its directory.
+printf 'PERSONA_ID=%s\nPERSONA_APPS=hermes,files\nPERSONA_INTERNET=false\n' "$persona" > "$declaration"
+"$script_dir/persona-hermes.sh" reconcile < "$declaration"
+[[ -z "$(container_id sample-web)" && "$(container_id hermes)" == "$second" ]]
+[[ -d "$scratch/${persona}_data/sample-web" ]]
+[[ "$(docker exec "$second" cat /root/workspace/persona-shared)" == companion ]]

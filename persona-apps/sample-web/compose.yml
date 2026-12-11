@@ -1,0 +1,36 @@
+# Haven persona app: a minimal synthetic WebUI. Paths are relative to persona-apps/.
+# It lists the persona's shared projects folder, read-only, to the other apps
+# on the same persona bridge at http://sample-web:8000/. It demonstrates
+# onboarding a second app without core changes and has no browser route.
+services:
+  sample-web:
+    image: python:3.12.16-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
+    user: "${PERSONA_UID:?Verify the persona identity first}:${PERSONA_GID:?Verify the persona identity first}"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    restart: "no"
+    read_only: true
+    mem_limit: 64m
+    pids_limit: 32
+    networks:
+      - persona
+    expose:
+      - "8000"
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+    command: ["python", "-m", "http.server", "8000", "--directory", "/shared"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=2)"]
+    volumes:
+      - type: bind
+        source: ${PERSONA_DATA_DIR:?Verify the persona storage first}/projects
+        target: /shared
+        read_only: true
+        bind:
+          create_host_path: false
+
+networks:
+  persona:
+    external: true
+    name: ${PERSONA_NETWORK:?Prepare the persona firewall first}
