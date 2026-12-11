@@ -336,6 +336,12 @@ jobs:
         if: steps.components.outputs.full == 'true'
         run: sudo bash scripts/test-canvas-recovery.sh
 
+      - name: Canvas deploy stop/build/start order
+        if: steps.components.outputs.full == 'true'
+        # Offline install.sh order and stubbed lifecycle cases, plus the real
+        # runtime start hold against a disposable systemd unit (needs root).
+        run: sudo bash scripts/test-canvas-deploy-order.sh
+
 
 
       - name: Persona Docker network boundary
