@@ -208,7 +208,7 @@ Dependabot also proposes supported Dockerfile base image updates. These pins sti
 
 `REPO_MAP.md` and `CODE_INDEX.md` at the repository root are small, generated maps of the tracked tree. Coding agents read them instead of whole-code dumps, so context stays small and answers stay fast. The measured cost of that first read, and the layouts compared against it, are recorded in [`../docs/agent-context-index-design.md`](../docs/agent-context-index-design.md).
 
-The **Agent context** workflow (`workflows/agent-context.yml`) enforces that they are fresh. On every pull request to `main` it checks out the generator at a pinned commit from `jimbobsyouruncle/shared-actions`, runs the fixture test (`scripts/test-check-agent-context.sh`), and runs `scripts/check-agent-context.sh` against the committed maps. The checker and the context-map committer use the same Haven wrapper. It preserves Dockerfile base image names and stage structure while omitting image tags and digests. Read the Dockerfiles for current pins.
+The **Agent context** workflow (`workflows/agent-context.yml`) enforces that they are fresh. On every pull request to `main` it checks out the generator at a pinned commit from `jimbobsyouruncle/shared-actions`, runs the fixture test (`scripts/test-check-agent-context.sh`), and runs `scripts/check-agent-context.sh` against the committed maps. The checker uses the same Haven wrapper as local regeneration. It preserves Dockerfile base image names and stage structure while omitting image tags and digests. Read the Dockerfiles for current pins.
 
 The check prints nothing and exits `0` when both maps match a fresh run. It exits `1` when a map is stale or missing, or when a retired `CONSOLIDATED_*.md` is still tracked. It exits `2` on a usage error or a generator failure (including a size overflow over `--max-bytes 30720`).
 
@@ -224,7 +224,7 @@ Read-only reviews leave the maps as checked in.
 
 The freshness workflow holds `permissions: contents: read`, adds no write permission, and never commits or pushes. The maps land only through reviewed pull requests.
 
-The separate **Agent context committer** (`workflows/agent-context-committer.yml`) runs on pushes to `main`. When maps are stale it pushes a bot branch, opens a **draft** refresh PR, dispatches the map and SAST workflows, and polls their required checks. It stops with an owner-review handoff; it never merges, enables auto-merge or deletes branches. Its permissions remain `contents: write` (bot branch), `pull-requests: write` (draft PR), `actions: write` (check dispatch) and `checks: read` (check polling). GitHub does not provide a create-PR-only permission here: these write grants still require branch protection and human-controlled review; removing the merge step does not revoke token-level merge capability.
+No workflow regenerates or commits the maps after merge. The former post-merge committer (`agent-context-committer.yml`) was retired under #316: across all 181 of its runs from 2026-10-20 to 2026-12-09 it never opened a refresh PR, and every first-parent `main` commit in that window passes the pinned freshness check. The ruleset on `main` requires `Check agent context maps` with the up-to-date-branch policy, so a merged tree has already passed the check. If `main` is ever found stale, repair it with a normal reviewed PR that regenerates the maps with the pinned generator.
 
 ---
 
