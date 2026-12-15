@@ -200,8 +200,9 @@
 - scripts/check-hermes-nonroot.sh - FILE: scripts/check-hermes-nonroot.sh
 - scripts/check-no-ip-literals.sh - Report environment-specific IPv4 literals in tracked code (WARN MODE).
 - scripts/check-no-masked-literals.sh - Fail when a display-mask placeholder stands in for a real value.
+- scripts/check-repo-static.sh - Offline static repository checks shared by CI and the local pre-push runner.
 - scripts/ci-components.py - Small conservative PR test selector; unknown paths select full validation.
-- scripts/ci-parity.sh - Replay the repository-owned static gates from CI, locally, before you push.
+- scripts/ci-parity.sh - Run the repository's offline pre-push checks in one command.
 - scripts/deploy-forced-command.sh
 - scripts/deploy-host.py - Reconcile the canonical Haven installation to an approved main commit.
 - scripts/deploy-image-gate.sh - FILE: scripts/deploy-image-gate.sh
