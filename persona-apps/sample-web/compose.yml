@@ -1,7 +1,8 @@
 # Haven persona app: a minimal synthetic WebUI. Paths are relative to persona-apps/.
 # It lists the persona's shared projects folder, read-only, to the other apps
-# on the same persona bridge at http://sample-web:8000/. It demonstrates
-# onboarding a second app without core changes and has no browser route.
+# on the same persona bridge at http://sample-web:8000/ and, through its
+# reviewed route (./route), to the owner after Haven login. It demonstrates
+# onboarding a second app and browser route without core changes.
 services:
   sample-web:
     image: python:3.12.16-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
@@ -14,7 +15,8 @@ services:
     mem_limit: 64m
     pids_limit: 32
     networks:
-      - persona
+      persona:
+        ipv4_address: ${PERSONA_SAMPLE_WEB_IP:?Reserve the browser route first}
     expose:
       - "8000"
     environment:

@@ -47,21 +47,27 @@ case "$1" in
   internet-off) printf 'PERSONA_ID=%s\nPERSONA_APPS=%s\nPERSONA_INTERNET=false\n' "$persona" "$apps"; exit ;;
 esac
 
-# Only the existing FileBrowser route has an approved ingress address. The
-# firewall derives the same address from the reserved, non-reused UID.
-files_ip='' files_args=()
-if [[ ",$apps," == *,files,* ]]; then
-  offset=$(( uid * 8 + 2 ))
-  files_ip="10.231.$(( offset / 256 )).$(( offset % 256 ))"
-  files_args=("$uid")
-fi
+local_env=(env -i PATH="$PATH")
+# Only enabled apps with a reviewed persona-apps/<app>/route get an ingress
+# address. The firewall derives the same addresses from the reserved,
+# non-reused UID; prepare_network refuses any disagreement.
+route_list="$("${local_env[@]}" python3 -IB "$script_dir/persona-app-check.py" --routes "$apps" "$uid")"
+route_env=() route_args=() expected_backends='' caddy_routes=()
+while read -r app host slot address port; do
+  [[ -n "${app:-}" ]] || continue
+  app_var="${app^^}"
+  route_env+=("PERSONA_${app_var//-/_}_IP=$address")
+  route_args+=("$slot:$port")
+  expected_backends+="$address $port"$'\n'
+  caddy_routes+=("import persona_app $persona $host $address $port")
+done <<< "$route_list"
+(( ${#route_args[@]} == 0 )) || route_args=("$uid" "${route_args[@]}")
 
 exec {lock}>/run/haven-persona-network.lock
 flock -x "$lock"
-local_env=(env -i PATH="$PATH")
 compose=(
   PERSONA_UID="$uid" PERSONA_GID="$gid" PERSONA_DATA_DIR="$data_dir" PERSONA_NETWORK="$network"
-  PERSONA_FILES_IP="$files_ip"
+  "${route_env[@]}"
   # Interpolate only verified persona values. The legacy stack env holds credentials.
   COMPOSE_DISABLE_ENV_FILE=1
   "${docker_cli[@]}" compose
@@ -73,13 +79,14 @@ for app in "${services[@]}"; do compose+=(--file "$apps_dir/$app/compose.yml"); 
 # Check the effective definitions before touching containers or the firewall.
 "${local_env[@]}" "${compose[@]}" config --format json |
   "${local_env[@]}" python3 -IB "$script_dir/persona-app-check.py" \
-    "$apps" "$uid" "$gid" "$data_dir" "$network" "$files_ip"
+    "$apps" "$uid" "$gid" "$data_dir" "$network"
 
 prepare_network() {
-  local backend
-  backend="$("${local_env[@]}" python3 -B "$script_dir/persona-firewall.py" \
-    "$network" "$internet" "${files_args[@]}")" || return 1
-  [[ "$backend" == "$files_ip" ]] || { printf 'Persona firewall reserved an unexpected address.\n' >&2; return 1; }
+  local backends
+  backends="$("${local_env[@]}" python3 -B "$script_dir/persona-firewall.py" \
+    "$network" "$internet" "${route_args[@]}")" || return 1
+  [[ "$backends" == "${expected_backends%$'\n'}" ]] ||
+    { printf 'Persona firewall reserved an unexpected address.\n' >&2; return 1; }
 }
 
 case "$1" in
@@ -104,6 +111,6 @@ case "$1" in
 esac
 # Compose recreates only changed services and removes disabled apps' containers.
 "${local_env[@]}" "${compose[@]}" up --build --detach --remove-orphans "${services[@]}"
-if [[ -n "$files_ip" ]]; then
-  printf 'Caddy route: import persona_files %s %s\n' "$persona" "$files_ip"
-fi
+for route in "${caddy_routes[@]}"; do
+  printf 'Caddy route: %s\n' "$route"
+done

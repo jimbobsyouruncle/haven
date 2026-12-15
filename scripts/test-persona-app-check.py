@@ -15,9 +15,18 @@ import tempfile
 REPO = Path(__file__).resolve().parent.parent
 UID = GID = "995"
 NETWORK = "haven-persona-alpha"
-# Reserved companion address for UID 995, derived as the launcher does.
-FILES_IP = ".".join(map(str, (10, 231, (995 * 8 + 2) // 256, (995 * 8 + 2) % 256)))
-OTHER_IP = ".".join(map(str, (10, 231, 0, 2)))
+
+
+def route_ip(slot, uid=995):
+    """Reserved route address: slot SLOT in the UID's /28 of the route range."""
+    offset = uid * 16 + slot
+    return ".".join(map(str, (10, 231, 64 + offset // 256, offset % 256)))
+
+
+FILES_IP, SAMPLE_IP = route_ip(2), route_ip(3)
+# FileBrowser's address under the former /29 layout, and another UID's address.
+LEGACY_IP = ".".join(map(str, (10, 231, (995 * 8 + 2) // 256, (995 * 8 + 2) % 256)))
+OTHER_IP = route_ip(2, uid=994)
 DIGEST = "example.invalid/notes:1@sha256:" + "a" * 64
 SAMPLE = """# A synthetic owner-selected app. Paths are relative to persona-apps/.
 services:
@@ -70,7 +79,7 @@ def configs(root, data):
         mem_limit="67108864", pids_limit=32, expose=["8000"],
         environment={"PYTHONDONTWRITEBYTECODE": "1"},
         command=["python", "-m", "http.server", "8000", "--directory", "/shared"],
-        networks={"persona": None},
+        networks={"persona": {"ipv4_address": SAMPLE_IP}},
         volumes=[bind(data / "projects", "/shared", read_only=True)])
     return {"hermes": hermes, "files": files, "notes": notes, "sample-web": sample}
 
@@ -93,15 +102,15 @@ def main():
         data = Path("/srv/haven/alpha_data")
         services = configs(root, data)
 
-        def run(apps, config, files_ip=""):
+        def run(apps, config):
             return subprocess.run(
                 [sys.executable, "-IB", str(root / "scripts/persona-app-check.py"),
-                 apps, UID, GID, str(data), NETWORK, files_ip],
+                 apps, UID, GID, str(data), NETWORK],
                 input=json.dumps(config), capture_output=True, text=True)
 
-        def expect(label, ok, apps, config, files_ip=""):
+        def expect(label, ok, apps, config):
             nonlocal failures
-            result = run(apps, config, files_ip)
+            result = run(apps, config)
             leaked = str(data) in result.stderr or "docker.sock" in result.stderr
             if (result.returncode == 0) == ok and not leaked:
                 print(f"PASS: {label}")
@@ -111,21 +120,77 @@ def main():
 
         pair = {name: services[name] for name in ("hermes", "files")}
         expect("existing Hermes + FileBrowser pair is accepted", True,
-               "hermes,files", document(pair), FILES_IP)
+               "hermes,files", document(pair))
         expect("Hermes alone is accepted", True, "hermes", document({"hermes": services["hermes"]}))
         second = {name: services[name] for name in ("hermes", "notes")}
         expect("a second compatible app is accepted without core changes", True,
                "hermes,notes", document(second))
         expect("three apps share the persona", True, "hermes,files,notes",
-               document({name: services[name] for name in ("hermes", "files", "notes")}),
-               FILES_IP)
+               document({name: services[name] for name in ("hermes", "files", "notes")}))
         committed = {name: services[name] for name in ("hermes", "files", "sample-web")}
         expect("the committed sample-web app joins Hermes and FileBrowser", True,
-               "hermes,files,sample-web", document(committed), FILES_IP)
+               "hermes,files,sample-web", document(committed))
         reserved = copy.deepcopy(committed)
         reserved["sample-web"]["networks"] = {"persona": {"ipv4_address": FILES_IP}}
         expect("sample-web cannot take the FileBrowser ingress address", False,
-               "hermes,files,sample-web", document(reserved), FILES_IP)
+               "hermes,files,sample-web", document(reserved))
+        unreserved = copy.deepcopy(committed)
+        unreserved["sample-web"]["networks"] = {"persona": None}
+        expect("a routed app must use its reserved address", False,
+               "hermes,files,sample-web", document(unreserved))
+        extra_port = copy.deepcopy(committed)
+        extra_port["sample-web"]["expose"] = ["8000", "9000"]
+        expect("a routed app exposes only its route port", False,
+               "hermes,files,sample-web", document(extra_port))
+        expect("sample-web is routed without FileBrowser", True, "hermes,sample-web",
+               document({name: committed[name] for name in ("hermes", "sample-web")}))
+
+        def routes(apps, uid=UID):
+            return subprocess.run(
+                [sys.executable, "-IB", str(root / "scripts/persona-app-check.py"),
+                 "--routes", apps, uid], capture_output=True, text=True)
+
+        def expect_routes(label, apps, expected, uid=UID):
+            """expected: the exact --routes output, or None for a refusal."""
+            nonlocal failures
+            result = routes(apps, uid)
+            if (result.returncode != 0 if expected is None
+                    else result.returncode == 0 and result.stdout == expected):
+                print(f"PASS: {label}")
+            else:
+                failures += 1
+                print(f"FAIL: {label}: rc={result.returncode} {result.stdout!r} {result.stderr.strip()}")
+
+        expect_routes("only apps with a reviewed route get an address", "hermes,notes", "")
+        expect_routes("routes are listed in slot order", "sample-web,hermes,files",
+                      f"files files 2 {FILES_IP} 8080\nsample-web sample 3 {SAMPLE_IP} 8000\n")
+        expect_routes("each UID owns a distinct /28", "files", f"files files 2 {OTHER_IP} 8080\n",
+                      uid="994")
+        expect_routes("the highest UID stays inside the route range", "files",
+                      f"files files 2 {route_ip(2, 999)} 8080\n", uid="999")
+        expect_routes("routes for an unreviewed app are refused", "hermes,ghost", None)
+        route_file = root / "persona-apps/notes/route"
+        for label, text in (
+                ("a hyphenated route host is refused", "host=a-b slot=4 port=9000\n"),
+                ("a gateway or network slot is refused", "host=notes slot=1 port=9000\n"),
+                ("a Docker-assigned slot is refused", "host=notes slot=8 port=9000\n"),
+                ("an out-of-range port is refused", "host=notes slot=4 port=70000\n"),
+                ("a second port is refused", "host=notes slot=4 port=9000\nhost=notes slot=5 port=9001\n"),
+                ("a route sharing an address is refused", "host=notes slot=2 port=9000\n"),
+                ("a route sharing a hostname is refused", "host=files slot=4 port=9000\n")):
+            route_file.write_text(text)
+            expect_routes(label, "files,notes", None)
+        route_file.write_text("host=notes slot=4 port=9000\n")
+        expect_routes("a new app declares its route without core changes", "files,notes",
+                      f"files files 2 {FILES_IP} 8080\nnotes notes 4 {route_ip(4)} 9000\n")
+        routed = document(copy.deepcopy(second))
+        expect("a routed app without its reserved address is refused", False, "hermes,notes", routed)
+        routed["services"]["notes"]["networks"] = {"persona": {"ipv4_address": route_ip(4)}}
+        expect("a routed app on its reserved address is accepted", True, "hermes,notes", routed)
+        route_file.unlink()
+        route_file.symlink_to(root / "persona-apps/files/route")
+        expect_routes("a symlinked route is refused", "notes", None)
+        route_file.unlink()
 
         def mutated(label, change, apps="hermes,notes", raw=None):
             config = document(copy.deepcopy(second))
@@ -203,8 +268,11 @@ def main():
         mutated("reserved directory names are rejected as apps", lambda *_: None,
                 apps="hermes,notes,projects")
         mutated("duplicate apps are rejected", lambda *_: None, apps="hermes,notes,notes")
-        expect("FileBrowser must use its reserved address", False, "hermes,files",
-               document(pair), OTHER_IP)
+        for label, address in (("FileBrowser must use its reserved address", OTHER_IP),
+                               ("FileBrowser cannot keep its former /29 address", LEGACY_IP)):
+            moved = copy.deepcopy(pair)
+            moved["files"]["networks"] = {"persona": {"ipv4_address": address}}
+            expect(label, False, "hermes,files", document(moved))
     print("---")
     if failures:
         print(f"FAILURES: {failures}")

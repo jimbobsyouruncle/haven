@@ -21,7 +21,8 @@ DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 TAG = ("-m", "comment", "--comment", "haven-persona")
 PROXY_BRIDGE = "haven-files-in"
 PROXY_IP = "10.231.32.2"
-FILES_PORT = "8080"
+# Each reserved, non-reused UID owns one /28 for reviewed browser routes.
+ROUTE_RANGE = IPv4Network("10.231.64.0/18")
 
 
 def network(name, bridge):
@@ -46,7 +47,7 @@ def network(name, bridge):
     return current
 
 
-def policy(bridge, uplink, blocked, backend=None):
+def policy(bridge, uplink, blocked, backends=()):
     outgoing, incoming = f"{bridge}-out", f"{bridge}-in"
     hooks = {
         "INPUT": [("-i", bridge, *TAG, "-j", "DROP")],
@@ -58,17 +59,17 @@ def policy(bridge, uplink, blocked, backend=None):
     }
     outbound = []
     inbound = []
-    if backend:
+    for backend, port in backends:
         # ACCEPT in the filter table lets this specific flow through Docker's
         # unpublished-port drop. Interface matches exclude other bridges.
         # Keep addresses ahead of interfaces, as emitted by iptables -S.
         inbound.append(("-s", PROXY_IP + "/32", "-d", backend + "/32",
-                        "-i", PROXY_BRIDGE, "-p", "tcp", "-m", "tcp", "--dport", FILES_PORT,
+                        "-i", PROXY_BRIDGE, "-p", "tcp", "-m", "tcp", "--dport", port,
                         "-m", "conntrack",
                         "--ctstate", "NEW,ESTABLISHED", "--ctdir", "ORIGINAL",
                         "-j", "ACCEPT"))
         outbound.append(("-s", backend + "/32", "-d", PROXY_IP + "/32",
-                         "-o", PROXY_BRIDGE, "-p", "tcp", "-m", "tcp", "--sport", FILES_PORT,
+                         "-o", PROXY_BRIDGE, "-p", "tcp", "-m", "tcp", "--sport", port,
                          "-m", "conntrack",
                          "--ctstate", "ESTABLISHED", "--ctdir", "REPLY",
                          "-j", "ACCEPT"))
@@ -130,31 +131,32 @@ def apply(family, table, bridge, hooks, chains):
         raise ValueError("persona firewall policy failed verification")
 
 
-def apply_proxy_prerouting(bridge, backend):
+def apply_proxy_prerouting(bridge, backends):
     # Docker can drop directly routed traffic to NAT bridge endpoints in raw
     # PREROUTING, before the verified mangle and filter policy sees it.
     # This early ACCEPT only ends processing in raw. Forwarding still requires
     # the narrow, stateful companion rules in both later tables.
     hooks = {"PREROUTING": []}
     chains = {}
-    if backend:
+    if backends:
         hooks["PREROUTING"].append(("-i", PROXY_BRIDGE, *TAG, "-j", bridge))
         chains[bridge] = [
-            ("-s", PROXY_IP + "/32", "-d", backend + "/32", "-p", "tcp", "-m", "tcp",
-             "--dport", FILES_PORT, *TAG, "-j", "ACCEPT"),
+            *(("-s", PROXY_IP + "/32", "-d", backend + "/32", "-p", "tcp", "-m", "tcp",
+               "--dport", port, *TAG, "-j", "ACCEPT") for backend, port in backends),
             (*TAG, "-j", "RETURN"),
         ]
     apply("iptables", "raw", bridge, hooks, chains)
 
 
-def prepare(name, internet, files_uid=None):
+def prepare(name, internet, uid=None, routes=()):
     bridge = "hp" + sha256(name.encode()).hexdigest()[:12]
-    # A reserved, non-reused UID identifies one /29. Keep Docker's dynamic
-    # allocation in the upper half so it cannot reserve the FileBrowser IP.
-    subnet = IPv4Network((int(IPv4Network("10.231.0.0/16").network_address)
-                          + files_uid * 8, 29)) if files_uid is not None else None
+    # A reserved, non-reused UID identifies one /28. Keep Docker's dynamic
+    # allocation in the upper half so it cannot take a route address (slots
+    # 2-7). A network from the former /29 layout is replaced below.
+    subnet = IPv4Network((int(ROUTE_RANGE.network_address) + uid * 16, 28)) \
+        if uid is not None else None
     ip_range = list(subnet.subnets())[1] if subnet else None
-    backend = str(subnet.network_address + 2) if subnet else None
+    backends = [(str(subnet.network_address + slot), port) for slot, port in routes]
     expected_ipam = {"Subnet": str(subnet), "IPRange": str(ip_range)}
     current = network(name, bridge)
     if current is not None and (
@@ -184,24 +186,37 @@ def prepare(name, internet, files_uid=None):
     for family in ("ip6tables", "iptables"):
         ipv4 = family == "iptables"
         hooks, chains = policy(bridge, uplink if ipv4 else None, blocked,
-                               backend if ipv4 else None)
+                               backends if ipv4 else ())
         for table in ("mangle", "filter"):
             apply(family, table, bridge, hooks, chains)
-    apply_proxy_prerouting(bridge, backend)
-    return backend
+    apply_proxy_prerouting(bridge, backends)
+    return backends
+
+
+def parse_routes(values):
+    """SLOT:PORT arguments: distinct slots 2-7, ports 1-65535."""
+    routes = []
+    for value in values:
+        match = re.fullmatch(r"([2-7]):([1-9][0-9]{0,4})", value)
+        if not match or int(match[2]) > 65535:
+            return None
+        routes.append((int(match[1]), match[2]))
+    slots = [slot for slot, _ in routes]
+    return routes if routes and len(set(slots)) == len(slots) else None
 
 
 if __name__ == "__main__":
-    if (len(sys.argv) not in (3, 4)
+    routed = len(sys.argv) > 3
+    routes = parse_routes(sys.argv[4:]) if routed else ()
+    if (len(sys.argv) < 3
             or not re.fullmatch(r"haven-persona-[a-z][a-z0-9-]{0,25}", sys.argv[1])
             or sys.argv[2] not in ("true", "false")
-            or (len(sys.argv) == 4 and not re.fullmatch(r"[1-9][0-9]{2}", sys.argv[3]))):
-        sys.exit("usage: persona-firewall.py haven-persona-NAME {true|false} [FILES_UID]")
+            or (routed and (not re.fullmatch(r"[1-9][0-9]{2}", sys.argv[3]) or routes is None))):
+        sys.exit("usage: persona-firewall.py haven-persona-NAME {true|false} [UID SLOT:PORT...]")
     try:
-        backend = prepare(sys.argv[1], sys.argv[2] == "true",
-                          int(sys.argv[3]) if len(sys.argv) == 4 else None)
-        if backend:
-            print(backend)
+        for backend, port in prepare(sys.argv[1], sys.argv[2] == "true",
+                                     int(sys.argv[3]) if routed else None, routes):
+            print(backend, port)
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
         reason = str(error) if type(error) is ValueError else type(error).__name__
         sys.exit(f"Persona firewall: network setup failed ({reason})")
