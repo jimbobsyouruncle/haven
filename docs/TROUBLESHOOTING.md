@@ -1515,6 +1515,10 @@ pass with no evidence. See [`../hermes/README.md`](../hermes/README.md) and
 
 ## Tailscale networking
 
+If the host itself has lost Wi-Fi, Ethernet or its default route, Tailscale
+cannot recover on its own. Start with
+[host network resilience and recovery](host-network-resilience.md).
+
 **`tailscale status` reports `Stopped` or `NeedsLogin`**
 
 ```bash

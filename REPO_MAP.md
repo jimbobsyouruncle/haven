@@ -87,6 +87,7 @@
 - docs/BUILDER_PUBLISH_SMOKE_TEST.md
 - docs/TROUBLESHOOTING.md - Troubleshooting & Operations
 - docs/agent-context-index-design.md - On-demand agent-context navigation: design and evidence
+- docs/host-network-resilience.md - Host network resilience and recovery
 - docs/tls-acme-design.md - TLS termination and ACME design (jarvis.lan -> daemonhub.dev)
 - docs/tls-renewal-health.md - TLS renewal health, audit and alerting
 ## docs/haven
