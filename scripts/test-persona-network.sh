@@ -12,6 +12,7 @@ alpha="haven-persona-test-a-$$"
 beta="haven-persona-test-b-$$"
 client="client-$$"
 server="server-$$"
+webui="webui-$$"
 peer="peer-$$"
 published="published-$$"
 proxy="proxy-$$"
@@ -21,7 +22,7 @@ auth_net="auth-net-$$"
 scratch="$(mktemp -d)"
 
 cleanup() {
-  docker rm -f "$client" "$server" "$peer" "$published" "$proxy" "$auth" >/dev/null 2>&1 || true
+  docker rm -f "$client" "$server" "$webui" "$peer" "$published" "$proxy" "$auth" >/dev/null 2>&1 || true
   docker network rm "$alpha" "$beta" "$proxy_net" "$auth_net" >/dev/null 2>&1 || true
   rm -rf -- "$scratch"
 }
@@ -70,7 +71,10 @@ deny "http://$peer_ip:8080"
 deny "http://$gateway:$published_port"
 
 docker rm -f "$client" "$server" >/dev/null
-backend="$(python3 -B "$script_dir/persona-firewall.py" "$alpha" false 900)"
+# Two reviewed routes: FileBrowser's slot and port and a second WebUI port.
+routes="$(python3 -B "$script_dir/persona-firewall.py" "$alpha" false 900 2:8080 3:8000)"
+[[ "$routes" == "10.231.120.66 8080"$'\n'"10.231.120.67 8000" ]]
+backend=10.231.120.66 webui_ip=10.231.120.67
 cat > "$scratch/backend.caddy" <<'EOF'
 :8080 {
 	header +Set-Cookie "haven_auth=blocked; Domain=fixture.test; Path=/; Secure; HttpOnly"
@@ -80,16 +84,27 @@ cat > "$scratch/backend.caddy" <<'EOF'
 EOF
 docker run -d --name "$server" --network "$alpha" --ip "$backend" \
   -v "$scratch/backend.caddy:/etc/caddy/Caddyfile:ro" "$caddy_image" >/dev/null
+# The second WebUI also listens on a port its route does not declare.
+cat > "$scratch/webui.caddy" <<'EOF'
+:8000, :9000 {
+	header +Set-Cookie "haven_auth=blocked; Domain=fixture.test; Path=/; Secure; HttpOnly"
+	respond "webui cookies: {http.request.header.Cookie} authorization: {http.request.header.Authorization}"
+}
+EOF
+docker run -d --name "$webui" --network "$alpha" --ip "$webui_ip" \
+  -v "$scratch/webui.caddy:/etc/caddy/Caddyfile:ro" "$caddy_image" >/dev/null
 launch_client
 same_persona
 deny "https://github.com/"
 deny 'http://1.1.1.1/'
 deny "http://$peer_ip:8080"
 
-if docker exec "$peer" wget -q -T 4 -O /dev/null "http://$backend:8080"; then
-  printf 'Peer reached the internet-off FileBrowser endpoint\n' >&2
-  exit 1
-fi
+for target in "$backend:8080" "$webui_ip:8000"; do
+  if docker exec "$peer" wget -q -T 4 -O /dev/null "http://$target"; then
+    printf 'Peer reached the internet-off route endpoint %s\n' "$target" >&2
+    exit 1
+  fi
+done
 
 # Reuse the production wildcard route and cookie handling. The fixture issues
 # its own wildcard certificate and uses a real Haven auth verifier.
@@ -99,7 +114,7 @@ repo="$(dirname "$script_dir")"
   source "$script_dir/lib/tls.sh"
   tls_render_to_file "$repo/status/Caddyfile.tmpl" "on auth" "$scratch/rendered"
 )
-for section in trusted_only secure_headers auth persona_files; do
+for section in trusted_only secure_headers auth persona_files persona_app; do
   sed -n "/^(${section}) {$/,/^}$/p" "$scratch/rendered"
 done > "$scratch/proxy.caddy"
 cat >> "$scratch/proxy.caddy" <<'EOF'
@@ -110,7 +125,9 @@ EOF
 # shellcheck disable=SC2016 # Match the literal Caddy environment placeholder.
 sed -n '/^https:\/\/\*\.{$TLS_DOMAIN} {$/,/^}$/p' "$scratch/rendered" >> "$scratch/proxy.caddy"
 mkdir "$scratch/routes"
-printf 'import persona_files test %s\n' "$backend" > "$scratch/routes/test.caddy"
+# A route file saved before #337 keeps working beside the generic form.
+printf 'import persona_files test %s\nimport persona_app test web %s 8000\n' \
+  "$backend" "$webui_ip" > "$scratch/routes/test.caddy"
 
 docker network create "$auth_net" >/dev/null
 docker network create --ipv6=false --subnet 10.231.32.0/29 \
@@ -138,3 +155,19 @@ curl "${curl_args[@]}" --fail \
 [[ "$(cat "$scratch/body")" == 'upstream cookies: first=kept; filebrowser_quantum_jwt=fixture' ]]
 ! grep -i '^set-cookie:.*haven_auth' "$scratch/headers" || exit 1
 grep -qi '^set-cookie: filebrowser_quantum_jwt=kept' "$scratch/headers"
+
+# The generic route: Haven login first, then no Haven cookie or Authorization.
+web_args=(--silent --show-error --insecure --noproxy '*' --max-time 5
+  --resolve "test-web.fixture.test:$port:127.0.0.1" "https://test-web.fixture.test:$port/")
+[[ "$(curl "${web_args[@]}" --output /dev/null --write-out '%{http_code}')" == 302 ]]
+curl "${web_args[@]}" --fail -H 'Authorization: Bearer fixture-not-a-secret' \
+  --cookie "first=kept; haven_auth=$session" \
+  --dump-header "$scratch/web-headers" --output "$scratch/web-body"
+[[ "$(cat "$scratch/web-body")" == 'webui cookies: first=kept authorization: ' ]]
+! grep -i '^set-cookie:.*haven_auth' "$scratch/web-headers" || exit 1
+# Caddy reaches only the declared port; the persona's other listener stays closed.
+docker exec "$proxy" wget -q -T 4 -O /dev/null "http://$webui_ip:8000"
+if docker exec "$proxy" wget -q -T 4 -O /dev/null "http://$webui_ip:9000"; then
+  printf 'Caddy reached an undeclared persona port\n' >&2
+  exit 1
+fi

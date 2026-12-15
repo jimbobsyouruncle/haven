@@ -1,0 +1,3 @@
+# Reviewed browser route: https://<persona>-files.<TLS_DOMAIN> after Haven login.
+# host: hostname label; slot: reserved address in the persona /28; port: WebUI.
+host=files slot=2 port=8080

@@ -48,10 +48,12 @@ control = here / "firewall-fail-once"
 if control.exists():
     control.unlink()
     sys.exit("Persona firewall: network setup failed (stub)")
-if len(sys.argv) == 4:
-    offset = int(sys.argv[3]) * 8 + 2
+# Derive route addresses as the real firewall does: one /28 per UID.
+for route in sys.argv[4:]:
+    slot, port = route.split(":")
+    offset = int(sys.argv[3]) * 16 + int(slot)
     print((here / "firewall-ip").read_text().strip() if (here / "firewall-ip").exists()
-          else f"10.231.{offset // 256}.{offset % 256}")
+          else f"10.231.{64 + offset // 256}.{offset % 256}", port)
 EOF
 
 # Docker stub: emit Compose-shaped JSON for the selected app files and log
@@ -95,6 +97,9 @@ for path in files:
                              volumes=[bind(data + "/" + app, "/d")])
         if "privileged" in text:
             services[app]["privileged"] = True
+        variable = "PERSONA_" + app.upper().replace("-", "_") + "_IP"
+        if variable in os.environ:
+            services[app]["networks"] = {"persona": {"ipv4_address": os.environ[variable]}}
 print(json.dumps({"name": os.environ["PERSONA_NETWORK"], "services": services,
                   "networks": {"persona": {"name": os.environ["PERSONA_NETWORK"], "external": True}}}))
 EOF
@@ -134,15 +139,32 @@ check "network replacement stops, then reapplies the firewall" \
 check "disabling an app removes only its container" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes\n'
 check "the disabled app is removed as an orphan" grep -q -- 'up --build --detach --remove-orphans hermes$' "$log"
 
-check "FileBrowser keeps its reserved address" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,files\n'
-check "the firewall reserves the address from the persona UID" grep -qx 'firewall haven-persona-alpha true 995' "$log"
-# UID 995 reserves offset 995*8+2 in the persona companion range.
-files_ip="10.231.$(( (995 * 8 + 2) / 256 )).$(( (995 * 8 + 2) % 256 ))"
-check "the Caddy route line is unchanged" grep -qx "Caddy route: import persona_files alpha $files_ip" "$scratch/out"
+check "FileBrowser keeps its reserved route" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,files\n'
+check "the firewall reserves the address from the persona UID" grep -qx 'firewall haven-persona-alpha true 995 2:8080' "$log"
+# UID 995 owns the /28 at offset 995*16 in the persona route range.
+route_ip() { printf '10.231.%s.%s' "$(( 64 + (995 * 16 + $1) / 256 ))" "$(( (995 * 16 + $1) % 256 ))"; }
+files_ip="$(route_ip 2)" sample_ip="$(route_ip 3)"
+check "the FileBrowser hostname is unchanged" \
+  grep -qx "Caddy route: import persona_app alpha files $files_ip 8080" "$scratch/out"
+check "a second reviewed route reconciles without core changes" \
+  launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,sample-web,files\n'
+check "each declared route reaches the firewall in slot order" \
+  grep -qx 'firewall haven-persona-alpha true 995 2:8080 3:8000' "$log"
+check "each declared route prints its Caddy import" \
+  test "$(grep -c '^Caddy route: ' "$scratch/out")" = 2
+check "sample-web is routed by its host label" \
+  grep -qx "Caddy route: import persona_app alpha sample $sample_ip 8000" "$scratch/out"
+check "apps without a route reserve nothing" launch reconcile "$second"
+check "a persona without routes keeps a dynamic network" grep -qx 'firewall haven-persona-alpha true' "$log"
+check "a persona without routes prints no Caddy import" test "$(grep -c '^Caddy route: ' "$scratch/out")" = 0
 printf '10.231.%s.%s\n' 0 2 > "$root/scripts/firewall-ip"
 if launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,files\n'; then check "an unexpected reserved address is refused" false; fi
 check "an unexpected reserved address starts nothing" test "$(calls ' up ')" = 0
 rm "$root/scripts/firewall-ip"
+printf 'host=notes slot=2 port=9000\n' > "$root/persona-apps/notes/route"
+if launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=files,notes\n'; then check "two apps cannot share a route address" false; fi
+check "a conflicting route is refused before the firewall" test "$(calls '^firewall ')" = 0
+rm "$root/persona-apps/notes/route"
 
 printf 'privileged: true\n' >> "$root/persona-apps/notes/compose.yml"
 if launch reconcile "$second"; then check "an unsafe definition is refused" false; fi
@@ -178,5 +200,8 @@ chmod 0644 "$decl/gamma.env"
 check "root-controlled declarations reconcile" "$root/scripts/persona-reconcile.sh"
 chmod 0775 "$decl"
 if "$root/scripts/persona-reconcile.sh" > /dev/null 2>&1; then check "a writable declaration directory is refused" false; fi
+
+check "the real firewall derives the same route addresses offline" \
+  python3 -B "$scripts/test-persona-firewall.py"
 
 printf 'All %d persona launcher checks passed.\n' "$pass"

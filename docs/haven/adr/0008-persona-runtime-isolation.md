@@ -82,12 +82,25 @@ where required and strip infrastructure credentials and unnecessary
 authorization headers.
 
 Caddy uses a dedicated source bridge that only Caddy joins. The IPv4
-firewall permits TCP/8080 from Caddy's bridge and address to the reserved
-FileBrowser address on that persona's bridge. The reverse rule matches only
-established replies. The address derives from the persona's non-reused UID and
-sits outside Docker's dynamic allocation range. The operator adds an explicit
-route under the authenticated HTTPS wildcard site. See the
-[operator procedure](../../../deploy/README.md#filebrowser-https-access).
+firewall permits TCP from Caddy's bridge and address to each reserved route
+address on that persona's bridge, only on that route's declared port. The
+reverse rule matches only established replies. Addresses derive from the
+persona's non-reused UID and sit outside Docker's dynamic allocation range. The
+operator adds an explicit route under the authenticated HTTPS wildcard site.
+See the [operator procedure](../../../deploy/README.md#persona-app-https-access).
+
+### Generic app routes decision — #337
+
+On 2026-12-15 the owner approved generalizing the FileBrowser route to any
+reviewed persona app that declares one WebUI port in `persona-apps/<app>/route`.
+The firewall exception above now covers each declared route and port. A
+generic `persona_app` Caddy snippet in `status/Caddyfile.tmpl` applies the same
+login and header handling as `persona_files`. To leave room for more apps, each
+persona with a route reserves a `/28` from `10.231.64.0/18` instead of the
+former `/29` from `10.231.0.0/19`, with six route slots. FileBrowser moves to
+its new address once on upgrade, and the operator replaces its route line.
+There is still no universal frontend, no Haven session inside apps and no
+peer-persona reachability.
 
 FileBrowser Quantum v2.1.0-stable is the selected replacement. The pinned
 image index includes Linux ARM64. The optional `PERSONA_APPS=hermes,files`

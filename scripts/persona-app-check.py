@@ -3,7 +3,9 @@
 
 Reads the effective `docker compose config --format json` for one persona on
 stdin. Prints only fixed messages, app names and Compose keys, never values.
+With --routes, prints the reviewed browser routes of the enabled apps instead.
 """
+from ipaddress import IPv4Network
 from pathlib import Path
 import json
 import os
@@ -31,6 +33,11 @@ SERVICE_KEYS = {
 BUILD_KEYS = {"context", "dockerfile", "args", "target"}
 BIND_KEYS = {"type", "source", "target", "read_only", "bind"}
 TMPFS_KEYS = {"type", "target", "tmpfs"}
+# A route's host label has no hyphen, so <persona>-<host> names one pair only.
+ROUTE = re.compile(r"host=([a-z][a-z0-9]{0,15}) slot=([2-7]) port=([1-9][0-9]{0,4})")
+# Each reserved, non-reused UID owns one /28. persona-firewall.py derives the
+# same addresses independently; the launcher refuses any disagreement.
+ROUTE_RANGE = IPv4Network("10.231.64.0/18")
 
 
 class Rejected(ValueError):
@@ -65,6 +72,28 @@ def check_names(apps):
             raise Rejected(f"app {app} reads host files outside its definition")
 
 
+def routes(apps, uid):
+    """Return {app: (host, slot, address, port)} for enabled apps with a reviewed route."""
+    found = {}
+    for app in apps:
+        path = APPS_DIR / app / "route"
+        if not path.exists() and not path.is_symlink():
+            continue
+        lines = [line for line in path.read_text().splitlines()
+                 if line.strip() and not line.startswith("#")] if path.is_file() else []
+        match = ROUTE.fullmatch(lines[0]) if len(lines) == 1 and not path.is_symlink() else None
+        if not match or int(match[3]) > 65535:
+            raise Rejected(f"app {app} has an invalid browser route")
+        slot = int(match[2])
+        address = ROUTE_RANGE.network_address + int(uid) * 16 + slot
+        found[app] = (match[1], slot, str(address), match[3])
+    for field in (0, 1):
+        values = [route[field] for route in found.values()]
+        if len(set(values)) != len(values):
+            raise Rejected("enabled apps share a browser route host or address")
+    return found
+
+
 def within(path, root):
     return path == root or root in path.parents
 
@@ -96,7 +125,7 @@ def check_volume(app, volume, data):
     raise Rejected(f"app {app} mounts a path outside its persona storage")
 
 
-def check_service(app, service, uid, gid, data, files_ip):
+def check_service(app, service, uid, gid, data, route):
     extra = unexpected(service, SERVICE_KEYS)
     if extra:
         raise Rejected(f"app {app} requests unsupported settings: {', '.join(extra)}")
@@ -115,9 +144,14 @@ def check_service(app, service, uid, gid, data, files_ip):
     attachment = networks["persona"] or {}
     if unexpected(attachment, {"aliases", "ipv4_address"}):
         raise Rejected(f"app {app} has an unsupported network option")
-    if present(attachment.get("ipv4_address")) and (
-            app != "files" or attachment["ipv4_address"] != files_ip):
-        # Only the existing FileBrowser route has an approved ingress address.
+    if route:
+        # The firewall admits Caddy only to this address and port.
+        if attachment.get("ipv4_address") != route[2]:
+            raise Rejected(f"app {app} must use its reserved route address")
+        if any(str(port) != route[3] for port in service.get("expose") or []):
+            raise Rejected(f"app {app} may expose only its route port")
+    elif present(attachment.get("ipv4_address")):
+        # Only apps with a reviewed browser route have an ingress address.
         raise Rejected(f"app {app} may not reserve a network address")
     build = service.get("build")
     if build:
@@ -130,8 +164,9 @@ def check_service(app, service, uid, gid, data, files_ip):
         check_volume(app, volume, data)
 
 
-def check(config, apps, uid, gid, data, network, files_ip):
+def check(config, apps, uid, gid, data, network):
     check_names(apps)
+    reserved = routes(apps, uid)
     services = config.get("services") or {}
     if set(services) != set(apps):
         raise Rejected("each app definition must contain exactly its own service")
@@ -143,17 +178,29 @@ def check(config, apps, uid, gid, data, network, files_ip):
             or persona.get("external") is not True or unexpected(persona, {"name", "external"})):
         raise Rejected("app definitions must use the external persona network")
     for app in apps:
-        check_service(app, services[app], uid, gid, data, files_ip)
+        check_service(app, services[app], uid, gid, data, reserved.get(app))
 
 
 def main(argv):
-    if len(argv) != 7 or not all(re.fullmatch(r"[1-9][0-9]{2}", value) for value in argv[2:4]):
-        sys.exit("usage: persona-app-check.py APPS UID GID DATA_DIR NETWORK FILES_IP < config.json")
+    uid = re.compile(r"[1-9][0-9]{2}")
+    if argv[1:2] == ["--routes"]:
+        if len(argv) != 4 or not uid.fullmatch(argv[3]):
+            sys.exit("usage: persona-app-check.py --routes APPS UID")
+        try:
+            check_names(argv[2].split(","))
+            found = routes(argv[2].split(","), argv[3])
+        except (Rejected, OSError) as error:
+            sys.exit(f"Persona apps: {error if isinstance(error, Rejected) else 'unreadable route'}")
+        for app, (host, slot, address, port) in sorted(found.items(), key=lambda item: item[1][1]):
+            print(app, host, slot, address, port)
+        return
+    if len(argv) != 6 or not all(uid.fullmatch(value) for value in argv[2:4]):
+        sys.exit("usage: persona-app-check.py APPS UID GID DATA_DIR NETWORK < config.json")
     try:
         apps = argv[1].split(",")
         if not argv[4].startswith("/"):
             raise Rejected("data directory must be absolute")
-        check(json.load(sys.stdin), apps, argv[2], argv[3], Path(argv[4]), argv[5], argv[6])
+        check(json.load(sys.stdin), apps, argv[2], argv[3], Path(argv[4]), argv[5])
     except (Rejected, json.JSONDecodeError, AttributeError, TypeError, OSError) as error:
         reason = str(error) if isinstance(error, Rejected) else "unreadable configuration"
         sys.exit(f"Persona apps: {reason}")
