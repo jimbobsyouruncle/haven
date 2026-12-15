@@ -87,6 +87,7 @@
 - docs/BUILDER_PUBLISH_SMOKE_TEST.md
 - docs/TROUBLESHOOTING.md - Troubleshooting & Operations
 - docs/agent-context-index-design.md - On-demand agent-context navigation: design and evidence
+- docs/host-network-resilience.md - Host network resilience and recovery
 - docs/tls-acme-design.md - TLS termination and ACME design (jarvis.lan -> daemonhub.dev)
 - docs/tls-renewal-health.md - TLS renewal health, audit and alerting
 ## docs/haven
@@ -231,6 +232,7 @@
 - scripts/test-backup-system-units.sh - FILE: scripts/test-backup-system-units.sh
 - scripts/test-backup.sh - shellcheck disable=SC2317,SC2329 # helpers and the EXIT trap are called indirectly
 - scripts/test-bootstrap.sh - FILE: scripts/test-bootstrap.sh
+- scripts/test-canvas-deploy-order.sh - FILE: scripts/test-canvas-deploy-order.sh
 - scripts/test-canvas-firewall.py - Run only in a disposable network namespace (sudo unshare --net).
 - scripts/test-canvas-recovery.sh - Exercise the service manager on a disposable CI runner with no Docker or network.
 - scripts/test-check-agent-context.sh - Fixture test for scripts/check-agent-context.sh.

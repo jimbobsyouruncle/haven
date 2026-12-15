@@ -1172,12 +1172,57 @@ ok ".env written (0600)."
 # A TLS DNS-01 render is validated with the DNS-capable proxy image, which this
 # step therefore builds first (idempotent cache hit on a re-run). The image
 # would otherwise not exist yet: STEP 9 `compose up` builds it.
-if [[ "$APP_DIR" == /opt/haven && $EUID == 0 ]] && (( ! NO_START )) &&
-   systemctl cat haven-canvas.service >/dev/null 2>&1; then
-  systemctl stop haven-canvas.service || die "Could not stop the Canvas supervisor before rendering."
+#
+# Canvas and the render. The supervisor rereads the rendered docker-compose.yml
+# and Caddyfile on every start, so a start between this render and STEP 9
+# `compose up` would run Canvas from a render whose proxy and networks are not
+# up yet. A deploy that turns Canvas off stops and disables it here. A deploy
+# that keeps it on leaves the running supervisor and its gates alone through
+# pull and build, and installs a runtime drop-in whose ExecCondition skips every
+# new start of the unit: a Restart= retry, a backup resume or a docker.service
+# pull-in. canvas_stop_for_start stops Canvas and lifts the hold just before
+# `compose up`, and STEP 9b starts it again as before. If the deploy dies in
+# between, the hold stays in /run: Canvas keeps serving the previous deployment
+# and is not started from the incomplete render until the next deploy or a
+# reboot. If the hold cannot be written, Canvas is stopped here as before.
+CANVAS_UNIT=haven-canvas.service
+CANVAS_DEPLOY_HOLD="/run/systemd/system/${CANVAS_UNIT}.d/50-haven-deploy-hold.conf"
+CANVAS_DEPLOY_HELD=0
+
+canvas_hold_for_deploy() {
+  mkdir -p -- "${CANVAS_DEPLOY_HOLD%/*}" &&
+    printf '%s\n' '# Written by install.sh for the length of one deploy.' '[Service]' \
+      "ExecCondition=/bin/sh -c 'echo \"Canvas start deferred until the Haven deploy starts the stack.\" >&2; exit 1'" \
+      > "${CANVAS_DEPLOY_HOLD}.tmp" &&
+    chmod 0644 -- "${CANVAS_DEPLOY_HOLD}.tmp" &&
+    mv -f -- "${CANVAS_DEPLOY_HOLD}.tmp" "$CANVAS_DEPLOY_HOLD" &&
+    systemctl daemon-reload && return 0
+  rm -f -- "${CANVAS_DEPLOY_HOLD}.tmp" "$CANVAS_DEPLOY_HOLD"
+  systemctl daemon-reload || true
+  return 1
+}
+
+canvas_before_render() {
   if [[ "${CANVAS_ENABLED:-off}" == off ]]; then
-    systemctl disable haven-canvas.service || die "Could not disable Canvas at boot."
+    systemctl stop "$CANVAS_UNIT" || die "Could not stop the Canvas supervisor before rendering."
+    systemctl disable "$CANVAS_UNIT" || die "Could not disable Canvas at boot."
+  elif canvas_hold_for_deploy; then
+    CANVAS_DEPLOY_HELD=1
+    log "Canvas keeps running through pull and build; new starts wait for the stack."
+  else
+    warn "Could not defer Canvas starts; stopping Canvas for the whole deploy."
+    systemctl stop "$CANVAS_UNIT" || die "Could not stop the Canvas supervisor before rendering."
   fi
+}
+
+canvas_stop_for_start() {
+  systemctl stop "$CANVAS_UNIT" || return 1
+  rm -f -- "$CANVAS_DEPLOY_HOLD" && systemctl daemon-reload
+}
+
+if [[ "$APP_DIR" == /opt/haven && $EUID == 0 ]] && (( ! NO_START )) &&
+   systemctl cat "$CANVAS_UNIT" >/dev/null 2>&1; then
+  canvas_before_render
 fi
 tls_render_and_install
 
@@ -1939,6 +1984,13 @@ fi
 # The fail-closed empty-value check already ran in STEP 5 (tls_auth_fail_closed).
 unset HAVEN_AUTH_HASH HAVEN_AUTH_USER
 unset CANVAS_PASSWORD_HASH
+
+# Canvas ran through pull and build (STEP 8b). Stop it through its supervisor
+# only now, before the firewall apply and `compose up` recreate the proxy and
+# networks it depends on. A failure here leaves the start hold in place.
+if (( CANVAS_DEPLOY_HELD )); then
+  canvas_stop_for_start || die "Could not stop the Canvas supervisor before starting the stack."
+fi
 
 HAVEN_CADDY_CONFIG_HASH="$(sha256sum "$APP_DIR/status/Caddyfile")" ||
   die "Could not hash the validated Caddy configuration."
