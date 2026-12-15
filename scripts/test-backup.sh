@@ -37,17 +37,21 @@
 #      chmod 600 advice
 #   t5) a systemd-path file at a bad mode dies with NO impossible chmod advice
 #   u1/u2) the backup log's mode is 0600 in user mode, 0640 in system mode
-#   v1/v2) --dry-run reaches its report and exits 0 (v1 fails on the base copy)
+#   v2) --dry-run reaches its staged report and exits 0
 #   w1-w3) a real --stage-only capture stages nothing from a top-level or nested
 #      backups/ (file and database traversals), keeps similarly named
 #      directories and their content, and still captures ordinary state
 #   x1) the OpenHands capture excludes v1_conversations/ and still stages .keys,
-#      openhands.db and settings.json (x1 fails on the base copy)
-#   y1/y2) a staging tree larger than 40 entries still reaches "Repository:"
-#      and exits 0: y1 is the base copy (SIGPIPE), y2 the fixed script
-#   z1-z3) a dry run never pauses the live stack; a real run pauses exactly
-#      open-webui then hermes-agent and unpauses both; external dry run issues
-#      no docker command at all and reports the helper's consistency
+#      openhands.db and settings.json
+#   y2) a staging tree far larger than 40 entries still reaches "Repository:"
+#      and exits 0 (no SIGPIPE abort under pipefail)
+#   z1-z3) a dry run never pauses the live stack; a real run issues exactly the
+#      expected docker argv stream (pause open-webui then hermes-agent, unpause
+#      both); external dry run issues no docker command at all and reports the
+#      helper's consistency
+#
+# Every case runs the CURRENT backup/backup.sh only. No historical revision is
+# read from Git history, so the suite needs no particular clone depth.
 #
 # Exit 0 when every case passes, non-zero otherwise. Exit 2 on usage error.
 # ---------------------------------------------------------------------------
@@ -947,46 +951,21 @@ assert "case u2: system-mode log is NOT world-readable" \
   bash -c "[[ \"\$(stat -c '%a' '$LOG')\" != 644 ]]"
 
 # ---------------------------------------------------------------------------
-# Cases v1/v2: --dry-run must exercise the capture path and report, not abort.
+# Case v2: --dry-run must exercise the capture path and report, not abort.
 #
-# The defect: the dry-run report ran BEFORE stage_backup(), while STAGED_MB is
-# assigned only inside stage_backup(). Under `set -Eeuo pipefail` the report
-# aborted with "STAGED_MB: unbound variable". v1 reproduces that against the
-# PRISTINE pre-fix script; v2 proves the fixed copy exits 0 and prints the
-# staged report. The pre-fix script is read from the base commit into a
-# SEPARATE scratch copy, so the fixed $BACKUP is never overwritten.
+# Regression guarded: the dry-run report once ran BEFORE stage_backup(), while
+# STAGED_MB is assigned only inside stage_backup(), so under `set -Eeuo
+# pipefail` the report aborted with "STAGED_MB: unbound variable". v2 requires
+# exit 0, the rendered staged size and tree, and no unbound-variable error.
 # ---------------------------------------------------------------------------
-PREFIX_REPO="$TMPROOT/repo-prefix"
-PREFIX_BACKUP=""
-if cp -a "$REPO" "$PREFIX_REPO" 2>/dev/null \
-   && git -C "$REPO_SRC" show \
-        "46b840ccccf1d19bf61cc24c3f51ca15a61e6dcd:backup/backup.sh" \
-        > "$PREFIX_REPO/backup/backup.sh" 2>/dev/null \
-   && [[ -s "$PREFIX_REPO/backup/backup.sh" ]]; then
-  chmod +x "$PREFIX_REPO/backup/backup.sh"
-  PREFIX_BACKUP="$PREFIX_REPO/backup/backup.sh"
-fi
-
 rm -rf "$REPO/hermes_data"; mkdir -p "$REPO/hermes_data"
 sqlite3 "$REPO/hermes_data/state.db" 'CREATE TABLE s(k); INSERT INTO s VALUES (1);'
-
-if [[ -n "$PREFIX_BACKUP" ]]; then
-  : > "$LOG"; : > "$DOCKER_LOG"
-  RUN_RC=0
-  bash "$PREFIX_BACKUP" --non-interactive --dry-run > "$TMPROOT/out" 2>&1 || RUN_RC=$?
-  check "case v1: pre-fix --dry-run aborts (unbound STAGED_MB)" 1 "$RUN_RC"
-  assert "case v1: pre-fix run reports the unbound variable" \
-    bash -c "grep -q 'STAGED_MB: unbound variable' '$TMPROOT/out'"
-  # The ERR-trap line echoes the failing printf, so match a REAL rendered value.
-  assert "case v1: pre-fix run prints no staged report" \
-    bash -c "! grep -qE '^  Staged [0-9?]+ MB:' '$TMPROOT/out'"
-else
-  echo "SKIP: case v1: base commit script not available in this clone (a shallow checkout: CI checks out with fetch-depth 0 for exactly this reason)" >&2
-fi
 
 rm -rf "$CAPTURE"
 run_backup_env BACKUP_NO_PAUSE=1 -- --non-interactive --dry-run
 check "case v2: fixed --dry-run exits 0" 0 "$RUN_RC"
+assert "case v2: no unbound-variable abort" \
+  bash -c "! grep -q 'unbound variable' '$TMPROOT/out'"
 assert "case v2: fixed run prints the dry-run line" \
   bash -c "grep -qF 'Dry run -- nothing will be uploaded.' '$TMPROOT/out'"
 assert "case v2: fixed run prints the staged size" \
@@ -1052,23 +1031,9 @@ rm -rf "$W_WORK"
 unset W_WORK W_STAGE W_DATA W_FILES W_DBS
 
 # ---------------------------------------------------------------------------
-# Cases x1, y1/y2, z1-z3: the b87 follow-up defects.
-#
-# A PRISTINE base copy (origin/main at this branch's base) is read into a
-# SEPARATE scratch repo so the fail-before assertions never overwrite the fixed
-# $BACKUP. It uses the same env/stub plumbing as the cases above.
+# Cases x1, y2, z1-z3: the b87 follow-up defects, asserted against the
+# current script only.
 # ---------------------------------------------------------------------------
-BASE_SHA="3831bc9e38c01ab9246cfcff630124a79996251d"
-BASE_REPO="$TMPROOT/repo-base"
-BASE_BACKUP=""
-if cp -a "$REPO" "$BASE_REPO" 2>/dev/null \
-   && git -C "$REPO_SRC" show "${BASE_SHA}:backup/backup.sh" \
-        > "$BASE_REPO/backup/backup.sh" 2>/dev/null \
-   && [[ -s "$BASE_REPO/backup/backup.sh" ]]; then
-  chmod +x "$BASE_REPO/backup/backup.sh"
-  BASE_BACKUP="$BASE_REPO/backup/backup.sh"
-fi
-
 # Case x1: the OpenHands capture must drop the orphaned v1_conversations/ tree
 # while keeping .keys, openhands.db and settings.json. The real capture path is
 # driven with --stage-only, which keeps the staging tree for inspection.
@@ -1092,27 +1057,12 @@ assert "case x1: .keys is staged"          test -f "$OH_STAGE/openhands/.keys/ke
 assert "case x1: openhands.db is staged"   test -f "$OH_STAGE/openhands/openhands.db"
 assert "case x1: settings.json is staged"  test -f "$OH_STAGE/openhands/settings.json"
 
-if [[ -n "$BASE_BACKUP" ]]; then
-  rm -rf "$OH_WORK"; mkdir -p "$OH_WORK"
-  : > "$LOG"; : > "$DOCKER_LOG"
-  BASE_RC=0
-  env HAVEN_WORK_DIR="$OH_WORK" OPENHANDS_STATE_DIR="$OH_STATE" \
-      BACKUP_CONF_DIR="$EMPTYCONF" BACKUP_NO_PAUSE=1 BACKUP_LOG="$LOG" \
-      PATH="$STUB:$PATH" bash "$BASE_BACKUP" --non-interactive --stage-only \
-      > "$TMPROOT/out" 2>&1 || BASE_RC=$?
-  check "case x1: base copy stages the capture" 0 "$BASE_RC"
-  assert "case x1: base copy DOES stage v1_conversations (defect reproduced)" \
-    bash -c "[[ -d '$OH_STAGE/openhands/v1_conversations' ]]"
-else
-  echo "SKIP: case x1: base commit script not available in this clone (a shallow checkout: CI checks out with fetch-depth 0 for exactly this reason)" >&2
-fi
-
-# Cases y1/y2: `find ... | head -40` on the base copy can fail under
-# pipefail when head closes early. The exact nonzero status can vary by runner;
-# the regression requires failure before the "Repository:" line. The entry count alone is not what crosses the pipe buffer: each name below
-# is padded to 198 characters, so the render is ~120 KB, several times past the
-# 64 KiB buffer, and find reliably receives SIGPIPE on any runner. y2 proves the
-# fixed script reaches the report and exits 0.
+# Case y2: a `find ... | head -40` render once failed under pipefail when head
+# closed early, aborting the dry run before the "Repository:" line. The entry
+# count alone is not what crosses the pipe buffer: each name below is padded to
+# 198 characters, so the render is ~120 KB, several times past the 64 KiB
+# buffer, and such a pipeline reliably receives SIGPIPE on any runner. y2
+# requires the script to reach the report and exit 0.
 BIG_STATE="$TMPROOT/oh-big"
 rm -rf "$BIG_STATE"; mkdir -p "$BIG_STATE"
 for _i in $(seq 1 600); do
@@ -1121,21 +1071,6 @@ done
 unset _i
 BIG_WORK="$TMPROOT/big-work"; mkdir -p "$BIG_WORK"
 rm -rf "$BIG_WORK/.backup-staging"
-
-if [[ -n "$BASE_BACKUP" ]]; then
-  : > "$LOG"; : > "$DOCKER_LOG"
-  BASE_RC=0
-  env HAVEN_WORK_DIR="$BIG_WORK" OPENHANDS_STATE_DIR="$BIG_STATE" \
-      BACKUP_CONF_DIR="$CONF" BACKUP_NO_PAUSE=1 BACKUP_LOG="$LOG" \
-      PATH="$STUB:$PATH" bash "$BASE_BACKUP" --non-interactive --dry-run \
-      > "$TMPROOT/out" 2>&1 || BASE_RC=$?
-  assert "case y1: base --dry-run fails before report" \
-    test "$BASE_RC" -ne 0
-  assert "case y1: base run never prints the Repository line" \
-    bash -c "! grep -qF 'Repository: s3://' '$TMPROOT/out' && ! grep -qF 'Repository: s3:https' '$TMPROOT/out'"
-else
-  echo "SKIP: case y1: base commit script not available in this clone (a shallow checkout: CI checks out with fetch-depth 0 for exactly this reason)" >&2
-fi
 
 rm -rf "$BIG_WORK/.backup-staging"
 run_backup_env BACKUP_CONF_DIR="$CONF" HAVEN_WORK_DIR="$BIG_WORK" \
@@ -1161,9 +1096,10 @@ assert "case z1: no app-container inspect from the pause path" \
 assert "case z1: report still reached the Repository line" \
   bash -c "grep -qF 'Repository: s3:https://example.invalid/bucket' '$TMPROOT/out'"
 
-# Case z2: the non-dry-run path is unchanged. The pause order is exactly
-# open-webui then hermes-agent, an unpause follows, and the whole docker argv
-# stream is byte-identical to the base copy's.
+# Case z2: the non-dry-run path is unchanged by the dry-run fix. The pause
+# order is exactly open-webui then hermes-agent, an unpause follows, and the
+# whole docker argv stream matches the expected sequence exactly, so an added,
+# dropped or reordered container action fails.
 rm -rf "$BIG_WORK/.backup-staging"
 run_backup_env BACKUP_CONF_DIR="$CONF" HAVEN_WORK_DIR="$BIG_WORK" \
   OPENHANDS_STATE_DIR="$BIG_STATE" BACKUP_NO_PAUSE=0 -- --non-interactive
@@ -1175,19 +1111,22 @@ assert "case z2: pause order is open-webui then hermes-agent" \
   test "$PAUSE_SEQ" = "open-webui hermes-agent "
 assert "case z2: unpause follows the capture" \
   bash -c "grep -qE '^unpause open-webui$' '$FIXED_DOCKER' && grep -qE '^unpause hermes-agent$' '$FIXED_DOCKER'"
-if [[ -n "$BASE_BACKUP" ]]; then
-  : > "$LOG"; : > "$DOCKER_LOG"
-  BASE_RC=0
-  env HAVEN_WORK_DIR="$BIG_WORK" OPENHANDS_STATE_DIR="$BIG_STATE" \
-      BACKUP_CONF_DIR="$CONF" BACKUP_NO_PAUSE=0 BACKUP_LOG="$LOG" CAPTURE_DIR="$TMPROOT/capture-base" \
-      PATH="$STUB:$PATH" bash "$BASE_BACKUP" --non-interactive \
-      > "$TMPROOT/out" 2>&1 || BASE_RC=$?
-  check "case z2: base real run exits 0" 0 "$BASE_RC"
-  assert "case z2: docker argv stream identical to the base copy" \
-    diff -q "$DOCKER_LOG" "$FIXED_DOCKER"
-else
-  echo "SKIP: case z2: base commit script not available in this clone (a shallow checkout: CI checks out with fetch-depth 0 for exactly this reason)" >&2
-fi
+Z2_EXPECTED="$TMPROOT/docker-expected.log"
+cat > "$Z2_EXPECTED" <<'EOF'
+inspect -f {{.State.Status}} open-webui
+inspect -f {{.State.Status}} hermes-agent
+inspect -f {{.State.Status}} open-webui
+pause open-webui
+inspect -f {{.State.Status}} hermes-agent
+pause hermes-agent
+unpause open-webui
+unpause hermes-agent
+inspect -f {{.State.Status}} ollama
+exec ollama ollama list
+version --format {{.Server.Version}}
+EOF
+assert "case z2: docker argv stream matches the expected sequence" \
+  diff -u "$Z2_EXPECTED" "$FIXED_DOCKER"
 
 # Case z3: external mode keeps its contract -- backup.sh issues NO docker command
 # -- and a dry run there reports the consistency the root helper produced.
