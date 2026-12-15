@@ -273,6 +273,9 @@
 - event()
 - prompt_secret()
 - query_tailnet()
+- canvas_hold_for_deploy()
+- canvas_before_render()
+- canvas_stop_for_start()
 - prepare_openhands_workspace()
 - install_firewall_unit()
 - install_deploy_unit()
@@ -844,6 +847,14 @@
 - setup_doctor_migration_root()
 - assert_no_cutoff()
 - run_real_install()
+
+## scripts/test-canvas-deploy-order.sh
+- first_line()
+- before()
+- scenario()
+- state()
+- wait_state()
+- real()
 
 ## scripts/test-canvas-firewall.py
 - class CanvasFirewallTests(TestCase)
