@@ -64,7 +64,15 @@ def configs(root, data):
                  bind(apps / "files/filebrowser.yaml", "/etc/haven-filebrowser.yaml", read_only=True)])
     notes = hardened(image=DIGEST, networks={"persona": None},
                      volumes=[bind(data / "notes", "/data"), bind(data / "projects", "/shared")])
-    return {"hermes": hermes, "files": files, "notes": notes}
+    # The committed synthetic WebUI, shaped as `docker compose config` emits it.
+    sample = hardened(
+        image="python:3.12.16-alpine@sha256:" + "c" * 64, read_only=True,
+        mem_limit="67108864", pids_limit=32, expose=["8000"],
+        environment={"PYTHONDONTWRITEBYTECODE": "1"},
+        command=["python", "-m", "http.server", "8000", "--directory", "/shared"],
+        networks={"persona": None},
+        volumes=[bind(data / "projects", "/shared", read_only=True)])
+    return {"hermes": hermes, "files": files, "notes": notes, "sample-web": sample}
 
 
 def document(services):
@@ -109,7 +117,15 @@ def main():
         expect("a second compatible app is accepted without core changes", True,
                "hermes,notes", document(second))
         expect("three apps share the persona", True, "hermes,files,notes",
-               document(services), FILES_IP)
+               document({name: services[name] for name in ("hermes", "files", "notes")}),
+               FILES_IP)
+        committed = {name: services[name] for name in ("hermes", "files", "sample-web")}
+        expect("the committed sample-web app joins Hermes and FileBrowser", True,
+               "hermes,files,sample-web", document(committed), FILES_IP)
+        reserved = copy.deepcopy(committed)
+        reserved["sample-web"]["networks"] = {"persona": {"ipv4_address": FILES_IP}}
+        expect("sample-web cannot take the FileBrowser ingress address", False,
+               "hermes,files,sample-web", document(reserved), FILES_IP)
 
         def mutated(label, change, apps="hermes,notes", raw=None):
             config = document(copy.deepcopy(second))

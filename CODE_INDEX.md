@@ -400,6 +400,9 @@
 ## persona-apps/hermes/compose.yml
 - hermes
 
+## persona-apps/sample-web/compose.yml
+- sample-web
+
 ## scripts/bootstrap.sh
 - log()
 - ok()
