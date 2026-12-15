@@ -17,7 +17,12 @@
 #   (b) injected display-masked literal    -> exit 1 naming check-no-masked-literals
 #   (c) stale REPO_MAP.md                  -> exit 1 naming check-agent-context
 #   (d) shell file with a syntax error     -> exit 1 naming Shell syntax check
-#   (e) usage error                        -> exit 2
+#   (e) usage error                        -> exit 2 (including the removed
+#                                             --full flag and an unknown
+#                                             check-repo-static check)
+#   (f) proxy route loses trusted_only     -> exit 1 naming proxy-allowlist
+#   (g) workflow steps renamed/added       -> exit 0: the runner no longer
+#                                             reads workflow text
 #
 # The bracketed placeholders are assembled from shell variables, so this file
 # does not itself contain a display-mask literal.
@@ -195,6 +200,51 @@ rc=0
 bash "$RUNNER" --root "$TMP_DIR" --generator "$GENERATOR" >"$OUT_FILE" 2>&1 || rc=$?
 echo "usage error (--root is not a git work tree): exit $rc"
 record "e: non-work-tree root exits 2" 2 "$rc" "not a git work tree"
+
+rc=0
+bash "$RUNNER" --full --generator "$GENERATOR" >"$OUT_FILE" 2>&1 || rc=$?
+echo "usage error (removed --full): exit $rc"
+record "e: removed --full exits 2" 2 "$rc" "--full was removed"
+
+rc=0
+(cd "$CLEAN" && bash scripts/check-repo-static.sh not-a-check) >"$OUT_FILE" 2>&1 || rc=$?
+echo "usage error (unknown check-repo-static check): exit $rc"
+record "e: unknown static check exits 2" 2 "$rc" "unknown check: not-a-check"
+
+# --- (f) a failing extracted assert propagates --------------------------------
+# The proxy allowlist body moved from validate.yml into check-repo-static.sh;
+# its failure must still fail the local run.
+UNGUARDED="$(new_case unguarded)"
+sed -i '/import trusted_only/d' "$UNGUARDED/status/Caddyfile"
+git -C "$UNGUARDED" add -A
+git -C "$UNGUARDED" commit -q -m "drop trusted_only"
+rc="$(run_runner "$UNGUARDED")"
+echo "AFTER (trusted_only removed from status/Caddyfile): exit $rc"
+record "f: missing proxy allowlist exits 1" 1 "$rc" "proxy-allowlist"
+
+# --- (g) workflow step rename no longer breaks the runner ---------------------
+# The previous runner classified steps by display name, so renaming a CI-only
+# step or adding an unknown one failed the local run. (Step names that
+# scripts/test-ci-components.py pins on purpose are left alone here.)
+RENAMED="$(new_case renamed)"
+sed -i \
+  -e 's|- name: Validate status/Caddyfile parses$|- name: Caddy parses status/Caddyfile (renamed fixture)|' \
+  -e 's/- name: Report IP literals in code (warn only)$/- name: IP literal report (renamed fixture)/' \
+  "$RENAMED/.github/workflows/validate.yml"
+printf '%s\n' \
+  '      - name: Fixture step the runner has never seen' \
+  '        run: docker info' >>"$RENAMED/.github/workflows/validate.yml"
+if grep -Fq 'Caddy parses status/Caddyfile (renamed fixture)' "$RENAMED/.github/workflows/validate.yml" \
+  && grep -Fq 'IP literal report (renamed fixture)' "$RENAMED/.github/workflows/validate.yml"; then
+  git -C "$RENAMED" add -A
+  git -C "$RENAMED" commit -q -m "rename workflow steps"
+  rc="$(run_runner "$RENAMED")"
+else
+  echo "fixture error: step rename did not apply" >"$OUT_FILE"
+  rc=99
+fi
+echo "AFTER (workflow steps renamed and an unknown step added): exit $rc"
+record "g: workflow step rename exits 0" 0 "$rc" "OK: every local gate passed"
 
 echo "ci-parity tests: $CASES case(s), $FAILURES failure(s)"
 if [ "$FAILURES" -ne 0 ]; then

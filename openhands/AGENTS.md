@@ -38,10 +38,13 @@ For Haven tasks, the [root AGENTS.md](../AGENTS.md#standard-development-workflow
    secrets while validating.
 
    a. Repo gates in one command: `bash scripts/ci-parity.sh --generator <path-to-agent-context/generate.py>`.
-      This replays the `validate.yml` and `agent-context.yml` gates — shell and
-      Python syntax, the inline Assert gates, the masked-literal and IP-literal
-      checks, and the agent-context map freshness check — resolved from the
-      workflow files, so it cannot drift from CI. Obtain the pinned generator
+      This calls the offline checks CI also runs directly — shell and Python
+      syntax, the offline Python test suites, the static Assert checks in
+      `scripts/check-repo-static.sh`, the masked-literal and IP-literal checks,
+      and the agent-context map freshness check. It does not read workflow files.
+      Its header lists the CI-only checks it skips (docker, sudo, network
+      installs and the `scripts/test-*.sh` fixture suites); run an affected
+      fixture suite directly, for example `bash scripts/test-backup.sh`. Obtain the pinned generator
       exactly as `scripts/ci-parity.sh` documents: use an already available copy matching the pin, or, only with separate repository access authorization, clone
       `https://github.com/jimbobsyouruncle/shared-actions` into a temp dir and
       check out the ref pinned in `.github/workflows/agent-context.yml` (never
@@ -49,13 +52,13 @@ For Haven tasks, the [root AGENTS.md](../AGENTS.md#standard-development-workflow
       cannot be fetched (no egress), say so plainly rather than claiming the
       maps are fresh.
 
-   b. ShellCheck, which `ci-parity.sh` does not replay, in ONE invocation over all
+   b. ShellCheck, which `ci-parity.sh` does not run, in ONE invocation over all
       scripts so sourced helpers are followed (the CI gate's exact shape; it fails
       on ANY finding, even at note severity — `bash -n` does not substitute):
 
       `git ls-files -z '*.sh' | xargs -0 shellcheck`
 
-   c. Semgrep, which `ci-parity.sh` does not replay, matching the repository's CI
+   c. Semgrep, which `ci-parity.sh` does not run, matching the repository's CI
       gate: the diff-aware form
       `semgrep scan --config auto --error --baseline-commit "$(git merge-base origin/<default> HEAD)"`,
       falling back to a full `semgrep scan --config auto --error` when the baseline

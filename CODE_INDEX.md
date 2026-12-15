@@ -479,20 +479,23 @@
 ## scripts/check-no-masked-literals.sh
 - usage()
 
+## scripts/check-repo-static.sh
+- usage()
+- check_shell_syntax()
+- check_python_syntax()
+- check_proxy_allowlist()
+- check_secure_headers()
+- check_hermes_autostart()
+- check_webui_pin()
+- check_no_tracked_secrets()
+
 ## scripts/ci-components.py
 - def select(paths)
 - def main()
 
 ## scripts/ci-parity.sh
 - usage()
-- parse_steps()
-- invoked_files()
-- only_scripts()
-- only_test_suites()
-- has_git_ls_files()
-- ci_owned_reason()
 - run_gate()
-- handle_steps()
 
 ## scripts/deploy-forced-command.sh
 - refuse()
