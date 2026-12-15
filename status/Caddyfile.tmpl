@@ -66,6 +66,21 @@
 		}
 	}
 }
+
+# The generic form for any reviewed persona app route, FileBrowser included:
+# import persona_app PERSONA HOST ADDRESS PORT. The launcher prints this line.
+# Same Haven cookie and Authorization stripping as persona_files.
+(persona_app) {
+	@app_{args[0]}_{args[1]} host {args[0]}-{args[1]}.{$TLS_DOMAIN}
+	handle @app_{args[0]}_{args[1]} {
+		reverse_proxy {args[2]}:{args[3]} {
+			header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""
+			header_up -Authorization
+			header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""
+			header_down -Clear-Site-Data
+		}
+	}
+}
 #@end
 
 #@region local_http

@@ -47,11 +47,17 @@ container_id() {
     --filter "label=com.docker.compose.service=$1"
 }
 
-"$script_dir/persona-hermes.sh" up < "$declaration"
+"$script_dir/persona-hermes.sh" up < "$declaration" | tee "$scratch/up.out"
 first="$(container_id hermes)"
 files="$(container_id files)"
 sample="$(container_id sample-web)"
 [[ -n "$files" && -n "$sample" ]]
+# Both reviewed routes get the reserved addresses the launcher prints.
+for route in "files files $files 8080" "sample sample-web $sample 8000"; do
+  read -r host _ id port <<< "$route"
+  address="$(docker inspect -f "{{(index .NetworkSettings.Networks \"$project\").IPAddress}}" "$id")"
+  grep -qx "Caddy route: import persona_app $persona $host $address $port" "$scratch/up.out"
+done
 wait_for_webui "$first"
 wait_for_webui "$first" http://files:8080/health
 wait_for_webui hermes-nonroot-smoke

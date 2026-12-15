@@ -10,8 +10,8 @@ services:
     mem_limit: 256m
     networks:
       persona:
-        # The reserved companion address behind the existing Caddy route.
-        ipv4_address: ${PERSONA_FILES_IP:-}
+        # The reserved address behind its reviewed browser route (./route).
+        ipv4_address: ${PERSONA_FILES_IP:?Reserve the browser route first}
     environment:
       FILEBROWSER_CONFIG: /etc/haven-filebrowser.yaml
     healthcheck:

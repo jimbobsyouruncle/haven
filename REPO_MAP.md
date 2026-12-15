@@ -181,12 +181,14 @@
 
 - persona-apps/files/compose.yml - Haven persona app: FileBrowser Quantum. Paths are relative to persona-apps/.
 - persona-apps/files/filebrowser.yaml
+- persona-apps/files/route
 ## persona-apps/hermes
 
 - persona-apps/hermes/compose.yml - Haven persona app: Hermes. Paths are relative to persona-apps/.
 ## persona-apps/sample-web
 
 - persona-apps/sample-web/compose.yml - Haven persona app: a minimal synthetic WebUI. Paths are relative to persona-apps/.
+- persona-apps/sample-web/route
 ## runpod
 
 - runpod/README.md - runpod/ — Cloud Inference Plane
@@ -268,6 +270,7 @@
 - scripts/test-install-health.sh - FILE: scripts/test-install-health.sh
 - scripts/test-install-tailscale-migration.sh - FILE: scripts/test-install-tailscale-migration.sh
 - scripts/test-persona-app-check.py - Offline checks for persona app declarations (scripts/persona-app-check.py).
+- scripts/test-persona-firewall.py - Offline checks for persona route addressing and rules (scripts/persona-firewall.py).
 - scripts/test-persona-hermes.sh - Run on the disposable ARM runner beside the existing Hermes smoke container.
 - scripts/test-persona-launcher.sh - Offline launcher and deployment-reconcile checks for declared persona apps.
 - scripts/test-persona-network.sh - Run only on a disposable CI Docker host. The firewall remains until teardown

@@ -16,10 +16,11 @@ the [app contract](README.md) and [restoring persona data](../backup/README.md#d
 | --- | --- | --- |
 | `hermes` | Hermes agent with private state in `persona/` | None. Use it from a shell, or through a messaging gateway you configure |
 | `files` | FileBrowser Quantum over the `projects` folder | `https://<persona>-files.<TLS_DOMAIN>` after Haven login |
-| `sample-web` | Synthetic read-only listing of `projects` at `http://sample-web:8000/` on the persona network | None |
+| `sample-web` | Synthetic read-only listing of `projects` at `http://sample-web:8000/` on the persona network | `https://<persona>-sample.<TLS_DOMAIN>` after Haven login |
 
-`sample-web` exists to show that a second app needs only its own reviewed
-`compose.yml`. Enable it only to try the workflow.
+`sample-web` exists to show that a second app and its browser route need only
+its own reviewed `compose.yml` and `route` files. Enable it only to try the
+workflow.
 
 ## 1. Create a persona
 
@@ -63,13 +64,15 @@ app's configuration does not affect another's.
   as root and keep it owned by the persona UID with mode `0600`. Then restart
   the persona's apps with `sudo ./scripts/persona-hermes.sh up < "$d"`.
   Reconcile alone does not restart an unchanged app.
-- **FileBrowser:** add the HTTPS route once. Reconcile prints a line such as
-  `Caddy route: import persona_files research <address>`. Save the
-  `import ...` part as root-owned `$HAVEN_DATA_DIR/caddy/persona-files/research.caddy`
-  and reload Caddy:
+- **Browser routes (FileBrowser, `sample-web`):** reconcile prints one line
+  per enabled app with a browser route, such as
+  `Caddy route: import persona_app research files <address> 8080`. Save every
+  printed `import ...` part, one per line, as root-owned
+  `$HAVEN_DATA_DIR/caddy/persona-files/research.caddy` and reload Caddy:
   `sudo docker exec haven-proxy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile`.
-  Open `https://research-files.<TLS_DOMAIN>`, sign in to Haven, then create
-  FileBrowser's own account.
+  Repeat this whenever you add or remove a routed app. Open
+  `https://research-<host>.<TLS_DOMAIN>`, for example `research-files`, and
+  sign in to Haven. Then create FileBrowser's own account.
 - **Shared files:** Hermes sees `projects` as `/root/workspace` and FileBrowser
   as `/folder`. Files saved there survive container updates and recreation.
 
@@ -105,8 +108,16 @@ deployment.
 - **Remove the declaration:** disable the persona first. Haven never deletes
   persona data.
 
-To remove FileBrowser's browser route, delete the persona's `.caddy` file and
-reload Caddy.
+To remove an app's browser route, delete its line from the persona's `.caddy`
+file, or the whole file for every route, and reload Caddy.
+
+**Upgrading from a FileBrowser-only route:** route addresses now come from a
+larger per-persona range. The first reconcile after the upgrade restarts a
+persona that has FileBrowser to move it to its new network and address. Replace
+the old `import persona_files ...` line with the printed
+`import persona_app ...` line(s) and reload Caddy. The hostname stays
+`<persona>-files`. Until then, the browser route fails closed with a gateway
+error.
 
 ## 6. Add another persona
 
@@ -117,9 +128,10 @@ another persona's containers, files or services.
 ## 7. Add a new kind of app
 
 Add `persona-apps/<app>/compose.yml` in a pull request, following the
-[app contract](README.md). The launcher rejects definitions that break the
-contract before it changes anything. After the PR merges, add the app name to
-a declaration. `sample-web` is a worked example. Some products also need their
+[app contract](README.md). For a browser route, also add
+`persona-apps/<app>/route` with one WebUI port. The launcher rejects
+definitions that break the contract before it changes anything. After the PR
+merges, add the app name to a declaration. `sample-web` is a worked example. Some products also need their
 own setup inside the app after the first start.
 
 ## Backups and recovery
@@ -135,8 +147,9 @@ start them sooner, run `persona-hermes.sh reconcile` for each declaration.
 
 ## Limitations
 
-- FileBrowser is the only app with a browser route. A route for any other app
-  needs a separate owner-approved firewall and Caddy change.
+- Each routed app has one browser port behind the shared Haven login. A
+  persona can have at most six routed apps. Apps have no Haven session of
+  their own, so each app's own login, if any, still applies.
 - Only apps with a reviewed definition in `persona-apps/` can run. Arbitrary or
   privileged images, published ports and host mounts are rejected.
 - All apps in one persona share its identity and `projects` folder. Use a

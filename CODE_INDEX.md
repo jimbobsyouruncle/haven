@@ -658,19 +658,21 @@
 - def state_dir(app)
 - def definition(app)
 - def check_names(apps)
+- def routes(apps, uid)
 - def within(path, root)
 - def check_volume(app, volume, data)
-- def check_service(app, service, uid, gid, data, files_ip)
-- def check(config, apps, uid, gid, data, network, files_ip)
+- def check_service(app, service, uid, gid, data, route)
+- def check(config, apps, uid, gid, data, network)
 - def main(argv)
 
 ## scripts/persona-firewall.py
 - def network(name, bridge)
-- def policy(bridge, uplink, blocked, backend)
+- def policy(bridge, uplink, blocked, backends)
 - def verify(listing, bridge, hooks, chains)
 - def apply(family, table, bridge, hooks, chains)
-- def apply_proxy_prerouting(bridge, backend)
-- def prepare(name, internet, files_uid)
+- def apply_proxy_prerouting(bridge, backends)
+- def prepare(name, internet, uid, routes)
+- def parse_routes(values)
 
 ## scripts/persona-hermes.sh
 - prepare_network()
@@ -1076,11 +1078,16 @@
 - normalise()
 
 ## scripts/test-persona-app-check.py
+- def route_ip(slot, uid)
 - def bind(source, target, **extra)
 - def hardened(**service)
 - def configs(root, data)
 - def document(services)
 - def main()
+
+## scripts/test-persona-firewall.py
+- def check(label, condition)
+- def prepare(networks, routes)
 
 ## scripts/test-persona-hermes.sh
 - wait_for_webui()
@@ -1091,6 +1098,7 @@
 - launch()
 - calls()
 - first_line()
+- route_ip()
 
 ## scripts/test-persona-network.sh
 - launch_http()

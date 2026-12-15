@@ -134,16 +134,17 @@ else
 fi
 ```
 
-### FileBrowser HTTPS access
+### Persona app HTTPS access
 
 Set `PERSONA_APPS=hermes,files` in the persona declaration, then provision and
-start it using the commands above. The launcher prints the Caddy route import,
-for example `import persona_files assistant 10.231.7.10`. Use the line printed
-for your persona. Its address remains stable across container recreation and
-internet setting changes.
+start it using the commands above. The launcher prints one Caddy route import
+per enabled app with a reviewed [browser route](../persona-apps/README.md#browser-routes),
+for example `import persona_app assistant files 10.231.126.50 8080`. Use the
+lines printed for your persona. Their addresses remain stable across container
+recreation and internet setting changes.
 
 On a Haven installation with authenticated HTTPS and wildcard DNS and TLS
-coverage for `TLS_DOMAIN`, save that line as a root-owned
+coverage for `TLS_DOMAIN`, save those lines as a root-owned
 `$HAVEN_DATA_DIR/caddy/persona-files/assistant.caddy`. Keep the directory and
 route files writable only by the operator. Apply the change to the running
 proxy with:
@@ -153,12 +154,16 @@ sudo docker exec haven-proxy caddy reload --config /etc/caddy/Caddyfile --adapte
 ```
 
 Open `https://assistant-files.<TLS_DOMAIN>` and sign in to Haven before using
-FileBrowser's own account. An unsigned browser should be sent to Haven login.
-With `PERSONA_INTERNET=false`, the browser route and same-persona HTTP still
-work. The FileBrowser port stays unpublished.
+FileBrowser's own account. Other routed apps use `assistant-<host>`, for
+example `assistant-sample` for `sample-web`. An unsigned browser should be sent
+to Haven login. With `PERSONA_INTERNET=false`, the browser routes and
+same-persona HTTP still work. App ports stay unpublished.
 
-The dedicated Caddy subnet is `10.231.32.0/29`, and reserved FileBrowser
-subnets are drawn from `10.231.0.0/19`. Keep those ranges clear of existing
-host, VPN and Docker routes. To remove access, remove the persona's
+The dedicated Caddy subnet is `10.231.32.0/29`, and each persona with a browser
+route reserves a `/28` from `10.231.64.0/18`. Keep those ranges clear of
+existing host, VPN and Docker routes. Before #337, FileBrowser subnets came
+from `10.231.0.0/19`. The first reconcile after that upgrade moves such a
+persona to its `/28`, and its old `import persona_files ...` line must be
+replaced with the printed lines. To remove access, remove the persona's
 `.caddy` file and reload Caddy before manually deleting its reserved Docker
 network. The launcher retains the network on normal teardown.
