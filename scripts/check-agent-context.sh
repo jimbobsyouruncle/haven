@@ -51,8 +51,9 @@ TMP_DIR="$(mktemp -d)"
 tmp_out="$TMP_DIR/agent-context"
 mkdir -p "$tmp_out"
 
-if ! python3 "$SCRIPT_DIR/generate-agent-context.py" "$GENERATOR" --root "$REPO_ROOT" --output-dir "$tmp_out" >/dev/null; then
-  echo "error: generator failed (this includes a size overflow over --max-bytes 30720)" >&2
+# The wrapper owns the size limit and reports each map's headroom.
+if ! python3 "$SCRIPT_DIR/generate-agent-context.py" "$GENERATOR" --root "$REPO_ROOT" --output-dir "$tmp_out"; then
+  echo "error: generator failed (this includes a map over the size limit in scripts/generate-agent-context.py)" >&2
   exit 2
 fi
 

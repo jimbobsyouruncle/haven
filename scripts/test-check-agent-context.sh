@@ -88,6 +88,27 @@ check() {
 check
 EOF
 
+cat > "$TMP_REPO/test_module.py" <<'EOF'
+"""Fixture Python test file."""
+from unittest import TestCase
+
+
+class ModuleTests(TestCase):
+    def fixture_setup(self):
+        return 1
+
+    def test_add(self):
+        self.assertEqual(self.fixture_setup(), 1)
+EOF
+
+cat >> "$TMP_REPO/module.py" <<'EOF'
+
+
+def test_shape(value):
+    """A production helper whose name starts with test_."""
+    return bool(value)
+EOF
+
 git -C "$TMP_REPO" init -q
 git -C "$TMP_REPO" config user.name "fixture"
 git -C "$TMP_REPO" config user.email "fixture@example.com"
@@ -191,6 +212,65 @@ if ! grep -Fxq '## scripts/test-fixture.sh' "$TMP_REPO/CODE_INDEX.md" ||
   echo "FAIL: fixture paths and production symbols must remain discoverable"
   exit 1
 fi
+
+# Python test files keep their path, classes and helpers; individual test
+# case names are omitted. Non-test modules keep every symbol.
+if ! grep -Fxq '## test_module.py' "$TMP_REPO/CODE_INDEX.md" ||
+   ! grep -Fq -- '- class ModuleTests(TestCase)' "$TMP_REPO/CODE_INDEX.md" ||
+   ! grep -Fq -- '- def fixture_setup(self)' "$TMP_REPO/CODE_INDEX.md" ||
+   grep -Fq -- '- def test_add(self)' "$TMP_REPO/CODE_INDEX.md" ||
+   ! grep -Fq -- '- def test_shape(value)' "$TMP_REPO/CODE_INDEX.md"; then
+  echo "FAIL: Python test files must keep classes and helpers, and modules every symbol"
+  exit 1
+fi
+
+# One size limit: the wrapper's MAX_BYTES is published in both map headers
+# and is the limit that local regeneration and the check enforce.
+LIMIT="$(sed -n 's/^MAX_BYTES = \([0-9][0-9]*\)$/\1/p' "$SCRIPT_DIR/generate-agent-context.py")"
+if [ -z "$LIMIT" ]; then
+  echo "FAIL: MAX_BYTES not found in generate-agent-context.py"
+  exit 1
+fi
+for name in REPO_MAP.md CODE_INDEX.md; do
+  if ! grep -Fq "Size limit: $LIMIT bytes per file" "$TMP_REPO/$name"; then
+    echo "FAIL: $name does not publish the $LIMIT-byte limit"
+    exit 1
+  fi
+done
+run_check "$GENERATOR" >/dev/null
+if ! grep -Eq "^CODE_INDEX\.md: [0-9]+ of $LIMIT bytes \([0-9]+ bytes headroom\)$" "$TMP_DIR/out.txt"; then
+  echo "FAIL: the check does not report map headroom against $LIMIT bytes"
+  exit 1
+fi
+
+# A map just over the published limit, but within the upstream generator's
+# headroom, must fail both a local regeneration and the check.
+base="$(wc -c < "$TMP_REPO/CODE_INDEX.md")"
+padding="$(printf '%085d' 0)"
+count=$(( (LIMIT + 1024 - base) / 100 + 1 ))
+{
+  echo '#!/usr/bin/env bash'
+  for i in $(seq -w 1 "$count"); do
+    printf 'fn_%s_%s() {\n  true\n}\n' "$i" "$padding"
+  done
+} > "$TMP_REPO/big.sh"
+git -C "$TMP_REPO" add big.sh
+mkdir -p "$TMP_DIR/raw"
+python3 "$GENERATOR" --root "$TMP_REPO" --output-dir "$TMP_DIR/raw" --max-bytes 1000000 >/dev/null
+raw="$(wc -c < "$TMP_DIR/raw/CODE_INDEX.md")"
+if [ "$raw" -le "$LIMIT" ] || [ "$raw" -gt $((LIMIT + 2048)) ]; then
+  echo "FAIL: overflow fixture is $raw bytes, outside ($LIMIT, $((LIMIT + 2048))]"
+  exit 1
+fi
+regen_rc=0
+regen_into_repo 2>"$TMP_DIR/out.txt" || regen_rc=$?
+if [ "$regen_rc" -eq 0 ] || ! grep -Fq "over the $LIMIT-byte agent context limit" "$TMP_DIR/out.txt"; then
+  echo "FAIL: local regeneration accepted a $raw-byte map over the $LIMIT-byte limit"
+  exit 1
+fi
+echo "PASS: local regeneration rejects a $raw-byte map"
+check_case "map over the shared limit" 2 "$(run_check "$GENERATOR")"
+restore_fresh
 
 # Image tag and digest bumps keep the structure fresh.
 sed -i 's/3.12.16-slim@sha256:aaaa/3.12.17-slim@sha256:bbbb/' "$TMP_REPO/Dockerfile"
