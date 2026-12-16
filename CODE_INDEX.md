@@ -677,6 +677,15 @@
 ## scripts/persona-reconcile.sh
 - trusted()
 
+## scripts/persona-routes.sh
+- usage()
+- die()
+- trusted()
+- cleanup()
+- derive()
+- hosts()
+- restore()
+
 ## scripts/provision-persona.sh
 - die()
 - exists()
@@ -1091,6 +1100,9 @@
 - request()
 - deny()
 - same_persona()
+
+## scripts/test-persona-routes.sh
+- calls()
 
 ## scripts/test-provision-persona.sh
 - provision()
