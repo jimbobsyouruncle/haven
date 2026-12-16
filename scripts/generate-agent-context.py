@@ -7,6 +7,12 @@ import re
 import subprocess
 import sys
 
+# The published per-map budget, enforced here after normalization. It is the
+# only limit: scripts/check-agent-context.sh runs this wrapper and the upstream
+# generator only gets bounded headroom for full Dockerfile image references.
+MAX_BYTES = 30720
+UPSTREAM_MAX_BYTES = MAX_BYTES + 2048
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -17,8 +23,9 @@ def main():
 
     subprocess.run(
         [sys.executable, str(args.generator), "--root", str(args.root),
-         "--output-dir", str(args.output_dir), "--max-bytes", "32768"],
-        check=True,
+         "--output-dir", str(args.output_dir),
+         "--max-bytes", str(UPSTREAM_MAX_BYTES)],
+        check=True, stdout=subprocess.DEVNULL,
     )
 
     index = args.output_dir / "CODE_INDEX.md"
@@ -43,16 +50,28 @@ def main():
     fixture = re.compile(r"^## scripts/test-[^\n]+\.sh\n(?:- [^\n]*\n)+", re.MULTILINE)
     boilerplate = re.compile(r"^- (?:ok|bad|cleanup|assert|die|warn|log|check)\(\)\n", re.MULTILINE)
     content = fixture.sub(lambda match: boilerplate.sub("", match[0]), content)
+    # Keep Python test files, classes and helpers indexed. Omit individual
+    # test case names; they are easy to find in the file and crowd the budget.
+    pytest_file = re.compile(
+        r"^## (?:[^\n]*/)?(?:test_[^/\n]*|test-[^/\n]*)\.py\n(?:[ ]*- [^\n]*\n)+",
+        re.MULTILINE,
+    )
+    test_case = re.compile(r"^[ ]*- (?:async )?def test_[^\n]*\n", re.MULTILINE)
+    content = pytest_file.sub(lambda match: test_case.sub("", match[0]), content)
     index.write_text(content, encoding="utf-8")
-    # Enforce the published budget after pin normalization. The upstream
-    # generator gets bounded headroom for full Dockerfile image references.
+    # Enforce the published budget after normalization and report headroom.
     for path in (args.output_dir / "REPO_MAP.md", index):
         content = path.read_text(encoding="utf-8").replace(
-            "Size limit: 32768 bytes per file", "Size limit: 30720 bytes per file", 1
+            f"Size limit: {UPSTREAM_MAX_BYTES} bytes per file",
+            f"Size limit: {MAX_BYTES} bytes per file", 1,
         )
-        if len(content.encode("utf-8")) > 30720:
-            sys.exit(f"{path} exceeds the 30720-byte agent context limit")
+        size = len(content.encode("utf-8"))
+        if size > MAX_BYTES:
+            sys.exit(f"{path.name} is {size} bytes, over the {MAX_BYTES}-byte "
+                     "agent context limit in scripts/generate-agent-context.py")
         path.write_text(content, encoding="utf-8")
+        print(f"{path.name}: {size} of {MAX_BYTES} bytes "
+              f"({MAX_BYTES - size} bytes headroom)")
 
 
 if __name__ == "__main__":
