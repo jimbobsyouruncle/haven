@@ -137,7 +137,11 @@
 
 - hermes/Dockerfile
 - hermes/README.md - hermes/ — Hermes Agent system orchestrator
+- hermes/dependency-guard.py - Flag (or refuse) a Hermes dependency selection that loads code from the data volume.
 - hermes/docker-compose.hermes.yml - Passed through from the env file so the image's hermes uid/gid match
+- hermes/test_dependency_guard.py - Offline regression fixtures for hermes/dependency-guard.py (issue #331).
+- hermes/test_verify_pinned_extras.py - Offline fixtures for hermes/verify-pinned-extras.py (issue #331).
+- hermes/verify-pinned-extras.py - Fail the image build unless a Hermes extra is fully installed in the pinned payload.
 ## hermes/agent-hooks
 
 - hermes/agent-hooks/secret-guard.py - pre_tool_call guard: treat the model as adversarial.

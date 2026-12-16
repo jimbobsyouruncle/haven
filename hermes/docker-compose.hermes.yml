@@ -99,3 +99,6 @@ services:
       - HERMES_WEBUI_FOREGROUND=1
       - HERMES_WEBUI_HOST=0.0.0.0
       - HERMES_WEBUI_PORT=8501
+      # Dependency guard mode (hermes/dependency-guard.py). Enforce by default;
+      # `warn` in the stack env file is a rollback-only override, no rebuild.
+      - HAVEN_HERMES_DEPENDENCY_GUARD=${HAVEN_HERMES_DEPENDENCY_GUARD:-enforce}
