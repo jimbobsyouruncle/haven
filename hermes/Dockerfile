@@ -382,8 +382,11 @@ ENV HERMES_DISABLE_LAZY_INSTALLS=1
 # container. HAVEN_HERMES_DEPENDENCY_GUARD=warn is a rollback-only override
 # (container env, no rebuild) that logs instead.
 COPY dependency-guard.py /usr/local/lib/haven/hermes-dependency-guard.py
-RUN chmod 0644 /usr/local/lib/haven/hermes-dependency-guard.py \
- && test "$(stat -c '%u' /usr/local/lib/haven/hermes-dependency-guard.py)" = "0"
+# Build-only check that the [all] extra ships in the payload (see below).
+COPY verify-pinned-extras.py /usr/local/lib/haven/hermes-verify-pinned-extras.py
+RUN chmod 0644 /usr/local/lib/haven/hermes-dependency-guard.py /usr/local/lib/haven/hermes-verify-pinned-extras.py \
+ && test "$(stat -c '%u' /usr/local/lib/haven/hermes-dependency-guard.py)" = "0" \
+ && test "$(stat -c '%u' /usr/local/lib/haven/hermes-verify-pinned-extras.py)" = "0"
 
 EXPOSE 8501 8642
 
@@ -409,6 +412,18 @@ RUN set -eu; \
 RUN HAVEN_HERMES_DEPENDENCY_GUARD=enforce \
     "${HERMES_INSTALL_DIR}/.hermes/venv/bin/python" -I -B \
       /usr/local/lib/haven/hermes-dependency-guard.py "${HERMES_INSTALL_DIR}"
+
+# --- Fail the build unless the [all] extra ships in the pinned payload ---------
+# Lazy installs are off, so an extra missing here can never be added at runtime.
+# The Jarvis volume held a runtime install with extras ["all"] (#331). The
+# installer's bare `pm install` syncs [all] by default (pm/cli.py), hash-verified
+# from the upstream uv.lock at HERMES_COMMIT; this asserts it, as the runtime
+# uid with the payload interpreter: [all] is in the build's dependency record and
+# every requirement it expands to is installed inside /opt/hermes-agent, at the
+# exact version wherever pyproject pins `==`. Then log the payload venv size.
+RUN "${HERMES_INSTALL_DIR}/.hermes/venv/bin/python" -I -B \
+      /usr/local/lib/haven/hermes-verify-pinned-extras.py "${HERMES_INSTALL_DIR}" all \
+ && echo "payload venv size: $(du -sLh "${HERMES_INSTALL_DIR}/.hermes/venv" | cut -f1)"
 
 # The single start command. No compose `command:` overrides it. The gateway runs
 # in the background as the default profile -- a sticky named active profile

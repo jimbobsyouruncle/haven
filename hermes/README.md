@@ -160,6 +160,15 @@ running code from the data volume" (issue #331).
 
 - `ENV HERMES_DISABLE_LAZY_INSTALLS=1` stops PM from creating such generations. A feature whose
   extra is not in the image reports its install hint instead; add the extra to the image at a pin.
+- The image ships the **`[all]` extra** (cron, pty, mcp, uvloop, homeassistant, sms, acp, google,
+  web, youtube). That is the extra set the Jarvis volume install carried. The installer's bare
+  `pm install` syncs `[all]` by default, with every version taken from the upstream `uv.lock` at
+  `HERMES_COMMIT` and hash-verified. A build step runs `hermes/verify-pinned-extras.py` as the
+  runtime uid with the payload interpreter. It fails the build unless `[all]` is in the build's
+  dependency record and every requirement it expands to is installed inside `/opt/hermes-agent`
+  at the version pyproject pins (`==`). The build log then prints `payload venv size: …`.
+  Offline fixtures: `python3 hermes/test_verify_pinned_extras.py`. A pin bump re-runs the check
+  against the new lock.
 - `/usr/local/lib/haven/hermes-dependency-guard.py` (from `hermes/dependency-guard.py`) runs in
   `CMD` before the gateway and the WebUI. It asks PM's own resolver (`committed_venv`) where the
   committed selection points. It **enforces by default**: a selection outside `/opt/hermes-agent`,
@@ -214,8 +223,19 @@ docker logs hermes-agent 2>&1 | grep 'haven dependency guard' || echo 'guard: no
 ```
 
 Doctor must show `✓ Hermes WebUI (PID 1) mapped Python paths are under /opt/hermes-agent`.
-Confirm that chat history, settings and workspace are intact. Any extra from step 3 that is still
-needed belongs in a follow-up image change, pinned. It must not be reinstalled at runtime.
+Confirm that chat history, settings and workspace are intact. Step 3 printing `all`, or nothing,
+needs no image change: `[all]` already ships in the image. Any other extra name it prints must be
+added to the image at a pin before merge. It must not be reinstalled at runtime.
+
+What to leave alone. `<key>` is the first 16 hex characters of the sha256 of the install path,
+so `ffad2f5543956651` is `/opt/hermes-agent`. Any other `installs/<key>/` belongs to another tree.
+For example, `8a4017c4cabfe15f` is the old `/root/.hermes/hermes-agent` copy kept for rollback.
+Nothing in the image reads those. `installs/<key>/pm-runtime/` (`selected.json`,
+`generations/<id>/`) is PM's own helper interpreter, which runs only as a child process and is
+never put on an import path. For `/opt` it is never consulted at all: `/opt/manifest.json` makes
+PM use the image's root-owned `/opt/pm-runtime`, and a broken `/opt/pm-runtime` raises an error
+rather than falling back to the volume. The guard therefore checks only `facts.json`, the
+`environments/` it selects, and those are all the quarantine moves.
 
 **Rollback of the quarantine:** `docker stop hermes-agent`, then
 `sudo mv "$Q/facts.json" "$Q/environments" "$STATE/"`, then the step-5 `up` command. With the
