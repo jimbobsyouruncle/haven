@@ -102,6 +102,17 @@ its new address once on upgrade, and the operator replaces its route line.
 There is still no universal frontend, no Haven session inside apps and no
 peer-persona reachability.
 
+### Hermes WebUI route decision — #351
+
+On 2026-12-16 the owner approved a browser route for each persona's Hermes
+WebUI (`host=hermes slot=4 port=8501`) through the generic route above. Only
+the WebUI port is routed. The Hermes gateway API port stays unreachable. The
+Hermes WebUI has no login of its own. For now, one Haven login gives access to
+every persona's apps. The owner accepted the resulting risk: the Haven cookie
+is shared across `*.<TLS_DOMAIN>` with `SameSite=Lax`, so a page served by one
+persona's app can send same-site requests that reach another persona's Hermes
+WebUI. Separate per-persona logins are deferred to later work.
+
 FileBrowser Quantum v2.1.0-stable is the selected replacement. The pinned
 image index includes Linux ARM64. The optional `PERSONA_APPS=hermes,files`
 declaration shares the persona's `projects` directory with both apps.
