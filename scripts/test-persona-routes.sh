@@ -10,7 +10,8 @@ nobody=()
 # invoking user or as nobody, unless already inside a user namespace that
 # cannot switch to nobody.
 if [[ "${HAVEN_ROUTES_TEST_NS:-}" != 1 ]] && "${nobody[@]}" true 2>/dev/null; then
-  refusal="$("${nobody[@]}" bash "$scripts/persona-routes.sh" --dry-run 2>&1)" &&
+  # Feed the script on stdin: nobody may not be able to open the checkout.
+  refusal="$("${nobody[@]}" bash -s -- --dry-run < "$scripts/persona-routes.sh" 2>&1)" &&
     { printf 'FAIL: a non-root caller is refused\n' >&2; exit 1; }
   [[ "$refusal" == 'persona-routes: run as root.' ]] ||
     { printf 'FAIL: a non-root caller is told to run as root\n' >&2; exit 1; }
