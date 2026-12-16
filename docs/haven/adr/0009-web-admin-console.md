@@ -1,9 +1,10 @@
 # ADR-0009 — Owner-only web admin console and host agent
 
-**Status:** Proposed. It records the owner decision of 2026-12-16 in
-[epic #345](https://github.com/jimbobsyouruncle/haven/issues/345). It takes
-effect when the owner merges it with the decisions below explicitly approved.
-Nothing here is implemented, deployed or verified.
+**Status:** Approved by the owner on 2026-12-16. It records the decision in
+[epic #345](https://github.com/jimbobsyouruncle/haven/issues/345). The owner
+explicitly approved the socket mount, no password re-entry, and the existing
+Haven login for the admin route (see [Accepted risk](#accepted-risk)). Nothing
+here is implemented, deployed or verified.
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0006](0006-installation-root.md),
 [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294) and the
@@ -114,6 +115,15 @@ operation deletes data, and `disable_persona` is reversible. It needs an
 explicit confirmation step in the UI. The auth service has no re-authentication
 endpoint today. A later operation that deletes data or exposes secrets would
 need re-authentication and its own ADR amendment.
+
+### Accepted risk
+
+The admin route uses only the existing single-password Haven login and the
+LAN/tailnet allowlist. Someone with a stolen `haven_auth` cookie on an allowed
+network can therefore act as the owner within the operation allowlist. The
+owner accepted this risk on 2026-12-16. Stronger authentication that stops a
+cookie alone from impersonating the owner is deferred to later identity work
+(HAVEN-ID-006). It is not part of epic #345.
 
 ### Concurrency and audit
 
