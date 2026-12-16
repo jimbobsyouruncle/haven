@@ -378,8 +378,9 @@ ENV HERMES_DISABLE_LAZY_INSTALLS=1
 
 # Start-time check that the committed dependency selection is still the pinned
 # /opt payload (see hermes/dependency-guard.py). Root-owned, read by the
-# runtime uid. HAVEN_HERMES_DEPENDENCY_GUARD=enforce makes a data-volume
-# selection stop the container instead of only warning.
+# runtime uid. It ENFORCES by default: a data-volume selection stops the
+# container. HAVEN_HERMES_DEPENDENCY_GUARD=warn is a rollback-only override
+# (container env, no rebuild) that logs instead.
 COPY dependency-guard.py /usr/local/lib/haven/hermes-dependency-guard.py
 RUN chmod 0644 /usr/local/lib/haven/hermes-dependency-guard.py \
  && test "$(stat -c '%u' /usr/local/lib/haven/hermes-dependency-guard.py)" = "0"
@@ -429,7 +430,7 @@ RUN HAVEN_HERMES_DEPENDENCY_GUARD=enforce \
 # `;` (not `&&`) keeps these ahead of the backgrounded gateway and the
 # foregrounded bootstrap.
 #
-# Then the dependency guard runs, before either process starts: in enforce
-# mode a committed data-volume dependency selection stops the container
-# (`|| exit 1`); in the default warn mode it only logs.
+# Then the dependency guard runs, before either process starts: by default a
+# committed data-volume dependency selection stops the container
+# (`|| exit 1`); only the explicit warn override lets it start.
 CMD ["bash", "-c", "mkdir -p \"${HERMES_WEBUI_SERVER_CWD:-/root/.hermes/webui}\"; for l in $(find /opt/hermes-agent/installs -type l -name .leases); do mkdir -p \"$(readlink \"$l\")\"; done; \"${HERMES_WEBUI_PYTHON}\" -I -B /usr/local/lib/haven/hermes-dependency-guard.py /opt/hermes-agent || exit 1; hermes -p default gateway run --replace & exec \"${HERMES_WEBUI_PYTHON}\" bootstrap.py --host 0.0.0.0 --foreground --no-browser --skip-agent-install 8501"]

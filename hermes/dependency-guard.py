@@ -14,10 +14,11 @@ This check uses pm's own resolver, read-only, and reports where the committed
 selection points. It prints container paths only, never file contents.
 
 Modes (HAVEN_HERMES_DEPENDENCY_GUARD):
-  warn     (default) print a warning and exit 0, so an existing deployment
-           keeps starting while the owner quarantines the stale state;
-  enforce  exit 1, so the container does not start on that code.
-Any other value is treated as enforce.
+  enforce  (default) exit 1, so the container does not start on that code;
+  warn     print a warning and exit 0. This is a rollback override only (an
+           environment variable, no rebuild): it lets a host start while the
+           stale state is quarantined. See hermes/README.md.
+Unset or empty means enforce, and so does any value other than "warn".
 
 Usage: dependency-guard.py [INSTALL_DIR]   (default /opt/hermes-agent)
 """
@@ -52,7 +53,7 @@ def find_problem(install_dir: Path) -> str | None:
 
 def main(argv: list[str]) -> int:
     install_dir = Path(argv[1] if len(argv) > 1 else DEFAULT_INSTALL_DIR)
-    mode = os.environ.get("HAVEN_HERMES_DEPENDENCY_GUARD", "").strip() or "warn"
+    mode = os.environ.get("HAVEN_HERMES_DEPENDENCY_GUARD", "").strip() or "enforce"
     problem = find_problem(install_dir)
     if problem is None:
         return 0

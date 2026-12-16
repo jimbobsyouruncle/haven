@@ -58,12 +58,29 @@ class DependencyGuardTest(unittest.TestCase):
         self.stub("return None\n")
         self.assertEqual(self.run_guard("enforce").returncode, 0)
 
-    def test_volume_selection_warns_by_default(self):
+    def test_volume_selection_fails_startup_by_default(self):
         self.stub(f"return Path({str(self.volume_venv)!r})\n")
         result = self.run_guard()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("refusing to start", result.stderr)
+        self.assertIn(str(self.volume_venv), result.stderr)
+
+    def test_empty_mode_is_enforce(self):
+        self.stub(f"return Path({str(self.volume_venv)!r})\n")
+        self.assertEqual(self.run_guard("").returncode, 1)
+
+    def test_explicit_warn_override_still_starts(self):
+        self.stub(f"return Path({str(self.volume_venv)!r})\n")
+        result = self.run_guard("warn")
         self.assertEqual(result.returncode, 0)
         self.assertIn("WARNING", result.stderr)
         self.assertIn(str(self.volume_venv), result.stderr)
+
+    def test_payload_selection_passes_by_default(self):
+        self.stub(f"return Path({str(self.payload)!r})\n")
+        result = self.run_guard()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
 
     def test_volume_selection_refused_in_enforce(self):
         self.stub(f"return Path({str(self.volume_venv)!r})\n")
@@ -83,10 +100,12 @@ class DependencyGuardTest(unittest.TestCase):
 
     def test_resolver_error_is_reported_not_ignored(self):
         self.stub("raise RuntimeError('cannot read dependency environment')\n")
-        warned = self.run_guard()
+        refused = self.run_guard()
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("cannot resolve", refused.stderr)
+        warned = self.run_guard("warn")
         self.assertEqual(warned.returncode, 0)
         self.assertIn("cannot resolve", warned.stderr)
-        self.assertEqual(self.run_guard("enforce").returncode, 1)
 
     def test_missing_resolver_fails_in_enforce(self):
         # A pin bump that drops pm.environments must not pass silently.
