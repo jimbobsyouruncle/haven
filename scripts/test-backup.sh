@@ -1327,6 +1327,191 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------
+# hermes_data ownership (#343): doctor counts and restore ownership.
+#
+#   own1) doctor.sh's hermes_data_ownership_counts counts as expected only the
+#         exact root-owned 0755 secret-guard directory and file of each
+#         non-dot profile; every other non-HAVEN_UID entry, including a guard
+#         with the wrong owner, mode, type or depth, stays foreign. A stub find
+#         supplies uid-0 records, which an unprivileged run cannot create.
+#   own2) real find output parses (runs unprivileged on a scratch tree).
+#   own3) restore.sh's restore_hermes_ownership, invoked as a uid other than
+#         HAVEN_UID, targets HAVEN_UID:HAVEN_GID, never the invoker, and puts
+#         only real (non-symlink) guard entries of non-dot profiles back to
+#         root:root 0755. Without HAVEN_UID it keeps the legacy invoker chown.
+#         A failed chown warns and records restore_hermes_ownership_failed.
+#   own4) with --canvas-root (CI, sudo): a real root-run restore ends with
+#         HAVEN_UID ownership plus root-owned guard entries, and the doctor
+#         count over that tree is "0 4".
+# ---------------------------------------------------------------------------
+OWN="$TMPROOT/own"
+OWN_STUB="$OWN/stub"
+mkdir -p "$OWN_STUB"
+sed -n '/^hermes_data_ownership_counts() {/,/^}/p' "$REPO_SRC/doctor.sh" > "$OWN/counts.sh"
+sed -n '/^restore_hermes_ownership() {/,/^}/p' "$REPO_SRC/backup/restore.sh" > "$OWN/restore-own.sh"
+assert "own: doctor counting function extracted" grep -q '^}' "$OWN/counts.sh"
+assert "own: restore ownership function extracted" grep -q '^}' "$OWN/restore-own.sh"
+
+# own1: stub find replays NUL-separated "%U %m %y %P" records, and only when
+# asked for exactly the entries not owned by the configured uid.
+cat > "$OWN_STUB/find" <<'EOF'
+#!/usr/bin/env bash
+[[ "$1" == "$OWN_DIR" && "$2" == "!" && "$3" == -uid && "$4" == 999 && "$5" == -printf ]] || exit 9
+cat "$OWN_RECORDS"
+EOF
+chmod +x "$OWN_STUB/find"
+own_counts() {  # own_counts <records-file>
+  # shellcheck disable=SC2016 # $1/$2 expand in the child shell, not here.
+  env PATH="$OWN_STUB:$PATH" OWN_DIR="$OWN/hd" OWN_RECORDS="$1" \
+    bash -c 'source "$1"; hermes_data_ownership_counts "$2" 999' _ "$OWN/counts.sh" "$OWN/hd"
+}
+printf '%s\0' \
+  '0 755 d profiles/builder/agent-hooks' \
+  '0 755 f profiles/builder/agent-hooks/secret-guard.py' \
+  '0 755 d profiles/reviewer two/agent-hooks' \
+  '0 755 f profiles/reviewer two/agent-hooks/secret-guard.py' > "$OWN/guard-only"
+printf '%s\0' \
+  '0 755 d profiles/builder/agent-hooks' \
+  '0 755 f profiles/builder/agent-hooks/secret-guard.py' \
+  '0 755 d profiles/reviewer two/agent-hooks' \
+  '0 755 f profiles/reviewer two/agent-hooks/secret-guard.py' \
+  '0 4755 f profiles/a/agent-hooks/secret-guard.py' \
+  '0 775 d profiles/b/agent-hooks' \
+  '1000 755 f profiles/c/agent-hooks/secret-guard.py' \
+  '0 755 l profiles/d/agent-hooks/secret-guard.py' \
+  '0 755 f profiles/e/agent-hooks' \
+  '0 755 d profiles/f/agent-hooks/secret-guard.py' \
+  '0 755 f profiles/g/h/agent-hooks/secret-guard.py' \
+  '0 755 f profiles/.hidden/agent-hooks/secret-guard.py' \
+  $'0 755 d profiles/n/agent-hooks\nx' \
+  '0 755 f profiles/u/agent-hooks/other.py' \
+  '0 755 f agent-hooks/secret-guard.py' \
+  '0 600 f profiles/builder/.env' \
+  '0 755 d ' > "$OWN/mixed"
+: > "$OWN/none"
+mkdir -p "$OWN/hd"
+assert "own1: only expected guard entries -> 0 foreign, 4 guard" test "$(own_counts "$OWN/guard-only")" = "0 4"
+assert "own1: wrong owner/mode/type/depth/dot/newline/other guard copies stay foreign" \
+  test "$(own_counts "$OWN/mixed")" = "13 4"
+assert "own1: nothing foreign -> 0 0" test "$(own_counts "$OWN/none")" = "0 0"
+
+# own2: the real find format parses. Every entry here belongs to the test
+# account, so as the configured uid nothing is foreign, and against any other
+# uid every entry (even a 0755 agent-hooks path, not root-owned) is foreign.
+mkdir -p "$OWN/real/profiles/p/agent-hooks"
+printf 'x\n' > "$OWN/real/profiles/p/agent-hooks/secret-guard.py"
+chmod 0755 "$OWN/real/profiles/p/agent-hooks" "$OWN/real/profiles/p/agent-hooks/secret-guard.py"
+# shellcheck disable=SC2016 # $1..$3 expand in the child shell, not here.
+own_real() { bash -c 'source "$1"; hermes_data_ownership_counts "$2" "$3"' _ "$OWN/counts.sh" "$OWN/real" "$1"; }
+if (( EUID != 0 )); then
+  assert "own2: real find, own uid -> 0 0" test "$(own_real "$(id -u)")" = "0 0"
+  assert "own2: real find, other uid -> all 5 entries foreign" test "$(own_real 65534)" = "5 0"
+fi
+
+# own3: chown/chmod are stubs that log argv; id reports an invoker uid that
+# differs from HAVEN_UID, so a target derived from the invoker is visible.
+cat > "$OWN_STUB/chown" <<'EOF'
+#!/usr/bin/env bash
+printf 'chown %s\n' "$*" >> "$OWN_LOG"
+exit "${OWN_CHOWN_RC:-0}"
+EOF
+cat > "$OWN_STUB/chmod" <<'EOF'
+#!/usr/bin/env bash
+printf 'chmod %s\n' "$*" >> "$OWN_LOG"
+EOF
+cat > "$OWN_STUB/id" <<'EOF'
+#!/usr/bin/env bash
+echo 4242
+EOF
+rm -f "$OWN_STUB/find"
+chmod +x "$OWN_STUB/chown" "$OWN_STUB/chmod" "$OWN_STUB/id"
+OD="$OWN/data"
+OH="$OD/hermes_data"
+mkdir -p "$OH/profiles/builder/agent-hooks" "$OH/profiles/.hidden/agent-hooks" \
+         "$OH/profiles/linked" "$OH/profiles/sl/agent-hooks" "$OWN/elsewhere"
+printf 'x\n' > "$OH/profiles/builder/agent-hooks/secret-guard.py"
+printf 'x\n' > "$OWN/elsewhere/secret-guard.py"
+ln -s "$OWN/elsewhere" "$OH/profiles/linked/agent-hooks"
+ln -s "$OWN/elsewhere/secret-guard.py" "$OH/profiles/sl/agent-hooks/secret-guard.py"
+own_restore() {  # own_restore <env K=V...>
+  : > "$OWN_LOG"
+  OWN_RC=0
+  # shellcheck disable=SC2016 # $1 expands in the child shell, not here.
+  env PATH="$OWN_STUB:$PATH" OWN_LOG="$OWN_LOG" HAVEN_DATA_DIR="$OD" "$@" \
+    bash -c 'set -Eeuo pipefail
+      warn() { echo "WARN $*"; }; ok() { echo "OK $*"; }
+      event() { echo "EVENT $*"; }
+      source "$1"; restore_hermes_ownership' _ "$OWN/restore-own.sh" > "$TMPROOT/out" 2>&1 || OWN_RC=$?
+}
+OWN_LOG="$OWN/calls.log"
+own_restore HAVEN_UID=999 HAVEN_GID=983
+check "own3: configured restore ownership succeeds" 0 "$OWN_RC"
+assert "own3: tree goes to HAVEN_UID:HAVEN_GID, symlinks not followed" \
+  test "$(head -n1 "$OWN_LOG")" = "chown -R -P 999:983 $OH"
+assert "own3: the invoking uid is never a target" bash -c "! grep -q 4242 '$OWN_LOG'"
+assert "own3: guard directory back to root:root 0755" bash -c \
+  "grep -Fxq 'chown -h 0:0 $OH/profiles/builder/agent-hooks' '$OWN_LOG' &&
+   grep -Fxq 'chmod 0755 $OH/profiles/builder/agent-hooks' '$OWN_LOG'"
+assert "own3: guard file back to root:root 0755" bash -c \
+  "grep -Fxq 'chown -h 0:0 $OH/profiles/builder/agent-hooks/secret-guard.py' '$OWN_LOG' &&
+   grep -Fxq 'chmod 0755 $OH/profiles/builder/agent-hooks/secret-guard.py' '$OWN_LOG'"
+assert "own3: dot profile, symlinked guard dir and symlinked guard file untouched" bash -c \
+  "! grep -Eq '\\.hidden|/linked/|/sl/agent-hooks/secret-guard' '$OWN_LOG' &&
+   grep -Fxq 'chown -h 0:0 $OH/profiles/sl/agent-hooks' '$OWN_LOG'"
+assert "own3: exactly 7 calls (tree; 2 real guard dirs and 1 real guard file, chown + chmod each)" \
+  test "$(grep -c '' "$OWN_LOG")" = 7
+assert "own3: success reported" grep -q '^OK hermes_data owned by HAVEN_UID=999' "$TMPROOT/out"
+
+own_restore HAVEN_UID=999 HAVEN_GID=
+assert "own3: HAVEN_GID unset changes the owner only" \
+  test "$(head -n1 "$OWN_LOG")" = "chown -R -P 999 $OH"
+
+own_restore HAVEN_UID= HAVEN_GID=
+check "own3: legacy restore ownership succeeds" 0 "$OWN_RC"
+assert "own3: legacy (no HAVEN_UID) keeps the invoker chown and nothing else" \
+  test "$(cat "$OWN_LOG")" = "chown -R -P 4242:4242 $OH"
+
+own_restore HAVEN_UID='9 9' HAVEN_GID=983
+assert "own3: non-numeric HAVEN_UID changes nothing and is reported" bash -c \
+  "test ! -s '$OWN_LOG' && grep -q 'reason=invalid_identity' '$TMPROOT/out'"
+
+own_restore HAVEN_UID=999 HAVEN_GID=983 OWN_CHOWN_RC=1
+check "own3: a chown failure does not abort the restore" 0 "$OWN_RC"
+assert "own3: a chown failure warns and records the event" bash -c \
+  "grep -q '^WARN Could not set hermes_data' '$TMPROOT/out' &&
+   grep -q 'restore_hermes_ownership_failed reason=chown_failed' '$TMPROOT/out' &&
+   ! grep -q '^OK ' '$TMPROOT/out'"
+
+if [[ ${1:-} == --canvas-root ]]; then
+  # own4: the real chown, as root, in an isolated temporary destination.
+  RD="$TMPROOT/own-root-data"
+  RH="$RD/hermes_data"
+  mkdir -p "$RH/profiles/builder/agent-hooks" "$RH/profiles/reviewer/agent-hooks" "$RH/kanban"
+  printf 'x\n' > "$RH/profiles/builder/agent-hooks/secret-guard.py"
+  printf 'x\n' > "$RH/profiles/reviewer/agent-hooks/secret-guard.py"
+  printf 'k\n' > "$RH/profiles/builder/.env"
+  printf 'd\n' > "$RH/kanban/state.db"
+  chmod 0700 "$RH/profiles/reviewer/agent-hooks"  # drifted mode is repaired
+  own4_rc=0
+  # shellcheck disable=SC2024 # Keep fixture logs owned by the test account.
+  sudo -n env HAVEN_DATA_DIR="$RD" HAVEN_UID=24568 HAVEN_GID=24569 \
+    bash -c 'set -Eeuo pipefail
+      warn() { echo "WARN $*"; }; ok() { echo "OK $*"; }; event() { echo "EVENT $*"; }
+      source "$1"; restore_hermes_ownership' _ "$OWN/restore-own.sh" > "$TMPROOT/out" 2>&1 || own4_rc=$?
+  check "own4: root-run restore ownership succeeds" 0 "$own4_rc"
+  assert "own4: data owned by HAVEN_UID:HAVEN_GID" test \
+    "$(stat -c '%u:%g' "$RH" "$RH/kanban/state.db" "$RH/profiles/builder/.env" | sort -u)" = 24568:24569
+  assert "own4: guard entries root:root 0755" test \
+    "$(stat -c '%u:%g:%a' "$RH"/profiles/*/agent-hooks "$RH"/profiles/*/agent-hooks/secret-guard.py | sort -u)" = 0:0:755
+  assert "own4: doctor counts nothing foreign over the restored tree" test \
+    "$(sudo -n bash -c 'source "$1"; hermes_data_ownership_counts "$2" 24568' _ "$OWN/counts.sh" "$RH")" = "0 4"
+  sudo -n chown 0:0 "$RH/kanban/state.db"
+  assert "own4: doctor still counts a stray root-owned file" test \
+    "$(sudo -n bash -c 'source "$1"; hermes_data_ownership_counts "$2" 24568' _ "$OWN/counts.sh" "$RH")" = "1 4"
+  sudo -n rm -rf -- "$RD"
+fi
+
+# ---------------------------------------------------------------------------
 if [[ "$FAILURES" -ne 0 ]]; then
   echo "FAILURES: $FAILURES" >&2
   exit 1

@@ -158,6 +158,7 @@
 - check_canvas_copy()
 - hermes_backup_path()
 - restore_home_dir()
+- restore_hermes_ownership()
 
 ## caddy/Dockerfile
 - FROM caddy AS builder
@@ -208,6 +209,7 @@
 - fail()
 - env_get()
 - env_key_state()
+- hermes_data_ownership_counts()
 - cleanup_runpod_tmp()
 - runpod_skip()
 - runpod_key_check()
@@ -851,6 +853,10 @@
 - docker_log_lacks()
 - run_safety_restore()
 - run_restore_env()
+- own_counts()
+- own_real()
+- own_restore()
+- event()
 
 ## scripts/test-bootstrap.sh
 - have()
