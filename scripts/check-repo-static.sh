@@ -19,7 +19,10 @@
 #                       every site and handle; trusted_proxies stays absent
 #   hermes-autostart    hermes/Dockerfile pins the gateway to the default profile
 #   webui-pin           hermes/Dockerfile pins the WebUI to the /opt agent,
-#                       fails closed, and installs shellcheck
+#                       fails closed, installs shellcheck, disables runtime
+#                       dependency installs and runs the dependency guard,
+#                       whose offline fixtures (hermes/test_dependency_guard.py)
+#                       must pass
 #   no-tracked-secrets  .env, local data, backup credentials and staging are
 #                       not tracked
 #
@@ -196,9 +199,12 @@ check_webui_pin() {
     'ENV HERMES_WEBUI_PYTHON="${HERMES_INSTALL_DIR}/.hermes/venv/bin/python"' \
     'ENV HERMES_WEBUI_SERVER_CWD="/root/.hermes/webui"' \
     'ENV HERMES_WEBUI_DISABLE_LOCAL_VENV=1' \
+    'ENV HERMES_DISABLE_LAZY_INSTALLS=1' \
+    'COPY dependency-guard.py /usr/local/lib/haven/hermes-dependency-guard.py' \
+    '-I -B /usr/local/lib/haven/hermes-dependency-guard.py /opt/hermes-agent || exit 1; hermes -p default gateway run' \
     'ENV HERMES_HOME="/root/.hermes"' \
     'ARG HERMES_WEBUI_COMMIT=1e2e4dde6520e5d96bb5b20dfb2f65aa890eeb5e'; do
-    if ! grep -Fq "$needle" hermes/Dockerfile; then
+    if ! grep -Fq -- "$needle" hermes/Dockerfile; then
       echo "::error::hermes/Dockerfile is missing: ${needle}"
       fail=1
     fi
@@ -212,6 +218,11 @@ check_webui_pin() {
   # cleaned, so a dropped package cannot be added back later.
   if ! grep -Fq 'shellcheck && \' hermes/Dockerfile; then
     echo "::error::hermes/Dockerfile does not install shellcheck in its apt package list"
+    fail=1
+  fi
+  # The guard decides whether Hermes starts on data-volume code (#331).
+  if ! python3 -B hermes/test_dependency_guard.py >/dev/null 2>&1; then
+    echo "::error::hermes/test_dependency_guard.py failed; run it for details"
     fail=1
   fi
   return "$fail"

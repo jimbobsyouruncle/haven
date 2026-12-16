@@ -260,8 +260,28 @@
 - def fail_closed(reason)
 - def main()
 
+## hermes/dependency-guard.py
+- def _inside(path, root)
+- def find_problem(install_dir)
+- def main(argv)
+
 ## hermes/docker-compose.hermes.yml
 - hermes
+
+## hermes/test_dependency_guard.py
+- class DependencyGuardTest(TestCase)
+  - def setUp(self)
+  - def tearDown(self)
+  - def stub(self, body)
+  - def run_guard(self, mode)
+  - def test_payload_selection_passes_silently_in_enforce(self)
+  - def test_no_committed_selection_passes(self)
+  - def test_volume_selection_warns_by_default(self)
+  - def test_volume_selection_refused_in_enforce(self)
+  - def test_unknown_mode_fails_closed(self)
+  - def test_symlink_escaping_install_is_outside(self)
+  - def test_resolver_error_is_reported_not_ignored(self)
+  - def test_missing_resolver_fails_in_enforce(self)
 
 ## install.sh
 - tls_flag_value()
