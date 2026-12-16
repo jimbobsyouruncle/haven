@@ -18,7 +18,12 @@ services:
       - 1.1.1.1
       - 1.0.0.1
     networks:
-      - persona
+      persona:
+        # The reserved address behind its reviewed browser route (./route).
+        ipv4_address: ${PERSONA_HERMES_IP:?Reserve the browser route first}
+    # Only the WebUI port. The image CMD binds it on 0.0.0.0:8501.
+    expose:
+      - "8501"
     volumes:
       # Hermes keeps its private state in the persona directory.
       - type: bind

@@ -1,0 +1,4 @@
+# Reviewed browser route: https://<persona>-hermes.<TLS_DOMAIN> after Haven login.
+# host: hostname label; slot: reserved address in the persona /28; port: WebUI.
+# Only the WebUI (8501) is routed; the gateway API (8642) stays unreachable.
+host=hermes slot=4 port=8501

@@ -62,7 +62,8 @@ The launcher prints `import persona_app PERSONA HOST ADDRESS PORT` for each
 route, and `scripts/persona-routes.sh` writes those lines to the persona's
 Caddy route file from the same derivation. Caddy imports it behind the Haven login, strips Haven's cookie and the
 `Authorization` header before the app, and drops any Haven cookie the app tries
-to set. FileBrowser uses `host=files slot=2 port=8080`. The older
+to set. FileBrowser uses `host=files slot=2 port=8080` and the Hermes WebUI
+`host=hermes slot=4 port=8501`; Hermes' gateway API port is never routed. The older
 `persona_files` import keeps working for its hostname but needs the new address.
 
 Persona state survives when apps are stopped, updated or disabled. Disabling an

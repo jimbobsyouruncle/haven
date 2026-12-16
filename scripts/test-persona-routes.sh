@@ -82,7 +82,7 @@ check() {
 calls() { grep -c -- "$1" "$log" || true; }
 legacy='import persona_files alpha 10.231.28.34'
 # 10.231.64.0/18 + UID*16 + slot: UID 900 -> 10.231.120.64/28, 901 -> .80/28.
-alpha='import persona_app alpha files 10.231.120.66 8080'
+alpha=$'import persona_app alpha files 10.231.120.66 8080\nimport persona_app alpha hermes 10.231.120.68 8501'
 beta=$'import persona_app beta files 10.231.120.82 8080\nimport persona_app beta sample 10.231.120.83 8000'
 
 # Dry run on a legacy file: shows the diff and commands, changes nothing.
@@ -141,7 +141,9 @@ check "each route is checked against the local proxy" \
 check "the check ignores outbound proxies" grep -q -- "--noproxy \\*" "$log"
 check "each route's login redirect is reported" \
   grep -qx 'https://alpha-files.fixture.test/: redirects to Haven login when signed out' "$scratch/out"
-check "three routes are verified" test "$(calls '^curl ')" = 3
+check "the Hermes WebUI route is checked signed out" \
+  grep -qx 'https://alpha-hermes.fixture.test/: redirects to Haven login when signed out' "$scratch/out"
+check "four routes are verified" test "$(calls '^curl ')" = 4
 
 # Idempotent: a second run rewrites nothing and does not reload Caddy.
 : > "$log"
@@ -149,7 +151,7 @@ before="$(stat -c '%i %Y' "$routes/alpha.caddy" "$routes/beta.caddy")"
 check "an already-current run succeeds" "${run[@]}" > "$scratch/out"
 check "current files are left unchanged" test "$(stat -c '%i %Y' "$routes/alpha.caddy" "$routes/beta.caddy")" = "$before"
 check "an unchanged run does not validate or reload" test "$(calls 'caddy ')" = 0
-check "an unchanged run still verifies the routes" test "$(calls '^curl ')" = 3
+check "an unchanged run still verifies the routes" test "$(calls '^curl ')" = 4
 check "an unchanged run says so" grep -qx 'No route file changes; Caddy not reloaded.' "$scratch/out"
 
 # One named persona: only its file is touched.
@@ -159,7 +161,7 @@ printf 'stale\n' > "$routes/beta.caddy"
 check "a named persona run succeeds" "${run[@]}" alpha > "$scratch/out"
 check "the named persona is migrated" test "$(cat "$routes/alpha.caddy")" = "$alpha"
 check "another persona's file is untouched" test "$(cat "$routes/beta.caddy")" = stale
-check "only the named persona's route is verified" test "$(calls '^curl ')" = 1
+check "only the named persona's routes are verified" test "$(calls '^curl ')" = 2
 if "${run[@]}" missing > /dev/null 2>&1; then check "an undeclared persona is refused" false; fi
 if "${run[@]}" ../alpha > /dev/null 2>&1; then check "an unsafe persona name is refused" false; fi
 "${run[@]}" > /dev/null
