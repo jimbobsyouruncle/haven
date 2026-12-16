@@ -144,14 +144,22 @@ lines printed for your persona. Their addresses remain stable across container
 recreation and internet setting changes.
 
 On a Haven installation with authenticated HTTPS and wildcard DNS and TLS
-coverage for `TLS_DOMAIN`, save those lines as a root-owned
-`$HAVEN_DATA_DIR/caddy/persona-files/assistant.caddy`. Keep the directory and
-route files writable only by the operator. Apply the change to the running
-proxy with:
+coverage for `TLS_DOMAIN`, write those lines to the persona's route file and
+apply them to the running proxy with:
 
 ```bash
-sudo docker exec haven-proxy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo ./scripts/persona-routes.sh --dry-run assistant   # show the diff and commands
+sudo ./scripts/persona-routes.sh assistant             # or omit the name for every persona
 ```
+
+The script derives the lines from the declaration and the reviewed routes, as
+the launcher does, and writes a root-owned
+`$HAVEN_DATA_DIR/caddy/persona-files/assistant.caddy` atomically. It validates
+and reloads Caddy through `docker exec haven-proxy`, then checks that each
+route sends a signed-out request to Haven login. On a validation or reload
+error it restores the previous file and exits non-zero. A second run with no
+change rewrites nothing and does not reload. Keep the directory and route
+files writable only by root.
 
 Open `https://assistant-files.<TLS_DOMAIN>` and sign in to Haven before using
 FileBrowser's own account. Other routed apps use `assistant-<host>`, for
@@ -163,7 +171,8 @@ The dedicated Caddy subnet is `10.231.32.0/29`, and each persona with a browser
 route reserves a `/28` from `10.231.64.0/18`. Keep those ranges clear of
 existing host, VPN and Docker routes. Before #337, FileBrowser subnets came
 from `10.231.0.0/19`. The first reconcile after that upgrade moves such a
-persona to its `/28`, and its old `import persona_files ...` line must be
-replaced with the printed lines. To remove access, remove the persona's
-`.caddy` file and reload Caddy before manually deleting its reserved Docker
+persona to its `/28`; then run `sudo ./scripts/persona-routes.sh` to replace
+its old `import persona_files ...` line. To remove access, remove the routed
+apps or disable the persona and run the script, which removes a `.caddy` file
+with no routes and reloads Caddy, before manually deleting its reserved Docker
 network. The launcher retains the network on normal teardown.

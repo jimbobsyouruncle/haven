@@ -64,13 +64,16 @@ app's configuration does not affect another's.
   as root and keep it owned by the persona UID with mode `0600`. Then restart
   the persona's apps with `sudo ./scripts/persona-hermes.sh up < "$d"`.
   Reconcile alone does not restart an unchanged app.
-- **Browser routes (FileBrowser, `sample-web`):** reconcile prints one line
-  per enabled app with a browser route, such as
-  `Caddy route: import persona_app research files <address> 8080`. Save every
-  printed `import ...` part, one per line, as root-owned
-  `$HAVEN_DATA_DIR/caddy/persona-files/research.caddy` and reload Caddy:
-  `sudo docker exec haven-proxy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile`.
-  Repeat this whenever you add or remove a routed app. Open
+- **Browser routes (FileBrowser, `sample-web`):** after reconcile, write the
+  persona's Caddy route file and reload Caddy with
+  `sudo ./scripts/persona-routes.sh research`. Add `--dry-run` first to see the
+  change and the commands without making them. The script derives one
+  `import persona_app ...` line per enabled app with a browser route, writes
+  root-owned `$HAVEN_DATA_DIR/caddy/persona-files/research.caddy`, validates
+  and reloads Caddy, and checks that each route sends a signed-out browser to
+  Haven login. On a validation or reload error it restores the previous file.
+  Run it again whenever you add or remove a routed app; with no change it
+  rewrites nothing and does not reload. Open
   `https://research-<host>.<TLS_DOMAIN>`, for example `research-files`, and
   sign in to Haven. Then create FileBrowser's own account.
 - **Shared files:** Hermes sees `projects` as `/root/workspace` and FileBrowser
@@ -108,16 +111,17 @@ deployment.
 - **Remove the declaration:** disable the persona first. Haven never deletes
   persona data.
 
-To remove an app's browser route, delete its line from the persona's `.caddy`
-file, or the whole file for every route, and reload Caddy.
+To remove an app's browser route, remove the app and run
+`sudo ./scripts/persona-routes.sh research`. A persona with no routed apps,
+including a disabled one, has its `.caddy` file removed.
 
 **Upgrading from a FileBrowser-only route:** route addresses now come from a
 larger per-persona range. The first reconcile after the upgrade restarts a
-persona that has FileBrowser to move it to its new network and address. Replace
-the old `import persona_files ...` line with the printed
-`import persona_app ...` line(s) and reload Caddy. The hostname stays
-`<persona>-files`. Until then, the browser route fails closed with a gateway
-error.
+persona that has FileBrowser to move it to its new network and address. Then
+run `sudo ./scripts/persona-routes.sh` to replace each old
+`import persona_files ...` line with the derived `import persona_app ...`
+line(s) and reload Caddy. The hostname stays `<persona>-files`. Until then,
+the browser route fails closed with a gateway error.
 
 ## 6. Add another persona
 

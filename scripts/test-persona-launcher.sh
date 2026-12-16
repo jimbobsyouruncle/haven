@@ -203,5 +203,7 @@ if "$root/scripts/persona-reconcile.sh" > /dev/null 2>&1; then check "a writable
 
 check "the real firewall derives the same route addresses offline" \
   python3 -B "$scripts/test-persona-firewall.py"
+check "the Caddy route files are regenerated from the reviewed routes" \
+  bash "$scripts/test-persona-routes.sh"
 
 printf 'All %d persona launcher checks passed.\n' "$pass"

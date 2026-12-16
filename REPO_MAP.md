@@ -218,6 +218,7 @@
 - scripts/persona-firewall.py - Apply Haven's existing bridge-firewall model to a persona network.
 - scripts/persona-hermes.sh - Manage one provisioned persona Compose project from a trusted operator declaration.
 - scripts/persona-reconcile.sh - Reconcile every operator-reviewed persona declaration during normal deployment.
+- scripts/persona-routes.sh - Regenerate each declared persona's Caddy route file from its reviewed app
 - scripts/provision-persona.sh - Provision and verify a dedicated Haven persona identity and storage as root.
 - scripts/prune-conversations.sh - FILE: scripts/prune-conversations.sh
 - scripts/prune-docker-cache.sh - FILE: scripts/prune-docker-cache.sh
@@ -274,6 +275,7 @@
 - scripts/test-persona-hermes.sh - Run on the disposable ARM runner beside the existing Hermes smoke container.
 - scripts/test-persona-launcher.sh - Offline launcher and deployment-reconcile checks for declared persona apps.
 - scripts/test-persona-network.sh - Run only on a disposable CI Docker host. The firewall remains until teardown
+- scripts/test-persona-routes.sh - Offline checks for scripts/persona-routes.sh. Docker, curl and the
 - scripts/test-provision-persona.sh - Run as root in a disposable environment. Account mutations use only fixtures.
 - scripts/test-prune-conversations.sh - FILE: scripts/test-prune-conversations.sh
 - scripts/test-prune-docker-cache.sh - FILE: scripts/test-prune-docker-cache.sh
