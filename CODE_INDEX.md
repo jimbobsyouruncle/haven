@@ -82,32 +82,12 @@
   - def signed(self, exp)
   - def assert_login(self, location, original)
 - class VerifyTests(ServerCase)
-  - def test_old_cookie(self)
-  - def test_healthz_open(self)
-  - def test_valid_cookie(self)
-  - def test_bad_cookies(self)
-  - def test_next_rebuilt(self)
-  - def test_next_fallback(self)
-  - def test_cookie_signature(self)
 - class LoginTests(ServerCase)
-  - def test_form(self)
-  - def test_hostile_next(self)
-  - def test_success_cookie(self)
-  - def test_success_next(self)
-  - def test_generic_failure(self)
 - class RateLimitTests(ServerCase)
-  - def test_rate_limit(self)
 - class StartupTests(TestCase)
-  - def test_legacy_import(self)
-  - def test_aliases(self)
   - def child_env(self, **overrides)
-  - def test_env_exits(self)
-  - def test_valid_env_runs(self)
 - class ImageHealthcheckTests(ServerCase)
   - def probe(self, port)
-  - def test_image_probe_accepts_unauthenticated_health(self)
-  - def test_image_probe_rejects_unavailable_server(self)
-  - def test_image_probe_rejects_unhealthy_response(self)
 
 ## backup/backup-containers.sh
 - log()
@@ -209,11 +189,6 @@
   - def setUp(self)
   - def git(self, *args)
   - def commit(self)
-  - def test_reads_pinned_objects_including_hidden_files_not_worktree(self)
-  - def test_symlinks_refused_without_following(self)
-  - def test_non_utf8_cannot_disappear_from_coverage(self)
-  - def test_missing_revision_refuses(self)
-  - def test_registry_authority(self)
 
 ## docs/haven/rename/audit.py
 - def git(*args)
@@ -224,9 +199,6 @@
 
 ## docs/haven/rename/test_audit.py
 - class RegistryReferenceTests(TestCase)
-  - def test_registry_references(self)
-  - def test_deceptive_or_malformed_references(self)
-  - def test_registry_evidence_affects_classification(self)
 
 ## doctor.sh
 - section()
@@ -273,11 +245,6 @@
   - def setUp(self)
   - def stub(self, body)
   - def run_guard(self, mode)
-  - def test_pinned_or_absent_passes(self)
-  - def test_volume_refused_unless_warn(self)
-  - def test_symlink_escape_refused(self)
-  - def test_resolver_error_reported(self)
-  - def test_missing_resolver_refused(self)
 
 ## hermes/test_verify_pinned_extras.py
 - class VerifyPinnedExtrasTest(TestCase)
@@ -285,12 +252,6 @@
   - def record(self, extras)
   - def dist(site, name, version)
   - def verify(self, path)
-  - def test_complete_payload_passes(self)
-  - def test_nested_extras_expand(self)
-  - def test_missing_or_wrong_version_fails(self)
-  - def test_package_outside_install_fails(self)
-  - def test_unrecorded_or_undeclared_fails(self)
-  - def test_other_platform_skipped(self)
 
 ## hermes/verify-pinned-extras.py
 - def _marker_applies(marker)
@@ -902,9 +863,7 @@
 
 ## scripts/test-canvas-firewall.py
 - class CanvasFirewallTests(TestCase)
-  - def test_kernel_policy_and_drift(self)
   - def host_input_boundary(self, peer, fixture)
-  - def test_missing_bridge_does_not_modify_rules(self)
 
 ## scripts/test-canvas-recovery.sh
 - wait_for()
@@ -948,13 +907,6 @@
 ## scripts/test-ci-components.py
 - class SelectionTests(TestCase)
   - def selected(self, *paths)
-  - def test_representative_boundaries(self)
-  - def test_shared_unknown_security_and_ci_are_full(self)
-  - def test_cli_git_diff_deletion_rename_and_invalid_base(self)
-  - def test_selected_workflow_steps(self)
-  - def test_aggregate_gate_fails_closed(self)
-  - def test_workflow_contract(self)
-  - def test_non_pr_source_validation_always_runs_full(self)
 
 ## scripts/test-ci-parity.sh
 - record()
@@ -984,9 +936,6 @@
   - def commit(self)
   - def deploy(self, fail)
   - def assert_persistent_data(self)
-  - def test_converges_to_exact_main_and_keeps_validated_render(self)
-  - def test_failure_releases_locks_and_next_deploy_ignores_old_journal(self)
-  - def test_refuses_persistent_overlap_unrestricted_ssh_and_checkout_collision(self)
 
 ## scripts/test-deploy-image-gate.sh
 - probes_used()
@@ -1435,15 +1384,6 @@
   - def setUp(self)
   - def request(self, path, method)
   - def write_success(self, age)
-  - def test_live_state_and_minimal_output(self)
-  - def test_no_other_api_or_methods(self)
-  - def test_probe_errors_do_not_leak(self)
-  - def test_stale_socket_recovery_and_active_refusal(self)
-  - def test_refuse_nonprivate_foreign_and_symlink_directory(self)
-  - def test_do_not_replace_files_or_symlinks(self)
-  - def test_cleanup_preserves_replacement(self)
-  - def test_partial_request_times_out(self)
-  - def test_private_probe_with_real_curl(self)
 
 ## status/test_hub_urls.py
 - def ok(msg)

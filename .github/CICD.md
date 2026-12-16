@@ -210,7 +210,9 @@ Dependabot also proposes supported Dockerfile base image updates. These pins sti
 
 The **Agent context** workflow (`workflows/agent-context.yml`) enforces that they are fresh. On every pull request to `main` it checks out the generator at a pinned commit from `jimbobsyouruncle/shared-actions`, runs the fixture test (`scripts/test-check-agent-context.sh`), and runs `scripts/check-agent-context.sh` against the committed maps. The checker uses the same Haven wrapper as local regeneration. It preserves Dockerfile base image names and stage structure while omitting image tags and digests. Read the Dockerfiles for current pins.
 
-The check prints nothing and exits `0` when both maps match a fresh run. It exits `1` when a map is stale or missing, or when a retired `CONSOLIDATED_*.md` is still tracked. It exits `2` on a usage error or a generator failure (including a size overflow over `--max-bytes 30720`).
+Each map has one size limit, `MAX_BYTES` (30720 bytes) in `scripts/generate-agent-context.py`. Local regeneration and the check both enforce it, and both print each map's size and remaining headroom. Python test files keep their paths, classes and helpers, but individual `test_*` case names are omitted to leave room for production symbols. When headroom runs low, trim low-value entries in the wrapper before raising the limit, and never weaken the freshness comparison.
+
+The check exits `0` when both maps match a fresh run. It exits `1` when a map is stale or missing, or when a retired `CONSOLIDATED_*.md` is still tracked. It exits `2` on a usage error or a generator failure, including a map over the size limit.
 
 For each implementation PR update, including documentation-only changes, finish editing and stage intended additions and removals. From the repository root, set `GENERATOR` to the absolute path to the `agent-context/generate.py` at the exact commit pinned in `workflows/agent-context.yml`. Then regenerate and verify the maps before committing and pushing:
 
