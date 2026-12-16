@@ -260,8 +260,44 @@
 - def fail_closed(reason)
 - def main()
 
+## hermes/dependency-guard.py
+- def _inside(path, root)
+- def find_problem(install_dir)
+- def main(argv)
+
 ## hermes/docker-compose.hermes.yml
 - hermes
+
+## hermes/test_dependency_guard.py
+- class DependencyGuardTest(TestCase)
+  - def setUp(self)
+  - def stub(self, body)
+  - def run_guard(self, mode)
+  - def test_pinned_or_absent_passes(self)
+  - def test_volume_refused_unless_warn(self)
+  - def test_symlink_escape_refused(self)
+  - def test_resolver_error_reported(self)
+  - def test_missing_resolver_refused(self)
+
+## hermes/test_verify_pinned_extras.py
+- class VerifyPinnedExtrasTest(TestCase)
+  - def setUp(self)
+  - def record(self, extras)
+  - def dist(site, name, version)
+  - def verify(self, path)
+  - def test_complete_payload_passes(self)
+  - def test_nested_extras_expand(self)
+  - def test_missing_or_wrong_version_fails(self)
+  - def test_package_outside_install_fails(self)
+  - def test_unrecorded_or_undeclared_fails(self)
+  - def test_other_platform_skipped(self)
+
+## hermes/verify-pinned-extras.py
+- def _marker_applies(marker)
+- def requirements(pyproject, extra)
+- def recorded_extras(install_dir)
+- def verify(install_dir, extra, search_path)
+- def main(argv)
 
 ## install.sh
 - tls_flag_value()

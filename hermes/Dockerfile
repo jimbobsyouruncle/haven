@@ -364,6 +364,30 @@ ENV HERMES_HOME="/root/.hermes"
 # accepts in place of PyYAML, so this only ever fires on a broken image.
 ENV HERMES_WEBUI_DISABLE_LOCAL_VENV=1
 
+# --- Never install dependencies at runtime onto the data volume ---------------
+# Hermes' package manager installs a missing optional extra ON FIRST USE and
+# commits the new dependency generation under $HERMES_HOME/installs/<key>/,
+# which is the hermes_data volume. hermes_bootstrap then activates that
+# committed generation at every WebUI boot, so PID 1 loads Python from a
+# runtime-writable, persisted path instead of the pinned /opt install, and the
+# code survives image rebuilds (issue #331). pm documents this variable as the
+# Docker kill switch (pm/install.py::lazy_installs_allowed); with it, pm refuses
+# on-demand installs and the feature reports its install hint instead. An extra
+# Hermes needs belongs in this image, at a pin.
+ENV HERMES_DISABLE_LAZY_INSTALLS=1
+
+# Start-time check that the committed dependency selection is still the pinned
+# /opt payload (see hermes/dependency-guard.py). Root-owned, read by the
+# runtime uid. It ENFORCES by default: a data-volume selection stops the
+# container. HAVEN_HERMES_DEPENDENCY_GUARD=warn is a rollback-only override
+# (container env, no rebuild) that logs instead.
+COPY dependency-guard.py /usr/local/lib/haven/hermes-dependency-guard.py
+# Build-only check that the [all] extra ships in the payload (see below).
+COPY verify-pinned-extras.py /usr/local/lib/haven/hermes-verify-pinned-extras.py
+RUN chmod 0644 /usr/local/lib/haven/hermes-dependency-guard.py /usr/local/lib/haven/hermes-verify-pinned-extras.py \
+ && test "$(stat -c '%u' /usr/local/lib/haven/hermes-dependency-guard.py)" = "0" \
+ && test "$(stat -c '%u' /usr/local/lib/haven/hermes-verify-pinned-extras.py)" = "0"
+
 EXPOSE 8501 8642
 
 USER ${HAVEN_UID}:${HAVEN_GID}
@@ -379,6 +403,27 @@ RUN set -eu; \
     cd "${HERMES_INSTALL_DIR}"; \
     resolved="$("${HERMES_INSTALL_DIR}/.hermes/venv/bin/python" -B -c 'import json; from pm.runtime import _resident_runtime; p, s = _resident_runtime(); print(json.dumps({"python": str(p), "sitePackages": str(s)}))')"; \
     echo "packaged PM runtime resolves: ${resolved}"
+
+# --- Fail the build if the dependency guard cannot prove the /opt selection ---
+# As the runtime uid, in enforce mode, against the image's empty HERMES_HOME:
+# pm's resolver must import and select the payload venv inside the pinned
+# install. A pin bump that renames the resolver breaks the build here, not the
+# start-time check on a host.
+RUN HAVEN_HERMES_DEPENDENCY_GUARD=enforce \
+    "${HERMES_INSTALL_DIR}/.hermes/venv/bin/python" -I -B \
+      /usr/local/lib/haven/hermes-dependency-guard.py "${HERMES_INSTALL_DIR}"
+
+# --- Fail the build unless the [all] extra ships in the pinned payload ---------
+# Lazy installs are off, so an extra missing here can never be added at runtime.
+# The Jarvis volume held a runtime install with extras ["all"] (#331). The
+# installer's bare `pm install` syncs [all] by default (pm/cli.py), hash-verified
+# from the upstream uv.lock at HERMES_COMMIT; this asserts it, as the runtime
+# uid with the payload interpreter: [all] is in the build's dependency record and
+# every requirement it expands to is installed inside /opt/hermes-agent, at the
+# exact version wherever pyproject pins `==`. Then log the payload venv size.
+RUN "${HERMES_INSTALL_DIR}/.hermes/venv/bin/python" -I -B \
+      /usr/local/lib/haven/hermes-verify-pinned-extras.py "${HERMES_INSTALL_DIR}" all \
+ && echo "payload venv size: $(du -sLh "${HERMES_INSTALL_DIR}/.hermes/venv" | cut -f1)"
 
 # The single start command. No compose `command:` overrides it. The gateway runs
 # in the background as the default profile -- a sticky named active profile
@@ -399,4 +444,8 @@ RUN set -eu; \
 #   - the target of every .leases symlink, so lease writes resolve.
 # `;` (not `&&`) keeps these ahead of the backgrounded gateway and the
 # foregrounded bootstrap.
-CMD ["bash", "-c", "mkdir -p \"${HERMES_WEBUI_SERVER_CWD:-/root/.hermes/webui}\"; for l in $(find /opt/hermes-agent/installs -type l -name .leases); do mkdir -p \"$(readlink \"$l\")\"; done; hermes -p default gateway run --replace & exec \"${HERMES_WEBUI_PYTHON}\" bootstrap.py --host 0.0.0.0 --foreground --no-browser --skip-agent-install 8501"]
+#
+# Then the dependency guard runs, before either process starts: by default a
+# committed data-volume dependency selection stops the container
+# (`|| exit 1`); only the explicit warn override lets it start.
+CMD ["bash", "-c", "mkdir -p \"${HERMES_WEBUI_SERVER_CWD:-/root/.hermes/webui}\"; for l in $(find /opt/hermes-agent/installs -type l -name .leases); do mkdir -p \"$(readlink \"$l\")\"; done; \"${HERMES_WEBUI_PYTHON}\" -I -B /usr/local/lib/haven/hermes-dependency-guard.py /opt/hermes-agent || exit 1; hermes -p default gateway run --replace & exec \"${HERMES_WEBUI_PYTHON}\" bootstrap.py --host 0.0.0.0 --foreground --no-browser --skip-agent-install 8501"]

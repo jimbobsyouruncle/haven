@@ -147,6 +147,106 @@ nothing is written under `/opt` at runtime, so `docker diff` stays clean. A buil
 that same resolver as the runtime uid, so an invalid or unreadable marker fails the image build
 rather than the deployed agent.
 
+### No runtime dependency installs; the dependency guard
+
+The **state** above lives on the volume, but **code** must not. Hermes' PM installs a missing
+optional extra on first use (`pm/extras.py::ensure_import` → `sync_venv`) and commits the new
+generation as `installs/<key>/environments/<uuid>/venv` under the same volume state dir, recorded
+in `installs/<key>/facts.json`. At every WebUI boot, `server.py` imports `hermes_bootstrap`, whose
+`activate_dependencies` puts that **committed** generation's `site-packages` first on `sys.path`.
+A volume-committed generation therefore makes PID 1 run Python from `/root/.hermes`, writable by
+the runtime uid and kept across image rebuilds. Doctor reports this as "Hermes WebUI (PID 1) is
+running code from the data volume" (issue #331).
+
+- `ENV HERMES_DISABLE_LAZY_INSTALLS=1` stops PM from creating such generations. A feature whose
+  extra is not in the image reports its install hint instead; add the extra to the image at a pin.
+- The image ships the **`[all]` extra** (cron, pty, mcp, uvloop, homeassistant, sms, acp, google,
+  web, youtube). That is the extra set the Jarvis volume install carried. The installer's bare
+  `pm install` syncs `[all]` by default, with every version taken from the upstream `uv.lock` at
+  `HERMES_COMMIT` and hash-verified. A build step runs `hermes/verify-pinned-extras.py` as the
+  runtime uid with the payload interpreter. It fails the build unless `[all]` is in the build's
+  dependency record and every requirement it expands to is installed inside `/opt/hermes-agent`
+  at the version pyproject pins (`==`). The build log then prints `payload venv size: …`.
+  Offline fixtures: `python3 hermes/test_verify_pinned_extras.py`. A pin bump re-runs the check
+  against the new lock.
+- `/usr/local/lib/haven/hermes-dependency-guard.py` (from `hermes/dependency-guard.py`) runs in
+  `CMD` before the gateway and the WebUI. It asks PM's own resolver (`committed_venv`) where the
+  committed selection points. It **enforces by default**: a selection outside `/opt/hermes-agent`,
+  or a resolver error, logs `haven dependency guard: refusing to start: …` and the container exits.
+  `HAVEN_HERMES_DEPENDENCY_GUARD=warn` is the only value that lets it start anyway (it logs
+  `haven dependency guard: WARNING: …`); unset, empty or any other value enforces. The compose
+  overlay passes the variable through from the stack env file, defaulting to `enforce`. The build
+  runs the guard in `enforce` mode as the runtime uid, so a pin bump that breaks the resolver fails
+  the build. Offline fixtures: `python3 hermes/test_dependency_guard.py`, also run by
+  `scripts/check-repo-static.sh webui-pin`.
+
+#### REQUIRED before merging or deploying this image: quarantine data-volume code
+
+The guard and the switch prevent new runtime code; they do not remove existing code. On a host
+whose volume already holds a committed generation, the enforcing guard **stops Hermes from
+starting**. So every existing host must be quarantined **before** the change that introduced the
+guard (#331) merges, because owner merge deploys. Run this on the host as the owner. Set the three
+variables to the host's own values; they are not recorded here.
+
+```bash
+APP_DIR=/path/to/haven            # the installation directory
+ENV_FILE=/path/to/stack.env       # the stack env file install.sh hands to docker compose
+HAVEN_DATA_DIR=/path/to/data      # the data root that holds hermes_data/
+KEY="$(printf %s /opt/hermes-agent | sha256sum | cut -c1-16)"   # ffad2f5543956651
+STATE="$HAVEN_DATA_DIR/hermes_data/installs/$KEY"
+
+# 1. Verified backup (system mode; in user mode run ./backup/backup.sh then ./backup/backup.sh --check).
+sudo systemctl start haven-backup-capture.service
+systemctl show -p Result haven-backup-capture.service    # must print Result=success
+sudo systemctl start haven-backup-check.service
+systemctl show -p Result haven-backup-check.service      # must print Result=success
+
+# 2. Stop Hermes.
+docker stop hermes-agent
+
+# 3. Record the extras the volume selection carries -- NAMES ONLY, never other contents.
+#    No facts.json means nothing is committed on the volume: skip to step 5.
+sudo test -f "$STATE/facts.json" && sudo jq -r '.packages.venv.extras // [] | .[]' "$STATE/facts.json"
+
+# 4. Move the selection and its generations, together, OUT of hermes_data. Keep them for rollback.
+Q="$HAVEN_DATA_DIR/hermes-quarantine-331-$(date -u +%Y%m%dT%H%M%SZ)"
+sudo install -d -m 0700 "$Q"
+sudo mv "$STATE/facts.json" "$STATE/environments" "$Q/"
+
+# 5. Recreate Hermes from the current image (no rebuild), then check the guard and Doctor.
+cd "$APP_DIR"
+docker compose -p haven --env-file "$ENV_FILE" --project-directory "$APP_DIR" \
+  -f docker-compose.yml -f openhands/docker-compose.openhands.yml -f hermes/docker-compose.hermes.yml \
+  up -d --no-build --force-recreate hermes
+docker logs hermes-agent 2>&1 | grep 'haven dependency guard' || echo 'guard: no findings'
+./doctor.sh
+```
+
+Doctor must show `✓ Hermes WebUI (PID 1) mapped Python paths are under /opt/hermes-agent`.
+Confirm that chat history, settings and workspace are intact. Step 3 printing `all`, or nothing,
+needs no image change: `[all]` already ships in the image. Any other extra name it prints must be
+added to the image at a pin before merge. It must not be reinstalled at runtime.
+
+What to leave alone. `<key>` is the first 16 hex characters of the sha256 of the install path,
+so `ffad2f5543956651` is `/opt/hermes-agent`. Any other `installs/<key>/` belongs to another tree.
+For example, `8a4017c4cabfe15f` is the old `/root/.hermes/hermes-agent` copy kept for rollback.
+Nothing in the image reads those. `installs/<key>/pm-runtime/` (`selected.json`,
+`generations/<id>/`) is PM's own helper interpreter, which runs only as a child process and is
+never put on an import path. For `/opt` it is never consulted at all: `/opt/manifest.json` makes
+PM use the image's root-owned `/opt/pm-runtime`, and a broken `/opt/pm-runtime` raises an error
+rather than falling back to the volume. The guard therefore checks only `facts.json`, the
+`environments/` it selects, and those are all the quarantine moves.
+
+**Rollback of the quarantine:** `docker stop hermes-agent`, then
+`sudo mv "$Q/facts.json" "$Q/environments" "$STATE/"`, then the step-5 `up` command. With the
+enforcing image deployed, this only starts if the guard is also set to `warn`, as below.
+
+**Rollback: restore the guard to warn (env override, no rebuild).** If an enforcing guard stops
+Hermes on a host that cannot be quarantined yet, add `HAVEN_HERMES_DEPENDENCY_GUARD=warn` to
+`$ENV_FILE` and rerun the step-5 `up` command. The container then starts and logs a `WARNING`
+instead, so Hermes again runs data-volume code. Remove the line, and recreate the container, as
+soon as the quarantine is done.
+
 ### Upgrading Hermes or the WebUI
 
 An upgrade is a pull request that changes the pins and re-checks the patch:
@@ -543,6 +643,8 @@ Referenced by name only; values live in `.env`, which is gitignored.
 | `HERMES_WEBUI_PYTHON` | image `ENV` | Forces the WebUI interpreter to the stable root-owned `/opt/hermes-agent/.hermes/venv/bin/python`. |
 | `HERMES_WEBUI_SERVER_CWD` | image `ENV` | The server's working directory; a runtime-writable path (`/root/.hermes/webui`) in the data volume, since the agent dir is read-only to the runtime uid. |
 | `HERMES_WEBUI_DISABLE_LOCAL_VENV` | image `ENV` | `1` makes bootstrap fail closed instead of creating `/app/.venv` at runtime (a write into the read-only WebUI tree) when the pinned interpreter cannot import both the WebUI deps and the Agent. |
+| `HERMES_DISABLE_LAZY_INSTALLS` | image `ENV` | `1` stops Hermes' PM from installing optional extras at runtime into a dependency generation on the data volume, which boot would then load as code (#331). |
+| `HAVEN_HERMES_DEPENDENCY_GUARD` | `hermes/docker-compose.hermes.yml` → `hermes/dependency-guard.py` (image `CMD`) | Default `enforce`: Hermes refuses to start when the committed dependency selection is outside `/opt/hermes-agent`. `warn` is a rollback-only override that logs and starts. Any other value enforces. |
 | `HERMES_HOME` | image `ENV` | Pins runtime dependency state (incl. the venv generation `.leases`) to the data volume `/root/.hermes`. Must never be `/opt/hermes-agent`, which is read-only to the runtime uid. |
 | `HAVEN_UID` | `docker-compose.hermes.yml`, `docker-compose.yml` (status `user:`), `openhands/docker-compose.openhands.yml` (`SANDBOX_USER_ID`), `hermes/Dockerfile`, `install.sh`, `doctor.sh` | Dedicated non-root uid. Drives the Hermes container uid, the status-container `user:`, and the OpenHands sandbox uid, so the whole stack runs as that account. Unset keeps today's behaviour: the login account's uid. Set by the account migration. |
 | `HAVEN_GID` | `docker-compose.hermes.yml`, `hermes/Dockerfile`, `install.sh` | Group id matching `HAVEN_UID`. Unset keeps the login account's gid. |
