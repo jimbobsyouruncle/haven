@@ -751,8 +751,11 @@ def serve(cfg, ready=None):
     finally:
         os.umask(old)
     if cfg.admin_gid is not None:
+        # ADR-0009: the dedicated admin group needs write permission to
+        # connect; other users get nothing, and the 0750 directory and
+        # SO_PEERCRED check still gate every caller.
         os.chown(cfg.socket_path, cfg.owner_uid, cfg.admin_gid)
-        os.chmod(cfg.socket_path, 0o660)
+        os.chmod(cfg.socket_path, 0o660)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
     server.server_activate()
     if ready is not None:
         ready(server)

@@ -196,6 +196,10 @@ class AgentTests(unittest.TestCase):
                 self.assertEqual(response["error"], "unknown_op")
         self.assertTrue(all(line["op"] == "unknown" for line in self.audit_lines()))
 
+    def test_socket_mode_admin_group_only(self):
+        st = os.lstat(self.cfg.socket_path)
+        self.assertEqual((stat.S_IMODE(st.st_mode), st.st_gid), (0o660, os.getgid()))
+
     def test_caller_not_allowed(self):
         self.cfg.allowed_uids = {0}  # only root may connect now
         response = self.call(op="list")
