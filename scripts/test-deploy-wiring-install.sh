@@ -610,7 +610,7 @@ else
   bad "(i) the rerun changed the agent unit"
 fi
 check "(i) the rerun keeps the socket directory 0750" "750" "$(stat -c '%a' "$AGENT_DIR" 2>/dev/null)"
-if grep -F '[ ! ]' "$WORK/i2.log" | grep -q 'admin-agent'; then
+if grep -q 'admin-agent' < <(grep -F '[ ! ]' "$WORK/i2.log"); then
   bad "(i) the rerun warned about the agent"
   grep -F '[ ! ]' "$WORK/i2.log" | grep 'admin-agent' | sed 's/^/      /' >&2
 else
