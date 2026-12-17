@@ -694,16 +694,19 @@ hands the guard to the uid it is meant to constrain. Do not use it.
 
 Run this from the app directory. It resolves the same data path and
 `HAVEN_UID`/`HAVEN_GID` that `install.sh` uses, so it is correct on a split
-layout too. It then applies the same rule as `backup/restore.sh`: the tree
-goes to the uid without following symlinks, and the real (non-symlink) guard
-entries of each non-dot profile go back to root.
+layout too. Every step runs under `sudo`: on a bootstrapped host the lookups
+read the `0600` stack file (`/etc/haven/stack.env`), and `install.sh` writes
+it, so as a normal user the lookups fail and print nothing. It then applies
+the same rule as `backup/restore.sh`: the tree goes to the uid without
+following symlinks, and the real (non-symlink) guard entries of each non-dot
+profile go back to root.
 
 ```bash
-D="$(bash -c 'source scripts/lib/haven-env.sh; printf %s "$HAVEN_DATA_DIR/hermes_data"')"
-OWNER="$(bash -c 'source scripts/lib/haven-env.sh; printf %s "$HAVEN_UID${HAVEN_GID:+:$HAVEN_GID}"')"
+D="$(sudo bash -c 'source scripts/lib/haven-env.sh; printf %s "$HAVEN_DATA_DIR/hermes_data"')"
+OWNER="$(sudo bash -c 'source scripts/lib/haven-env.sh; printf %s "$HAVEN_UID${HAVEN_GID:+:$HAVEN_GID}"')"
 printf '%s -> %s\n' "$D" "$OWNER"   # check both before going on
 
-sudo bash -s -- "$D" "$OWNER" <<'EOF' && ./install.sh && ./doctor.sh
+sudo bash -s -- "$D" "$OWNER" <<'EOF' && sudo ./install.sh && sudo ./doctor.sh
 set -eu
 d="$1" owner="$2"
 case "$owner" in
