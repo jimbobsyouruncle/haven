@@ -210,6 +210,7 @@
 - env_get()
 - env_key_state()
 - hermes_data_ownership_counts()
+- doctor_secret_guard_integrity()
 - cleanup_runpod_tmp()
 - runpod_skip()
 - runpod_key_check()
@@ -282,6 +283,7 @@
 - install_prune_scheduler()
 - run_prune_catch_up()
 - install_secret_guard_hook()
+- verify_secret_guard_integrity()
 - print_phase_summary()
 - wait_for()
 - wait_for_https()
@@ -593,6 +595,13 @@
 
 ## scripts/lib/repository-identity.sh
 - haven_repository_slug()
+
+## scripts/lib/secret-guard-integrity.sh
+- _sg_safe_name()
+- _sg_check_entry()
+- _sg_transport()
+- _sg_hooks_json()
+- secret_guard_integrity()
 
 ## scripts/lib/tailscale-resolve.sh
 - mesh_range_ok()
@@ -1196,6 +1205,13 @@
 - run_step()
 - config_bytes()
 - reset_fixtures()
+- run_install_on_idata()
+- reset_integrity()
+- integ()
+- set_decl()
+- extract_from()
+- doctor_run()
+- verify_run()
 
 ## scripts/test-status-backup-log-env.sh
 - write_layout()

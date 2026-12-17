@@ -2482,7 +2482,50 @@ per profile, not once for the host:
 | The guard is missing from the list | The install step never declared it, or the wrong profile was queried. | Check the install log for `secret_guard_hook_*`; run `install.sh` again. |
 | A "not allowlisted" or "skipped" note | Consent is absent or stale. | Approve at the TTY prompt, or run once with `HERMES_ACCEPT_HOOKS=1`. |
 | A `command` path the profile cannot execute | The file is not there, or is not mode `0755`. | Check `ls -l` on the path; `install -m 0755` it from the tree. |
-| A timeout warning | The `timeout` value is too small for the guard's work. | The declared default is 10 seconds; raise it in that profile's config. |
+| A timeout warning | The `timeout` value is too small for the guard's work. | The declared default is 10 seconds; raise it in that profile's config (never below 10: doctor's integrity check treats a lower value as drift). |
+
+### Secret-guard integrity drift
+
+`doctor.sh` prints one line for the secret guard, separate from the
+hermes_data ownership count. `install.sh` STEP 9a-4 runs the same check after
+the stack starts and records `secret_guard_integrity_ok`, `_failed` or
+`_unverified`. The deploy fails on drift, because `scripts/deploy-remote.sh`
+runs doctor. See [ADR-0010](haven/adr/0010-secret-guard-integrity.md). Nothing
+is repaired automatically.
+
+`Secret guard DRIFT in N profile(s): <profile>: <reason>[,<reason>]` means the
+guard may not be running for that profile. The runtime uid owns
+`profiles/<p>/` and `config.yaml`, so drift can mean that a manipulated agent
+turned off its own guard. Treat it as a possible incident:
+
+1. Investigate privately before changing anything. Check what the runtime did
+   recently in that profile. Do not paste file contents, config values or logs
+   into issues.
+2. For a `hooks_*`, `guard_*` or `*_symlink` reason, stop `hermes-agent`. As
+   root, move the drifted path aside, keeping it for the investigation, and
+   re-run `./install.sh`. `install -d` keeps an existing directory's owner, so
+   a re-run alone does not fix a runtime-owned `agent-hooks/`, and the
+   installer refuses to write through a symlink.
+3. For `decl_missing`, re-run `./install.sh`. It appends the exact entry again.
+   An entry that was weakened rather than removed (`fail_closed: false`,
+   another matcher or command, a timeout below 10) still counts as missing, but the
+   installer does not rewrite it. Remove it through `hermes config set` first.
+4. Re-grant hook consent per profile, because the guard's mtime changed.
+   Then re-run `./doctor.sh` and confirm the PASS line.
+
+| Reason | Meaning |
+|---|---|
+| `hooks_owner`, `guard_owner` | Not owned by root. This is the rename route: `agent-hooks/` was moved aside and recreated. |
+| `hooks_mode`, `guard_mode` | The mode is not exactly `0755`. |
+| `guard_hash` | The guard differs from the tracked `hermes/agent-hooks/secret-guard.py`. |
+| `hooks_missing`, `guard_missing` | The directory or the guard is absent. A profile created after the last deploy also shows this until `./install.sh` runs. |
+| `profile_symlink`, `hooks_symlink`, `guard_symlink` | A symlink sits on the guard path. |
+| `decl_missing` | `hooks.pre_tool_call` lacks the installer entry: the container command, `matcher: '.*'`, `fail_closed: true` and a numeric `timeout` of at least 10. |
+
+A WARN (`unverified`) means the check could not decide. `no_transport`: neither
+a host `hermes` CLI nor a running `hermes-agent` container was available to
+read the declaration. `config_get_failed`: Hermes could not read it.
+`unreadable`: doctor was not run as root. A WARN is never a pass.
 
 ### The guard blocks a call you expected to pass
 

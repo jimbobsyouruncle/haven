@@ -34,6 +34,9 @@ source "${SCRIPT_DIR}/scripts/lib/haven-env.sh"
 # with collect-diagnostics.sh and install.sh.
 # shellcheck source=scripts/lib/tailscale-resolve.sh
 source "${SCRIPT_DIR}/scripts/lib/tailscale-resolve.sh"
+# The secret-guard integrity check is shared with install.sh (ADR-0010).
+# shellcheck source=scripts/lib/secret-guard-integrity.sh
+source "${SCRIPT_DIR}/scripts/lib/secret-guard-integrity.sh"
 APP_DIR="$HAVEN_APP_DIR"
 ENV_FILE="$HAVEN_STACK_ENV_FILE"
 
@@ -132,6 +135,56 @@ hermes_data_ownership_counts() {
     fi
   done < <(find "$dir" ! -uid "$uid" -printf '%U %m %y %P\0' 2>/dev/null)
   printf '%s %s\n' "$foreign" "$guard"
+}
+
+# doctor_secret_guard_integrity DATA SOURCE [OWNER_UID] -- ONE pass/warn/fail
+# line for the pre_tool_call secret guard (ADR-0010 interim control C, #359).
+# This is separate from the hermes_data ownership count: a count says nothing
+# about whether the guard is the tracked one or still declared. Drift is a
+# FAIL; a check that could not decide (no Hermes CLI transport, unreadable
+# tree) is a WARN. OWNER_UID defaults to 0; only offline tests pass another.
+doctor_secret_guard_integrity() {
+  local data="$1" source_file="$2" owner="${3:-0}" line status name reason
+  local ok=0 drift=0 unverified=0 drift_list="" unv_list="" top=""
+  while IFS= read -r line; do
+    status="${line%% *}"; line="${line#* }"
+    name="${line%% *}"; reason=""
+    [[ "$line" == *" "* ]] && reason="${line#* }"
+    if [[ "$name" == "-" ]]; then top="${status} ${reason}"; continue; fi
+    case "$status" in
+      ok) ok=$(( ok + 1 )) ;;
+      drift) drift=$(( drift + 1 )); drift_list+="${drift_list:+; }${name}: ${reason}" ;;
+      *) unverified=$(( unverified + 1 )); unv_list+="${unv_list:+; }${name}: ${reason}" ;;
+    esac
+  done < <(secret_guard_integrity "$data" "$source_file" "$owner")
+
+  case "$top" in
+    "drift profiles_symlink")
+      fail "Secret guard integrity: hermes_data/profiles is a symlink" \
+           "The Hermes runtime may have redirected its profiles (issue #359). Investigate privately, restore a real profiles/ directory as root, re-run ./install.sh and re-grant hook consent. See docs/TROUBLESHOOTING.md (secret-guard integrity drift)."
+      return 0 ;;
+    "unverified unreadable")
+      warn "Secret guard integrity not checked: hermes_data/profiles is not readable by this user" \
+           "Run ./doctor.sh as root to verify the secret guard."
+      return 0 ;;
+    "unverified no_profiles_dir"|"unverified no_profiles")
+      warn "Secret guard integrity not checked: no Hermes profiles under hermes_data" \
+           "Create a Hermes profile, then re-run ./install.sh so the secret guard is installed and declared."
+      return 0 ;;
+  esac
+
+  if (( drift > 0 )); then
+    fail "Secret guard DRIFT in ${drift} profile(s): ${drift_list}" \
+         "The Hermes runtime may have disabled its own secret guard (issue #359). Investigate privately before changing anything, move a drifted agent-hooks/ aside as root, re-run ./install.sh, then re-grant hook consent per profile. See docs/TROUBLESHOOTING.md (secret-guard integrity drift)."
+  fi
+  if (( unverified > 0 )); then
+    warn "Secret guard integrity unverified in ${unverified} profile(s): ${unv_list}" \
+         "Start hermes-agent (or put the hermes CLI on PATH) and re-run ./doctor.sh so the hook declaration can be read."
+  fi
+  if (( drift == 0 && unverified == 0 )); then
+    pass "Secret guard intact in ${ok} profile(s): root-owned 0755, tracked hash, declared fail-closed"
+  fi
+  return 0
 }
 
 # --- RunPod control API: validate RUNPOD_API_KEY with ONE read-only query ---
@@ -691,6 +744,14 @@ else
     warn "shellcheck presence in the hermes-agent container could not be checked" \
          "The container is absent or not running. Start it with ./install.sh, then re-run this check."
   fi
+fi
+
+# --- Hermes :: secret-guard integrity (ADR-0010 interim control C) -----------
+# Read-only. The runtime uid owns profiles/<p>/ and config.yaml, so it can move
+# the root-owned guard aside or drop its declaration; Hermes then skips the
+# guard instead of blocking. This detects that drift; it does not prevent it.
+if [[ -d "$HERMES_DATA_DIR" ]]; then
+  doctor_secret_guard_integrity "$HERMES_DATA_DIR" "${APP_DIR}/hermes/agent-hooks/secret-guard.py"
 fi
 
 # --- Hermes :: read-only agent-repo mount and the internal haven-coder ---------

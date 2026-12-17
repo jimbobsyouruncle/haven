@@ -107,6 +107,7 @@
 - docs/haven/adr/0007-complete-platform-identity.md - ADR-0007 — Complete Haven identity and restore automatic deployment
 - docs/haven/adr/0008-persona-runtime-isolation.md - ADR-0008 — Persona runtime, host filesystem, and secret isolation
 - docs/haven/adr/0009-web-admin-console.md - ADR-0009 — Owner-only web admin console and host agent
+- docs/haven/adr/0010-secret-guard-integrity.md - ADR-0010 — Secret-guard integrity against the Hermes runtime uid
 ## docs/haven/identity
 
 - docs/haven/identity/CONFIGURATION.md - Canonical source and configuration handoff
@@ -313,6 +314,7 @@
 - scripts/lib/persona-reservations.sh - Shared snapshot and provisioner validation. Records are name:uid:gid.
 - scripts/lib/read-probe.sh - FILE: scripts/lib/read-probe.sh
 - scripts/lib/repository-identity.sh - Source-only repository identity selection. Process environment only: never
+- scripts/lib/secret-guard-integrity.sh - FILE: scripts/lib/secret-guard-integrity.sh
 - scripts/lib/tailscale-resolve.sh - FILE: scripts/lib/tailscale-resolve.sh
 - scripts/lib/tls.sh - FILE: scripts/lib/tls.sh
 ## status

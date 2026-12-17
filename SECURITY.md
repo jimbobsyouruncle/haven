@@ -344,6 +344,16 @@ fresh device the step skips before `docker compose up` and is retried once after
 run with no transport at all (`reason=hermes_missing`) warns, records an event, and returns 0; it
 never calls `sudo` and never changes `install.sh`'s exit status.
 
+**Integrity (ADR-0010).** The runtime uid owns `profiles/<p>/` and `config.yaml`, so it can still
+rename the root-owned `agent-hooks/` aside or drop the declaration. Hermes then skips the guard
+instead of blocking. Until the root-owned profile tree from
+[ADR-0010](docs/haven/adr/0010-secret-guard-integrity.md) ships (#365), this is detected, not
+prevented. `doctor.sh` and `install.sh` STEP 9a-4 check every profile: no symlinks on the path,
+root-owned `0755` directory and file, the tracked SHA-256, and the installer's fail-closed declaration.
+Doctor FAILs on drift and the deploy fails with it. Nothing is repaired automatically. The installer
+also refuses to write the guard through a symlink. The remaining window (a guard disabled and
+restored between two checks) is an owner-accepted risk until #365.
+
 **Consent model.** A hook does not run until the owner consents to it, per profile. The allowlist is
 `~/.hermes/shell-hooks-allowlist.json`, one entry per (event, command) carrying the script's mtime.
 An unconsented hook is skipped, and the runtime logs a visible warning:
