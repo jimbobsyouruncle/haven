@@ -24,6 +24,10 @@
 #   (f) systemctl missing            -> warns, writes nothing, exit 0
 #   (g) install.sh's exit status is unchanged in EVERY case
 #   (h) a --no-start run still places both files
+#   (i) the admin agent unit (#370): rendered with no placeholder left, 0644,
+#       socket directory 0750 (a 0777 one is repaired), enabled and restarted
+#       under the persona apply lock, idempotent; an unsafe data directory, a
+#       symlinked socket directory or a held lock never restarts the agent
 #
 #   Against an install.sh without the wiring (the base commit) cases (a)-(c)
 #   and (h) fail.
@@ -91,6 +95,8 @@ cp "$REPO/scripts/lib/secret-guard-integrity.sh" "$APP/scripts/lib/"
 cp "$REPO/status/Caddyfile.tmpl" "$APP/status/Caddyfile.tmpl"
 cp "$REPO/docker-compose.yml.tmpl" "$APP/docker-compose.yml.tmpl"
 cp "$UNIT_SRC" "$RULE_SRC" "$APP/deploy/"
+mkdir -p "$APP/admin/agent"
+cp "$REPO/admin/agent/haven-admin-agent.service" "$APP/admin/agent/"
 [[ -f "$REPO/deploy/haven-firewall.service" ]] && \
   cp "$REPO/deploy/haven-firewall.service" "$APP/deploy/"
 mkdir -p "$APP/openhands" "$WORK/ws/.git/info"
@@ -202,6 +208,29 @@ chmod +x "$BIN"/*
 # shellcheck disable=SC2016  # $@ must expand inside the generated stub
 printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "-u" ]]; then printf "0\\n"; exit 0; fi\nif [[ "${1:-}" == "-g" ]]; then printf "1000\\n"; exit 0; fi\nexec /usr/bin/id "$@"\n' > "$BIN_ROOT/id"
 chmod +x "$BIN_ROOT/id"
+# stat -c '%u %g %a' is how install.sh checks the admin agent directories. CI
+# cannot create root-owned files, so the root variant reports owner and group 0
+# (or STAT_FAKE_UID) with the real mode. Every other stat call is untouched.
+cat > "$BIN_ROOT/stat" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-c" && "${2:-}" == "%u %g %a" ]]; then
+  mode="$(/usr/bin/stat -c '%a' "${@:3}")" || exit 1
+  printf '%s 0 %s\n' "${STAT_FAKE_UID:-0}" "$mode"
+  exit 0
+fi
+exec /usr/bin/stat "$@"
+EOF
+# flock: record the argv and run the command without a real lock (/run is not
+# writable in CI). FLOCK_BUSY=1 simulates a lock still held after the wait.
+cat > "$BIN_ROOT/flock" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${FLOCK_LOG:-/dev/null}"
+[[ "${FLOCK_BUSY:-0}" == 1 ]] && exit 75
+[[ "$1 $3" == "-E -w" ]] || exit 64
+shift 5
+exec "$@"
+EOF
+chmod +x "$BIN_ROOT/stat" "$BIN_ROOT/flock"
 ROOT_PATH="$BIN_ROOT:$BIN:$PATH"
 
 # A PATH with no systemctl anywhere: a symlink farm over the real bin dirs with
@@ -226,13 +255,14 @@ ln -sfn "$BIN_ROOT/id" "$BIN_NOSYS/id"
 INSTALL_ARGV="$WORK/install-argv.log"
 SYSTEMCTL_ARGV="$WORK/systemctl-argv.log"
 SUDO_ARGV="$WORK/sudo-argv.log"
+FLOCK_ARGV="$WORK/flock-argv.log"
 
 # run_install log rc_name [extra args...] - the caller sets RUN_PATH and
 # RUN_EXTRA for the variant.
 run_install() {
   local log="$1" rc=0
   shift
-  : > "$INSTALL_ARGV"; : > "$SYSTEMCTL_ARGV"; : > "$SUDO_ARGV"
+  : > "$INSTALL_ARGV"; : > "$SYSTEMCTL_ARGV"; : > "$SUDO_ARGV"; : > "$FLOCK_ARGV"
   env -u HAVEN_APP_DIR -u HAVEN_DATA_DIR -u HAVEN_LOG_DIR \
       -u HAVEN_WORK_DIR -u HAVEN_STACK_ENV_FILE \
       -u OPENHANDS_WORKSPACE -u AGENT_REPOS_DIR -u OPENHANDS_STATE_DIR \
@@ -248,6 +278,7 @@ run_install() {
       INSTALL_ARGV_LOG="$INSTALL_ARGV" \
       SUDO_ARGV_LOG="$SUDO_ARGV" \
       SYSTEMCTL_LOG="$SYSTEMCTL_ARGV" \
+      FLOCK_LOG="$FLOCK_ARGV" \
       SYSTEMCTL_STATE="$WORK/sysstate" \
       SYSTEMCTL_UNIT_DIR="$SYSD" \
       LOCAL_DOMAIN=example.test OPENROUTER_API_KEY=stub RUNPOD_API_KEY=stub \
@@ -496,6 +527,140 @@ if grep -q -- '--no-start requested' "$WORK/h.log"; then
 else
   bad "(h) the run did not take the --no-start path"
 fi
+
+echo
+echo "== (i) the admin agent unit is rendered, enabled and restarted under the lock =="
+AGENT_UNIT="haven-admin-agent.service"
+AGENT_DIR="$WORK/data/admin-agent"
+reset_admin() {
+  reset_state
+  rm -f "$SYSD/$AGENT_UNIT"
+  rm -rf "$AGENT_DIR"
+  chmod 0755 "$WORK/data"
+}
+reset_admin
+mkdir -p "$AGENT_DIR"; chmod 0777 "$AGENT_DIR"
+RUN_PATH="$ROOT_PATH"
+: > "$WORK/i.log"
+rc=0
+run_install "$WORK/i.log" --no-start || rc=$?
+check "(i) the run exits 0" "0" "$rc"
+if [[ -f "$SYSD/$AGENT_UNIT" ]]; then
+  ok "(i) the agent unit was installed"
+else
+  bad "(i) the agent unit was NOT installed"
+  sed 's/^/      /' "$WORK/i.log" >&2
+fi
+check "(i) the agent unit has mode 0644" "644" "$(stat -c '%a' "$SYSD/$AGENT_UNIT" 2>/dev/null)"
+if grep -q '@HAVEN_' "$SYSD/$AGENT_UNIT" 2>/dev/null; then
+  bad "(i) the rendered unit still holds a placeholder"
+else
+  ok "(i) the rendered unit holds no placeholder"
+fi
+check "(i) ExecStart runs the agent from this checkout" \
+  "ExecStart=/usr/bin/python3 -IB $APP/admin/agent/haven-admin-agent" \
+  "$(grep '^ExecStart=' "$SYSD/$AGENT_UNIT" 2>/dev/null)"
+check "(i) the agent is told this checkout" \
+  "Environment=HAVEN_ADMIN_APP_DIR=$APP" \
+  "$(grep '^Environment=HAVEN_ADMIN_APP_DIR=' "$SYSD/$AGENT_UNIT" 2>/dev/null)"
+if diff <(sed "s|@HAVEN_APP_DIR@|$APP|g" "$REPO/admin/agent/$AGENT_UNIT") "$SYSD/$AGENT_UNIT" >/dev/null; then
+  ok "(i) the unit differs from the template only by the rendered path"
+else
+  bad "(i) the unit differs from the template beyond the rendered path"
+fi
+check "(i) a 0777 socket directory is repaired to 0750" "750" "$(stat -c '%a' "$AGENT_DIR" 2>/dev/null)"
+if grep -qxF -- "-d -o root -g root -m 0750 $AGENT_DIR" "$INSTALL_ARGV"; then
+  ok "(i) the socket directory is made root:root 0750"
+else
+  bad "(i) the socket directory was not made root:root 0750"
+  sed 's/^/      install /' "$INSTALL_ARGV" >&2
+fi
+if grep -qxF "enable $AGENT_UNIT" "$SYSTEMCTL_ARGV"; then
+  ok "(i) the agent unit was enabled"
+else
+  bad "(i) the agent unit was not enabled"
+fi
+check "(i) the restart holds the persona apply lock" \
+  "-E 75 -w 300 /run/haven-persona-apply.lock systemctl restart $AGENT_UNIT" \
+  "$(cat "$FLOCK_ARGV")"
+if grep -qxF "restart $AGENT_UNIT" "$SYSTEMCTL_ARGV"; then
+  ok "(i) the agent unit was restarted"
+else
+  bad "(i) the agent unit was not restarted"
+fi
+if grep -q 'admin-agent.env' "$INSTALL_ARGV" || [[ -n "$(find "$WORK" -name 'admin-agent.env' -print -quit)" ]]; then
+  bad "(i) the run wrote an admin-agent.env"
+else
+  ok "(i) the run wrote no admin-agent.env (root only until #348)"
+fi
+if grep -q 'EVENT .*event=admin_agent_installed' "$WORK/log/install.log"; then
+  ok "(i) admin_agent_installed was logged"
+else
+  bad "(i) admin_agent_installed was not logged"
+fi
+
+cp "$SYSD/$AGENT_UNIT" "$WORK/agent-first.unit" 2>/dev/null || true
+: > "$WORK/i2.log"
+rc=0
+run_install "$WORK/i2.log" --no-start || rc=$?
+check "(i) the rerun exits 0" "0" "$rc"
+if cmp -s "$WORK/agent-first.unit" "$SYSD/$AGENT_UNIT"; then
+  ok "(i) the rerun leaves the agent unit byte-identical"
+else
+  bad "(i) the rerun changed the agent unit"
+fi
+check "(i) the rerun keeps the socket directory 0750" "750" "$(stat -c '%a' "$AGENT_DIR" 2>/dev/null)"
+if grep -F '[ ! ]' "$WORK/i2.log" | grep -q 'admin-agent'; then
+  bad "(i) the rerun warned about the agent"
+  grep -F '[ ! ]' "$WORK/i2.log" | grep 'admin-agent' | sed 's/^/      /' >&2
+else
+  ok "(i) the rerun printed no agent warning"
+fi
+
+# A persona change still holds the lock: the agent is not restarted.
+: > "$WORK/i3.log"
+rc=0
+FLOCK_BUSY=1 run_install "$WORK/i3.log" --no-start || rc=$?
+check "(i) a held lock still exits 0" "0" "$rc"
+if grep -q 'persona change is still running' "$WORK/i3.log" &&
+   ! grep -qxF "restart $AGENT_UNIT" "$SYSTEMCTL_ARGV"; then
+  ok "(i) a held lock skips the restart and warns"
+else
+  bad "(i) a held lock did not skip the restart with a warning"
+fi
+
+# Unsafe layouts install nothing and never restart the agent.
+for variant in group_write not_root symlink; do
+  reset_admin
+  case "$variant" in
+    group_write) chmod 0775 "$WORK/data" ;;
+    symlink) mkdir -p "$WORK/elsewhere"; ln -s "$WORK/elsewhere" "$AGENT_DIR" ;;
+  esac
+  : > "$WORK/i-$variant.log"
+  rc=0
+  if [[ "$variant" == not_root ]]; then
+    STAT_FAKE_UID=1000 run_install "$WORK/i-$variant.log" --no-start || rc=$?
+  else
+    run_install "$WORK/i-$variant.log" --no-start || rc=$?
+  fi
+  check "(i) $variant: the run exits 0" "0" "$rc"
+  if [[ -e "$SYSD/$AGENT_UNIT" ]] || grep -q "$AGENT_UNIT" "$SYSTEMCTL_ARGV"; then
+    bad "(i) $variant: the agent unit was installed or touched"
+  else
+    ok "(i) $variant: the agent unit was neither installed nor touched"
+  fi
+  if grep -q "Not installing $AGENT_UNIT" "$WORK/i-$variant.log"; then
+    ok "(i) $variant: the run warns"
+  else
+    bad "(i) $variant: the run did not warn"
+  fi
+done
+if [[ -z "$(ls -A "$WORK/elsewhere")" ]]; then
+  ok "(i) the symlinked socket directory was not followed"
+else
+  bad "(i) the symlinked socket directory was followed"
+fi
+reset_admin
 
 # ---------------------------------------------------------------------------
 echo
