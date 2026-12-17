@@ -8,10 +8,14 @@ import subprocess
 import sys
 
 # The published per-map budget, enforced here after normalization. It is the
-# only limit: scripts/check-agent-context.sh runs this wrapper and the upstream
-# generator only gets bounded headroom for full Dockerfile image references.
-MAX_BYTES = 30720
-UPSTREAM_MAX_BYTES = MAX_BYTES + 2048
+# only binding limit: scripts/check-agent-context.sh runs this wrapper.
+# 40 KiB leaves about 10 KiB for the epic #345 admin console code (#372); the
+# budget is a ceiling, so agents only read what the maps actually contain.
+MAX_BYTES = 40960
+# Normalization removes test case names, shell boilerplate and image pins, so
+# the raw upstream output can be much larger than the result. Give upstream a
+# wide sanity bound so it never fails a map that fits after normalization.
+UPSTREAM_MAX_BYTES = 2 * MAX_BYTES
 
 
 def main():
