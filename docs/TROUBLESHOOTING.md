@@ -686,13 +686,50 @@ in the Hermes logs, or as a failed start.
 
 `install.sh` refuses to start in this state and reports a count of files, not
 their names. `./doctor.sh` warns about it too. The fix is to give the uid
-ownership of the data directory:
+ownership of the data directory, **except** the secret guard. Each profile's
+`profiles/<p>/agent-hooks/` directory and its `secret-guard.py` must stay
+`root:root` mode 0755, so the runtime uid can run the guard but not replace it.
+A plain `chown -R` of the whole tree, including the one the preflight prints,
+hands the guard to the uid it is meant to constrain. Do not use it.
+
+Run this from the app directory. It resolves the same data path and
+`HAVEN_UID`/`HAVEN_GID` that `install.sh` uses, so it is correct on a split
+layout too. It then applies the same rule as `backup/restore.sh`: the tree
+goes to the uid without following symlinks, and the real (non-symlink) guard
+entries of each non-dot profile go back to root.
 
 ```bash
-# Set to the same value as HAVEN_UID in .env.
-sudo chown -R 10001:10001 hermes_data
-./install.sh
+D="$(bash -c 'source scripts/lib/haven-env.sh; printf %s "$HAVEN_DATA_DIR/hermes_data"')"
+OWNER="$(bash -c 'source scripts/lib/haven-env.sh; printf %s "$HAVEN_UID${HAVEN_GID:+:$HAVEN_GID}"')"
+printf '%s -> %s\n' "$D" "$OWNER"   # check both before going on
+
+sudo bash -s -- "$D" "$OWNER" <<'EOF' && ./install.sh && ./doctor.sh
+set -eu
+d="$1" owner="$2"
+case "$owner" in
+  ""|0|0:*|:*|*[!0-9:]*) echo "HAVEN_UID is unset, 0 or not numeric; nothing changed." >&2; exit 1 ;;
+esac
+[ -d "$d" ] || { echo "$d is not a directory; nothing changed." >&2; exit 1; }
+docker stop hermes-agent >/dev/null 2>&1 || true   # nothing may write during the change
+chown -R -P "$owner" "$d"
+for g in "$d"/profiles/*/agent-hooks; do
+  [ -d "$g" ] && [ ! -L "$g" ] || continue
+  chown -h 0:0 "$g"; chmod 0755 "$g"
+  f="$g/secret-guard.py"
+  if [ -f "$f" ] && [ ! -L "$f" ]; then chown -h 0:0 "$f"; chmod 0755 "$f"; fi
+done
+EOF
 ```
+
+`./doctor.sh` should then report
+`✓ hermes_data is owned by HAVEN_UID=<uid> (N expected root-owned 0755 secret-guard entries not counted)`,
+where N is normally two per profile. The guard entries are not counted, and any
+other entry not owned by the uid is. This line reports ownership only. It does
+not prove the guard is intact or still declared.
+
+If the `install.sh` preflight still refuses and its count equals only the guard
+entries, the preflight is counting them too. Leave them root-owned; do not
+chown them to the uid to get past it.
 
 To undo the switch, comment out `HAVEN_UID` and `HAVEN_GID` in `.env`
 (leave them unset). Hermes then runs as uid 0 again, exactly as before the
