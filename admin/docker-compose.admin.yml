@@ -1,0 +1,90 @@
+# ---------------------------------------------------------------------------
+# FILE: admin/docker-compose.admin.yml
+# PURPOSE (plain English):
+#   The haven-admin web console (ADR-0009, issue #348) as a Compose OVERLAY on
+#   the main docker-compose.yml. Pass both files together:
+#
+#       docker compose -f docker-compose.yml \
+#                      -f admin/docker-compose.admin.yml --env-file .env <command>
+#
+#   NOT WIRED YET: install.sh does not pass this file, so nothing here runs.
+#   Wiring it needs the dedicated haven-admin UID/GID, the socket directory
+#   group and the installed agent unit (#370), which are deployment-path work.
+#
+# BOUNDARY (ADR-0009):
+#   - A dedicated, non-reused UID/GID that belongs to no persona. Both values
+#     are REQUIRED: Compose fails rather than falling back to a shared ID.
+#   - Read-only root filesystem, every capability dropped, no-new-privileges.
+#   - No Docker socket, no secrets, no persona storage, no /etc/haven, no
+#     published port. The only bind mounts are the app source (read-only) and
+#     the agent's socket directory (read-only; connecting to a Unix socket
+#     needs no write access to the mount).
+#   - One internal network shared with Caddy only: no route off the host.
+# ---------------------------------------------------------------------------
+services:
+  haven-admin:
+    # The status image: the same pinned Python base and Debian security floor,
+    # built from ./status. No new image to maintain.
+    image: haven-status:3.12.16-zlib1
+    build: ./status
+    container_name: haven-admin
+    restart: unless-stopped
+    command: ["python", "-I", "-u", "/app/haven-admin-web"]
+    expose:
+      - "8090"
+    mem_limit: 128m
+    cpus: "0.25"
+    pids_limit: 64
+    volumes:
+      - type: bind
+        source: ./admin/web/haven-admin-web
+        target: /app/haven-admin-web
+        read_only: true
+        bind:
+          create_host_path: false
+      # Only the agent socket directory: root:<admin GID>, 0750 (ADR-0009).
+      - type: bind
+        source: ${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/admin-agent
+        target: /run/haven-admin
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      TLS_DOMAIN: ${TLS_DOMAIN:?TLS_DOMAIN must be set - the console is served only over HTTPS}
+      HAVEN_ADMIN_PORT: "8090"
+      HAVEN_ADMIN_SOCKET: /run/haven-admin/agent.sock
+      PYTHONDONTWRITEBYTECODE: "1"
+    user: "${HAVEN_ADMIN_UID:?HAVEN_ADMIN_UID must be set - run ./install.sh}:${HAVEN_ADMIN_GID:?HAVEN_ADMIN_GID must be set - run ./install.sh}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=4m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - admin-net
+    healthcheck:
+      test: ["CMD", "python", "-I", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8090/healthz',timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "2m"
+        max-file: "2"
+
+  # Caddy keeps the shared network and also joins the admin network, so it is
+  # the only other member.
+  proxy:
+    networks:
+      - default
+      - admin-net
+
+networks:
+  # internal: no route off the host, no LAN, no internet.
+  admin-net:
+    name: haven-admin
+    internal: true

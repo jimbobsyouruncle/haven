@@ -38,6 +38,9 @@
 - .github/workflows/sast-checks.yml
 - .github/workflows/status-arm64.yml
 - .github/workflows/validate.yml
+## admin
+
+- admin/docker-compose.admin.yml - FILE: admin/docker-compose.admin.yml
 ## admin/agent
 
 - admin/agent/README.md - haven-admin-agent
@@ -45,6 +48,11 @@
 - admin/agent/haven-admin-agent
 - admin/agent/haven-admin-agent.service
 - admin/agent/test-haven-admin-agent
+## admin/web
+
+- admin/web/README.md - haven-admin web console
+- admin/web/haven-admin-web
+- admin/web/test-haven-admin-web
 ## auth
 
 - auth/Dockerfile

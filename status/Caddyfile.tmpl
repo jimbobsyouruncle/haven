@@ -317,6 +317,19 @@ https://*.{$TLS_DOMAIN} {
 	route {
 		#@auth
 		import auth
+		# ADR-0009 admin console: after the LAN/tailnet allowlist and the login
+		# above. Persona hosts always contain a hyphen, so they cannot match.
+		# The console needs no Haven session, so the cookie and Authorization
+		# are stripped like on persona routes.
+		@haven_admin host admin.{$TLS_DOMAIN}
+		handle @haven_admin {
+			reverse_proxy haven-admin:8090 {
+				header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""
+				header_up -Authorization
+				header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""
+				header_down -Clear-Site-Data
+			}
+		}
 		import /data/persona-files/*.caddy
 		#@on
 		respond 404

@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""haven-admin: the owner's web console (ADR-0009, issue #348).
+
+An unprivileged, stateless HTTP service behind Caddy at admin.<TLS_DOMAIN>.
+Caddy enforces the LAN/tailnet allowlist and the Haven login before any
+request arrives here, and strips the haven_auth cookie. This service holds no
+secrets, no Docker socket and no persona storage. Its only backend is the
+haven-admin-agent Unix socket, and it sends only read operations.
+
+Pages: the persona dashboard and the persona switcher. Every displayed value
+is HTML-escaped. There are no state-changing requests: anything other than
+GET or HEAD is refused. Python standard library only.
+"""
+import html
+import http.server
+import ipaddress
+import json
+import os
+import re
+import socket
+import sys
+import urllib.parse
+
+MAX_RESPONSE = 4 * 1024 * 1024
+AGENT_TIMEOUT = 300
+
+# The agent's own name rules; values from the agent are checked again here
+# before they reach a URL.
+PERSONA_NAME = re.compile(r"[a-z][a-z0-9-]{0,25}")
+APP_NAME = re.compile(r"[a-z][a-z0-9-]{0,15}")
+ROUTE_HOST = re.compile(r"[a-z][a-z0-9-]{0,62}")
+DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
+COOKIE = "haven_admin_persona"
+COOKIE_AGE = 365 * 24 * 3600
+
+# Shared Haven services, each on its existing route.
+SHARED = (
+    ("Open WebUI", "", "/", "Chat with the local and RunPod models."),
+    ("Hermes", "hermes.", "/", "The shared Hermes agent."),
+    ("Canvas", "canvas.", "/", "Shared Canvas, when it is enabled."),
+    ("Status", "status.", "/status", "Health and diagnostics."),
+    ("Hub", "", "/hub", "Every Haven service on one page."),
+)
+
+
+class AgentError(Exception):
+    """The agent could not be reached or refused the request."""
+
+
+def call_agent(path, request, timeout=AGENT_TIMEOUT):
+    """Send one JSON request to the agent and return its result."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(path)
+            sock.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
+            sock.shutdown(socket.SHUT_WR)
+            data = b""
+            while len(data) <= MAX_RESPONSE:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+    except OSError:
+        raise AgentError("The admin agent is not reachable.") from None
+    if len(data) > MAX_RESPONSE:
+        raise AgentError("The admin agent sent too much data.")
+    try:
+        response = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise AgentError("The admin agent sent an invalid response.") from None
+    if not isinstance(response, dict):
+        raise AgentError("The admin agent sent an invalid response.")
+    if not response.get("ok"):
+        message = response.get("message")
+        raise AgentError(message if isinstance(message, str) else "The admin agent refused the request.")
+    return response.get("result")
+
+
+# --------------------------------------------------------------------------
+# Rendering. Every value from the agent, the request or the environment goes
+# through e() before it reaches the page.
+# --------------------------------------------------------------------------
+
+def e(value):
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def url(domain, host, path="/"):
+    """https://<host>.<domain><path>, or https://<domain><path> for the apex."""
+    return f"https://{host}{domain}{path}"
+
+
+def persona_url(domain, host):
+    if not ROUTE_HOST.fullmatch(host or "") or "-" not in host:
+        return None
+    return url(domain, host + ".")
+
+
+def state_summary(entry):
+    if entry.get("error"):
+        return "error", "bad"
+    if not entry.get("enabled"):
+        return "disabled", "muted"
+    containers = entry.get("containers")
+    if not isinstance(containers, dict):
+        return "unknown", "warn"
+    if not containers:
+        return "not running", "bad"
+    running = sum(1 for state in containers.values() if state == "running")
+    tone = "ok" if running == len(containers) else "warn" if running else "bad"
+    return f"{running}/{len(containers)} running", tone
+
+
+def last_apply(entry):
+    job = entry.get("last_apply")
+    if not isinstance(job, dict):
+        return "none since the agent started", "muted"
+    tone = {"succeeded": "ok", "running": "warn"}.get(job.get("state"), "bad")
+    text = f"{job.get('op')} {job.get('state')}"
+    if job.get("finished"):
+        text += f" at {job['finished']}"
+    return text, tone
+
+
+def badge(text, tone):
+    return f'<span class="badge {e(tone)}">{e(text)}</span>'
+
+
+def dashboard_rows(personas, selected):
+    if not personas:
+        return ('<p class="empty">No personas are declared yet. Create one with '
+                '<code>sudo admin/agent/haven-admin create NAME --apps APPS --internet off</code>.</p>')
+    rows = []
+    for entry in personas:
+        name = entry.get("persona")
+        if entry.get("error"):
+            rows.append(f'<tr><th scope="row">{e(name or "(invalid)")}</th>'
+                        f'<td colspan="5">{badge("error", "bad")} {e(entry["error"])}</td></tr>')
+            continue
+        apps = ", ".join(entry.get("apps") or []) or "none"
+        internet = "on" if entry.get("internet") else "off"
+        state, tone = state_summary(entry)
+        apply_text, apply_tone = last_apply(entry)
+        link = f'<a href="/?persona={e(urllib.parse.quote(name))}">{e(name)}</a>' if name else e("(invalid)")
+        current = ' aria-current="true" class="current"' if name == selected else ""
+        rows.append(
+            f'<tr{current}><th scope="row">{link}</th><td data-label="Apps">{e(apps)}</td>'
+            f'<td data-label="Internet">{badge(internet, "ok" if internet == "off" else "warn")}</td>'
+            f'<td data-label="State">{badge(state, tone)}</td>'
+            f'<td data-label="Backup">{badge(entry.get("backup", "unknown"), "ok" if entry.get("backup") == "covered" else "warn")}</td>'
+            f'<td data-label="Last apply">{badge(apply_text, apply_tone)}</td></tr>')
+    return ('<table class="personas"><thead><tr><th scope="col">Persona</th><th scope="col">Apps</th>'
+            '<th scope="col">Internet</th><th scope="col">State</th><th scope="col">Backup</th>'
+            '<th scope="col">Last apply</th></tr></thead><tbody>' + "".join(rows) + "</tbody></table>")
+
+
+def persona_names(personas):
+    """Names of the personas the agent reported without an error."""
+    return [p["persona"] for p in personas
+            if isinstance(p.get("persona"), str) and PERSONA_NAME.fullmatch(p["persona"]) and not p.get("error")]
+
+
+def chip(name, selected):
+    attrs = 'class="chip current" aria-current="page"' if name == selected else 'class="chip"'
+    return f'<a {attrs} href="/?persona={e(urllib.parse.quote(name))}">{e(name)}</a>'
+
+
+def switcher(personas, selected, domain):
+    names = persona_names(personas)
+    if not names:
+        return ""
+    choices = "".join(chip(name, selected) for name in names)
+    entry = next((p for p in personas if p.get("persona") == selected and not p.get("error")), None)
+    if entry is None:
+        return f'<nav class="chips" aria-label="Personas">{choices}</nav>'
+    tiles = []
+    routed = set()
+    containers = entry.get("containers") if isinstance(entry.get("containers"), dict) else {}
+    for route in entry.get("routes") or []:
+        app, link = route.get("app"), persona_url(domain, route.get("host"))
+        if not link or not APP_NAME.fullmatch(app or ""):
+            continue
+        routed.add(app)
+        state = containers.get(app, "unknown")
+        tiles.append(
+            f'<li class="tile" data-probe="{e(link)}"><a href="{e(link)}" target="_blank" rel="noopener noreferrer">'
+            f'<strong>{e(app)}</strong><span class="host">{e(route["host"])}.{e(domain)}</span></a>'
+            f'<span class="meta">container {badge(state, "ok" if state == "running" else "warn")} '
+            f'route <span class="probe badge muted">not checked</span></span></li>')
+    notes = [f'<li><strong>{e(app)}</strong>: no browser route. It runs in the background for this persona.</li>'
+             for app in entry.get("apps") or [] if app not in routed]
+    if not entry.get("apps"):
+        notes.append("<li>This persona is disabled: it has no apps.</li>")
+    elif entry.get("identity") != "verified":
+        notes.append(f'<li>Identity check: {e(entry.get("identity"))}. Routes are listed only for a verified identity.</li>')
+    return (f'<nav class="chips" aria-label="Personas">{choices}</nav>'
+            f'<h3>{e(selected)}</h3>'
+            + (f'<ul class="tiles">{"".join(tiles)}</ul>' if tiles else "")
+            + (f'<ul class="notes">{"".join(notes)}</ul>' if notes else ""))
+
+
+def shared_links(domain):
+    items = "".join(
+        f'<li class="tile"><a href="{e(url(domain, sub, path))}" target="_blank" rel="noopener noreferrer">'
+        f'<strong>{e(name)}</strong><span class="host">{e(sub)}{e(domain)}{e(path if path != "/" else "")}</span></a>'
+        f'<span class="meta">{e(note)}</span></li>' for name, sub, path, note in SHARED)
+    return f'<ul class="tiles">{items}</ul>'
+
+
+def render_page(domain, personas, selected, error=None):
+    banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Haven admin</title>
+<link rel="stylesheet" href="/static/console.css">
+<script src="/static/console.js" defer></script>
+</head>
+<body>
+<header><h1>Haven admin</h1><span class="host">admin.{e(domain)}</span></header>
+<main>
+{banner}
+<section aria-labelledby="switch"><h2 id="switch">Open a persona's apps</h2>
+{switcher(personas, selected, domain) or '<p class="empty">No persona to open yet.</p>'}
+</section>
+<section aria-labelledby="personas"><h2 id="personas">Personas</h2>
+{dashboard_rows(personas, selected)}
+</section>
+<section aria-labelledby="shared"><h2 id="shared">Shared Haven services</h2>
+{shared_links(domain)}
+</section>
+</main>
+</body>
+</html>
+"""
+
+
+CSS = """\
+:root{color-scheme:light dark;--fg:#1d1d1f;--bg:#f6f6f4;--card:#fff;--line:#d9d9d4;--muted:#6b6b66;
+--ok:#1f7a3a;--warn:#8a5a00;--bad:#b3261e;--accent:#2f5bd3}
+@media (prefers-color-scheme:dark){:root{--fg:#ececea;--bg:#151515;--card:#1f1f1f;--line:#353533;
+--muted:#a3a39d;--ok:#6fcf8a;--warn:#e7b85a;--bad:#f28b82;--accent:#8fb0ff}}
+*{box-sizing:border-box}body{margin:0;font:16px/1.45 system-ui,sans-serif;color:var(--fg);background:var(--bg)}
+header{display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:baseline;padding:1rem;border-bottom:1px solid var(--line)}
+h1{font-size:1.25rem;margin:0}h2{font-size:1.05rem;margin:1.5rem 0 .75rem}h3{font-size:1rem;margin:1rem 0 .5rem}
+main{max-width:64rem;margin:0 auto;padding:0 1rem 2rem}a{color:var(--accent)}
+.host,.meta{color:var(--muted);font-size:.85rem;overflow-wrap:anywhere}
+.banner{padding:.75rem 1rem;border:1px solid var(--bad);border-radius:.5rem;color:var(--bad)}
+.empty{color:var(--muted)}
+.chips{display:flex;flex-wrap:wrap;gap:.5rem}
+.chip{padding:.4rem .9rem;border:1px solid var(--line);border-radius:999px;background:var(--card);text-decoration:none}
+.chip.current{border-color:var(--accent);font-weight:600}
+.tiles{list-style:none;padding:0;margin:0;display:grid;gap:.75rem;grid-template-columns:repeat(auto-fill,minmax(14rem,1fr))}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.75rem}
+.tile a{display:flex;flex-direction:column;text-decoration:none;min-height:2.75rem}
+.tile .meta{display:block;margin-top:.4rem}
+.notes{padding-left:1.2rem;color:var(--muted)}
+.badge{display:inline-block;padding:.05rem .45rem;border-radius:.35rem;border:1px solid currentColor;font-size:.8rem}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.muted{color:var(--muted)}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:.6rem}
+th,td{text-align:left;padding:.55rem .65rem;border-bottom:1px solid var(--line);vertical-align:top}
+tr.current th{border-left:3px solid var(--accent)}
+@media (max-width:40rem){thead{display:none}table,tbody,tr,th,td{display:block}
+tr{border-bottom:1px solid var(--line)}td{border:0;padding:.2rem .65rem}
+td::before{content:attr(data-label) ": ";color:var(--muted)}}
+"""
+
+# Live reachability: one no-cors request per routed app. It proves only that
+# the browser reaches the route; the container state comes from the agent.
+JS = """\
+"use strict";
+document.querySelectorAll("[data-probe]").forEach(function (tile) {
+  var out = tile.querySelector(".probe");
+  var ctl = new AbortController();
+  var timer = setTimeout(function () { ctl.abort(); }, 8000);
+  out.textContent = "checking";
+  fetch(tile.getAttribute("data-probe"), {mode: "no-cors", credentials: "include", cache: "no-store", signal: ctl.signal})
+    .then(function () { out.textContent = "answers"; out.className = "probe badge ok"; })
+    .catch(function () { out.textContent = "unreachable"; out.className = "probe badge bad"; })
+    .finally(function () { clearTimeout(timer); });
+});
+"""
+
+
+# --------------------------------------------------------------------------
+# HTTP
+# --------------------------------------------------------------------------
+
+def choose_persona(personas, query_value, cookie_value):
+    """Return (selected, remember): the query wins, then the cookie, then the first."""
+    names = persona_names(personas)
+    if query_value in names:
+        return query_value, True
+    if cookie_value in names:
+        return cookie_value, False
+    return (names[0] if names else None), False
+
+
+def read_cookie(header):
+    for part in (header or "").split(";"):
+        key, _, value = part.strip().partition("=")
+        if key == COOKIE and PERSONA_NAME.fullmatch(value):
+            return value
+    return None
+
+
+def client_address(header):
+    """The browser address Caddy forwarded, if it is one plain IP address."""
+    try:
+        return str(ipaddress.ip_address((header or "").strip()))
+    except ValueError:
+        return None
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "haven-admin"
+    sys_version = ""
+
+    def headers_common(self, content_type, length):
+        domain = self.server.domain
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
+                         f"connect-src https://*.{domain}; base-uri 'none'; form-action 'none'; "
+                         "frame-ancestors 'none'")
+
+    def respond(self, status, body, content_type="text/plain; charset=utf-8", extra=()):
+        data = body.encode("utf-8")
+        self.send_response(status)
+        self.headers_common(content_type, len(data))
+        for key, value in extra:
+            self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/healthz":
+            return self.respond(200, "ok\n")
+        if parsed.path == "/static/console.css":
+            return self.respond(200, CSS, "text/css; charset=utf-8")
+        if parsed.path == "/static/console.js":
+            return self.respond(200, JS, "text/javascript; charset=utf-8")
+        if parsed.path != "/":
+            return self.respond(404, "Not found.\n")
+        query = urllib.parse.parse_qs(parsed.query, max_num_fields=4)
+        requested = (query.get("persona") or [None])[0]
+        request = {"op": "list"}
+        client = client_address(self.headers.get("X-Forwarded-For"))
+        if client:
+            request["client"] = client
+        personas, error = [], None
+        try:
+            result = call_agent(self.server.agent_socket, request)
+            personas = [p for p in (result or {}).get("personas", []) if isinstance(p, dict)]
+        except AgentError as failure:
+            error = str(failure)
+        except (AttributeError, TypeError):
+            error = "The admin agent sent an invalid response."
+        selected, remember = choose_persona(personas, requested, read_cookie(self.headers.get("Cookie")))
+        extra = []
+        if remember:
+            extra.append(("Set-Cookie", f"{COOKIE}={selected}; Path=/; Max-Age={COOKIE_AGE}; "
+                                        "Secure; HttpOnly; SameSite=Lax"))
+        return self.respond(200, render_page(self.server.domain, personas, selected, error),
+                            "text/html; charset=utf-8", extra)
+
+    do_HEAD = do_GET
+
+    def refuse(self):
+        self.respond(405, "Method not allowed.\n", extra=[("Allow", "GET, HEAD")])
+
+    do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = refuse
+
+    def log_message(self, fmt, *args):
+        # Method, path without query, status. No cookies, headers or bodies.
+        if fmt.startswith('"%s" %s'):
+            path = urllib.parse.urlsplit(self.path).path if isinstance(self.path, str) else "-"
+            sys.stderr.write(f"{self.command} {path[:128]} {args[1]}\n")
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, domain, agent_socket):
+        self.domain = domain
+        self.agent_socket = agent_socket
+        super().__init__(address, Handler)
+
+
+def config(environ):
+    domain = (environ.get("TLS_DOMAIN") or "").strip().lower()
+    if not DOMAIN.fullmatch(domain):
+        raise SystemExit("haven-admin: TLS_DOMAIN must be a DNS name.")
+    port = environ.get("HAVEN_ADMIN_PORT", "8090")
+    if not re.fullmatch(r"[1-9][0-9]{3,4}", port) or int(port) > 65535:
+        raise SystemExit("haven-admin: HAVEN_ADMIN_PORT must be 1000-65535.")
+    agent_socket = environ.get("HAVEN_ADMIN_SOCKET", "/run/haven-admin/agent.sock")
+    if not agent_socket.startswith("/"):
+        raise SystemExit("haven-admin: HAVEN_ADMIN_SOCKET must be an absolute path.")
+    return domain, int(port), agent_socket
+
+
+def main():
+    if os.geteuid() == 0:
+        print("haven-admin: refusing to run as root.", file=sys.stderr)
+        return 1
+    domain, port, agent_socket = config(os.environ)
+    server = Server(("0.0.0.0", port), domain, agent_socket)  # internal network, reached only through Caddy
+    print(f"haven-admin: listening on {port}", file=sys.stderr, flush=True)
+    server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

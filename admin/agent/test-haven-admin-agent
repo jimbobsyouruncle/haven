@@ -228,6 +228,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(assistant["containers"], {"hermes": "running"})
         self.assertEqual(assistant["backup"], "pending")
         self.assertEqual((personas["paused"]["enabled"], personas["paused"]["identity"]), (False, "disabled"))
+        self.assertIsNone(assistant["last_apply"])
         # Reads run only the check form of the provisioner.
         self.assertTrue(all(c == "provision-persona.sh --declaration --check" for c in self.calls()))
         self.assertEqual(self.call(op="status", persona="missing")["error"], "not_found")
@@ -272,6 +273,12 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(any(l["result"] == f"succeeded job={job['id']}" for l in audit))
         self.assertEqual(self.call(op="create_persona", persona="research", apps=["hermes"], internet=True)["error"],
                          "exists")
+        # The dashboard shows the newest job per persona, without step output.
+        listed = {p["persona"]: p for p in self.call(op="list")["result"]["personas"]}
+        last = listed["research"]["last_apply"]
+        self.assertEqual((last["id"], last["op"], last["state"]), (job["id"], "create_persona", "succeeded"))
+        self.assertNotIn("steps", last)
+        self.assertEqual(self.call(op="status", persona="research")["result"]["last_apply"]["id"], job["id"])
 
     def test_failed_script_leaves_declaration_unchanged(self):
         original = "PERSONA_ID=assistant\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n"

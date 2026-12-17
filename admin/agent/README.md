@@ -35,7 +35,7 @@ here is deployed or verified on a host yet.
 
 | Operation | Kind | Fields | Runs |
 | --- | --- | --- | --- |
-| `list` | read | none | Each declaration: `provision-persona.sh --declaration --check`, `persona-app-check.py --routes`, `docker ps` for its project, backup capture log |
+| `list` | read | none | Each declaration: `provision-persona.sh --declaration --check`, `persona-app-check.py --routes`, `docker ps` for its project, backup capture log, and `last_apply`, the newest in-memory job for the persona (`null` after an agent restart) |
 | `status` | read | `persona` | The same for one persona |
 | `catalog` | read | none | Reviewed `persona-apps/` definitions and whether each has a browser route |
 | `job` | read | `id` | In-memory job state and redacted step output |

@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Offline tests for the haven-admin web console (issue #348).
+
+A real HTTP server on loopback talks to a fake agent on a real Unix socket in
+a temporary directory. No root, Docker, Caddy or network beyond loopback.
+
+    python3 -B admin/web/test-haven-admin-web
+"""
+import http.client
+import importlib.machinery
+import importlib.util
+import json
+import os
+import socket
+import socketserver
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+_loader = importlib.machinery.SourceFileLoader("haven_admin_web", str(HERE / "haven-admin-web"))
+web = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
+_loader.exec_module(web)
+
+DOMAIN = "example.test"
+HOSTILE = '<script>alert("x")</script>'
+
+
+def persona(name, apps=("hermes", "files"), routes=("files",), internet=False, **more):
+    entry = {"persona": name, "apps": list(apps), "internet": internet, "enabled": bool(apps),
+             "identity": "verified" if apps else "disabled",
+             "routes": [{"app": app, "host": f"{name}-{app}"} for app in routes],
+             "containers": {app: "running" for app in apps}, "backup": "covered", "last_apply": None}
+    entry.update(more)
+    return entry
+
+
+class FakeAgent(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, path):
+        self.requests = []
+        self.reply = {"ok": True, "result": {"personas": []}}
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(handler):
+                self.requests.append(json.loads(handler.rfile.readline()))
+                reply = self.reply if isinstance(self.reply, bytes) else json.dumps(self.reply).encode()
+                handler.wfile.write(reply + b"\n")
+
+        super().__init__(path, Handler)
+
+
+class ConsoleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.socket_path = os.path.join(self.tmp.name, "agent.sock")
+        self.agent = FakeAgent(self.socket_path)
+        threading.Thread(target=self.agent.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.server = web.Server(("127.0.0.1", 0), DOMAIN, self.socket_path)
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.agent.shutdown()
+        self.agent.server_close()
+        self.tmp.cleanup()
+
+    def personas(self, *entries):
+        self.agent.reply = {"ok": True, "result": {"personas": list(entries)}}
+
+    def get(self, path="/", method="GET", headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+        try:
+            conn.request(method, path, headers=headers or {})
+            response = conn.getresponse()
+            return response.status, dict(response.getheaders()), response.read().decode()
+        finally:
+            conn.close()
+
+    # rendering ------------------------------------------------------------
+
+    def test_zero_personas(self):
+        status, headers, body = self.get()
+        self.assertEqual(status, 200)
+        self.assertIn("No personas are declared yet", body)
+        self.assertIn("No persona to open yet", body)
+        self.assertNotIn("Set-Cookie", headers)
+        for link in ("https://example.test/", "https://hermes.example.test/", "https://canvas.example.test/",
+                     "https://status.example.test/status", "https://example.test/hub"):
+            self.assertIn(f'href="{link}"', body)
+
+    def test_one_persona_assistant_files_link(self):
+        self.personas(persona("assistant"))
+        status, _, body = self.get()
+        self.assertEqual(status, 200)
+        # The only persona is chosen without a query; its FileBrowser opens in one click.
+        self.assertIn('href="https://assistant-files.example.test/"', body)
+        self.assertIn('data-probe="https://assistant-files.example.test/"', body)
+        self.assertIn('rel="noopener noreferrer"', body)
+        self.assertIn("<strong>hermes</strong>: no browser route", body)
+        self.assertIn("2/2 running", body)
+        self.assertIn("none since the agent started", body)
+        self.assertEqual(self.agent.requests, [{"op": "list"}])
+
+    def test_several_personas_switch_and_remember(self):
+        self.personas(persona("assistant"), persona("research", apps=("hermes",), routes=("hermes",), internet=True,
+                                                    last_apply={"op": "set_internet", "state": "failed",
+                                                                "finished": "2026-12-17T10:00:00Z"}),
+                      persona("paused", apps=(), routes=()))
+        status, headers, body = self.get("/?persona=research")
+        self.assertEqual(status, 200)
+        self.assertIn('href="https://research-hermes.example.test/"', body)
+        self.assertNotIn("assistant-files.example.test", body)
+        self.assertIn("set_internet failed at 2026-12-17T10:00:00Z", body)
+        self.assertIn("disabled", body)
+        cookie = headers["Set-Cookie"]
+        self.assertTrue(cookie.startswith("haven_admin_persona=research;"))
+        for flag in ("Secure", "HttpOnly", "SameSite=Lax", "Path=/"):
+            self.assertIn(flag, cookie)
+        # The remembered persona is chosen on the next visit, without a new cookie.
+        _, headers, body = self.get("/", headers={"Cookie": "a=b; haven_admin_persona=research"})
+        self.assertIn('href="https://research-hermes.example.test/"', body)
+        self.assertNotIn("Set-Cookie", headers)
+        # Unknown, reserved or malformed choices fall back to the first persona.
+        for path, cookie in (("/?persona=nobody", ""), ("/", "haven_admin_persona=../x"),
+                             ("/?persona=%3Cb%3E", "haven_admin_persona=nobody")):
+            _, headers, body = self.get(path, headers={"Cookie": cookie})
+            self.assertIn("assistant-files.example.test", body)
+            self.assertNotIn("Set-Cookie", headers)
+        _, _, body = self.get("/?persona=paused")
+        self.assertIn("This persona is disabled", body)
+
+    def test_all_displayed_values_escaped(self):
+        hostile = persona("assistant", apps=(HOSTILE, "files"), routes=("files",), backup=HOSTILE,
+                          containers={"files": HOSTILE}, identity=HOSTILE,
+                          last_apply={"op": HOSTILE, "state": HOSTILE, "finished": HOSTILE})
+        hostile["routes"].append({"app": HOSTILE, "host": "assistant-x"})
+        hostile["routes"].append({"app": "web", "host": '"><img src=x onerror=alert(1)>'})
+        self.personas(hostile, {"persona": HOSTILE, "error": HOSTILE}, {"persona": None, "error": HOSTILE})
+        _, _, body = self.get("/?persona=assistant")
+        self.assertNotIn("<script>alert", body)
+        self.assertNotIn("<img", body)
+        self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;", body)
+        # Invalid route values are never turned into links.
+        self.assertNotIn("assistant-x.example.test", body)
+        self.assertNotIn("onerror", body.replace("onerror=alert(1)&gt;", ""))
+        # A refusal message from the agent is escaped too.
+        self.agent.reply = {"ok": False, "error": "unsafe", "message": HOSTILE}
+        status, _, body = self.get()
+        self.assertEqual(status, 200)
+        self.assertNotIn("<script>alert", body)
+        self.assertIn('role="alert">&lt;script&gt;', body)
+
+    def test_agent_unreachable_or_invalid(self):
+        self.agent.reply = b"not json"
+        _, _, body = self.get()
+        self.assertIn("invalid response", body)
+        self.agent.reply = {"ok": True, "result": ["not", "an", "object"]}
+        _, _, body = self.get()
+        self.assertIn("invalid response", body)
+        self.agent.shutdown()
+        self.agent.server_close()
+        os.unlink(self.socket_path)
+        status, _, body = self.get()
+        self.assertEqual(status, 200)
+        self.assertIn("The admin agent is not reachable.", body)
+        self.assertIn('href="https://hermes.example.test/"', body)
+
+    # HTTP -----------------------------------------------------------------
+
+    def test_only_reads_reach_the_agent(self):
+        for method in ("POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
+            status, headers, _ = self.get("/", method=method)
+            self.assertEqual((status, headers.get("Allow")), (405, "GET, HEAD"), method)
+        self.assertEqual(self.get("/static/../etc/passwd")[0], 404)
+        self.assertEqual(self.get("/favicon.ico")[0], 404)
+        self.assertEqual(self.agent.requests, [])
+        self.get("/", headers={"X-Forwarded-For": "192.0.2.7"})
+        self.get("/", headers={"X-Forwarded-For": "192.0.2.7, 198.51.100.1"})
+        self.get("/", method="HEAD")
+        self.assertEqual(self.agent.requests, [{"op": "list", "client": "192.0.2.7"}, {"op": "list"}, {"op": "list"}])
+
+    def test_security_headers_and_static(self):
+        status, headers, body = self.get("/healthz")
+        self.assertEqual((status, body), (200, "ok\n"))
+        csp = headers["Content-Security-Policy"]
+        self.assertIn("default-src 'none'", csp)
+        self.assertIn("script-src 'self'", csp)
+        self.assertIn("connect-src https://*.example.test;", csp)
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Frame-Options"], "DENY")
+        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        status, headers, body = self.get("/static/console.js")
+        self.assertEqual((status, headers["Content-Type"]), (200, "text/javascript; charset=utf-8"))
+        self.assertIn('mode: "no-cors"', body)
+        status, headers, _ = self.get("/static/console.css")
+        self.assertEqual((status, headers["Content-Type"]), (200, "text/css; charset=utf-8"))
+        _, _, body = self.get("/")
+        self.assertIn('name="viewport"', body)
+        self.assertNotIn("<style", body)
+        self.assertNotIn("<script>", body)
+
+
+class ConfigTests(unittest.TestCase):
+    def test_config_validation(self):
+        self.assertEqual(web.config({"TLS_DOMAIN": "Example.Test"}),
+                         ("example.test", 8090, "/run/haven-admin/agent.sock"))
+        for bad in ("", "localhost", "example.test;", "*.example.test", "a b.test", "example.test/x"):
+            with self.assertRaises(SystemExit, msg=bad):
+                web.config({"TLS_DOMAIN": bad})
+        with self.assertRaises(SystemExit):
+            web.config({"TLS_DOMAIN": "example.test", "HAVEN_ADMIN_PORT": "80"})
+        with self.assertRaises(SystemExit):
+            web.config({"TLS_DOMAIN": "example.test", "HAVEN_ADMIN_SOCKET": "agent.sock"})
+
+    def test_render_needs_no_agent(self):
+        page = web.render_page(DOMAIN, [], None, error=None)
+        self.assertIn("No personas are declared yet", page)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -47,6 +47,10 @@
 ## .github/workflows/validate.yml
 - validate
 
+## admin/docker-compose.admin.yml
+- haven-admin
+- proxy
+
 ## auth/Dockerfile
 - FROM python
 
