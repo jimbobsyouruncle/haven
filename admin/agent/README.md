@@ -29,7 +29,7 @@ here is deployed or verified on a host yet.
   boolean.
 - Scripts run with fixed argument vectors, a cleared environment and no shell.
   The agent itself calls only the read-only `docker ps` query that `doctor.sh`
-  already makes, for container state.
+  already makes, for container state, as amended in ADR-0009.
 
 ## Operations
 
@@ -73,8 +73,7 @@ Each step's output is masked for secret-shaped values, bounded to 64 KiB and
 
 Writes take an exclusive `flock` on `/run/haven-persona-apply.lock` without
 waiting and return `busy` if it is held. Reads take no lock. The deploy-time
-`persona-reconcile.sh` must take the same lock and wait for it; that change is
-outside this directory.
+`persona-reconcile.sh` takes the same lock and waits for it.
 
 ### Audit
 
