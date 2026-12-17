@@ -40,6 +40,8 @@ The repository currently defines one Hermes service with a configurable host UID
 
 Reuse the existing `scripts/provision-persona.sh` stable UID/GID reservation and private storage roots, Docker Compose and systemd deployment, existing Caddy proxy and firewall, and Restic backup. Provide a minimal declarative mechanism for enabling a persona and its services; do not introduce a daemon, orchestration control plane, application marketplace, generic secret broker or per-application identities. Multiple services in a persona share that persona's unprivileged Unix UID/GID and **only** its explicitly mounted private storage. Its internal network may be shared within the persona, while cross-persona private networking, mounts, credentials and host-management access remain denied by default. Public internet access follows the networking decision below.
 
+[ADR-0009](0009-web-admin-console.md) defines the one exception to "no daemon, orchestration control plane": the owner-only web admin console and its root host agent. The rest of this paragraph still applies to the console.
+
 Expose each approved native WebUI behind existing authenticated Caddy HTTPS on a flat `<persona>-<service>.<TLS_DOMAIN>` name. Enforce backend non-bypass and service boundaries; single-owner authentication does not imply a new RBAC platform. Existing persona data and deployments should not be migrated merely to add new personas. Backup/deploy/doctor should reuse their existing paths and report actual coverage, not add blanket CI or scheduled test frameworks.
 
 **Verification proportionate to change:** use two disposable personas for a representative positive same-persona file exchange and denied peer file/service access, verify service identity/mount/privilege and authenticated access, and retain data through one recreation and the existing backup capture. Reuse prior qualified CI, ARM64 and restore evidence; do not repeat unrelated fleet or full-system rehearsals. Capture unverified restrictions as limits, not claims. Matrix, multi-human login, protected restricted RunPod mode, full Canvas/Hermes delegation and specialized ComfyUI inference are separate future capabilities.
@@ -101,6 +103,17 @@ former `/29` from `10.231.0.0/19`, with six route slots. FileBrowser moves to
 its new address once on upgrade, and the operator replaces its route line.
 There is still no universal frontend, no Haven session inside apps and no
 peer-persona reachability.
+
+### Hermes WebUI route decision — #351
+
+On 2026-12-16 the owner approved a browser route for each persona's Hermes
+WebUI (`host=hermes slot=4 port=8501`) through the generic route above. Only
+the WebUI port is routed. The Hermes gateway API port stays unreachable. The
+Hermes WebUI has no login of its own. For now, one Haven login gives access to
+every persona's apps. The owner accepted the resulting risk: the Haven cookie
+is shared across `*.<TLS_DOMAIN>` with `SameSite=Lax`, so a page served by one
+persona's app can send same-site requests that reach another persona's Hermes
+WebUI. Separate per-persona logins are deferred to later work.
 
 FileBrowser Quantum v2.1.0-stable is the selected replacement. The pinned
 image index includes Linux ARM64. The optional `PERSONA_APPS=hermes,files`

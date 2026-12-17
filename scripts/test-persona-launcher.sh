@@ -83,7 +83,8 @@ for path in files:
     app = path.split("/")[-2]
     if app == "hermes":
         services[app] = dict(base, build={"context": os.path.join(apps_dir, "../hermes")},
-                             networks={"persona": None},
+                             networks={"persona": {"ipv4_address": os.environ["PERSONA_HERMES_IP"]}},
+                             expose=["8501"],
                              volumes=[bind(data + "/persona", "/root/.hermes"), bind(data + "/projects", "/w")])
     elif app == "files":
         services[app] = dict(base, image="x@sha256:" + "b" * 64,
@@ -122,7 +123,7 @@ second='PERSONA_ID=alpha\nPERSONA_APPS=hermes,notes\n'
 check "a second app reconciles without core changes" launch reconcile "$second"
 check "reconcile keeps running services (no compose down)" test "$(calls ' down')" = 0
 check "reconcile verifies the firewall before starting apps" \
-  test "$(first_line '^firewall haven-persona-alpha true$')" -lt "$(first_line ' up ')"
+  test "$(first_line '^firewall haven-persona-alpha true 995 4:8501$')" -lt "$(first_line ' up ')"
 check "each enabled app definition is selected" \
   grep -q -- "--file $root/persona-apps/hermes/compose.yml --file $root/persona-apps/notes/compose.yml up --build --detach --remove-orphans hermes notes" "$log"
 check "the shared project is unchanged" grep -q -- '--project-name haven-persona-alpha' "$log"
@@ -140,21 +141,23 @@ check "disabling an app removes only its container" launch reconcile 'PERSONA_ID
 check "the disabled app is removed as an orphan" grep -q -- 'up --build --detach --remove-orphans hermes$' "$log"
 
 check "FileBrowser keeps its reserved route" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,files\n'
-check "the firewall reserves the address from the persona UID" grep -qx 'firewall haven-persona-alpha true 995 2:8080' "$log"
+check "the firewall reserves the address from the persona UID" grep -qx 'firewall haven-persona-alpha true 995 2:8080 4:8501' "$log"
 # UID 995 owns the /28 at offset 995*16 in the persona route range.
 route_ip() { printf '10.231.%s.%s' "$(( 64 + (995 * 16 + $1) / 256 ))" "$(( (995 * 16 + $1) % 256 ))"; }
-files_ip="$(route_ip 2)" sample_ip="$(route_ip 3)"
+files_ip="$(route_ip 2)" sample_ip="$(route_ip 3)" hermes_ip="$(route_ip 4)"
 check "the FileBrowser hostname is unchanged" \
   grep -qx "Caddy route: import persona_app alpha files $files_ip 8080" "$scratch/out"
 check "a second reviewed route reconciles without core changes" \
   launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,sample-web,files\n'
 check "each declared route reaches the firewall in slot order" \
-  grep -qx 'firewall haven-persona-alpha true 995 2:8080 3:8000' "$log"
+  grep -qx 'firewall haven-persona-alpha true 995 2:8080 3:8000 4:8501' "$log"
 check "each declared route prints its Caddy import" \
-  test "$(grep -c '^Caddy route: ' "$scratch/out")" = 2
+  test "$(grep -c '^Caddy route: ' "$scratch/out")" = 3
 check "sample-web is routed by its host label" \
   grep -qx "Caddy route: import persona_app alpha sample $sample_ip 8000" "$scratch/out"
-check "apps without a route reserve nothing" launch reconcile "$second"
+check "Hermes routes only its WebUI port" \
+  grep -qx "Caddy route: import persona_app alpha hermes $hermes_ip 8501" "$scratch/out"
+check "apps without a route reserve nothing" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=notes\n'
 check "a persona without routes keeps a dynamic network" grep -qx 'firewall haven-persona-alpha true' "$log"
 check "a persona without routes prints no Caddy import" test "$(grep -c '^Caddy route: ' "$scratch/out")" = 0
 printf '10.231.%s.%s\n' 0 2 > "$root/scripts/firewall-ip"

@@ -71,9 +71,10 @@ deny "http://$peer_ip:8080"
 deny "http://$gateway:$published_port"
 
 docker rm -f "$client" "$server" >/dev/null
-# Two reviewed routes: FileBrowser's slot and port and a second WebUI port.
-routes="$(python3 -B "$script_dir/persona-firewall.py" "$alpha" false 900 2:8080 3:8000)"
-[[ "$routes" == "10.231.120.66 8080"$'\n'"10.231.120.67 8000" ]]
+# Reviewed routes: FileBrowser's slot and port, a second WebUI port and the
+# Hermes WebUI slot (no backend runs there; its address must still derive).
+routes="$(python3 -B "$script_dir/persona-firewall.py" "$alpha" false 900 2:8080 3:8000 4:8501)"
+[[ "$routes" == "10.231.120.66 8080"$'\n'"10.231.120.67 8000"$'\n'"10.231.120.68 8501" ]]
 backend=10.231.120.66 webui_ip=10.231.120.67
 cat > "$scratch/backend.caddy" <<'EOF'
 :8080 {

@@ -106,6 +106,7 @@
 - docs/haven/adr/0006-installation-root.md - ADR-0006 — Canonical installation and desired-state deployment
 - docs/haven/adr/0007-complete-platform-identity.md - ADR-0007 — Complete Haven identity and restore automatic deployment
 - docs/haven/adr/0008-persona-runtime-isolation.md - ADR-0008 — Persona runtime, host filesystem, and secret isolation
+- docs/haven/adr/0009-web-admin-console.md - ADR-0009 — Owner-only web admin console and host agent
 ## docs/haven/identity
 
 - docs/haven/identity/CONFIGURATION.md - Canonical source and configuration handoff
@@ -189,6 +190,7 @@
 ## persona-apps/hermes
 
 - persona-apps/hermes/compose.yml - Haven persona app: Hermes. Paths are relative to persona-apps/.
+- persona-apps/hermes/route
 ## persona-apps/sample-web
 
 - persona-apps/sample-web/compose.yml - Haven persona app: a minimal synthetic WebUI. Paths are relative to persona-apps/.
