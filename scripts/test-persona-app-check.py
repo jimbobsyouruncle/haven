@@ -6,6 +6,7 @@ synthetic second app, feeding Compose-shaped JSON. No Docker is required.
 """
 import copy
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -62,6 +63,7 @@ def configs(root, data):
         build={"context": str(root / "hermes"), "dockerfile": "Dockerfile",
                "args": {"HAVEN_UID": UID, "HAVEN_GID": GID}},
         networks={"persona": {"ipv4_address": HERMES_IP}}, expose=["8501"],
+        environment={"HERMES_WEBUI_SKIP_ONBOARDING": "1"},
         volumes=[bind(data / "persona", "/root/.hermes"),
                  bind(data / "projects", "/root/workspace")])
     files = hardened(
@@ -89,8 +91,28 @@ def document(services):
             "networks": {"persona": {"name": NETWORK, "external": True}}}
 
 
-def main():
+def committed_definitions():
+    """The reviewed persona Hermes skips the first-run wizard and no reviewed
+    app or the Hermes image opens the WebUI's local-only gate. Returns failures."""
     failures = 0
+    hermes = (REPO / "persona-apps/hermes/compose.yml").read_text()
+    sources = [*sorted((REPO / "persona-apps").glob("*/compose.yml")), REPO / "hermes/Dockerfile"]
+    checks = [("persona Hermes sets HERMES_WEBUI_SKIP_ONBOARDING=1",
+               re.search(r'^      HERMES_WEBUI_SKIP_ONBOARDING: "1"$', hermes, re.M))]
+    for path in sources:
+        code = [line for line in path.read_text().splitlines()
+                if not line.lstrip().startswith("#")]
+        for name in ("HERMES_WEBUI_ONBOARDING_OPEN", "HERMES_WEBUI_TRUST_FORWARDED_FOR"):
+            checks.append((f"{path.relative_to(REPO)} never sets {name}",
+                           not any(name in line for line in code)))
+    for label, ok in checks:
+        print(f"{'PASS' if ok else 'FAIL'}: {label}")
+        failures += not ok
+    return failures
+
+
+def main():
+    failures = committed_definitions()
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         (root / "scripts").mkdir()
@@ -221,6 +243,17 @@ def main():
         def set_key(key, value):
             return lambda service, _: service.__setitem__(key, value)
 
+        for name in ("HERMES_WEBUI_ONBOARDING_OPEN", "HERMES_WEBUI_TRUST_FORWARDED_FOR"):
+            for form, value in (("map", {name: "1"}), ("empty map", {name: ""}),
+                                ("list", ["A=1", f"{name}=1"]), ("bare list", [name])):
+                mutated(f"{name} in {form} form is rejected", set_key("environment", value))
+            opened = copy.deepcopy(pair)
+            opened["hermes"]["environment"][name] = "1"
+            expect(f"Hermes cannot set {name}", False, "hermes,files", document(opened))
+        mutated("a string environment is rejected", set_key("environment", "X=1"))
+        listed = document(copy.deepcopy(second))
+        listed["services"]["notes"]["environment"] = ["HERMES_WEBUI_SKIP_ONBOARDING=1", "TZ"]
+        expect("a list environment without gate switches is accepted", True, "hermes,notes", listed)
         mutated("privileged mode is rejected", set_key("privileged", True))
         mutated("added capabilities are rejected", set_key("cap_add", ["NET_ADMIN"]))
         mutated("missing cap_drop ALL is rejected", set_key("cap_drop", []))

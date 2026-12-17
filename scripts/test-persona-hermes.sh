@@ -60,6 +60,13 @@ for route in "files files $files 8080" "sample sample-web $sample 8000" "hermes 
   grep -qx "Caddy route: import persona_app $persona $host $address $port" "$scratch/up.out"
 done
 wait_for_webui "$first"
+# The first-run wizard is skipped without opening the WebUI's local-only gate.
+docker exec "$first" curl --fail --silent --max-time 15 \
+  http://127.0.0.1:8501/api/onboarding/status | jq -e '.completed == true' >/dev/null
+docker inspect "$first" | jq -e '.[0].Config.Env | map(split("=")[0]) as $names |
+  ($names | index("HERMES_WEBUI_SKIP_ONBOARDING")) and
+  ($names | index("HERMES_WEBUI_ONBOARDING_OPEN") | not) and
+  ($names | index("HERMES_WEBUI_TRUST_FORWARDED_FOR") | not)' >/dev/null
 wait_for_webui "$first" http://files:8080/health
 wait_for_webui hermes-nonroot-smoke
 verify_mounts "$first"
