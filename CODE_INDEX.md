@@ -598,6 +598,7 @@
 
 ## scripts/lib/secret-guard-integrity.sh
 - _sg_safe_name()
+- _sg_join()
 - _sg_check_entry()
 - _sg_transport()
 - _sg_hooks_json()

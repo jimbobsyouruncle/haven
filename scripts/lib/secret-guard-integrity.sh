@@ -71,6 +71,13 @@ _sg_safe_name() {
   fi
 }
 
+# _sg_join REASON... -- print the reasons comma-separated (no IFS change).
+_sg_join() {
+  local out="" r
+  for r in "$@"; do out+="${out:+,}${r}"; done
+  printf '%s' "$out"
+}
+
 # _sg_check_entry PATH KIND OWNER PREFIX -- append reasons for one path to
 # the caller's `reasons` array. KIND is "directory" or "regular file".
 _sg_check_entry() {
@@ -169,7 +176,7 @@ secret_guard_integrity() {
     cmd="/root/.hermes/profiles/${profile}/agent-hooks/${SECRET_GUARD_NAME}"
     if [[ "$transport" == "none" ]]; then
       if ((${#reasons[@]})); then
-        printf 'drift %s %s\n' "$name" "$(IFS=,; printf '%s' "${reasons[*]}")"
+        printf 'drift %s %s\n' "$name" "$(_sg_join "${reasons[@]}")"
       else
         printf 'unverified %s no_transport\n' "$name"
       fi
@@ -179,7 +186,7 @@ secret_guard_integrity() {
     json="$(_sg_hooks_json "$transport" "$data" "$profile")" || rc=$?
     if (( rc == 2 )); then
       if ((${#reasons[@]})); then
-        printf 'drift %s %s\n' "$name" "$(IFS=,; printf '%s' "${reasons[*]}")"
+        printf 'drift %s %s\n' "$name" "$(_sg_join "${reasons[@]}")"
       else
         printf 'unverified %s config_get_failed\n' "$name"
       fi
@@ -196,7 +203,7 @@ secret_guard_integrity() {
     fi
 
     if ((${#reasons[@]})); then
-      printf 'drift %s %s\n' "$name" "$(IFS=,; printf '%s' "${reasons[*]}")"
+      printf 'drift %s %s\n' "$name" "$(_sg_join "${reasons[@]}")"
     else
       printf 'ok %s\n' "$name"
     fi
