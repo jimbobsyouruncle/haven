@@ -31,6 +31,22 @@
 #                    running) still records reason=hermes_missing and places
 #                    nothing; the docker path is idempotent on a second run
 #   Non-root         warns, records an event, writes nothing, exits 0
+#   Integrity        scripts/lib/secret-guard-integrity.sh (ADR-0010 control
+#                    C, #359): a clean tree is ok over both transports; the
+#                    rename route (replacement guard, writable replacement
+#                    dir, non-root owner), the declaration route (entry or key
+#                    removed, fail_closed/matcher/timeout/command weakened,
+#                    non-list), edited/deleted/symlinked guard files and
+#                    symlinked profile paths are DRIFT; no transport or an
+#                    unreadable declaration is UNVERIFIED, never ok; odd
+#                    profile names and config values are not printed
+#   Doctor           doctor_secret_guard_integrity: one PASS, one FAIL naming
+#                    profile and reason, WARN when it cannot decide
+#   Deploy           verify_secret_guard_integrity under install.sh's
+#                    set -Eeuo pipefail + ERR trap: records ok / failed /
+#                    unverified events and never aborts the deploy
+#   Symlinks         the installer refuses to write through a symlinked
+#                    profiles/, profile, agent-hooks/ or guard file
 #
 # POST-MERGE MANUAL CHECK (cannot run offline; needs a live host):
 #   1. hermes -p <profile> hooks list          # the guard is listed
@@ -741,6 +757,383 @@ for transport_case in host docker; do
     ok "installer did not write per-profile consent for $transport_case"
   fi
 done
+
+# ---------------------------------------------------------------------------
+# Integrity (ADR-0010 interim control C, #359): scripts/lib/secret-guard-integrity.sh
+# and the doctor.sh / install.sh wrappers around it. Fixture directories only.
+#
+# The fixture cannot chown to root, so the EXPECTED owner is passed in: the
+# test uid for a clean tree, and a uid that owns nothing here to simulate a
+# guard tree owned by someone other than root (on a host, the runtime uid
+# after the rename route). Every other route is shown with real files.
+# ---------------------------------------------------------------------------
+echo
+echo "== integrity check (ADR-0010 control C) =="
+
+LIB="$REPO/scripts/lib/secret-guard-integrity.sh"
+[[ -f "$LIB" ]] || bad "scripts/lib/secret-guard-integrity.sh is missing"
+ME="$(id -u)"
+OTHER_UID=$(( ME + 4242 ))
+IDATA="$WORK/idata"
+ISRC="$APP/hermes/agent-hooks/secret-guard.py"
+BIN_INT_MIN="$WORK/bin-int-min"
+mkdir -p "$BIN_INT_MIN"
+for t in bash stat sha256sum cut basename jq; do
+  ln -s "$(command -v "$t")" "$BIN_INT_MIN/$t"
+done
+
+# run_install_on_idata -- the REAL installer step against $IDATA, host transport.
+run_install_on_idata() {
+  PATH="$BIN_ROOT:$BIN:$PATH" INSTALL_LOG="${1:-/dev/null}" \
+    bash -c "source '$SHIM/step.sh'; HAVEN_HERMES_DATA_DIR='$IDATA'; install_secret_guard_hook" \
+    >/dev/null 2>&1
+}
+
+# reset_integrity: two clean profiles, installed and declared by the real
+# installer step, plus a peer hook that must not matter.
+reset_integrity() {
+  rm -rf "$IDATA"
+  mkdir -p "$IDATA/profiles/default" "$IDATA/profiles/builder"
+  printf '{"hooks":{"pre_tool_call":[{"command":"/opt/peer/audit.py","timeout":5}]}}\n' \
+    > "$IDATA/profiles/default/config.yaml"
+  printf '{}\n' > "$IDATA/profiles/builder/config.yaml"
+  run_install_on_idata
+}
+
+# integ <owner> [PATH] -- the lib's raw output, sorted, one line per profile.
+integ() {
+  local owner="$1" path="${2:-$BIN:$PATH}"
+  PATH="$path" DOCKER_RUNNING="${DOCKER_RUNNING:-false}" DOCKER_HERMES_ROOT="$IDATA" \
+    bash -c "set -uo pipefail; source '$LIB'; secret_guard_integrity '$IDATA' '$ISRC' '$owner'" \
+    2>/dev/null | sort -k2
+}
+set_decl() {
+  jq -c --argjson v "$2" '.hooks.pre_tool_call = $v' "$IDATA/profiles/$1/config.yaml" \
+    > "$WORK/cfg.tmp" && mv -f "$WORK/cfg.tmp" "$IDATA/profiles/$1/config.yaml"
+}
+GUARD_ENTRY='{"command":"/root/.hermes/profiles/default/agent-hooks/secret-guard.py","matcher":".*","timeout":10,"fail_closed":true}'
+DG="$IDATA/profiles/default/agent-hooks"
+
+echo "-- clean tree --"
+reset_integrity
+check "(I1) a freshly installed tree is intact in both profiles" \
+  $'ok builder\nok default' "$(integ "$ME")"
+DOCKER_RUNNING=true
+check "(I1) the docker transport reads the same declaration" \
+  $'ok builder\nok default' "$(integ "$ME" "$BIN_DOCKER:$BIN_INT_MIN")"
+DOCKER_RUNNING=false
+
+echo "-- ownership: guard tree not owned by the expected (root) uid --"
+check "(I2) a guard tree owned by another uid is drift (hooks_owner, guard_owner)" \
+  $'drift builder hooks_owner,guard_owner\ndrift default hooks_owner,guard_owner' \
+  "$(integ "$OTHER_UID")"
+
+echo "-- route 1: rename agent-hooks/ aside and plant a replacement --"
+reset_integrity
+mv "$DG" "$IDATA/profiles/default/agent-hooks.moved"
+mkdir -m 0755 "$DG"
+printf '#!/bin/sh\necho {}\n' > "$DG/secret-guard.py"
+chmod 0755 "$DG/secret-guard.py"
+check "(I3) a planted replacement guard is drift (guard_hash)" \
+  $'ok builder\ndrift default guard_hash' "$(integ "$ME")"
+cp "$ISRC" "$DG/secret-guard.py"; chmod 0755 "$DG/secret-guard.py"; chmod 0775 "$DG"
+check "(I3) a replacement dir with the right bytes but a writable mode is drift (hooks_mode)" \
+  $'ok builder\ndrift default hooks_mode' "$(integ "$ME")"
+
+echo "-- route 2: change the config.yaml declaration --"
+reset_integrity
+set_decl default '[{"command":"/opt/peer/audit.py","timeout":5}]'
+check "(I4) a removed guard entry is drift (decl_missing)" \
+  $'ok builder\ndrift default decl_missing' "$(integ "$ME")"
+jq -c 'del(.hooks)' "$IDATA/profiles/default/config.yaml" > "$WORK/cfg.tmp" \
+  && mv -f "$WORK/cfg.tmp" "$IDATA/profiles/default/config.yaml"
+check "(I4) a removed hooks.pre_tool_call key is drift (decl_missing)" \
+  $'ok builder\ndrift default decl_missing' "$(integ "$ME")"
+for mutation in '.fail_closed = false' '.matcher = "read_file"' '.timeout = 0' '.timeout = 9' \
+                '.command = "/root/.hermes/profiles/default/agent-hooks.moved/secret-guard.py"'; do
+  set_decl default "[$(jq -c "$mutation" <<<"$GUARD_ENTRY")]"
+  check "(I4) a weakened entry ($mutation) is drift (decl_missing)" \
+    $'ok builder\ndrift default decl_missing' "$(integ "$ME")"
+done
+set_decl default '"not a list"'
+check "(I4) a non-list hooks.pre_tool_call is drift (decl_missing)" \
+  $'ok builder\ndrift default decl_missing' "$(integ "$ME")"
+set_decl default "[$(jq -c '.timeout = 30' <<<"$GUARD_ENTRY")]"
+check "(I4) a raised timeout (30) is still intact" \
+  $'ok builder\nok default' "$(integ "$ME")"
+set_decl default "[$(jq -c '.timeout = "10"' <<<"$GUARD_ENTRY")]"
+check "(I4) a non-numeric timeout is drift (decl_missing)" \
+  $'ok builder\ndrift default decl_missing' "$(integ "$ME")"
+set_decl default "[{\"command\":\"/opt/peer/audit.py\"},$GUARD_ENTRY]"
+check "(I4) a peer hook next to the guard entry is still intact" \
+  $'ok builder\nok default' "$(integ "$ME")"
+
+echo "-- file drift --"
+reset_integrity
+chmod 0775 "$DG/secret-guard.py"
+check "(I5) a group-writable guard is drift (guard_mode)" \
+  $'ok builder\ndrift default guard_mode' "$(integ "$ME")"
+reset_integrity
+printf '\n# tampered\n' >> "$DG/secret-guard.py"
+check "(I5) an edited guard is drift (guard_hash)" \
+  $'ok builder\ndrift default guard_hash' "$(integ "$ME")"
+reset_integrity
+rm -f "$DG/secret-guard.py"
+check "(I5) a deleted guard is drift (guard_missing)" \
+  $'ok builder\ndrift default guard_missing' "$(integ "$ME")"
+reset_integrity
+rm -rf "$DG"
+check "(I5) a deleted agent-hooks/ is drift (hooks_missing)" \
+  $'ok builder\ndrift default hooks_missing' "$(integ "$ME")"
+reset_integrity
+mv "$DG/secret-guard.py" "$WORK/real-guard.py"
+ln -s "$WORK/real-guard.py" "$DG/secret-guard.py"
+check "(I5) a symlinked guard is drift (guard_symlink)" \
+  $'ok builder\ndrift default guard_symlink' "$(integ "$ME")"
+rm -f "$WORK/real-guard.py"
+reset_integrity
+mv "$DG" "$WORK/real-hooks"
+ln -s "$WORK/real-hooks" "$DG"
+check "(I5) a symlinked agent-hooks/ is drift (hooks_symlink)" \
+  $'ok builder\ndrift default hooks_symlink' "$(integ "$ME")"
+rm -rf "$WORK/real-hooks"
+reset_integrity
+mv "$IDATA/profiles/builder" "$WORK/real-builder"
+ln -s "$WORK/real-builder" "$IDATA/profiles/builder"
+check "(I5) a symlinked profile directory is drift (profile_symlink)" \
+  $'drift builder profile_symlink\nok default' "$(integ "$ME")"
+rm -rf "$WORK/real-builder"
+reset_integrity
+mv "$IDATA/profiles" "$WORK/real-profiles"
+ln -s "$WORK/real-profiles" "$IDATA/profiles"
+check "(I5) a symlinked profiles/ root is drift" "drift - profiles_symlink" "$(integ "$ME")"
+rm -f "$IDATA/profiles"; rm -rf "$WORK/real-profiles"
+
+echo "-- unverified is never a false pass --"
+reset_integrity
+check "(I6) with no transport the declaration is unverified, not ok" \
+  $'unverified builder no_transport\nunverified default no_transport' \
+  "$(integ "$ME" "$BIN_INT_MIN")"
+printf '\n# tampered\n' >> "$DG/secret-guard.py"
+check "(I6) file drift is still reported with no transport" \
+  $'unverified builder no_transport\ndrift default guard_hash' \
+  "$(integ "$ME" "$BIN_INT_MIN")"
+reset_integrity
+rm -f "$IDATA/profiles/default/config.yaml"
+check "(I6) an unreadable declaration is unverified (config_get_failed)" \
+  $'ok builder\nunverified default config_get_failed' "$(integ "$ME")"
+rm -rf "$IDATA"; mkdir -p "$IDATA"
+check "(I6) a missing profiles/ is reported" "unverified - no_profiles_dir" "$(integ "$ME")"
+mkdir -p "$IDATA/profiles/.hidden"
+check "(I6) a profiles/ with no profile is reported" "unverified - no_profiles" "$(integ "$ME")"
+
+echo "-- privacy --"
+reset_integrity
+mkdir -p "$IDATA/profiles/we ird"
+printf '{}\n' > "$IDATA/profiles/we ird/config.yaml"
+out="$(integ "$ME")"
+if grep -q 'we ird' <<<"$out"; then
+  bad "(I7) an unusual profile name was printed verbatim"
+else
+  ok "(I7) an unusual profile name prints as 'unnamed'"
+fi
+check "(I7) the unnamed profile is still checked" "drift unnamed hooks_missing,decl_missing" \
+  "$(grep unnamed <<<"$out")"
+if grep -q 'audit.py' <<<"$out"; then
+  bad "(I7) a config value leaked into the output"
+else
+  ok "(I7) no config value appears in the output"
+fi
+
+# extract_from FILE FUNCTION -- the exact function body from a repo file.
+extract_from() {
+  awk -v fn="$2" '
+    $0 ~ "^" fn "\\(\\) \\{" { inside = 1 }
+    inside { print }
+    inside && /^\}$/ { exit }
+  ' "$REPO/$1"
+}
+
+echo "-- doctor.sh: one separate pass/warn/fail line --"
+DOC_FN="$(extract_from doctor.sh doctor_secret_guard_integrity)"
+[[ -n "$DOC_FN" ]] || bad "could not extract doctor_secret_guard_integrity from doctor.sh"
+# shellcheck disable=SC2016  # literal source text
+if grep -q 'doctor_secret_guard_integrity "$HERMES_DATA_DIR"' "$REPO/doctor.sh"; then
+  ok "(D0) doctor.sh calls the check"
+else
+  bad "(D0) doctor.sh does not call the check"
+fi
+# shellcheck disable=SC2016  # literal source text
+if grep -q 'source "${SCRIPT_DIR}/scripts/lib/secret-guard-integrity.sh"' "$REPO/doctor.sh"; then
+  ok "(D0) doctor.sh sources the integrity lib"
+else
+  bad "(D0) doctor.sh does not source the lib"
+fi
+{
+  printf 'set -uo pipefail\n'
+  printf '%s\n' "pass() { printf 'PASS %s\n' \"\$1\"; }"
+  printf '%s\n' "warn() { printf 'WARN %s\n' \"\$1\"; }"
+  printf '%s\n' "fail() { printf 'FAIL %s\n' \"\$1\"; }"
+  printf "source '%s'\n" "$LIB"
+  printf '%s\n' "$DOC_FN"
+} > "$SHIM/doctor.sh"
+doctor_run() {
+  PATH="${2:-$BIN:$PATH}" \
+    bash -c "source '$SHIM/doctor.sh'; doctor_secret_guard_integrity '$IDATA' '$ISRC' '$1'" 2>&1
+}
+reset_integrity
+out="$(doctor_run "$ME")"
+check "(D1) a clean tree is one PASS line" "PASS" "$(cut -d' ' -f1 <<<"$out" | sort -u)"
+printf '\n# tampered\n' >> "$DG/secret-guard.py"
+set_decl builder '[]'
+out="$(doctor_run "$ME")"
+check "(D2) drift is one FAIL line" "1" "$(grep -c '^FAIL ' <<<"$out")"
+if grep -q 'default: guard_hash' <<<"$out" && grep -q 'builder: decl_missing' <<<"$out"; then
+  ok "(D2) the FAIL line names each profile and reason"
+else
+  bad "(D2) the FAIL line lacks profile/reason: $out"
+fi
+if grep -q '^PASS ' <<<"$out"; then bad "(D2) a PASS was printed alongside drift"; else ok "(D2) no PASS alongside drift"; fi
+reset_integrity
+out="$(doctor_run "$ME" "$BIN_INT_MIN")"
+check "(D3) no transport is a WARN, never a FAIL or PASS" "WARN" "$(cut -d' ' -f1 <<<"$out" | sort -u)"
+out="$(doctor_run "$OTHER_UID")"
+check "(D4) a guard tree not owned by root is a FAIL" "FAIL" "$(cut -d' ' -f1 <<<"$out" | sort -u)"
+mv "$IDATA/profiles" "$WORK/real-profiles"; ln -s "$WORK/real-profiles" "$IDATA/profiles"
+out="$(doctor_run "$ME")"
+check "(D5) a symlinked profiles/ is a FAIL" "FAIL" "$(cut -d' ' -f1 <<<"$out" | sort -u)"
+rm -f "$IDATA/profiles"; mv "$WORK/real-profiles" "$IDATA/profiles"
+chmod 0000 "$IDATA/profiles"
+if [[ -r "$IDATA/profiles" ]]; then
+  ok "(D6) skipped: running as root, an unreadable profiles/ cannot be simulated"
+else
+  out="$(doctor_run "$ME")"
+  check "(D6) an unreadable profiles/ is a WARN" "WARN" "$(cut -d' ' -f1 <<<"$out" | sort -u)"
+fi
+chmod 0755 "$IDATA/profiles"
+
+echo "-- install.sh: post-install verification records the result, never aborts --"
+VER_FN="$(extract_from install.sh verify_secret_guard_integrity)"
+[[ -n "$VER_FN" ]] || bad "could not extract verify_secret_guard_integrity from install.sh"
+if grep -q '^verify_secret_guard_integrity || true$' "$REPO/install.sh"; then
+  ok "(V0) install.sh calls the verification"
+else
+  bad "(V0) install.sh does not call the verification"
+fi
+# shellcheck disable=SC2016  # literal source text
+if grep -q 'source "${SCRIPT_DIR}/scripts/lib/secret-guard-integrity.sh"' "$REPO/install.sh"; then
+  ok "(V0) install.sh sources the integrity lib"
+else
+  bad "(V0) install.sh does not source the lib"
+fi
+# install.sh's own shell options and ERR trap: the check must not trip them.
+{
+  printf 'set -Eeuo pipefail\n'
+  printf '%s\n' "trap 'echo TRAPPED >&2; exit 99' ERR"
+  printf '%s\n' "warn()  { printf '[ ! ] %s\n' \"\$*\" >&2; }"
+  printf '%s\n' "ok()    { printf '[ OK ] %s\n' \"\$*\"; }"
+  printf '%s\n' "event() { local name=\"\$1\"; shift; printf 'EVENT event=%s %s\n' \"\$name\" \"\$*\" >> \"\${INSTALL_LOG:-/dev/null}\"; }"
+  printf "APP_DIR='%s'\n" "$APP"
+  printf "HAVEN_HERMES_DATA_DIR='%s'\n" "$IDATA"
+  printf "source '%s'\n" "$LIB"
+  printf '%s\n' "$VER_FN"
+} > "$SHIM/verify.sh"
+verify_run() {
+  local rc=0
+  : > "$INSTALL_LOG"
+  PATH="${2:-$BIN:$PATH}" INSTALL_LOG="$INSTALL_LOG" \
+    bash -c "source '$SHIM/verify.sh'; verify_secret_guard_integrity '$1' || true; echo DONE" \
+    > "$WORK/verify.out" 2>&1 || rc=$?
+  return "$rc"
+}
+reset_integrity
+rc=0; verify_run "$ME" || rc=$?
+check "(V1) a clean tree exits 0" "0" "$rc"
+if grep -q 'EVENT event=secret_guard_integrity_ok ok=2' "$INSTALL_LOG"; then
+  ok "(V1) secret_guard_integrity_ok was recorded"
+else
+  bad "(V1) no secret_guard_integrity_ok event"
+fi
+mv "$DG" "$IDATA/profiles/default/agent-hooks.moved"; mkdir -m 0755 "$DG"
+printf '#!/bin/sh\n' > "$DG/secret-guard.py"; chmod 0755 "$DG/secret-guard.py"
+rc=0; verify_run "$ME" || rc=$?
+check "(V2) drift does not abort install.sh" "0" "$rc"
+if grep -q '^DONE$' "$WORK/verify.out"; then ok "(V2) install.sh continues after drift"
+else bad "(V2) install.sh stopped after drift: $(cat "$WORK/verify.out")"; fi
+if grep -q TRAPPED "$WORK/verify.out"; then bad "(V2) the ERR trap fired"; else ok "(V2) the ERR trap did not fire"; fi
+if grep -q 'EVENT event=secret_guard_integrity_failed drift=1 unverified=0 ok=1' "$INSTALL_LOG"; then
+  ok "(V2) secret_guard_integrity_failed was recorded"
+else
+  bad "(V2) no secret_guard_integrity_failed event"
+fi
+if grep -q 'Secret guard DRIFT: default guard_hash' "$WORK/verify.out"; then
+  ok "(V2) the drifted profile is named in the warning"
+else
+  bad "(V2) no drift warning naming the profile"
+fi
+rm -f "$DG/secret-guard.py"
+rc=0; verify_run "$ME" "$BIN_INT_MIN" || rc=$?
+check "(V3) drift with no transport still exits 0" "0" "$rc"
+if grep -q 'TRAPPED' "$WORK/verify.out"; then bad "(V3) the ERR trap fired"; else ok "(V3) the ERR trap did not fire"; fi
+if grep -q 'EVENT event=secret_guard_integrity_failed' "$INSTALL_LOG"; then
+  ok "(V3) drift is recorded with no transport"
+else
+  bad "(V3) drift not recorded with no transport"
+fi
+reset_integrity
+rc=0; verify_run "$ME" "$BIN_INT_MIN" || rc=$?
+if grep -q 'EVENT event=secret_guard_integrity_unverified unverified=2 ok=0' "$INSTALL_LOG"; then
+  ok "(V4) no transport records secret_guard_integrity_unverified"
+else
+  bad "(V4) no secret_guard_integrity_unverified event"
+fi
+
+echo "-- installer never writes through a symlink planted by the runtime --"
+reset_integrity
+mkdir -p "$WORK/elsewhere"
+rm -rf "$DG"; ln -s "$WORK/elsewhere" "$DG"
+: > "$INSTALL_LOG"
+run_install_on_idata "$INSTALL_LOG"
+if [[ -e "$WORK/elsewhere/secret-guard.py" ]]; then
+  bad "(S1) the installer wrote through a symlinked agent-hooks/"
+else
+  ok "(S1) the installer refused a symlinked agent-hooks/"
+fi
+if grep -q 'EVENT event=secret_guard_hook_skipped reason=symlink_on_path profile=default' "$INSTALL_LOG"; then
+  ok "(S1) symlink_on_path was recorded"
+else
+  bad "(S1) symlink_on_path was not recorded"
+fi
+if [[ -f "$IDATA/profiles/builder/agent-hooks/secret-guard.py" ]]; then
+  ok "(S1) the other profile was still installed"
+else
+  bad "(S1) the other profile was not installed"
+fi
+reset_integrity
+rm -rf "$DG/secret-guard.py"
+ln -s "$WORK/elsewhere/target.py" "$DG/secret-guard.py"
+run_install_on_idata "$INSTALL_LOG"
+if [[ -e "$WORK/elsewhere/target.py" ]]; then
+  bad "(S2) the installer wrote through a symlinked guard file"
+else
+  ok "(S2) the installer refused a symlinked guard file"
+fi
+reset_integrity
+mv "$IDATA/profiles" "$WORK/real-profiles"; ln -s "$WORK/real-profiles" "$IDATA/profiles"
+rm -rf "$WORK/real-profiles/default/agent-hooks"
+: > "$INSTALL_LOG"
+run_install_on_idata "$INSTALL_LOG"
+if [[ -e "$WORK/real-profiles/default/agent-hooks" ]]; then
+  bad "(S3) the installer wrote through a symlinked profiles/"
+else
+  ok "(S3) the installer refused a symlinked profiles/"
+fi
+if grep -q 'EVENT event=secret_guard_hook_skipped reason=symlink_on_path' "$INSTALL_LOG"; then
+  ok "(S3) symlink_on_path was recorded"
+else
+  bad "(S3) symlink_on_path was not recorded"
+fi
+rm -f "$IDATA/profiles"; rm -rf "$WORK/real-profiles" "$WORK/elsewhere"
 
 # ---------------------------------------------------------------------------
 echo

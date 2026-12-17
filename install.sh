@@ -97,6 +97,8 @@ source "${SCRIPT_DIR}/scripts/lib/haven-env.sh"
 source "${SCRIPT_DIR}/scripts/lib/build-gate.sh"
 # shellcheck source=scripts/lib/installer-env-render.sh
 source "${SCRIPT_DIR}/scripts/lib/installer-env-render.sh"
+# shellcheck source=scripts/lib/secret-guard-integrity.sh
+source "${SCRIPT_DIR}/scripts/lib/secret-guard-integrity.sh"
 
 APP_DIR="$HAVEN_APP_DIR"
 # The stack's env file: the one handed to `docker compose --env-file` and the
@@ -1707,6 +1709,14 @@ install_secret_guard_hook() {
     return 0
   fi
 
+  # The runtime uid owns hermes_data, so it can plant a symlink on this path.
+  # Root must never write the guard through one (ADR-0010).
+  if [[ -L "$profiles_root" ]]; then
+    warn "${profiles_root} is a symlink; refusing to install the secret guard through it."
+    event "secret_guard_hook_skipped" "reason=symlink_on_path"
+    return 0
+  fi
+
   if [[ ! -d "$profiles_root" ]]; then
     warn "No Hermes profiles under ${profiles_root} yet; secret guard not installed."
     event "secret_guard_hook_skipped" "reason=no_profiles"
@@ -1738,6 +1748,16 @@ install_secret_guard_hook() {
 
     target_dir="${profile_dir%/}/agent-hooks"
     target="${target_dir}/${guard_name}"
+
+    # profiles/<p>/ belongs to the runtime uid, which can swap any of these for
+    # a symlink. Refuse rather than let root write through it; doctor and the
+    # post-install integrity check report the profile as drifted (ADR-0010).
+    if [[ -L "${profile_dir%/}" || -L "$target_dir" || -L "$target" ]]; then
+      warn "Profile '${profile}': a symlink sits on the secret guard path; refusing to write through it."
+      event "secret_guard_hook_skipped" "reason=symlink_on_path" "profile=${profile}"
+      skipped=$(( skipped + 1 ))
+      continue
+    fi
 
     # 1. Place the guard, 0755 in a root-owned 0755 directory. The runtime MUST
     # be able to read and execute it -- it runs as HAVEN_UID, which is not
@@ -1839,6 +1859,44 @@ install_secret_guard_hook() {
   ok "Secret guard: ${installed} profile(s) installed, ${declared} declared, ${skipped} skipped."
   warn "Grant consent per profile (unconsented hooks are skipped): run hermes -p <profile> hooks list, then approve at the TTY prompt or run once with HERMES_ACCEPT_HOOKS=1."
   event "secret_guard_hook_installed" "installed=${installed}" "declared=${declared}" "skipped=${skipped}"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# STEP 9a-4. Verify secret-guard integrity (ADR-0010 interim control C, #359)
+# ---------------------------------------------------------------------------
+# Read-only. The runtime uid owns profiles/<p>/ and config.yaml, so it can
+# rename the root-owned agent-hooks/ aside or drop the hook declaration, and
+# STEP 9a-3 does not undo either: `install -d` keeps a runtime-owned directory
+# and the step only appends a missing declaration. This reports every drifted
+# profile and records an event. It never repairs and never aborts the deploy
+# here, so the later steps (the sandbox firewall above all) still run; the
+# deploy FAILS on drift because scripts/deploy-remote.sh runs doctor.sh, which
+# fails on the same check.
+verify_secret_guard_integrity() {
+  local owner="${1:-0}" line status drift=0 unverified=0 ok_n=0
+  local source_file="${APP_DIR}/hermes/agent-hooks/secret-guard.py"
+  [[ -d "$HAVEN_HERMES_DATA_DIR" ]] || return 0
+  while IFS= read -r line; do
+    status="${line%% *}"
+    case "$status" in
+      ok) ok_n=$(( ok_n + 1 )) ;;
+      drift)
+        drift=$(( drift + 1 ))
+        warn "Secret guard DRIFT: ${line#drift }"
+        ;;
+      *) unverified=$(( unverified + 1 )) ;;
+    esac
+  done < <(secret_guard_integrity "$HAVEN_HERMES_DATA_DIR" "$source_file" "$owner")
+  if (( drift > 0 )); then
+    warn "The Hermes runtime may have disabled its secret guard. Investigate privately; see docs/TROUBLESHOOTING.md (secret-guard integrity drift)."
+    event "secret_guard_integrity_failed" "drift=${drift}" "unverified=${unverified}" "ok=${ok_n}"
+  elif (( unverified > 0 )); then
+    event "secret_guard_integrity_unverified" "unverified=${unverified}" "ok=${ok_n}"
+  else
+    ok "Secret guard integrity verified in ${ok_n} profile(s)."
+    event "secret_guard_integrity_ok" "ok=${ok_n}"
+  fi
   return 0
 }
 
@@ -2018,6 +2076,7 @@ event "stack_started"
 if (( ${SECRET_GUARD_HOOK_RETRY_AFTER_START:-0} )); then
   install_secret_guard_hook || true
 fi
+verify_secret_guard_integrity || true
 
 
 # ---------------------------------------------------------------------------
