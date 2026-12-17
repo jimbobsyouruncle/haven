@@ -1070,6 +1070,11 @@ def render_hub(data: Dict[str, Any]) -> str:
          f"<span style='color:var(--dim);font-size:13px'>{_BANNER[data['overall']]}</span>"),
     ]
 
+    # The admin console (ADR-0009) exists only on the HTTPS wildcard site, so
+    # the TLS-off hub keeps today's links exactly.
+    admin_link = (f'\n  <a href="{html.escape(base_url("admin"))}/">Admin</a>'
+                  if TLS_ENABLED in _TLS_ON_VALUES else "")
+
     cards = "".join(
         f"<a class='tile' href='{href}' target='_blank'><h3>{html.escape(title)}</h3>"
         f"<p>{html.escape(desc)}</p><p style='margin-top:10px'>{state}</p>"
@@ -1085,7 +1090,7 @@ def render_hub(data: Dict[str, Any]) -> str:
 <nav>
   <a href="/hub" class="on">Hub</a>
   <a href="{html.escape(base_url('status'))}">Status</a>
-  <a href="{html.escape(base_url())}">Open WebUI</a>
+  <a href="{html.escape(base_url())}">Open WebUI</a>{admin_link}
 </nav>
 <header><h1>Haven service hub</h1></header>
 <div class="sub">{domain_caption()} · {html.escape(data['generated'])}</div>

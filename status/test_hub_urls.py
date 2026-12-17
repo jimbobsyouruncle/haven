@@ -161,6 +161,11 @@ if "Local Domain:" in hub:
 else:
     ok("TLS on: hub subtitle no longer says 'Local Domain:'")
 
+# The admin console link (issue #348) exists only with TLS on.
+check("TLS on: hub links the admin console",
+      f'<a href="https://admin.{PUBLIC}/">Admin</a>' in hub, True)
+check("TLS on: status page has no admin link", "admin." in status, False)
+
 if TUNNEL_ROW in hub:
     ok("TLS on: hub keeps the loopback OpenHands SSH-tunnel row, byte-unchanged")
 else:
@@ -223,6 +228,8 @@ if stray:
     bad(f"TLS off: hub prints unexpected http:// host(s) {sorted(set(stray))}")
 else:
     ok("TLS off: every http:// host in the hub is a LOCAL_DOMAIN name or the loopback tunnel")
+
+check("TLS off: hub has no admin console link", ">Admin</a>" in hub_off, False)
 
 # The subtitle is the one prose line the cutover changed, so pin it exactly:
 # TLS off must keep today's wording and markup, byte for byte.

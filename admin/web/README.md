@@ -10,15 +10,17 @@ host yet.
 | --- | --- |
 | `haven-admin-web` | Stateless HTTP service, Python standard library only. |
 | `test-haven-admin-web` | Offline tests: real HTTP server, fake agent on a real Unix socket. |
-| `../docker-compose.admin.yml` | Compose overlay for the `haven-admin` service. Not wired into `install.sh` yet. |
+| `../docker-compose.admin.yml` | Compose overlay for the `haven-admin` service. Wired by #378. |
 
 ## Boundary
 
-- Served at `https://admin.<TLS_DOMAIN>` inside the authenticated wildcard
-  site of `status/Caddyfile.tmpl`: `trusted_only` (LAN and tailnet), then the
-  Haven login (`forward_auth`), then `secure_headers`. The route exists only in
-  the auth-on render. Caddy strips `haven_auth` and `Authorization` before the
-  request reaches the console.
+- To be served at `https://admin.<TLS_DOMAIN>` inside the authenticated
+  wildcard site of `status/Caddyfile.tmpl`: `trusted_only` (LAN and tailnet),
+  then the Haven login (`forward_auth`), then `secure_headers`, with
+  `haven_auth` and `Authorization` stripped (ADR-0009). That route is added
+  with the deployment wiring in
+  [#378](https://github.com/jimbobsyouruncle/haven/issues/378), so the
+  console is never reachable before it is deployed.
 - Runs as a dedicated non-root UID/GID with a read-only root filesystem, no
   capabilities, `no-new-privileges`, no Docker socket, no secrets and no
   persona storage. It refuses to start as root. Its only network is the

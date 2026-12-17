@@ -7,9 +7,10 @@
 #       docker compose -f docker-compose.yml \
 #                      -f admin/docker-compose.admin.yml --env-file .env <command>
 #
-#   NOT WIRED YET: install.sh does not pass this file, so nothing here runs.
-#   Wiring it needs the dedicated haven-admin UID/GID, the socket directory
-#   group and the installed agent unit (#370), which are deployment-path work.
+#   NOT WIRED YET: install.sh does not pass this file and Caddy has no admin
+#   route, so nothing here runs. Issue #378 adds the haven-admin UID/GID, the
+#   socket directory group, admin-agent.env, this overlay's wiring, the admin
+#   route and the doctor check, after the agent unit (#370).
 #
 # BOUNDARY (ADR-0009):
 #   - A dedicated, non-reused UID/GID that belongs to no persona. Both values
