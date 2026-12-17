@@ -243,11 +243,46 @@ if ! grep -Eq "^CODE_INDEX\.md: [0-9]+ of $LIMIT bytes \([0-9]+ bytes headroom\)
   exit 1
 fi
 
-# A map just over the published limit, but within the upstream generator's
-# headroom, must fail both a local regeneration and the check.
-base="$(wc -c < "$TMP_REPO/CODE_INDEX.md")"
+# Normalization, not the upstream generator, decides. A raw map well over the
+# published limit that fits once test case names are omitted must pass (#372).
+UPSTREAM="$(sed -n 's/^UPSTREAM_MAX_BYTES = \(.*\)$/\1/p' "$SCRIPT_DIR/generate-agent-context.py")"
+if [ "$UPSTREAM" != "2 * MAX_BYTES" ]; then
+  echo "FAIL: UPSTREAM_MAX_BYTES must stay a wide bound (2 * MAX_BYTES), got '$UPSTREAM'"
+  exit 1
+fi
 padding="$(printf '%085d' 0)"
-count=$(( (LIMIT + 1024 - base) / 100 + 1 ))
+count=$(( (LIMIT + 4096) / 100 + 1 ))
+{
+  echo 'from unittest import TestCase'
+  echo 'class BulkTests(TestCase):'
+  for i in $(seq -w 1 "$count"); do
+    printf '    def test_case_%s_%s(self):\n        pass\n' "$i" "$padding"
+  done
+} > "$TMP_REPO/test_bulk.py"
+git -C "$TMP_REPO" add test_bulk.py
+mkdir -p "$TMP_DIR/raw"
+python3 "$GENERATOR" --root "$TMP_REPO" --output-dir "$TMP_DIR/raw" --max-bytes 1000000 >/dev/null
+raw="$(wc -c < "$TMP_DIR/raw/CODE_INDEX.md")"
+if [ "$raw" -le $((LIMIT + 4096)) ] || [ "$raw" -gt $((2 * LIMIT)) ]; then
+  echo "FAIL: test-case fixture is $raw bytes, outside ($((LIMIT + 4096)), $((2 * LIMIT))]"
+  exit 1
+fi
+regen_rc=0
+regen_into_repo 2>"$TMP_DIR/out.txt" || regen_rc=$?
+if [ "$regen_rc" -ne 0 ] || ! grep -Fxq -- '- class BulkTests(TestCase)' "$TMP_REPO/CODE_INDEX.md"; then
+  echo "FAIL: a $raw-byte raw map that fits after normalization was rejected"
+  sed 's/^/      /' "$TMP_DIR/out.txt" || true
+  exit 1
+fi
+echo "PASS: a $raw-byte raw map that fits after normalization is accepted"
+check_case "raw map over the limit, fits after normalization" 0 "$(run_check "$GENERATOR")"
+restore_fresh
+
+# A map just over the published limit, but within the upstream generator's
+# bound, must fail both a local regeneration and the check.
+base="$(wc -c < "$TMP_REPO/CODE_INDEX.md")"
+# Each "- fn_NNN_<85 digits>()" index line is 97 bytes.
+count=$(( (LIMIT + 1024 - base) / 97 + 1 ))
 {
   echo '#!/usr/bin/env bash'
   for i in $(seq -w 1 "$count"); do
@@ -255,7 +290,6 @@ count=$(( (LIMIT + 1024 - base) / 100 + 1 ))
   done
 } > "$TMP_REPO/big.sh"
 git -C "$TMP_REPO" add big.sh
-mkdir -p "$TMP_DIR/raw"
 python3 "$GENERATOR" --root "$TMP_REPO" --output-dir "$TMP_DIR/raw" --max-bytes 1000000 >/dev/null
 raw="$(wc -c < "$TMP_DIR/raw/CODE_INDEX.md")"
 if [ "$raw" -le "$LIMIT" ] || [ "$raw" -gt $((LIMIT + 2048)) ]; then
