@@ -1917,8 +1917,9 @@ verify_secret_guard_integrity() {
 # job is still running after the wait, the old agent keeps running until the
 # next deploy.
 #
-# Uninstall: systemctl disable --now haven-admin-agent.service, remove the unit
-# and daemon-reload. Declarations and Haven keep working (ADR-0009).
+# Uninstall: scripts/uninstall.sh stops and removes the unit; by hand,
+# systemctl disable --now haven-admin-agent.service, remove the unit and
+# daemon-reload. Declarations and Haven keep working (ADR-0009).
 #
 # Fail-safe like the units above: never sudo, never dies, never changes this
 # script's exit status. HAVEN_SYSTEMD_UNIT_DIR is the same harness-only
