@@ -693,13 +693,53 @@ if [[ -d "$HOST_SRC" ]]; then
 fi
 
 # --- Ownership -------------------------------------------------------------
-# Restored files must be owned by the invoking user, or containers fail with
-# permission errors that look like data corruption.
-for d in webui_data hermes_data; do
-  if [[ -d "${HAVEN_DATA_DIR}/${d}" ]]; then
-    chown -R "$(id -u):$(id -g)" "${HAVEN_DATA_DIR}/${d}" 2>/dev/null || true
+# Restored files must be owned by the runtime that writes them, or containers
+# fail with permission errors that look like data corruption.
+#
+# hermes_data: when a non-root HAVEN_UID is configured, Hermes runs as that
+# uid, so the tree goes to HAVEN_UID[:HAVEN_GID] whoever ran the restore. The
+# secret guard that install.sh places in profiles/<p>/agent-hooks/ is then put
+# back to root:root 0755, so the runtime can run it but not replace it. Without
+# a configured uid (the legacy root runtime) the invoking user is kept, as
+# before. Symlinks are never followed, and a guard path that is a symlink or of
+# the wrong type is left alone (doctor.sh then reports it).
+restore_hermes_ownership() {
+  local dir="${HAVEN_DATA_DIR}/hermes_data" uid="${HAVEN_UID:-}" gid="${HAVEN_GID:-}"
+  local owner guard_dir rc=0
+  [[ -d "$dir" ]] || return 0
+  if [[ -z "$uid" || "$uid" == 0 ]]; then
+    chown -R -P "$(id -u):$(id -g)" "$dir" 2>/dev/null || true
+    return 0
   fi
-done
+  if [[ ! "$uid" =~ ^[0-9]+$ || ( -n "$gid" && ! "$gid" =~ ^[0-9]+$ ) ]]; then
+    warn "HAVEN_UID/HAVEN_GID are not numeric; hermes_data ownership left unchanged."
+    event "restore_hermes_ownership_failed" "reason=invalid_identity"
+    return 0
+  fi
+  owner="$uid"
+  [[ -z "$gid" ]] || owner="${uid}:${gid}"
+  chown -R -P "$owner" "$dir" 2>/dev/null || rc=1
+  for guard_dir in "$dir"/profiles/*/agent-hooks; do
+    [[ -d "$guard_dir" && ! -L "$guard_dir" ]] || continue
+    chown -h 0:0 "$guard_dir" 2>/dev/null && chmod 0755 "$guard_dir" 2>/dev/null || rc=1
+    if [[ -f "${guard_dir}/secret-guard.py" && ! -L "${guard_dir}/secret-guard.py" ]]; then
+      chown -h 0:0 "${guard_dir}/secret-guard.py" 2>/dev/null &&
+        chmod 0755 "${guard_dir}/secret-guard.py" 2>/dev/null || rc=1
+    fi
+  done
+  if (( rc )); then
+    warn "Could not set hermes_data to HAVEN_UID=${uid} with a root-owned secret guard (run the restore as root)."
+    warn "Run ./doctor.sh, then correct ownership with the reviewed identity procedure."
+    event "restore_hermes_ownership_failed" "reason=chown_failed"
+  else
+    ok "hermes_data owned by HAVEN_UID=${uid}; secret guard kept root-owned."
+  fi
+}
+
+if [[ -d "${HAVEN_DATA_DIR}/webui_data" ]]; then
+  chown -R "$(id -u):$(id -g)" "${HAVEN_DATA_DIR}/webui_data" 2>/dev/null || true
+fi
+restore_hermes_ownership
 
 event "restore_success" "snapshot=${SNAPSHOT_ID}" "databases=${TOTAL}" "layout=${LAYOUT}"
 rm -rf "$RESTORE_WORK"

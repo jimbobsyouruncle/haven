@@ -104,6 +104,36 @@ env_key_state() {
   unset v
 }
 
+# hermes_data_ownership_counts DIR UID -- prints "<foreign> <guard>".
+# <foreign> counts entries under DIR (DIR included) not owned by UID. install.sh
+# (install_secret_guard_hook) makes each profile's agent-hooks/ directory and
+# agent-hooks/secret-guard.py root-owned 0755 on purpose, so the runtime uid can
+# run the guard but not replace it. Exactly those paths, owned by uid 0, with
+# mode exactly 0755 and of the expected type (directory, regular file), are
+# counted as <guard> instead. A guard entry with any other owner, mode or type
+# (a symlink, a setuid bit, a uid-1000 copy) stays <foreign>. Counts only.
+hermes_data_ownership_counts() {
+  local dir="$1" uid="$2" entry e_uid e_mode e_type e_rel foreign=0 guard=0
+  # Profiles whose name starts with a dot are skipped by the installer.
+  local dir_re='^profiles/[^/.][^/]*/agent-hooks$'
+  local file_re='^profiles/[^/.][^/]*/agent-hooks/secret-guard\.py$'
+  while IFS= read -r -d '' entry; do
+    # Split by parameter expansion, not read: a name may hold any byte but
+    # NUL, including spaces and newlines.
+    e_uid="${entry%% *}";  entry="${entry#* }"
+    e_mode="${entry%% *}"; entry="${entry#* }"
+    e_type="${entry%% *}"; e_rel="${entry#* }"
+    if [[ "$e_uid" == 0 && "$e_mode" == 755 ]] &&
+       { [[ "$e_type" == d && "$e_rel" =~ $dir_re ]] ||
+         [[ "$e_type" == f && "$e_rel" =~ $file_re ]]; }; then
+      guard=$(( guard + 1 ))
+    else
+      foreign=$(( foreign + 1 ))
+    fi
+  done < <(find "$dir" ! -uid "$uid" -printf '%U %m %y %P\0' 2>/dev/null)
+  printf '%s %s\n' "$foreign" "$guard"
+}
+
 # --- RunPod control API: validate RUNPOD_API_KEY with ONE read-only query ---
 # The pipe and install.sh both authenticate to RunPod with this key, so a key
 # that was rotated or revoked surfaces weeks later as "the pod never wakes".
@@ -726,15 +756,17 @@ if docker info >/dev/null 2>&1; then
     esac
 
     # hermes_data should be owned by the configured non-root uid. Count only,
-    # never names: the report must not leak directory contents.
+    # never names: the report must not leak directory contents. The expected
+    # root-owned secret-guard entries are verified, not counted (see
+    # hermes_data_ownership_counts).
     CFG_UID="$(env_get HAVEN_UID)"
     if [[ -n "$CFG_UID" && "$CFG_UID" != "0" && "$CFG_UID" =~ ^[0-9]+$ && -d "$HERMES_DATA_DIR" ]]; then
-      FOREIGN="$(find "$HERMES_DATA_DIR" ! -uid "$CFG_UID" 2>/dev/null | wc -l | tr -d ' ')"
+      read -r FOREIGN GUARD_ENTRIES <<<"$(hermes_data_ownership_counts "$HERMES_DATA_DIR" "$CFG_UID")"
       if [[ "${FOREIGN:-0}" -gt 0 ]]; then
         warn "hermes_data has ${FOREIGN} entries owned by a UID other than HAVEN_UID=${CFG_UID}" \
-             "Privately verify the intended owner, group, mount and read requirements for each affected entry, including credentials. Use the reviewed identity procedure for any targeted correction."
+             "Privately verify the intended owner, group, mount and read requirements for each affected entry, including credentials. Use the reviewed identity procedure for any targeted correction. Expected root-owned 0755 secret-guard entries are not counted."
       else
-        pass "hermes_data is owned by HAVEN_UID=${CFG_UID}"
+        pass "hermes_data is owned by HAVEN_UID=${CFG_UID} (${GUARD_ENTRIES:-0} expected root-owned 0755 secret-guard entries not counted)"
       fi
     fi
   else
