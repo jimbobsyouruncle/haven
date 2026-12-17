@@ -1,0 +1,790 @@
+#!/usr/bin/env python3
+"""haven-admin-agent: the web console's only privileged path (ADR-0009).
+
+A root systemd service on a Unix socket, never TCP. Each connection sends one
+JSON object (at most 4 KiB) naming an allowlisted operation with typed fields,
+and receives one JSON object. Only UID 0 (the haven-admin CLI) and the admin
+UID may call it, checked with SO_PEERCRED. Write operations run the existing
+persona scripts with fixed argument vectors and a cleared environment, never
+through a shell, one at a time under the host lock that the deploy-time
+persona-reconcile.sh also takes. Every request is appended to a root-only
+audit log. Python standard library only.
+"""
+import argparse
+import collections
+import datetime
+import errno
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import secrets
+import signal
+import socket
+import socketserver
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import threading
+from pathlib import Path
+
+MAX_REQUEST = 4096
+MAX_APPS = 16
+MAX_JOBS = 64
+MAX_CONNECTIONS = 16
+MAX_OUTPUT_BYTES = 64 * 1024
+MAX_OUTPUT_LINES = 200
+STEP_TIMEOUT = 900
+READ_TIMEOUT = 60
+CLEAN_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# Same rules as persona_valid_name and persona-app-check.py APP_NAME. Canvas is
+# refused because provision-persona.sh refuses it through a declaration.
+PERSONA_NAME = re.compile(r"[a-z][a-z0-9-]{0,25}")
+RESERVED_PERSONAS = frozenset({"backup", "deploy", "hermes", "ollama", "webui", "canvas"})
+APP_NAME = re.compile(r"[a-z][a-z0-9-]{0,15}")
+RESERVED_APPS = frozenset({"persona", "projects"})
+JOB_ID = re.compile(r"[0-9a-f]{32}")
+# The literal declaration format provision-persona.sh --declaration accepts.
+DECLARATION = re.compile(
+    r"PERSONA_ID=([a-z][a-z0-9-]*)\n"
+    r"PERSONA_APPS=((?:[a-z][a-z0-9-]*(?:,[a-z][a-z0-9-]*)*)?)"
+    r"(?:\nPERSONA_INTERNET=(true|false))?\n?"
+)
+IDENTITY = re.compile(
+    r"persona=([a-z][a-z0-9-]*) uid=([1-9][0-9][0-9]) gid=[1-9][0-9][0-9]"
+    r" apps=[a-z][a-z0-9,-]*(?: internet=(?:true|false))? data_dir=/\S+"
+)
+ROUTE_LINE = re.compile(r"([a-z][a-z0-9-]{0,15}) ([a-z][a-z0-9-]{0,62}) \d+ \S+ \d+")
+CONTAINER_LINE = re.compile(r"([a-z0-9][a-z0-9_.-]{0,62})\t([a-z]{1,16})")
+
+# Best-effort masking of secret-shaped values in script output. The output is
+# still returned only to the owner and never written to the audit log.
+_SECRET_ASSIGN = re.compile(
+    r"(?i)\b([A-Z0-9_.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|private[_-]?key|"
+    r"credential|authorization|cookie|session)[A-Z0-9_.-]*)(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|\S+)"
+)
+_BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}")
+_LONG_SECRETISH = re.compile(r"\b(?=[A-Za-z0-9+/_=-]*[0-9])(?=[A-Za-z0-9+/_=-]*[A-Za-z])[A-Za-z0-9+/_=-]{32,}\b")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+class Refused(Exception):
+    """A request refused with a fixed (code, message). Never echoes input."""
+
+
+def redact(raw):
+    """Mask secret-shaped values in bounded script output; return its last lines."""
+    text = _CONTROL.sub("", raw[-MAX_OUTPUT_BYTES:].decode("utf-8", errors="replace"))
+    text = _BEARER.sub(lambda m: m.group(1) + " <redacted>", text)
+    text = _SECRET_ASSIGN.sub(lambda m: m.group(1) + m.group(2) + "<redacted>", text)
+    return _LONG_SECRETISH.sub("<redacted>", text).splitlines()[-MAX_OUTPUT_LINES:]
+
+
+UTCNOW = "%Y-%m-%dT%H:%M:%SZ"
+
+
+class Config:
+    """Every path and identity the agent uses. Tests inject their own."""
+
+    def __init__(self, app_dir, declarations, socket_path, audit_log, lock_path, **more):
+        self.app_dir = Path(app_dir)
+        self.scripts = self.app_dir / "scripts"
+        self.apps_dir = self.app_dir / "persona-apps"
+        self.declarations = Path(declarations)
+        self.socket_path = Path(socket_path)
+        self.audit_log = Path(audit_log)
+        self.lock_path = Path(lock_path)
+        backup_log = more.pop("backup_log", None)
+        self.backup_log = Path(backup_log) if backup_log else None
+        self.admin_uid = more.pop("admin_uid", None)
+        self.admin_gid = more.pop("admin_gid", None)
+        # Files that decide storage and apps must belong to this UID (root).
+        self.owner_uid = more.pop("owner_uid", 0)
+        self.docker = list(more.pop("docker", None) or ["docker", "--host", "unix:///var/run/docker.sock"])
+        if more:
+            raise TypeError("unknown Config option")
+        # UID 0 is the CLI; the admin UID, when configured, is the web console.
+        self.allowed_uids = {0} | ({self.admin_uid} if self.admin_uid is not None else set())
+
+
+def resolve_layout(app_dir):
+    """Resolve HAVEN_DATA_DIR and BACKUP_LOG with the one shared resolver."""
+    lib = Path(app_dir) / "scripts/lib/haven-env.sh"
+    out = subprocess.run(
+        ["bash", "-c", 'set -e; source "$1"; printf "%s\\0%s\\0" "$HAVEN_DATA_DIR" "$BACKUP_LOG"',
+         "haven-env", str(lib)],
+        env={"PATH": CLEAN_PATH, "LC_ALL": "C"}, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=True,
+    ).stdout.decode()
+    data_dir, backup_log = out.split("\0")[:2]
+    if not data_dir.startswith("/") or not backup_log.startswith("/"):
+        raise RuntimeError("haven-env.sh did not resolve absolute paths")
+    return data_dir, backup_log
+
+
+def config_from_environment():
+    app_dir = os.environ.get("HAVEN_ADMIN_APP_DIR") or str(Path(__file__).resolve().parents[2])
+    data_dir, backup_log = resolve_layout(app_dir)
+
+    def optional_id(name):
+        value = os.environ.get(name, "")
+        if not value:
+            return None
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", value):
+            raise RuntimeError(f"{name} must be a positive numeric ID")
+        return int(value)
+
+    return Config(
+        app_dir=app_dir,
+        declarations=os.environ.get("HAVEN_PERSONA_DECLARATIONS", "/etc/haven/personas"),
+        socket_path=os.path.join(data_dir, "admin-agent", "agent.sock"),
+        audit_log=os.path.join(data_dir, "admin-audit", "audit.log"),
+        lock_path="/run/haven-persona-apply.lock",
+        backup_log=backup_log,
+        admin_uid=optional_id("HAVEN_ADMIN_UID"),
+        admin_gid=optional_id("HAVEN_ADMIN_GID"),
+    )
+
+
+# --------------------------------------------------------------------------
+# Request validation
+# --------------------------------------------------------------------------
+
+def valid_persona(value):
+    if not isinstance(value, str) or not PERSONA_NAME.fullmatch(value) or value in RESERVED_PERSONAS:
+        raise Refused("invalid_field", "Use a non-reserved lowercase persona name.")
+    return value
+
+
+def reviewed_apps(cfg):
+    """Reviewed definitions: persona-apps/<app>/compose.yml, a regular file."""
+    apps = {}
+    try:
+        entries = sorted(os.listdir(cfg.apps_dir))
+    except OSError:
+        return apps
+    for name in entries:
+        if not APP_NAME.fullmatch(name) or name in RESERVED_APPS:
+            continue
+        base = cfg.apps_dir / name
+        try:
+            if not stat.S_ISDIR(os.lstat(base).st_mode):
+                continue
+            if not stat.S_ISREG(os.lstat(base / "compose.yml").st_mode):
+                continue
+        except OSError:
+            continue
+        routed = False
+        try:
+            routed = stat.S_ISREG(os.lstat(base / "route").st_mode)
+        except OSError:
+            pass
+        apps[name] = {"app": name, "browser_route": routed}
+    return apps
+
+
+def make_validators(cfg):
+    def apps(value):
+        if not isinstance(value, list) or not 1 <= len(value) <= MAX_APPS:
+            raise Refused("invalid_field", f"Give 1 to {MAX_APPS} apps.")
+        catalog = reviewed_apps(cfg)
+        seen = []
+        for app in value:
+            if not isinstance(app, str) or app not in catalog or app in seen:
+                raise Refused("invalid_field", "Declare each app once, using a reviewed persona-apps definition.")
+            seen.append(app)
+        return seen
+
+    def internet(value):
+        if not isinstance(value, bool):
+            raise Refused("invalid_field", "internet must be true or false.")
+        return value
+
+    def job_id(value):
+        if not isinstance(value, str) or not JOB_ID.fullmatch(value):
+            raise Refused("invalid_field", "Unknown job id.")
+        return value
+
+    return {"persona": valid_persona, "apps": apps, "internet": internet, "id": job_id}
+
+
+# op -> (kind, allowed fields, required fields)
+OPERATIONS = {
+    "list": ("read", frozenset(), frozenset()),
+    "catalog": ("read", frozenset(), frozenset()),
+    "status": ("read", frozenset({"persona"}), frozenset({"persona"})),
+    "job": ("read", frozenset({"id"}), frozenset({"id"})),
+    "create_persona": ("write", frozenset({"persona", "apps", "internet"}),
+                       frozenset({"persona", "apps", "internet"})),
+    "set_apps": ("write", frozenset({"persona", "apps"}), frozenset({"persona", "apps"})),
+    "set_internet": ("write", frozenset({"persona", "internet"}), frozenset({"persona", "internet"})),
+    "reapply_routes": ("write", frozenset({"persona"}), frozenset()),
+}
+# Metadata any caller may add: the browser address Caddy forwarded.
+META_FIELDS = frozenset({"op", "client"})
+
+
+def parse_request(cfg, raw):
+    """Return (op, kind, validated args, client). Raise Refused on anything else."""
+    if len(raw) > MAX_REQUEST:
+        raise Refused("bad_request", "Request too large.")
+
+    def unique(pairs):
+        if len({key for key, _ in pairs}) != len(pairs):
+            raise Refused("bad_request", "Duplicate field.")
+        return dict(pairs)
+
+    try:
+        request = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    except Refused:
+        raise
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise Refused("bad_request", "Request must be one JSON object.") from None
+    if not isinstance(request, dict):
+        raise Refused("bad_request", "Request must be one JSON object.")
+    op = request.get("op")
+    if not isinstance(op, str) or op not in OPERATIONS:
+        raise Refused("unknown_op", "Unknown operation.")
+    kind, allowed, required = OPERATIONS[op]
+    fields = set(request) - META_FIELDS
+    if fields - allowed:
+        raise Refused("bad_request", "Unexpected field.")
+    if required - fields:
+        raise Refused("bad_request", "Missing field.")
+    client = request.get("client")
+    if client is not None:
+        try:
+            client = str(ipaddress.ip_address(client)) if isinstance(client, str) else None
+        except ValueError:
+            client = None
+        if client is None:
+            raise Refused("invalid_field", "client must be an IP address.")
+    validators = make_validators(cfg)
+    args = {name: validators[name](request[name]) for name in sorted(fields)}
+    return op, kind, args, client
+
+
+# --------------------------------------------------------------------------
+# Declarations
+# --------------------------------------------------------------------------
+
+def declarations_dir(cfg, persona=None):
+    """Check the root-controlled directory; return it or the persona's file in it."""
+    try:
+        st = os.lstat(cfg.declarations)
+    except FileNotFoundError:
+        raise Refused("not_found", "No persona declarations directory.") from None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != cfg.owner_uid or st.st_mode & 0o022:
+        raise Refused("unsafe", "The declarations directory must be root-controlled.")
+    return cfg.declarations / f"{valid_persona(persona)}.env" if persona else cfg.declarations
+
+
+def read_declaration(cfg, persona):
+    """Return (bytes, mode, parsed) of a trusted declaration, or None if absent."""
+    path = declarations_dir(cfg, persona)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Refused("unsafe", "The declaration must be a root-controlled regular file.") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 1024 or \
+                st.st_uid != cfg.owner_uid or st.st_mode & 0o022:
+            raise Refused("unsafe", "The declaration must be a root-controlled regular file.")
+        data = os.read(fd, 1025)
+    finally:
+        os.close(fd)
+    match = DECLARATION.fullmatch(data.decode("ascii", errors="replace"))
+    if not match or match.group(1) != persona:
+        raise Refused("unsafe", "The declaration is not in the reviewed format.")
+    apps = [a for a in match.group(2).split(",") if a]
+    internet = match.group(3) != "false"
+    return data, stat.S_IMODE(st.st_mode), {"persona": persona, "apps": apps, "internet": internet}
+
+
+def stage_declaration(cfg, persona, apps, internet, mode):
+    """Write a staged declaration beside the live file. Its name never ends in .env."""
+    content = (f"PERSONA_ID={persona}\nPERSONA_APPS={','.join(apps)}\n"
+               f"PERSONA_INTERNET={'true' if internet else 'false'}\n").encode()
+    fd, path = tempfile.mkstemp(prefix=f".{persona}.", suffix=".stage", dir=cfg.declarations)
+    try:
+        if os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        os.fchmod(fd, mode)
+        os.write(fd, content)
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        os.unlink(path)
+        raise
+    os.close(fd)
+    return Path(path)
+
+
+# --------------------------------------------------------------------------
+# Script execution
+# --------------------------------------------------------------------------
+
+def run(cfg, argv, stdin_path=None, timeout=STEP_TIMEOUT):
+    """Run a fixed argv, never through a shell. Return (rc, raw output)."""
+    stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
+    try:
+        proc = subprocess.Popen(
+            argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env={"PATH": CLEAN_PATH, "LC_ALL": "C"}, cwd=str(cfg.app_dir), close_fds=True, start_new_session=True,
+        )
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            out, _ = proc.communicate()
+            return 124, out + b"\nhaven-admin-agent: step timed out.\n"
+        return proc.returncode, out
+    except OSError:
+        return 127, b"haven-admin-agent: could not start the step.\n"
+    finally:
+        if stdin_path:
+            stdin.close()
+
+
+# --------------------------------------------------------------------------
+# Read operations
+# --------------------------------------------------------------------------
+
+def backup_coverage(cfg, persona, declaration_mtime):
+    if cfg.backup_log is None:
+        return "unknown"
+    try:
+        with open(cfg.backup_log, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 1024 * 1024))
+            tail = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return "unknown"
+    lines = [line for line in tail.splitlines() if "event=persona_capture " in line]
+    if not lines:
+        return "pending"
+    fields = dict(part.split("=", 1) for part in lines[-1].split() if "=" in part)
+    try:
+        captured = datetime.datetime.fromisoformat(fields.get("ts", "").replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return "unknown"
+    if declaration_mtime > captured:
+        return "pending"
+    if persona not in fields.get("personas", "").split(","):
+        return "missing"
+    return "covered" if fields.get("status") == "complete" else "incomplete"
+
+
+def persona_summary(cfg, persona):
+    found = read_declaration(cfg, persona)
+    if found is None:
+        raise Refused("not_found", "No declaration for that persona.")
+    _, _, parsed = found
+    path = declarations_dir(cfg, persona)
+    summary = dict(parsed, enabled=bool(parsed["apps"]), identity="disabled",
+                   routes=[], containers=None, backup="unknown")
+    if parsed["apps"]:
+        rc, out = run(cfg, [str(cfg.scripts / "provision-persona.sh"), "--declaration", "--check"],
+                      stdin_path=path, timeout=READ_TIMEOUT)
+        lines = out.decode(errors="replace").strip().splitlines()
+        match = IDENTITY.fullmatch(lines[-1]) if rc == 0 and lines else None
+        if match and match.group(1) == persona:
+            summary["identity"] = "verified"
+            rc, out = run(cfg, ["python3", "-IB", str(cfg.scripts / "persona-app-check.py"), "--routes",
+                                ",".join(parsed["apps"]), match.group(2)], timeout=READ_TIMEOUT)
+            if rc == 0:
+                for line in out.decode(errors="replace").splitlines():
+                    route = ROUTE_LINE.fullmatch(line.strip())
+                    if route:
+                        summary["routes"].append({"app": route.group(1),
+                                                  "host": f"{persona}-{route.group(2)}"})
+        else:
+            summary["identity"] = "failed"
+    # Read-only container state, the same query doctor.sh makes.
+    rc, out = run(cfg, cfg.docker + [
+        "ps", "--all", "--filter", f"label=com.docker.compose.project=haven-persona-{persona}",
+        "--format", '{{.Label "com.docker.compose.service"}}\t{{.State}}'], timeout=READ_TIMEOUT)
+    if rc == 0:
+        summary["containers"] = {}
+        for line in out.decode(errors="replace").splitlines():
+            container = CONTAINER_LINE.fullmatch(line.strip())
+            if container:
+                summary["containers"][container.group(1)] = container.group(2)
+    try:
+        summary["backup"] = backup_coverage(cfg, persona, os.stat(path).st_mtime)
+    except OSError:
+        pass
+    return summary
+
+
+def list_personas(cfg):
+    names = sorted(entry[:-4] for entry in os.listdir(declarations_dir(cfg)) if entry.endswith(".env"))
+    personas = []
+    for name in names:
+        if not PERSONA_NAME.fullmatch(name) or name in RESERVED_PERSONAS:
+            personas.append({"persona": None, "error": "invalid declaration name"})
+            continue
+        try:
+            personas.append(persona_summary(cfg, name))
+        except Refused as refused:
+            personas.append({"persona": name, "error": refused.args[1]})
+    return personas
+
+
+# --------------------------------------------------------------------------
+# Jobs and the apply lock
+# --------------------------------------------------------------------------
+
+def try_lock(path):
+    """Take the host apply lock shared with persona-reconcile.sh without waiting.
+
+    Return the open descriptor (closing it releases the lock), or None if held.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        os.close(fd)
+        if error.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+            return None
+        raise
+    return fd
+
+
+class Jobs:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._jobs = collections.OrderedDict()
+
+    def create(self, op, args, steps):
+        job = {"id": secrets.token_hex(16), "op": op, "persona": args.get("persona"),
+               "state": "running", "created": time.strftime(UTCNOW, time.gmtime()), "finished": None, "message": None,
+               "steps": [{"name": name, "state": "pending", "output": []} for name in steps]}
+        with self._lock:
+            self._jobs[job["id"]] = job
+            while len(self._jobs) > MAX_JOBS:
+                oldest = next((k for k, v in self._jobs.items() if v["state"] != "running"), None)
+                if oldest is None:
+                    break
+                del self._jobs[oldest]
+        return job
+
+    def set(self, target, **changes):
+        """Update a job or one of its steps under the store lock."""
+        with self._lock:
+            target.update(changes)
+
+    def get(self, job_id):
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return json.loads(json.dumps(job)) if job else None
+
+
+# --------------------------------------------------------------------------
+# The agent
+# --------------------------------------------------------------------------
+
+class Agent:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.jobs = Jobs()
+        self._audit_lock = threading.Lock()
+
+    # Audit: one JSON line per request, root-only, append-only, fail closed.
+    def audit(self, record):
+        line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+        with self._audit_lock:
+            fd = os.open(self.cfg.audit_log,
+                         os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != self.cfg.owner_uid or stat.S_IMODE(st.st_mode) & 0o077:
+                    raise RuntimeError("unsafe audit log")
+                os.write(fd, line.encode())
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def handle(self, peer_uid, raw):
+        """Validate, audit and execute one request. Return the response dict."""
+        interface = "cli" if peer_uid == 0 else "web"
+        record = {"time": time.strftime(UTCNOW, time.gmtime()), "interface": interface, "peer_uid": peer_uid,
+                  "client": None, "op": None, "args": None, "result": None}
+        if peer_uid not in self.cfg.allowed_uids:
+            response = {"ok": False, "error": "forbidden", "message": "Caller not allowed."}
+        else:
+            try:
+                op, kind, args, client = parse_request(self.cfg, raw)
+                record.update(op=op, args=args, client=client)
+                if kind == "read":
+                    response = {"ok": True, "result": self.read(op, args)}
+                else:
+                    # start_write audits the accepted request before the job starts.
+                    return self.start_write(op, args, record)
+            except Refused as refused:
+                if record["op"] is None and refused.args[0] != "unknown_op":
+                    record["op"] = "invalid"
+                elif record["op"] is None:
+                    record["op"] = "unknown"
+                response = {"ok": False, "error": refused.args[0], "message": refused.args[1]}
+            except Exception:  # Never leak internals to the caller.
+                response = {"ok": False, "error": "internal", "message": "The agent could not complete the request."}
+        record["result"] = "ok" if response["ok"] else response["error"]
+        try:
+            self.audit(record)
+        except Exception:
+            return {"ok": False, "error": "audit", "message": "The audit log could not be written."}
+        return response
+
+    def read(self, op, args):
+        if op == "list":
+            return {"personas": list_personas(self.cfg)}
+        if op == "status":
+            return persona_summary(self.cfg, args["persona"])
+        if op == "catalog":
+            return {"apps": list(reviewed_apps(self.cfg).values())}
+        if op == "job":
+            job = self.jobs.get(args["id"])
+            if job is None:
+                raise Refused("not_found", "Unknown job id.")
+            return job
+        raise Refused("unknown_op", "Unknown operation.")
+
+    def start_write(self, op, args, record):
+        lock = try_lock(self.cfg.lock_path)
+        if lock is None:
+            raise Refused("busy", "Another persona change is running. Try again later.")
+        plan = None
+        try:
+            plan = self.plan(op, args)
+            job = self.jobs.create(op, args, [name for name, _, _ in plan["steps"]])
+            record["result"] = f"accepted job={job['id']}"
+            # Fail closed: nothing runs unless the request is on record.
+            self.audit(record)
+        except BaseException:
+            if plan is not None and plan["stage"] is not None:
+                plan["stage"].unlink(missing_ok=True)
+            os.close(lock)
+            raise
+        done = dict(record)
+        threading.Thread(target=self.run_job, args=(job, plan, lock, done), daemon=True).start()
+        return {"ok": True, "result": {"job": job["id"]}}
+
+    def plan(self, op, args):
+        """Check preconditions under the lock and stage any new declaration."""
+        cfg = self.cfg
+        persona = args.get("persona")
+        routes = [str(cfg.scripts / "persona-routes.sh")] + ([persona] if persona else [])
+        if op == "reapply_routes":
+            if persona and read_declaration(cfg, persona) is None:
+                raise Refused("not_found", "No declaration for that persona.")
+            return {"steps": [("routes", routes, False)], "stage": None, "live": None}
+        current = read_declaration(cfg, persona)
+        if op == "create_persona":
+            if current is not None:
+                raise Refused("exists", "That persona already has a declaration.")
+            apps, internet, mode = args["apps"], args["internet"], 0o600
+        else:
+            if current is None:
+                raise Refused("not_found", "No declaration for that persona.")
+            _, mode, parsed = current
+            apps = args["apps"] if op == "set_apps" else parsed["apps"]
+            internet = args["internet"] if op == "set_internet" else parsed["internet"]
+        stage = stage_declaration(cfg, persona, apps, internet, mode)
+        return {
+            "steps": [
+                ("provision", [str(cfg.scripts / "provision-persona.sh"), "--declaration"], True),
+                ("reconcile", [str(cfg.scripts / "persona-hermes.sh"), "reconcile"], True),
+                ("routes", routes, False),
+            ],
+            "stage": stage,
+            "live": declarations_dir(cfg, persona),
+        }
+
+    def run_job(self, job, plan, lock, record):
+        stage, live = plan["stage"], plan["live"]
+        failed = replaced = False
+        try:
+            for index, (name, argv, from_stage) in enumerate(plan["steps"]):
+                if not from_stage and stage is not None and not replaced:
+                    # Provision and reconcile succeeded: replace the live file
+                    # atomically before the route step reads the live directory.
+                    os.replace(stage, live)
+                    replaced = True
+                    directory = os.open(self.cfg.declarations, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+                self.jobs.set(job["steps"][index], state="running")
+                rc, out = run(self.cfg, argv, stdin_path=stage if from_stage else None)
+                self.jobs.set(job["steps"][index], state="succeeded" if rc == 0 else "failed", output=redact(out))
+                if rc != 0:
+                    failed = True
+                    break
+        except Exception:
+            failed = True
+        finally:
+            if stage is not None and not replaced:
+                stage.unlink(missing_ok=True)
+            os.close(lock)
+        if not failed:
+            message = "Completed."
+        elif stage is not None and not replaced:
+            message = "A step failed. The declaration was not changed."
+        elif replaced:
+            message = "A step failed after the declaration was replaced. The next apply or deployment reconciles it."
+        else:
+            message = "A step failed."
+        self.jobs.set(job, state="failed" if failed else "succeeded", finished=time.strftime(UTCNOW, time.gmtime()), message=message)
+        record.update(time=time.strftime(UTCNOW, time.gmtime()), result=f"{'failed' if failed else 'succeeded'} job={job['id']}")
+        try:
+            self.audit(record)
+        except Exception:
+            print("haven-admin-agent: could not write a job result to the audit log", file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------
+# Socket server
+# --------------------------------------------------------------------------
+
+def peer_uid(sock):
+    creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    _, uid, _ = struct.unpack("3i", creds)
+    return uid
+
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        server = self.server
+        if not server.slots.acquire(blocking=False):
+            self._send({"ok": False, "error": "busy", "message": "Too many connections."})
+            return
+        try:
+            self.request.settimeout(10)
+            uid = peer_uid(self.request)
+            raw = b""
+            # Read at most one bounded request. handle() refuses a caller that
+            # is not allowed before parsing anything it sent.
+            try:
+                while len(raw) <= MAX_REQUEST and not raw.endswith(b"\n"):
+                    chunk = self.request.recv(MAX_REQUEST + 1 - len(raw))
+                    if not chunk:
+                        break
+                    raw += chunk
+            except OSError:
+                return
+            if len(raw) > MAX_REQUEST:
+                # Discard a bounded remainder so the refusal reaches the client.
+                try:
+                    self.request.settimeout(1)
+                    for _ in range(16):
+                        if not self.request.recv(65536):
+                            break
+                except OSError:
+                    pass
+            self._send(server.agent.handle(uid, raw))
+        finally:
+            server.slots.release()
+
+    def _send(self, response):
+        try:
+            self.request.sendall(json.dumps(response, separators=(",", ":")).encode() + b"\n")
+        except OSError:
+            pass
+
+
+class AgentServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, agent):
+        self.agent = agent
+        self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(str(agent.cfg.socket_path), Handler, bind_and_activate=False)
+
+
+def prepare(cfg):
+    """Check the private audit directory and the installer-made socket directory.
+
+    Remove only a stale socket; refuse anything else at the socket path.
+    """
+    try:
+        os.mkdir(cfg.audit_log.parent, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(cfg.audit_log.parent)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != cfg.owner_uid or stat.S_IMODE(st.st_mode) & 0o077:
+        raise RuntimeError("audit directory must be private to root")
+    directory = cfg.socket_path.parent
+    st = os.lstat(directory)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != cfg.owner_uid or stat.S_IMODE(st.st_mode) & 0o027:
+        raise RuntimeError("socket directory must be root-owned with no group write or other access")
+    try:
+        existing = os.lstat(cfg.socket_path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(existing.st_mode):
+        raise RuntimeError("refusing to replace a non-socket")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        try:
+            probe.connect(str(cfg.socket_path))
+        except OSError:
+            os.unlink(cfg.socket_path)
+            return
+    raise RuntimeError("another agent is already listening")
+
+
+def serve(cfg, ready=None):
+    prepare(cfg)
+    server = AgentServer(Agent(cfg))
+    old = os.umask(0o177)
+    try:
+        server.server_bind()
+    finally:
+        os.umask(old)
+    if cfg.admin_gid is not None:
+        os.chown(cfg.socket_path, cfg.owner_uid, cfg.admin_gid)
+        os.chmod(cfg.socket_path, 0o660)
+    server.server_activate()
+    if ready is not None:
+        ready(server)
+    try:
+        server.serve_forever(poll_interval=0.2)
+    finally:
+        server.server_close()
+        try:
+            os.unlink(cfg.socket_path)
+        except OSError:
+            pass
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Haven admin agent (root, Unix socket only).")
+    parser.parse_args(argv)
+    if os.geteuid() != 0:
+        print("haven-admin-agent: run as root.", file=sys.stderr)
+        return 1
+    os.umask(0o077)
+    cfg = config_from_environment()
+
+    def stop(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        serve(cfg)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

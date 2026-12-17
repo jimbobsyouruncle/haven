@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Offline tests for haven-admin-agent: real Unix socket, fake persona scripts.
+
+No root, Docker, Caddy or network. The fake scripts record their argv and
+stdin and fail on request, so the apply sequence can be checked end to end.
+"""
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+_loader = importlib.machinery.SourceFileLoader("haven_admin_agent", str(HERE / "haven-admin-agent"))
+agent = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
+_loader.exec_module(agent)
+
+FAKE_SCRIPT = """#!/bin/sh
+# Record the call, then fail if the test asked this step to fail.
+here="$(dirname "$0")"
+name="$(basename "$0")"
+{ printf '%s' "$name"; for a in "$@"; do printf ' %s' "$a"; done; printf '\\n'; } >> "$here/calls.log"
+if [ "$name" != persona-routes.sh ]; then cat > "$here/$name.stdin"; fi
+echo "API_TOKEN=supersecretvalue123 progress for $name"
+if [ "$name" = provision-persona.sh ] && [ "${2:-}" = --check ]; then
+  id="$(sed -n '1s/^PERSONA_ID=//p' "$here/$name.stdin")"
+  echo "persona=$id uid=901 gid=901 apps=hermes,files internet=true data_dir=/srv/haven"
+fi
+[ -e "$here/fail-$name" ] && { echo "failed step $name" >&2; exit 3; }
+[ -e "$here/slow-$name" ] && sleep 2
+exit 0
+"""
+
+FAKE_APP_CHECK = """import sys
+print("hermes hermes 4 192.0.2.4 8501")
+print("files files 2 192.0.2.2 8080")
+"""
+
+FAKE_DOCKER = """#!/bin/sh
+printf 'hermes\\trunning\\n'
+"""
+
+
+class AgentTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.root = root
+        self.scripts = root / "app/scripts"
+        self.scripts.mkdir(parents=True)
+        for name in ("provision-persona.sh", "persona-hermes.sh", "persona-routes.sh"):
+            path = self.scripts / name
+            path.write_text(FAKE_SCRIPT)
+            path.chmod(0o755)
+        (self.scripts / "persona-app-check.py").write_text(FAKE_APP_CHECK)
+        for app, routed in (("hermes", True), ("files", True), ("sample-web", False)):
+            base = root / "app/persona-apps" / app
+            base.mkdir(parents=True)
+            (base / "compose.yml").write_text("services: {}\n")
+            if routed:
+                (base / "route").write_text("host=x slot=2 port=1\n")
+        (root / "app/persona-apps/projects").mkdir()
+        (root / "app/persona-apps/projects/compose.yml").write_text("services: {}\n")
+        docker = root / "docker"
+        docker.write_text(FAKE_DOCKER)
+        docker.chmod(0o755)
+        self.decl = root / "personas"
+        self.decl.mkdir(mode=0o755)
+        sockdir = root / "data/admin-agent"
+        sockdir.mkdir(parents=True, mode=0o750)
+        sockdir.chmod(0o750)
+        self.cfg = agent.Config(
+            app_dir=root / "app", declarations=self.decl,
+            socket_path=sockdir / "agent.sock", audit_log=root / "data/admin-audit/audit.log",
+            lock_path=root / "apply.lock", backup_log=root / "backup.log",
+            admin_uid=os.getuid(), admin_gid=os.getgid(), owner_uid=os.getuid(),
+            docker=[str(docker)],
+        )
+        self.start_server()
+
+    def start_server(self):
+        ready = threading.Event()
+        self.server = None
+
+        def on_ready(server):
+            self.server = server
+            ready.set()
+
+        self.thread = threading.Thread(target=agent.serve, args=(self.cfg, on_ready), daemon=True)
+        self.thread.start()
+        self.assertTrue(ready.wait(5), "agent did not start")
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.thread.join(5)
+        self.tmp.cleanup()
+
+    # helpers ------------------------------------------------------------
+
+    def raw(self, payload):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(10)
+            sock.connect(str(self.cfg.socket_path))
+            sock.sendall(payload)
+            sock.shutdown(socket.SHUT_WR)
+            data = b""
+            while chunk := sock.recv(65536):
+                data += chunk
+        return json.loads(data)
+
+    def call(self, **request):
+        return self.raw(json.dumps(request).encode() + b"\n")
+
+    def audit_lines(self):
+        """Audit records so far, or the recorded script calls with calls=True."""
+        return [json.loads(line) for line in self.calls(self.cfg.audit_log)]
+
+    def calls(self, path=None):
+        path = path or self.scripts / "calls.log"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def declare(self, name, text, mode=0o644):
+        path = self.decl / f"{name}.env"
+        path.write_text(text)
+        path.chmod(mode)
+        return path
+
+    def wait_job(self, job_id):
+        for _ in range(100):
+            response = self.call(op="job", id=job_id)
+            self.assertTrue(response["ok"], response)
+            if response["result"]["state"] != "running":
+                return response["result"]
+            time.sleep(0.05)
+        self.fail("job did not finish")
+
+    # schema ---------------------------------------------------------------
+
+    def test_schema_rejections_run_nothing(self):
+        cases = [
+            ({"op": "status", "persona": "Bad"}, "invalid_field"),
+            ({"op": "status", "persona": "a" * 27}, "invalid_field"),
+            ({"op": "status", "persona": "../etc"}, "invalid_field"),
+            ({"op": "status", "persona": "x/../y"}, "invalid_field"),
+            ({"op": "status", "persona": "hermes"}, "invalid_field"),
+            ({"op": "status", "persona": "canvas"}, "invalid_field"),
+            ({"op": "status", "persona": "-x"}, "invalid_field"),
+            ({"op": "status", "persona": "ok\n"}, "invalid_field"),
+            ({"op": "status", "persona": 7}, "invalid_field"),
+            ({"op": "create_persona", "persona": "new", "apps": ["nope"], "internet": True}, "invalid_field"),
+            ({"op": "create_persona", "persona": "new", "apps": ["../hermes"], "internet": True}, "invalid_field"),
+            ({"op": "create_persona", "persona": "new", "apps": ["projects"], "internet": True}, "invalid_field"),
+            ({"op": "create_persona", "persona": "new", "apps": ["hermes", "hermes"], "internet": True}, "invalid_field"),
+            ({"op": "create_persona", "persona": "new", "apps": [], "internet": True}, "invalid_field"),
+            ({"op": "create_persona", "persona": "new", "apps": "hermes", "internet": True}, "invalid_field"),
+            ({"op": "create_persona", "persona": "new", "apps": ["hermes"], "internet": "true"}, "invalid_field"),
+            ({"op": "create_persona", "persona": "new", "apps": ["hermes"], "internet": 1}, "invalid_field"),
+            ({"op": "create_persona", "persona": "new", "apps": ["hermes"]}, "bad_request"),
+            ({"op": "list", "extra": 1}, "bad_request"),
+            ({"op": "set_apps", "persona": "x", "apps": ["hermes"], "image": "evil"}, "bad_request"),
+            ({"op": "list", "client": "not an ip"}, "invalid_field"),
+            ({"op": "job", "id": "../../etc/passwd"}, "invalid_field"),
+        ]
+        for request, code in cases:
+            with self.subTest(request=request):
+                response = self.call(**request)
+                self.assertEqual((response["ok"], response["error"]), (False, code))
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(list(self.decl.iterdir()), [])
+
+    def test_malformed_requests(self):
+        for payload, code in [
+            (b"not json\n", "bad_request"),
+            (b"[1,2]\n", "bad_request"),
+            (b'{"op":"list","op":"catalog"}\n', "bad_request"),
+            (b'{"op":"list","pad":"' + b"x" * 5000 + b'"}\n', "bad_request"),
+            (b"", "bad_request"),
+        ]:
+            with self.subTest(payload=payload[:30]):
+                response = self.raw(payload)
+                self.assertEqual(response["error"], code)
+
+    def test_unknown_operation_refused(self):
+        for op in ("exec", "shell", "LIST", "delete_persona", None):
+            with self.subTest(op=op):
+                response = self.call(op=op)
+                self.assertEqual(response["error"], "unknown_op")
+        self.assertTrue(all(line["op"] == "unknown" for line in self.audit_lines()))
+
+    def test_caller_not_allowed(self):
+        self.cfg.allowed_uids = {0}  # only root may connect now
+        response = self.call(op="list")
+        self.assertEqual(response["error"], "forbidden")
+        line = self.audit_lines()[-1]
+        self.assertEqual((line["result"], line["peer_uid"], line["op"]), ("forbidden", os.getuid(), None))
+
+    # reads ----------------------------------------------------------------
+
+    def test_catalog_lists_only_reviewed_apps(self):
+        response = self.call(op="catalog")
+        apps = {item["app"]: item["browser_route"] for item in response["result"]["apps"]}
+        self.assertEqual(apps, {"files": True, "hermes": True, "sample-web": False})
+
+    def test_list_and_status_existing_persona(self):
+        self.declare("assistant", "PERSONA_ID=assistant\nPERSONA_APPS=hermes,files\nPERSONA_INTERNET=true\n")
+        self.declare("paused", "PERSONA_ID=paused\nPERSONA_APPS=\n")
+        self.cfg.backup_log.write_text("ts=2026-01-01T00:00:00Z event=other\n")
+        response = self.call(op="list", client="192.0.2.10")
+        personas = {p["persona"]: p for p in response["result"]["personas"]}
+        assistant = personas["assistant"]
+        self.assertEqual(assistant["apps"], ["hermes", "files"])
+        self.assertTrue(assistant["internet"])
+        self.assertEqual(assistant["identity"], "verified")
+        self.assertEqual([r["host"] for r in assistant["routes"]], ["assistant-hermes", "assistant-files"])
+        self.assertEqual(assistant["containers"], {"hermes": "running"})
+        self.assertEqual(assistant["backup"], "pending")
+        self.assertEqual((personas["paused"]["enabled"], personas["paused"]["identity"]), (False, "disabled"))
+        # Reads run only the check form of the provisioner.
+        self.assertTrue(all(c == "provision-persona.sh --declaration --check" for c in self.calls()))
+        self.assertEqual(self.call(op="status", persona="missing")["error"], "not_found")
+        self.assertEqual(self.audit_lines()[0]["client"], "192.0.2.10")
+
+    def test_untrusted_or_malformed_declaration_refused(self):
+        self.declare("loose", "PERSONA_ID=loose\nPERSONA_APPS=hermes\n", mode=0o666)
+        self.assertEqual(self.call(op="status", persona="loose")["error"], "unsafe")
+        self.declare("wrong", "PERSONA_ID=other\nPERSONA_APPS=hermes\n")
+        self.assertEqual(self.call(op="status", persona="wrong")["error"], "unsafe")
+        target = self.root / "outside.env"
+        target.write_text("PERSONA_ID=link\nPERSONA_APPS=hermes\n")
+        (self.decl / "link.env").symlink_to(target)
+        self.assertEqual(self.call(op="status", persona="link")["error"], "unsafe")
+        self.assertEqual(self.call(op="set_apps", persona="link", apps=["files"])["error"], "unsafe")
+        self.assertEqual(self.calls(), [])
+
+    # writes ---------------------------------------------------------------
+
+    def test_create_job_lifecycle(self):
+        response = self.call(op="create_persona", persona="research", apps=["hermes", "files"], internet=False)
+        self.assertTrue(response["ok"], response)
+        job = self.wait_job(response["result"]["job"])
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual([(s["name"], s["state"]) for s in job["steps"]],
+                         [("provision", "succeeded"), ("reconcile", "succeeded"), ("routes", "succeeded")])
+        expected = "PERSONA_ID=research\nPERSONA_APPS=hermes,files\nPERSONA_INTERNET=false\n"
+        live = self.decl / "research.env"
+        self.assertEqual(live.read_text(), expected)
+        self.assertEqual(stat.S_IMODE(live.stat().st_mode), 0o600)
+        self.assertEqual(self.calls(), ["provision-persona.sh --declaration",
+                                        "persona-hermes.sh reconcile",
+                                        "persona-routes.sh research"])
+        self.assertEqual((self.scripts / "persona-hermes.sh.stdin").read_text(), expected)
+        # Script output reaches the owner redacted; the audit never holds it.
+        output = "\n".join(job["steps"][0]["output"])
+        self.assertIn("API_TOKEN=<redacted>", output)
+        self.assertNotIn("supersecretvalue123", output)
+        audit = self.audit_lines()
+        self.assertNotIn("supersecretvalue123", self.cfg.audit_log.read_text())
+        self.assertTrue(any(l["result"] == f"accepted job={job['id']}" for l in audit))
+        self.assertTrue(any(l["result"] == f"succeeded job={job['id']}" for l in audit))
+        self.assertEqual(self.call(op="create_persona", persona="research", apps=["hermes"], internet=True)["error"],
+                         "exists")
+
+    def test_failed_script_leaves_declaration_unchanged(self):
+        original = "PERSONA_ID=assistant\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n"
+        live = self.declare("assistant", original)
+        before = live.stat()
+        for step in ("provision-persona.sh", "persona-hermes.sh"):
+            with self.subTest(step=step):
+                fail = self.scripts / f"fail-{step}"
+                fail.touch()
+                response = self.call(op="set_apps", persona="assistant", apps=["hermes", "files"])
+                job = self.wait_job(response["result"]["job"])
+                fail.unlink()
+                self.assertEqual(job["state"], "failed")
+                self.assertIn("not changed", job["message"])
+                self.assertEqual(live.read_text(), original)
+                self.assertEqual(live.stat().st_ino, before.st_ino)
+                self.assertEqual(sorted(p.name for p in self.decl.iterdir()), ["assistant.env"])
+        self.assertNotIn("persona-routes.sh assistant", self.calls())
+        # The lock was released: a later change succeeds and keeps the file mode.
+        job = self.wait_job(self.call(op="set_internet", persona="assistant", internet=False)["result"]["job"])
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual(live.read_text(), original.replace("true", "false"))
+        self.assertEqual(stat.S_IMODE(live.stat().st_mode), 0o644)
+
+    def test_missing_persona_for_change(self):
+        self.assertEqual(self.call(op="set_apps", persona="ghost", apps=["hermes"])["error"], "not_found")
+        self.assertEqual(self.call(op="reapply_routes", persona="ghost")["error"], "not_found")
+        self.assertEqual(self.calls(), [])
+
+    def test_lock_contention_returns_busy(self):
+        self.declare("assistant", "PERSONA_ID=assistant\nPERSONA_APPS=hermes\n")
+        # Hold the lock the way persona-reconcile.sh would.
+        fd = os.open(self.cfg.lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            for request in ({"op": "set_internet", "persona": "assistant", "internet": False},
+                            {"op": "reapply_routes"}):
+                self.assertEqual(self.call(**request)["error"], "busy")
+            # Reads take no lock.
+            self.assertTrue(self.call(op="status", persona="assistant")["ok"])
+        finally:
+            os.close(fd)
+        self.assertNotIn("persona-hermes.sh reconcile", self.calls())
+        # A running agent job also holds it.
+        (self.scripts / "slow-persona-routes.sh").touch()
+        first = self.call(op="reapply_routes")
+        self.assertTrue(first["ok"])
+        self.assertEqual(self.call(op="reapply_routes")["error"], "busy")
+        self.assertEqual(self.wait_job(first["result"]["job"])["state"], "succeeded")
+
+    def test_audit_entry_per_call(self):
+        self.call(op="catalog")
+        self.call(op="status", persona="Bad!")
+        self.call(op="nope")
+        self.call(op="reapply_routes", persona="ghost")
+        audit = self.audit_lines()
+        self.assertEqual([l["op"] for l in audit], ["catalog", "invalid", "unknown", "reapply_routes"])
+        self.assertEqual([l["result"] for l in audit], ["ok", "invalid_field", "unknown_op", "not_found"])
+        self.assertTrue(all(l["interface"] == "web" and l["peer_uid"] == os.getuid() for l in audit))
+        self.assertNotIn("Bad!", self.cfg.audit_log.read_text())
+        self.assertEqual(stat.S_IMODE(self.cfg.audit_log.stat().st_mode), 0o600)
+
+    def test_unwritable_audit_fails_closed(self):
+        self.declare("assistant", "PERSONA_ID=assistant\nPERSONA_APPS=hermes\n")
+        self.cfg.audit_log.parent.chmod(0o500)
+        try:
+            response = self.call(op="set_internet", persona="assistant", internet=False)
+        finally:
+            self.cfg.audit_log.parent.chmod(0o700)
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory permissions")
+        self.assertFalse(response["ok"])
+        self.assertEqual(self.calls(), [])
+        # The lock is released after the refusal.
+        self.assertTrue(self.call(op="reapply_routes")["ok"])
+
+    def test_cli_lists_existing_persona(self):
+        self.declare("assistant", "PERSONA_ID=assistant\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")
+        result = subprocess.run(
+            [sys.executable, "-IB", str(HERE / "haven-admin"), "--socket", str(self.cfg.socket_path), "list"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        personas = json.loads(result.stdout)["result"]["personas"]
+        self.assertEqual([(p["persona"], p["apps"]) for p in personas], [("assistant", ["hermes"])])
+        self.assertEqual(self.audit_lines()[-1]["op"], "list")
+
+
+class UnitTests(unittest.TestCase):
+    def test_redaction(self):
+        text = ("password=hunter2 token: abc Authorization: Bearer abcdefghijklmnop\n"
+                "key=" + "A1" * 20 + "\nordinary words stay\x1b[31m")
+        out = "\n".join(agent.redact(text.encode()))
+        for secret in ("hunter2", " abc", "abcdefghijklmnop", "A1A1A1A1"):
+            self.assertNotIn(secret, out)
+        self.assertIn("ordinary words stay", out)
+        self.assertNotIn("\x1b", out)
+
+    def test_bounded_output(self):
+        lines = agent.redact(b"line\n" * 100000)
+        self.assertEqual(len(lines), agent.MAX_OUTPUT_LINES)
+
+    def test_backup_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "backup.log"
+            cfg = agent.Config(tmp, tmp, Path(tmp) / "s", Path(tmp) / "a", Path(tmp) / "l", backup_log=log)
+            self.assertEqual(agent.backup_coverage(cfg, "a", 0), "unknown")
+            log.write_text("ts=2026-12-01T00:00:00Z event=persona_capture status=complete personas=a,b\n")
+            self.assertEqual(agent.backup_coverage(cfg, "a", 0), "covered")
+            self.assertEqual(agent.backup_coverage(cfg, "c", 0), "missing")
+            self.assertEqual(agent.backup_coverage(cfg, "a", 2e9), "pending")
+
+    def test_socket_directory_must_be_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "admin-agent"
+            directory.mkdir()
+            directory.chmod(0o777)
+            cfg = agent.Config(tmp, tmp, directory / "agent.sock", Path(tmp) / "audit/a", Path(tmp) / "l",
+                               owner_uid=os.getuid())
+            with self.assertRaises(RuntimeError):
+                agent.prepare(cfg)
+            directory.chmod(0o750)
+            (directory / "agent.sock").write_text("not a socket")
+            with self.assertRaises(RuntimeError):
+                agent.prepare(cfg)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,104 @@
+# haven-admin-agent
+
+The web console's only privileged path, as decided in
+[ADR-0009](../../docs/haven/adr/0009-web-admin-console.md). Issue
+[#347](https://github.com/jimbobsyouruncle/haven/issues/347) adds it. Nothing
+here is deployed or verified on a host yet.
+
+| File | Purpose |
+| --- | --- |
+| `haven-admin-agent` | Root service on a Unix socket. Python standard library only. |
+| `haven-admin` | CLI client for the same socket. Run it with `sudo`. |
+| `haven-admin-agent.service` | systemd unit template. `@HAVEN_APP_DIR@` is the trusted checkout. |
+| `test-haven-admin-agent` | Offline tests: real socket, fake persona scripts, no root or Docker. |
+
+## Boundary
+
+- Socket `${HAVEN_DATA_DIR}/admin-agent/agent.sock`. The installer owns the
+  directory (`root:<admin GID>`, `0750`). The agent refuses to start if the
+  directory allows group write or other access. The socket is `0660` with the
+  admin GID, or `0600` when no admin GID is configured.
+- `SO_PEERCRED` allows only UID 0 (interface `cli`) and `HAVEN_ADMIN_UID`
+  (interface `web`). Without `HAVEN_ADMIN_UID` only root may connect.
+  `HAVEN_ADMIN_UID` and `HAVEN_ADMIN_GID` come from the optional root-owned
+  `/etc/haven/admin-agent.env`.
+- One JSON object per connection, at most 4 KiB. Duplicate, unknown or
+  missing fields, unknown operations and invalid values are refused before
+  anything runs. Persona and app names follow `persona_valid_name` and the
+  reviewed `persona-apps/<app>/compose.yml` definitions. `internet` is a JSON
+  boolean.
+- Scripts run with fixed argument vectors, a cleared environment and no shell.
+  The agent itself calls only the read-only `docker ps` query that `doctor.sh`
+  already makes, for container state.
+
+## Operations
+
+| Operation | Kind | Fields | Runs |
+| --- | --- | --- | --- |
+| `list` | read | none | Each declaration: `provision-persona.sh --declaration --check`, `persona-app-check.py --routes`, `docker ps` for its project, backup capture log |
+| `status` | read | `persona` | The same for one persona |
+| `catalog` | read | none | Reviewed `persona-apps/` definitions and whether each has a browser route |
+| `job` | read | `id` | In-memory job state and redacted step output |
+| `create_persona` | write | `persona`, `apps`, `internet` | Apply sequence for a new declaration |
+| `set_apps` | write | `persona`, `apps` | Apply sequence with the new app list |
+| `set_internet` | write | `persona`, `internet` | Apply sequence with the new setting |
+| `reapply_routes` | write | optional `persona` | `persona-routes.sh [persona]` |
+
+Any request may also carry `client`, the browser address Caddy forwarded. It
+must be an IP address and is recorded only in the audit log.
+
+Disabling, re-enabling and restarting apps, logs, doctor, deploy and backup
+status belong to their own child issues of epic #345.
+
+### Apply sequence
+
+A write returns a job id at once and runs in the background:
+
+1. Under the apply lock, check the current declaration (root-owned regular
+   file, no group or other write, one link, reviewed format, matching name)
+   and stage the new one beside it as `.<persona>.*.stage`. New declarations
+   are `0600`. Existing ones keep their mode.
+2. `provision-persona.sh --declaration` and `persona-hermes.sh reconcile`,
+   both reading the staged file. If either fails, the staged file is removed
+   and the live declaration is unchanged.
+3. Replace the live `<persona>.env` atomically.
+4. `persona-routes.sh <persona>`, which reads the live directory. If it fails,
+   the job reports that the declaration was replaced and the next apply or
+   deployment reconciles it. There is no automatic rollback (ADR-0006).
+
+Each step's output is masked for secret-shaped values, bounded to 64 KiB and
+200 lines, and kept in memory only.
+
+### Lock
+
+Writes take an exclusive `flock` on `/run/haven-persona-apply.lock` without
+waiting and return `busy` if it is held. Reads take no lock. The deploy-time
+`persona-reconcile.sh` must take the same lock and wait for it; that change is
+outside this directory.
+
+### Audit
+
+One JSON line per request in `${HAVEN_DATA_DIR}/admin-audit/audit.log`
+(directory `0700`, file `0600`): time, interface, peer UID, client address,
+operation, validated arguments and result. A write adds a second line with the
+job result. Request bodies, script output and doctor output are never logged.
+If the line cannot be written, the request is refused and nothing runs.
+
+## CLI
+
+```bash
+sudo admin/agent/haven-admin list
+sudo admin/agent/haven-admin status assistant
+sudo admin/agent/haven-admin catalog
+sudo admin/agent/haven-admin set-internet research off
+sudo admin/agent/haven-admin create research --apps hermes,files --internet on
+```
+
+Write commands wait for the job and print its result. `--no-wait` returns the
+job id at once.
+
+## Tests
+
+```bash
+python3 admin/agent/test-haven-admin-agent
+```
