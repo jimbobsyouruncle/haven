@@ -24,6 +24,11 @@ if [[ ! -d "$declarations" ]] || ! trusted "$declarations"; then
   exit 1
 fi
 
+# One apply at a time: the admin agent takes the same lock without waiting
+# (ADR-0009). Deployment waits for a running console change to finish.
+exec {apply_lock}>/run/haven-persona-apply.lock
+flock -x "$apply_lock"
+
 failed=()
 shopt -s nullglob
 for file in "$declarations"/*.env; do

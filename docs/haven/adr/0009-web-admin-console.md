@@ -74,8 +74,11 @@ failure. Following ADR-0006, there is no automatic rollback; the next apply or
 deployment reconciles the declared state.
 
 Where an operation has no script yet, its child issue adds a narrow subcommand
-to the existing persona scripts, with tests. The agent never calls Docker,
-Compose, Caddy or the firewall directly. `app_logs` returns at most 200 lines
+to the existing persona scripts, with tests. The agent never changes state
+through Docker, Compose, Caddy or the firewall directly. The one exception is
+the read-only container state query for `list` and `status`: a fixed
+`docker ps --all` filtered to the persona's Compose project, the same query
+`doctor.sh` makes (amended by the owner on 2026-12-17, issue #347). `app_logs` returns at most 200 lines
 and 64 KiB for one validated persona app. It masks token-, key- and
 password-shaped values. Masking is best-effort, so the output stays owner-only
 and is never stored.

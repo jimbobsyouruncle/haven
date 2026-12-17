@@ -1,0 +1,27 @@
+# haven-admin-agent: the web console's only privileged path (ADR-0009).
+# Installed by the deployment with @HAVEN_APP_DIR@ rendered to the trusted
+# checkout. It listens on a Unix socket only; no TCP. HAVEN_ADMIN_UID and
+# HAVEN_ADMIN_GID name the dedicated haven-admin identity; without them only
+# root (the haven-admin CLI) may connect.
+[Unit]
+Description=Haven admin agent (allowlisted persona operations over a local socket)
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+Environment=HAVEN_ADMIN_APP_DIR=@HAVEN_APP_DIR@
+EnvironmentFile=-/etc/haven/admin-agent.env
+ExecStart=/usr/bin/python3 -IB @HAVEN_APP_DIR@/admin/agent/haven-admin-agent
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+KillMode=mixed
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

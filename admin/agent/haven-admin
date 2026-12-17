@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""haven-admin: command-line client for haven-admin-agent (ADR-0009).
+
+Runs as root (sudo) and talks to the same Unix socket and operation allowlist
+as the web console, so the CLI and the browser share one control path. It
+sends exactly the documented request fields; the agent validates them again.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import socket
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def _agent():
+    path = str(HERE / "haven-admin-agent")
+    loader = importlib.machinery.SourceFileLoader("haven_admin_agent", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def default_socket():
+    if os.environ.get("HAVEN_ADMIN_SOCKET"):
+        return os.environ["HAVEN_ADMIN_SOCKET"]
+    data_dir, _ = _agent().resolve_layout(HERE.parents[1])
+    return os.path.join(data_dir, "admin-agent", "agent.sock")
+
+
+def call(path, request):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(120)
+        sock.connect(path)
+        sock.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
+        sock.shutdown(socket.SHUT_WR)
+        data = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    return json.loads(data.decode())
+
+
+def on_off(value):
+    if value not in ("on", "off"):
+        raise argparse.ArgumentTypeError("use on or off")
+    return value == "on"
+
+
+def app_list(value):
+    return [app for app in value.split(",") if app]
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="haven-admin", description=__doc__.splitlines()[0])
+    parser.add_argument("--socket", help="agent socket path (default: from the Haven layout)")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("list", help="list declared personas")
+    sub.add_parser("catalog", help="list reviewed persona apps")
+    p = sub.add_parser("status", help="show one persona")
+    p.add_argument("persona")
+    p = sub.add_parser("job", help="show a job")
+    p.add_argument("id")
+    p = sub.add_parser("create", help="declare and apply a new persona")
+    p.add_argument("persona")
+    p.add_argument("--apps", type=app_list, required=True, help="comma-separated reviewed apps")
+    p.add_argument("--internet", type=on_off, required=True, help="on or off")
+    p = sub.add_parser("set-apps", help="change a persona's enabled apps")
+    p.add_argument("persona")
+    p.add_argument("apps", type=app_list)
+    p = sub.add_parser("set-internet", help="turn a persona's internet on or off")
+    p.add_argument("persona")
+    p.add_argument("internet", type=on_off)
+    p = sub.add_parser("reapply-routes", help="regenerate persona browser routes")
+    p.add_argument("persona", nargs="?")
+    for name in ("create", "set-apps", "set-internet", "reapply-routes"):
+        sub.choices[name].add_argument("--no-wait", action="store_true", help="return the job id at once")
+    return parser
+
+
+def request_for(args):
+    command = args.command
+    if command in ("list", "catalog"):
+        return {"op": command}
+    if command == "status":
+        return {"op": "status", "persona": args.persona}
+    if command == "job":
+        return {"op": "job", "id": args.id}
+    if command == "create":
+        return {"op": "create_persona", "persona": args.persona, "apps": args.apps, "internet": args.internet}
+    if command == "set-apps":
+        return {"op": "set_apps", "persona": args.persona, "apps": args.apps}
+    if command == "set-internet":
+        return {"op": "set_internet", "persona": args.persona, "internet": args.internet}
+    request = {"op": "reapply_routes"}
+    if args.persona:
+        request["persona"] = args.persona
+    return request
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    path = args.socket or default_socket()
+    try:
+        response = call(path, request_for(args))
+        job = (response.get("result") or {}).get("job") if response.get("ok") else None
+        if job and not getattr(args, "no_wait", True):
+            while True:
+                response = call(path, {"op": "job", "id": job})
+                if not response.get("ok") or response["result"]["state"] != "running":
+                    break
+                time.sleep(2)
+    except (OSError, ValueError) as error:
+        print(f"haven-admin: could not reach the agent at {path}: {error}", file=sys.stderr)
+        return 2
+    json.dump(response, sys.stdout, indent=2, sort_keys=True)
+    print()
+    if not response.get("ok"):
+        return 1
+    result = response.get("result") or {}
+    return 1 if isinstance(result, dict) and result.get("state") == "failed" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
