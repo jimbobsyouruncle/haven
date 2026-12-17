@@ -201,6 +201,14 @@ if "$root/scripts/persona-reconcile.sh" > "$scratch/out" 2>&1; then check "a gro
 check "a group-writable declaration is named" grep -q 'persona gamma: declaration must be a root-controlled regular file' "$scratch/out"
 chmod 0644 "$decl/gamma.env"
 check "root-controlled declarations reconcile" "$root/scripts/persona-reconcile.sh"
+# A console change holding the shared apply lock makes deployment wait.
+exec {held}>/run/haven-persona-apply.lock
+flock -x "$held"
+if timeout 2 "$root/scripts/persona-reconcile.sh" > /dev/null 2>&1; then
+  check "reconcile waits for the shared apply lock" false
+fi
+exec {held}>&-
+check "reconcile runs once the apply lock is free" "$root/scripts/persona-reconcile.sh"
 chmod 0775 "$decl"
 if "$root/scripts/persona-reconcile.sh" > /dev/null 2>&1; then check "a writable declaration directory is refused" false; fi
 

@@ -212,6 +212,13 @@ jobs:
         # privilege, endpoint scope, stale socket recovery and verifier curl.
         run: python3 status/test_backup_socket.py
 
+      - name: Admin agent tests
+        if: steps.components.outputs.full == 'true'
+        # Offline. Real Unix socket with stub persona scripts: schema and
+        # caller refusals, apply lock, audit lines, job lifecycle, and a failed
+        # step leaving the declaration unchanged. No root, Docker or network.
+        run: python3 -B admin/agent/test-haven-admin-agent
+
       - name: GPU pod wake-readiness tile tests
         if: steps.components.outputs.full == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.inference == 'true'
         # Offline, no Docker, no network. Proves status/app.py's GPU pod tile
