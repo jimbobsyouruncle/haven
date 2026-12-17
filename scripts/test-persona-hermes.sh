@@ -52,8 +52,9 @@ first="$(container_id hermes)"
 files="$(container_id files)"
 sample="$(container_id sample-web)"
 [[ -n "$files" && -n "$sample" ]]
-# Both reviewed routes get the reserved addresses the launcher prints.
-for route in "files files $files 8080" "sample sample-web $sample 8000"; do
+# Every reviewed route, Hermes' WebUI included, gets the reserved address the
+# launcher prints.
+for route in "files files $files 8080" "sample sample-web $sample 8000" "hermes hermes $first 8501"; do
   read -r host _ id port <<< "$route"
   address="$(docker inspect -f "{{(index .NetworkSettings.Networks \"$project\").IPAddress}}" "$id")"
   grep -qx "Caddy route: import persona_app $persona $host $address $port" "$scratch/up.out"

@@ -14,7 +14,7 @@ the [app contract](README.md) and [restoring persona data](../backup/README.md#d
 
 | App | What it does | Browser access |
 | --- | --- | --- |
-| `hermes` | Hermes agent with private state in `persona/` | None. Use it from a shell, or through a messaging gateway you configure |
+| `hermes` | Hermes agent and WebUI with private state in `persona/` | `https://<persona>-hermes.<TLS_DOMAIN>` after Haven login (WebUI only; the gateway API stays unreachable) |
 | `files` | FileBrowser Quantum over the `projects` folder | `https://<persona>-files.<TLS_DOMAIN>` after Haven login |
 | `sample-web` | Synthetic read-only listing of `projects` at `http://sample-web:8000/` on the persona network | `https://<persona>-sample.<TLS_DOMAIN>` after Haven login |
 
@@ -64,7 +64,7 @@ app's configuration does not affect another's.
   as root and keep it owned by the persona UID with mode `0600`. Then restart
   the persona's apps with `sudo ./scripts/persona-hermes.sh up < "$d"`.
   Reconcile alone does not restart an unchanged app.
-- **Browser routes (FileBrowser, `sample-web`):** after reconcile, write the
+- **Browser routes (Hermes, FileBrowser, `sample-web`):** after reconcile, write the
   persona's Caddy route file and reload Caddy with
   `sudo ./scripts/persona-routes.sh research`. Add `--dry-run` first to see the
   change and the commands without making them. The script derives one
@@ -75,7 +75,9 @@ app's configuration does not affect another's.
   Run it again whenever you add or remove a routed app; with no change it
   rewrites nothing and does not reload. Open
   `https://research-<host>.<TLS_DOMAIN>`, for example `research-files`, and
-  sign in to Haven. Then create FileBrowser's own account.
+  sign in to Haven. Then create FileBrowser's own account. The Hermes WebUI
+  has no login of its own and keeps its chat history in `persona/`, apart from
+  the shared Haven Hermes.
 - **Shared files:** Hermes sees `projects` as `/root/workspace` and FileBrowser
   as `/folder`. Files saved there survive container updates and recreation.
 
@@ -123,6 +125,12 @@ run `sudo ./scripts/persona-routes.sh` to replace each old
 line(s) and reload Caddy. The hostname stays `<persona>-files`. Until then,
 the browser route fails closed with a gateway error.
 
+**Upgrading to the Hermes WebUI route:** Hermes now has a reserved address on
+slot 4. The first reconcile after the upgrade restarts Hermes once on that
+address; a persona whose network had no route range is stopped and moved to
+its `/28` first. Hermes' data in `persona/` is kept. Then run
+`sudo ./scripts/persona-routes.sh` to add the `<persona>-hermes` route.
+
 ## 6. Add another persona
 
 Repeat steps 1 to 5 with a different name. No Haven code changes are needed.
@@ -153,7 +161,8 @@ start them sooner, run `persona-hermes.sh reconcile` for each declaration.
 
 - Each routed app has one browser port behind the shared Haven login. A
   persona can have at most six routed apps. Apps have no Haven session of
-  their own, so each app's own login, if any, still applies.
+  their own, so each app's own login, if any, still applies. The Hermes WebUI
+  has none, so the Haven login is its only gate.
 - Only apps with a reviewed definition in `persona-apps/` can run. Arbitrary or
   privileged images, published ports and host mounts are rejected.
 - All apps in one persona share its identity and `projects` folder. Use a

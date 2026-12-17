@@ -190,6 +190,7 @@
 ## persona-apps/hermes
 
 - persona-apps/hermes/compose.yml - Haven persona app: Hermes. Paths are relative to persona-apps/.
+- persona-apps/hermes/route
 ## persona-apps/sample-web
 
 - persona-apps/sample-web/compose.yml - Haven persona app: a minimal synthetic WebUI. Paths are relative to persona-apps/.

@@ -23,7 +23,7 @@ def route_ip(slot, uid=995):
     return ".".join(map(str, (10, 231, 64 + offset // 256, offset % 256)))
 
 
-FILES_IP, SAMPLE_IP = route_ip(2), route_ip(3)
+FILES_IP, SAMPLE_IP, HERMES_IP = route_ip(2), route_ip(3), route_ip(4)
 # FileBrowser's address under the former /29 layout, and another UID's address.
 LEGACY_IP = ".".join(map(str, (10, 231, (995 * 8 + 2) // 256, (995 * 8 + 2) % 256)))
 OTHER_IP = route_ip(2, uid=994)
@@ -61,7 +61,7 @@ def configs(root, data):
     hermes = hardened(
         build={"context": str(root / "hermes"), "dockerfile": "Dockerfile",
                "args": {"HAVEN_UID": UID, "HAVEN_GID": GID}},
-        networks={"persona": None},
+        networks={"persona": {"ipv4_address": HERMES_IP}}, expose=["8501"],
         volumes=[bind(data / "persona", "/root/.hermes"),
                  bind(data / "projects", "/root/workspace")])
     files = hardened(
@@ -144,6 +144,16 @@ def main():
                "hermes,files,sample-web", document(extra_port))
         expect("sample-web is routed without FileBrowser", True, "hermes,sample-web",
                document({name: committed[name] for name in ("hermes", "sample-web")}))
+        for label, change in (
+                ("Hermes must use its reserved address", {"networks": {"persona": None}}),
+                ("Hermes cannot take the FileBrowser address",
+                 {"networks": {"persona": {"ipv4_address": FILES_IP}}}),
+                ("Hermes cannot expose its gateway API port", {"expose": ["8501", "8642"]}),
+                ("Hermes cannot publish its WebUI port",
+                 {"ports": [{"target": 8501, "published": "8501"}]})):
+            hermes = copy.deepcopy(pair)
+            hermes["hermes"].update(change)
+            expect(label, False, "hermes,files", document(hermes))
 
         def routes(apps, uid=UID):
             return subprocess.run(
@@ -161,9 +171,12 @@ def main():
                 failures += 1
                 print(f"FAIL: {label}: rc={result.returncode} {result.stdout!r} {result.stderr.strip()}")
 
-        expect_routes("only apps with a reviewed route get an address", "hermes,notes", "")
+        expect_routes("only apps with a reviewed route get an address", "notes", "")
+        expect_routes("Hermes routes only its WebUI on slot 4", "hermes,notes",
+                      f"hermes hermes 4 {HERMES_IP} 8501\n")
         expect_routes("routes are listed in slot order", "sample-web,hermes,files",
-                      f"files files 2 {FILES_IP} 8080\nsample-web sample 3 {SAMPLE_IP} 8000\n")
+                      f"files files 2 {FILES_IP} 8080\nsample-web sample 3 {SAMPLE_IP} 8000\n"
+                      f"hermes hermes 4 {HERMES_IP} 8501\n")
         expect_routes("each UID owns a distinct /28", "files", f"files files 2 {OTHER_IP} 8080\n",
                       uid="994")
         expect_routes("the highest UID stays inside the route range", "files",
@@ -171,21 +184,23 @@ def main():
         expect_routes("routes for an unreviewed app are refused", "hermes,ghost", None)
         route_file = root / "persona-apps/notes/route"
         for label, text in (
-                ("a hyphenated route host is refused", "host=a-b slot=4 port=9000\n"),
+                ("a hyphenated route host is refused", "host=a-b slot=5 port=9000\n"),
                 ("a gateway or network slot is refused", "host=notes slot=1 port=9000\n"),
                 ("a Docker-assigned slot is refused", "host=notes slot=8 port=9000\n"),
-                ("an out-of-range port is refused", "host=notes slot=4 port=70000\n"),
-                ("a second port is refused", "host=notes slot=4 port=9000\nhost=notes slot=5 port=9001\n"),
+                ("an out-of-range port is refused", "host=notes slot=5 port=70000\n"),
+                ("a second port is refused", "host=notes slot=5 port=9000\nhost=notes slot=6 port=9001\n"),
                 ("a route sharing an address is refused", "host=notes slot=2 port=9000\n"),
-                ("a route sharing a hostname is refused", "host=files slot=4 port=9000\n")):
+                ("a route sharing a hostname is refused", "host=files slot=5 port=9000\n"),
+                ("a route taking the Hermes slot is refused", "host=notes slot=4 port=9000\n"),
+                ("a route taking the Hermes host is refused", "host=hermes slot=5 port=9000\n")):
             route_file.write_text(text)
-            expect_routes(label, "files,notes", None)
-        route_file.write_text("host=notes slot=4 port=9000\n")
+            expect_routes(label, "hermes,files,notes", None)
+        route_file.write_text("host=notes slot=5 port=9000\n")
         expect_routes("a new app declares its route without core changes", "files,notes",
-                      f"files files 2 {FILES_IP} 8080\nnotes notes 4 {route_ip(4)} 9000\n")
+                      f"files files 2 {FILES_IP} 8080\nnotes notes 5 {route_ip(5)} 9000\n")
         routed = document(copy.deepcopy(second))
         expect("a routed app without its reserved address is refused", False, "hermes,notes", routed)
-        routed["services"]["notes"]["networks"] = {"persona": {"ipv4_address": route_ip(4)}}
+        routed["services"]["notes"]["networks"] = {"persona": {"ipv4_address": route_ip(5)}}
         expect("a routed app on its reserved address is accepted", True, "hermes,notes", routed)
         route_file.unlink()
         route_file.symlink_to(root / "persona-apps/files/route")

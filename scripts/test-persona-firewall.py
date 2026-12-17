@@ -15,9 +15,9 @@ spec = importlib.util.spec_from_file_location("persona_firewall", PATH)
 firewall = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(firewall)
 
-ROUTES = [(2, "8080"), (3, "8000")]
+ROUTES = [(2, "8080"), (3, "8000"), (4, "8501")]
 # UID 900 owns 10.231.64.0/18 + 900*16 = 10.231.120.64/28.
-BACKENDS = [("10.231.120.66", "8080"), ("10.231.120.67", "8000")]
+BACKENDS = [("10.231.120.66", "8080"), ("10.231.120.67", "8000"), ("10.231.120.68", "8501")]
 CURRENT = {"Internal": False, "IPAM": {"Config": [
     {"Subnet": "10.231.120.64/28", "IPRange": "10.231.120.72/29"}]}}
 LEGACY = {"Internal": False, "IPAM": {"Config": [
@@ -40,7 +40,7 @@ def prepare(networks, routes=ROUTES):
 
 
 check("distinct slots 2-7 with valid ports are accepted",
-      firewall.parse_routes(["2:8080", "3:8000"]) == ROUTES)
+      firewall.parse_routes(["2:8080", "3:8000", "4:8501"]) == ROUTES)
 for label, value in (("a shared slot", ["2:8080", "2:8000"]), ("the gateway slot", ["1:80"]),
                      ("a Docker-assigned slot", ["8:80"]), ("port 0", ["2:0"]),
                      ("an out-of-range port", ["2:70000"]), ("no route", [])):
@@ -64,6 +64,8 @@ check("Caddy reaches each backend only on its declared port",
 check("only replies leave toward Caddy",
       all("--ctstate ESTABLISHED --ctdir REPLY" in rule for rule in outbound if "--sport" in rule)
       and len([rule for rule in outbound if "--sport" in rule]) == len(BACKENDS))
+check("the Hermes gateway API port is never admitted",
+      not any("--dport 8642" in rule for rule in inbound))
 check("everything else is dropped", inbound[-1].endswith("-j DROP")
       and outbound[-1].endswith("-j DROP"))
 check("no routes add no ingress", firewall.policy("hpx", None, (), ())[1]["hpx-in"]
