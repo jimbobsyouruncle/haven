@@ -28,9 +28,10 @@ export HAVEN_PERSONA_ENCRYPTION="$scratch/etc/persona-encryption"
 mkdir "$FIXTURE" "$data" "$scratch/bin" "$scratch/etc"
 chmod 0755 "$scratch/etc"
 printf 'HAVEN_DATA_DIR=%s\n' "$data" > "$HAVEN_ENV_FILE"
-: > "$FIXTURE/passwd"
-: > "$FIXTURE/group"
 : > "$FIXTURE/shadow"
+# The provisioner refuses an empty account database, as test-provision-persona.sh seeds it.
+printf 'occupied:x:999:998::/nonexistent:/usr/sbin/nologin\n' > "$FIXTURE/passwd"
+printf 'occupied:x:998:\n' > "$FIXTURE/group"
 
 truncate -s 64M "$scratch/fs.img"
 mkfs.ext4 -q -F -b 4096 -O encrypt "$scratch/fs.img"
@@ -137,7 +138,7 @@ IFS=: read -r _ uid gid < <(awk -F: '$1 == "beta"' "$data/.persona-identities")
 id_beta="$(key_id beta)"
 [[ "$(raw_policy "$data/beta_data")" == "$(expected_policy "$id_beta")" ]]
 [[ "$(raw_key_status "$id_beta" "$data")" == Present ]]
-lsattr -d "$data/beta_data" | cut -d' ' -f1 | grep -q E
+[[ "$(lsattr -d "$data/beta_data")" =~ ^[^[:space:]]*E ]]
 [[ "$(stat -c '%u:%g:%a' "$data/beta_data")" == 0:0:700 ]]
 for child in persona projects; do
   [[ "$(stat -c '%u:%g:%a' "$data/beta_data/$child")" == "$uid:$gid:700" ]]
