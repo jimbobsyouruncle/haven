@@ -1,10 +1,14 @@
 # ADR-0010 — Secret-guard integrity against the Hermes runtime uid
 
 **Status:** Approved by the owner on 2026-12-17 for
-[issue #359](https://github.com/jimbobsyouruncle/haven/issues/359). Option A is
-the target fix and is tracked in
-[issue #365](https://github.com/jimbobsyouruncle/haven/issues/365). Option C is
-the interim control. The owner accepted the remaining risk until A ships (see
+[issue #359](https://github.com/jimbobsyouruncle/haven/issues/359), with
+option A as the target fix. **Revised by the owner on 2026-12-18
+([#392](https://github.com/jimbobsyouruncle/haven/issues/392)): option B
+replaces option A as the target fix** (see
+[Current decision](#current-decision-2026-12-18-option-b)). It is tracked in
+[issue #365](https://github.com/jimbobsyouruncle/haven/issues/365). Option C
+stays the interim control and is adapted to the new layer. The owner accepted
+the remaining risk until the target fix ships (see
 [Accepted risk](#accepted-risk)). #359 stays open until #365 lands. Nothing
 here is deployed or runtime-verified.
 **Related:** [ADR-0001](0001-project-scoped-coder.md),
@@ -12,6 +16,57 @@ here is deployed or runtime-verified.
 [#343](https://github.com/jimbobsyouruncle/haven/issues/343),
 [#198](https://github.com/jimbobsyouruncle/haven/issues/198) and
 [SECURITY.md](../../../SECURITY.md#the-pre_tool_call-secret-guard).
+
+## Current decision (2026-12-18): option B
+
+The [#365 inventory](../hermes-profile-write-inventory.md) found two things
+that the 2026-12-17 decision did not know:
+
+- The `default` profile's home is the `hermes_data` bind-mount root. Option A
+  cannot make that root non-writable to the runtime without moving
+  `HERMES_HOME`, and a root-owned `config.yaml` makes every in-app settings
+  write fail.
+- The pinned Hermes has a root-owned configuration layer ("managed scope",
+  `/etc/hermes/config.yaml` and `/etc/hermes/.env`). It applies to every
+  profile, wins per leaf over the profile's own config, and is stripped from
+  user saves. The reason for rejecting option B below no longer holds.
+
+The owner approved option B in
+[#392](https://github.com/jimbobsyouruncle/haven/issues/392):
+
+1. The guard ships in the Hermes image, root-owned and read-only, outside
+   `hermes_data` (for example `/opt/haven/agent-hooks/secret-guard.py`).
+2. `/etc/hermes/config.yaml` ships in the image, root-owned. It declares
+   `hooks.pre_tool_call` with the guard, `matcher: '.*'`,
+   `fail_closed: true` and `timeout: 10`. No new mount is added.
+3. Hook consent for the guard is pinned in the same layer, so it does not
+   depend on any file the runtime uid can write. This also auto-accepts hooks
+   the runtime adds to its own config. Those run as the runtime uid, which
+   already controls them, so this grants no new privilege. The owner accepted
+   this trade-off with the approval.
+4. `/etc/hermes/.env` pins the process settings that affect hook and
+   managed-layer loading.
+5. A managed `hooks.pre_tool_call` list replaces each profile's own list, so
+   any other `pre_tool_call` hook Haven needs is declared there too.
+6. Option C is adapted to the layer. Doctor and deploy check that
+   `/etc/hermes` and the guard are root-owned with tracked hashes, that the
+   managed config parses (the layer fails open on a parse error), and that
+   `hermes config get hooks.pre_tool_call` returns the managed entry for every
+   profile, `default` included. Drift still fails and is never auto-repaired.
+7. Migration and rollback: `install.sh` stops placing and declaring the
+   per-profile guard. The old `profiles/<p>/agent-hooks/` copies are removed
+   only after the new check passes, so redeploying the previous image remains
+   a rollback until then. Changing the guard means rebuilding the image.
+8. The layer applies to every persona runtime built from the same image
+   (ADR-0008).
+
+**Gate before implementation:** a scratch-container run from the pinned image,
+with synthetic profiles only, must show that the gateway and the WebUI both
+register and enforce a guard declared only in `/etc/hermes`. If either does
+not, stop and return to the owner before implementing.
+
+The sections below record the 2026-12-17 decision. Its option A text is
+superseded by this section; option C and the accepted risk still apply.
 
 ## Context
 
@@ -38,7 +93,7 @@ needs root.
 
 ## Decision
 
-### Target fix: option A, root-owned profile tree (#365)
+### Target fix: option A, root-owned profile tree (#365) — superseded 2026-12-18
 
 - Every directory on the path from the `hermes_data` bind-mount root to
   `agent-hooks/secret-guard.py` and to `config.yaml` must be non-writable by
@@ -55,7 +110,8 @@ needs root.
 - `backup/restore.sh` reproduces the layout. Doctor's ownership count (#343)
   and the integrity check below are updated to match. The layout applies to
   every persona runtime under ADR-0008.
-- Option B (a guard and a declaration layer outside the runtime's tree) was
+- (Superseded 2026-12-18, see [Current decision](#current-decision-2026-12-18-option-b).)
+  Option B (a guard and a declaration layer outside the runtime's tree) was
   not chosen: Hermes has no known root-owned declaration layer.
 
 ### Interim control: option C, detect drift and fail (#359)
@@ -119,6 +175,8 @@ This acceptance is bounded and is not a claim that the guard is secure (see
   refusal. The fixture cannot chown to root, so the owner check runs against
   an injected expected uid.
 - Required later: doctor output from the Jarvis host after the owner-merged
-  deploy, showing the PASS line or the drift that needs fixing. For #365, a
-  root-backed fixture that shows the runtime uid can no longer rename or
-  replace the guard, edit its declaration, or rename any ancestor.
+  deploy, showing the PASS line or the drift that needs fixing. For #365
+  (option B): the scratch-container gate above, then a root-backed fixture
+  showing that the runtime uid cannot replace the guard or change its managed
+  declaration or consent, and that every profile, `default` included,
+  reports the managed entry.

@@ -3,7 +3,10 @@
 **Status:** Draft for owner review. This is the first deliverable of
 [#365](https://github.com/jimbobsyouruncle/haven/issues/365) under
 [ADR-0010](adr/0010-secret-guard-integrity.md). No layout has changed. Nothing
-here is deployed or runtime-verified.
+here is deployed or runtime-verified. On 2026-12-18 the owner chose option B
+(the `/etc/hermes` managed layer) over option A in
+[#392](https://github.com/jimbobsyouruncle/haven/issues/392), partly on these
+findings; see ADR-0010's current decision.
 
 ## Pins and method
 
