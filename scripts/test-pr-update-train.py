@@ -143,15 +143,15 @@ SHA = {n: format(n, 'x') * 40 for n in range(1, 10)}
 class Harness:
     def __init__(self):
         self.tmp = tempfile.mkdtemp()
-        self.bin = os.path.join(self.tmp, 'bin')
-        os.mkdir(self.bin)
-        gh = os.path.join(self.bin, 'gh')
-        with open(gh, 'w', encoding='utf-8') as f:
-            f.write('#!' + sys.executable + '\n' + FAKE_GH)
-        os.chmod(gh, 0o700)  # owner-only; the fake gh lives in a private temp dir
+        fake = os.path.join(self.tmp, 'fake_gh.py')
+        with open(fake, 'w', encoding='utf-8') as f:
+            f.write(FAKE_GH)
+        # gh is a shell function, so no file needs an executable mode. Bash
+        # resolves functions before PATH, including in $(...) and pipelines.
         self.script = os.path.join(self.tmp, 'run.sh')
         with open(self.script, 'w', encoding='utf-8') as f:
-            f.write(run_script())
+            f.write('gh() { "$FAKE_GH_PYTHON" "$FAKE_GH" "$@"; }\n' + run_script())
+        self.fake = fake
         self.env_values = job_env()
 
     def run(self, pulls, behind=None, check_map=None, update=None, token='fixture-token'):
@@ -163,8 +163,9 @@ class Harness:
             json.dump({'repo': REPO, 'main': MAIN, 'pulls': pulls, 'behind': behind or {},
                        'checks': check_map or {}, 'update': update or {}}, f)
         env = {
-            'PATH': self.bin + os.pathsep + os.environ.get('PATH', ''),
+            'PATH': os.environ.get('PATH', ''),
             'HOME': self.tmp, 'REPO': REPO, 'GH_TOKEN': token,
+            'FAKE_GH_PYTHON': sys.executable, 'FAKE_GH': self.fake,
             'FAKE_GH_STATE': state_path, 'FAKE_GH_LOG': log_path,
         }
         env.update(self.env_values)
