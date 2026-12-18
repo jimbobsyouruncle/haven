@@ -670,6 +670,7 @@
 - def routes(apps, uid)
 - def within(path, root)
 - def check_volume(app, volume, data)
+- def environment_names(environment)
 - def check_service(app, service, uid, gid, data, route)
 - def check(config, apps, uid, gid, data, network)
 - def main(argv)
@@ -1093,6 +1094,7 @@
 - def hardened(**service)
 - def configs(root, data)
 - def document(services)
+- def committed_definitions()
 - def main()
 
 ## scripts/test-persona-firewall.py

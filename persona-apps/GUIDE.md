@@ -78,6 +78,15 @@ app's configuration does not affect another's.
   sign in to Haven. Then create FileBrowser's own account. The Hermes WebUI
   has no login of its own and keeps its chat history in `persona/`, apart from
   the shared Haven Hermes.
+- **Hermes first run in the browser:** open `https://research-hermes.<TLS_DOMAIN>`.
+  The first-run wizard is skipped, because the WebUI refuses it from behind
+  Caddy. Go to **Settings**, **Providers**, enter this persona's own API key,
+  then choose a model. The WebUI writes the key to `research_data/persona/.env`,
+  not to the shared Haven Hermes. A cloud provider needs `PERSONA_INTERNET=true`
+  (step 4). Never set `HERMES_WEBUI_ONBOARDING_OPEN` or
+  `HERMES_WEBUI_TRUST_FORWARDED_FOR` to bring the wizard back: they would also
+  open the embedded terminal and first-password setup to the browser, and the
+  deployment refuses them.
 - **Shared files:** Hermes sees `projects` as `/root/workspace` and FileBrowser
   as `/folder`. Files saved there survive container updates and recreation.
 
@@ -130,6 +139,10 @@ slot 4. The first reconcile after the upgrade restarts Hermes once on that
 address; a persona whose network had no route range is stopped and moved to
 its `/28` first. Hermes' data in `persona/` is kept. Then run
 `sudo ./scripts/persona-routes.sh` to add the `<persona>-hermes` route.
+
+**Upgrading to the skipped Hermes wizard:** the first reconcile, or the next
+deployment, after the upgrade recreates Hermes once with the new setting.
+Hermes' data in `persona/` is kept.
 
 ## 6. Add another persona
 
