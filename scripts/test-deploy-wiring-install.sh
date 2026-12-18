@@ -823,7 +823,7 @@ else
   bad "(j) the rerun changed admin-agent.env"
 fi
 check "(j) the rerun keeps one haven-admin account" "1" "$(grep -c '^haven-admin:' "$NSS_DIR/passwd")"
-if grep -F '[ ! ]' "$WORK/j2.log" | grep -qi 'admin'; then
+if grep -qi 'admin' < <(grep -F '[ ! ]' "$WORK/j2.log"); then
   bad "(j) the rerun warned about the console"
 else
   ok "(j) the rerun printed no console warning"
