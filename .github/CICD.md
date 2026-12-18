@@ -7,6 +7,7 @@
 | `workflows/sandbox-image.yml` | Builds and publishes the derived agent-server image to GHCR. Auto-publishes on a push to `main` that changes `openhands/agent-server/Dockerfile` (tag read from the `image_tag` default, guarded against overwriting an existing tag); `workflow_dispatch` is the manual rebuild path. |
 | `workflows/agent-context.yml` | Checks the checked-in `REPO_MAP.md` and `CODE_INDEX.md` are fresh on every pull request. Read-only; never commits. |
 | `workflows/sast-checks.yml` | The pull-request gate, with ShellCheck, Semgrep, source validation, CodeQL and the Hermes non-root smoke test. |
+| `workflows/pr-update-train.yml` | After each push to `main`, updates the oldest auto-merge PR that is behind, one at a time. Holds no repository permissions; uses an owner PAT only from a main-only environment. |
 | `dependabot.yml` | Weekly PRs for GitHub Actions and supported Dockerfile image pins. |
 
 ---
@@ -227,6 +228,70 @@ Read-only reviews leave the maps as checked in.
 The freshness workflow holds `permissions: contents: read`, adds no write permission, and never commits or pushes. The maps land only through reviewed pull requests.
 
 No workflow regenerates or commits the maps after merge. The former post-merge committer (`agent-context-committer.yml`) was retired under #316: across all 181 of its runs from 2026-10-20 to 2026-12-09 it never opened a refresh PR, and every first-parent `main` commit in that window passes the pinned freshness check. The ruleset on `main` requires `Check agent context maps` with the up-to-date-branch policy, so a merged tree has already passed the check. If `main` is ever found stale, repair it with a normal reviewed PR that regenerates the maps with the pinned generator.
+
+## PR update train
+
+The `main` ruleset requires an up-to-date branch, so each merge leaves every
+other open PR behind. `workflows/pr-update-train.yml` updates only the next
+one. It runs on every push to `main` and on manual `workflow_dispatch` from
+`main`:
+
+1. List open, non-draft PRs into `main` from this repository that have
+   auto-merge enabled, oldest first.
+2. Skip a PR that is up to date with a failed, cancelled or otherwise
+   unsuccessful required check (`Check agent context maps`, `Security & SAST
+   gate`), so it cannot stall the train.
+3. Stop if a PR is up to date and its required checks are pending, not yet
+   started or green. It is in flight, and auto-merge lands it.
+4. Otherwise call `PUT /pulls/{n}/update-branch` with `expected_head_sha` on
+   the first PR that is behind, then stop. Its checks run once. Its merge
+   pushes `main` and starts the next run.
+5. On a merge conflict, label the PR `needs-update`, comment once and try the
+   next PR. The label is removed once the PR updates cleanly or is up to date.
+   If the head moved during the call, the run stops; the next merge or a
+   manual run retries. Any other API error fails the run.
+
+The job has no checkout, runs no PR code and gives `GITHUB_TOKEN` no
+permissions. It has no `pull_request` or `pull_request_target` trigger, so a
+branch cannot run its own copy of the workflow with the token. The token is
+released only by the `pr-update-train` environment, whose deployment branch
+policy allows `main` only. Without the secret the run logs a notice and
+succeeds. `scripts/test-pr-update-train.py` runs the workflow script against a
+fake `gh` offline; `validate.yml` and `scripts/ci-parity.sh` run it.
+
+Limits: the token has no **Workflows** permission, so when `main` has changed
+a file under `.github/workflows/` since a PR's base, GitHub refuses that PR's
+update and the run fails. Click **Update branch** on that PR by hand; its merge
+restarts the train. Enabling auto-merge does not start the train. When no PR is in flight,
+click **Update branch** on the first PR once or run the workflow manually. An
+up-to-date green PR that auto-merge cannot merge, for example one blocked by
+another ruleset rule, holds the train until it is merged or auto-merge is
+disabled.
+
+### Owner setup
+
+The train is off until the owner does all of the following:
+
+1. In **Settings → General → Pull Requests**, enable **Allow auto-merge** and
+   **Always suggest updating pull request branches**. Leave the `main` ruleset
+   unchanged.
+2. Create a fine-grained personal access token for this repository only, with
+   an expiry, and **Contents: write** and **Pull requests: write**. Do not
+   grant **Workflows**. A branch update made with the built-in `GITHUB_TOKEN`
+   does not start the `pull_request` checks, so a PAT is required.
+3. Create the environment `pr-update-train` with deployment branches limited
+   to **Selected branches** → `main`, and add the token there as the
+   environment secret `PR_UPDATE_TOKEN`. Do not add it as a repository
+   secret.
+4. Enable auto-merge on a PR when it is ready to merge. Agents never enable
+   auto-merge.
+
+The PAT acts as the owner. With Contents and Pull requests write it could
+also merge a green, up-to-date PR or enable auto-merge, so only reviewed code
+on `main` can read it. It is a scoped exception recorded in
+[ADR-0004](../docs/haven/adr/0004-github-epic-governance.md#amendment-2026-12-18-pr-update-train-token-387):
+the workflow only updates branches and never merges or enables auto-merge. To stop the train, delete the secret or the
+environment. Rotate the token before it expires.
 
 ---
 

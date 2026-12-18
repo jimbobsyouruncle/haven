@@ -52,6 +52,11 @@ jobs:
       - name: Component selection regression tests
         run: python3 scripts/test-ci-components.py
 
+      - name: PR update train tests
+        # Offline: runs the workflow's script against a fake gh. Needs jq,
+        # which the runner image provides.
+        run: python3 scripts/test-pr-update-train.py
+
       - name: Shell syntax check
         # "bash -n" parses a script without running it. Catches typos and
         # unbalanced quotes safely.

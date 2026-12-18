@@ -34,6 +34,7 @@
 - .github/workflows/deploy.yml
 - .github/workflows/ollama-arm64.yml
 - .github/workflows/open-webui-arm64.yml
+- .github/workflows/pr-update-train.yml
 - .github/workflows/sandbox-image.yml
 - .github/workflows/sast-checks.yml
 - .github/workflows/status-arm64.yml
@@ -300,6 +301,7 @@
 - scripts/test-persona-launcher.sh - Offline launcher and deployment-reconcile checks for declared persona apps.
 - scripts/test-persona-network.sh - Run only on a disposable CI Docker host. The firewall remains until teardown
 - scripts/test-persona-routes.sh - Offline checks for scripts/persona-routes.sh. Docker, curl and the
+- scripts/test-pr-update-train.py - Offline tests for .github/workflows/pr-update-train.yml.
 - scripts/test-provision-persona.sh - Run as root in a disposable environment. Account mutations use only fixtures.
 - scripts/test-prune-conversations.sh - FILE: scripts/test-prune-conversations.sh
 - scripts/test-prune-docker-cache.sh - FILE: scripts/test-prune-docker-cache.sh

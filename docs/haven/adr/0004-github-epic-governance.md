@@ -13,3 +13,9 @@ The backlog design remains proposed. Development behavior is governed by root AG
 ## Tradeoffs and verification
 
 Automatic creation/closure is faster but risks duplicates and skipped owner gates. Review live issues, PRs, check results and both repositories where authorized. Passing CI is not proof of unexecuted production checks.
+
+## Amendment 2026-12-18: PR update train token (#387)
+
+The owner approved one scoped exception for `.github/workflows/pr-update-train.yml`. The workflow may use an owner fine-grained PAT, `PR_UPDATE_TOKEN`, limited to this repository, with an expiry and only **Contents: write** and **Pull requests: write** (no **Workflows**). The token lives only in the `pr-update-train` environment, whose deployment branches are limited to `main`. The workflow has no pull request trigger and runs no PR code.
+
+The workflow only updates PR branches and labels or comments on conflicts. It never merges, enables auto-merge or bypasses branch protection. The token is not merge authority: only the Human Owner enables auto-merge or merges. Any other use of the token, or wider permissions, needs a new owner decision. Deleting the secret or environment turns the workflow off. See the [CI guide](../../../.github/CICD.md#pr-update-train).
