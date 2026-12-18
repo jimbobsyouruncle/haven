@@ -2,8 +2,10 @@
 
 The owner's browser console from
 [ADR-0009](../../docs/haven/adr/0009-web-admin-console.md), issue
-[#348](https://github.com/jimbobsyouruncle/haven/issues/348): a persona
-dashboard and a persona switcher. Nothing here is deployed or verified on a
+[#348](https://github.com/jimbobsyouruncle/haven/issues/348) and
+[#349](https://github.com/jimbobsyouruncle/haven/issues/349): a persona
+dashboard and switcher, forms to create a persona and change its apps or
+internet setting, and a job view. Nothing here is deployed or verified on a
 host yet.
 
 | File | Purpose |
@@ -26,11 +28,28 @@ host yet.
   persona storage. It refuses to start as root. Its only network is the
   internal `haven-admin` network, which only Caddy also joins.
 - Its only backend is the agent socket (`/run/haven-admin/agent.sock`, the
-  read-only bind of `${HAVEN_DATA_DIR}/admin-agent`). It sends only `list`,
-  with the browser address Caddy forwarded as `client` for the audit log.
-- Only `GET` and `HEAD`. Every other method gets `405`, so this release has no
-  state-changing request and needs no CSRF token yet. The write operations
-  of later children must add the `Origin` and CSRF checks ADR-0009 requires.
+  read-only bind of `${HAVEN_DATA_DIR}/admin-agent`). It sends the reads
+  `list`, `catalog`, `status` and `job`, and the writes `create_persona`,
+  `set_apps` and `set_internet`, each with the browser address Caddy
+  forwarded as `client` for the audit log.
+- `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps` and
+  `/internet`. Every other method gets `405`. Before anything reaches the
+  agent, a `POST` must have:
+  - an `Origin` that equals `https://admin.<TLS_DOMAIN>` exactly, and no
+    `Sec-Fetch-Site` other than `same-origin`;
+  - an urlencoded body of at most 4 KiB with a known `Content-Length`;
+  - a `csrf` field equal to the `__Host-haven_admin_csrf` cookie. The cookie
+    is a random 256-bit value (`Secure`, `HttpOnly`, `SameSite=Strict`,
+    `Path=/`, no `Domain`). The `__Host-` prefix stops a persona app on a
+    sibling subdomain from setting it;
+  - fields valid under the agent's own rules: a non-reserved persona name
+    (`persona_valid_name`), apps from the agent's reviewed `catalog`, each
+    once, and `internet` exactly `on` or `off`. Unknown or repeated fields
+    are refused. The agent validates everything again.
+- Caddy's `secure_headers` sends `Referrer-Policy: no-referrer`, which makes
+  browsers send `Origin: null` on form posts. The console's pages therefore
+  carry `<meta name="referrer" content="same-origin">`, so the console's own
+  posts carry the real `Origin`. Cross-origin links still send no referrer.
 - Every displayed value is HTML-escaped. Route hosts are checked again before
   they become links. A strict Content-Security-Policy allows only the
   console's own script and style, and `connect-src` only to
@@ -50,6 +69,18 @@ host yet.
   state, backup coverage and last apply result. The last apply result is the
   agent's newest in-memory job, so it is empty after an agent restart.
 - **Shared services.** Open WebUI, Hermes, Canvas, Status and the hub.
+- **Create a persona.** Name, apps from the reviewed catalog and internet on
+  or off. The browser checks the name as you type (format, reserved and
+  existing names). The server checks it again.
+- **Change a persona.** For the selected enabled persona: tick its apps and
+  apply, or turn internet off or on. Re-enabling a disabled persona belongs to
+  [#350](https://github.com/jimbobsyouruncle/haven/issues/350).
+- **Job view.** Each change becomes one agent job (provision, reconcile, then
+  routes and Caddy reload) at `/job?id=<id>`. The page refreshes while the
+  job runs, shows each step's state and redacted output, names the step that
+  failed, and links the persona's apps once the job succeeds. If provision or
+  reconcile fails, the agent leaves the previous declaration in place. Jobs
+  live in the agent's memory, so a job is gone after an agent restart.
 
 ## Tests
 
