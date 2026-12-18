@@ -10,6 +10,8 @@ the OpenHands API by service name over a private network.
 | `docker-compose.hermes.yml` | Compose overlay adding the `hermes` service |
 | `Dockerfile` | Builds the image: a pinned Hermes Agent install plus the Hermes WebUI |
 | `patches/0001-kanban-prompt-body-chars.patch` | The one local patch the build applies to the pinned Hermes checkout |
+| `patches/webui/0001-haven-agent-guard.patch` | The local patch the build applies to the pinned WebUI checkout: every WebUI-built agent registers the declared `pre_tool_call` hooks for its profile (and refuses to start if one is not registered) and is capped to the effective `platform_toolsets.cli` (#401) |
+| `test_webui_agent_guard.py` | Offline fixtures for that patch, read from the patch itself |
 
 The image installs the base CLI tooling its own harnesses need: `git`, `curl`, `coreutils`,
 `findutils`, `build-essential`, `libxi6`, plus **`sqlite3`**, **`jq`**, **`rsync`** and
@@ -256,6 +258,8 @@ An upgrade is a pull request that changes the pins and re-checks the patch:
    `https://raw.githubusercontent.com/NousResearch/hermes-agent/<sha>/scripts/install.sh`.
    Confirm `patches/0001-kanban-prompt-body-chars.patch` still applies at that commit.
 2. **WebUI:** set `HERMES_WEBUI_COMMIT` to the new commit. The build asserts `git rev-parse`.
+   Confirm `patches/webui/0001-haven-agent-guard.patch` still applies (the build fails if it
+   does not) and that every agent the WebUI builds still comes from `require_ai_agent_class`.
    Also bump the matching string in the `validate.yml` assertion so the check tracks the pin.
 3. Let CI prove it: the `hermes-nonroot-smoke` job (which runs on any pull request touching
    `hermes/` or the workflow, and unconditionally on the weekly schedule and manual dispatch)

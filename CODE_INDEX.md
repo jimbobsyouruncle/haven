@@ -223,6 +223,7 @@
 - runpod_key_check()
 - container_env()
 - install_hint()
+- doctor_webui_agent_guard()
 - proxy_https_code()
 - proxy_https_location()
 - proxy_https_login_gate()
@@ -262,6 +263,15 @@
   - def record(self, extras)
   - def dist(site, name, version)
   - def verify(self, path)
+
+## hermes/test_webui_agent_guard.py
+- def _module_source()
+- class _Spec()
+  - def __init__(self, event, command, matcher)
+- class _Stubs()
+  - def __init__(self)
+- class HavenAgentGuardTest(TestCase)
+  - def setUp(self)
 
 ## hermes/verify-pinned-extras.py
 - def _marker_applies(marker)
@@ -1078,6 +1088,11 @@
 - pass()
 - fail()
 - run_doctor()
+
+## scripts/test-doctor-webui-agent-guard.sh
+- pass()
+- fail()
+- docker()
 
 ## scripts/test-env-pin-migration.sh
 - run_install()

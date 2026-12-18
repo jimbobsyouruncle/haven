@@ -310,6 +310,13 @@ jobs:
             || { echo "::error::the local kanban patch is missing from the installed code"; exit 1; }
           echo "Local kanban patch is present in /opt/hermes-agent."
 
+          #    The Haven WebUI agent guard patch (#401) is applied and wired
+          #    into the agent loader of the WebUI that runs.
+          docker exec hermes-nonroot-smoke \
+            grep -q '_haven_install(AIAgent)' /app/api/agent_runtime.py \
+            || { echo "::error::the WebUI agent guard patch is missing from /app"; exit 1; }
+          echo "WebUI agent guard patch is present in /app."
+
           # 6. The image ships the pinned gh CLI the PR-acceptance gate needs, and
           #    the non-root runtime uid (10001) can execute it. docker exec uses
           #    the container's configured user, which the run step set to 10001.

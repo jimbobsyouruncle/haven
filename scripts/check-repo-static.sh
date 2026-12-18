@@ -23,7 +23,9 @@
 #                       dependency installs, runs the dependency guard and
 #                       verifies the [all] extra at build; their offline
 #                       fixtures (hermes/test_dependency_guard.py,
-#                       hermes/test_verify_pinned_extras.py) must pass
+#                       hermes/test_verify_pinned_extras.py,
+#                       hermes/test_webui_agent_guard.py) must pass; the WebUI
+#                       agent guard patch (#401) is copied and applied
 #   no-tracked-secrets  .env, local data, backup credentials and staging are
 #                       not tracked
 #
@@ -206,7 +208,10 @@ check_webui_pin() {
     '/usr/local/lib/haven/hermes-verify-pinned-extras.py "${HERMES_INSTALL_DIR}" all' \
     '-I -B /usr/local/lib/haven/hermes-dependency-guard.py /opt/hermes-agent || exit 1; hermes -p default gateway run' \
     'ENV HERMES_HOME="/root/.hermes"' \
-    'ARG HERMES_WEBUI_COMMIT=1e2e4dde6520e5d96bb5b20dfb2f65aa890eeb5e'; do
+    'ARG HERMES_WEBUI_COMMIT=1e2e4dde6520e5d96bb5b20dfb2f65aa890eeb5e' \
+    'COPY patches/webui/0001-haven-agent-guard.patch /tmp/webui-patch/0001-haven-agent-guard.patch' \
+    'git -C /app apply /tmp/webui-patch/0001-haven-agent-guard.patch' \
+    "grep -q '_haven_install(AIAgent)' /app/api/agent_runtime.py"; do
     if ! grep -Fq -- "$needle" hermes/Dockerfile; then
       echo "::error::hermes/Dockerfile is missing: ${needle}"
       fail=1
@@ -225,7 +230,8 @@ check_webui_pin() {
   fi
   # The guard decides whether Hermes starts on data-volume code (#331).
   local fixture
-  for fixture in hermes/test_dependency_guard.py hermes/test_verify_pinned_extras.py; do
+  for fixture in hermes/test_dependency_guard.py hermes/test_verify_pinned_extras.py \
+                 hermes/test_webui_agent_guard.py; do
     if ! python3 -B "$fixture" >/dev/null 2>&1; then
       echo "::error::${fixture} failed; run it for details"
       fail=1
