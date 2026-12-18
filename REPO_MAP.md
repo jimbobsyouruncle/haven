@@ -125,6 +125,7 @@
 - docs/haven/adr/0008-persona-runtime-isolation.md - ADR-0008 — Persona runtime, host filesystem, and secret isolation
 - docs/haven/adr/0009-web-admin-console.md - ADR-0009 — Owner-only web admin console and host agent
 - docs/haven/adr/0010-secret-guard-integrity.md - ADR-0010 — Secret-guard integrity against the Hermes runtime uid
+- docs/haven/adr/0011-persona-encryption-at-rest.md - ADR-0011 — Per-persona encryption at rest and crypto-erase
 ## docs/haven/identity
 
 - docs/haven/identity/CONFIGURATION.md - Canonical source and configuration handoff
