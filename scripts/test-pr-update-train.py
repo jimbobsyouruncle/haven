@@ -228,6 +228,8 @@ def static_checks():
     case('static: PAT only via the pr-update-train environment',
          text.count('secrets.') == 1 and 'GH_TOKEN: ${{ secrets.PR_UPDATE_TOKEN }}' in text
          and re.search(r'^    environment: pr-update-train$', text, re.M))
+    case('static: never merges or enables auto-merge',
+         not re.search(r'/merge\b|enablePullRequestAutoMerge|graphql', run_script()))
     case('static: job only runs on main', "if: github.ref == 'refs/heads/main'" in text)
     case('static: no expression is interpolated into the run script',
          '${{' not in run_script())
@@ -312,7 +314,7 @@ def behaviour_checks(h):
                         update={'1': 'forbidden'})
     case('unexpected API error fails the run without touching other PRs',
          proc.returncode != 0 and writes(calls) == [put(1, SHA[1])]
-         and '::error::' in proc.stdout, proc)
+         and '::error::' in proc.stdout and 'click Update branch on #1' in proc.stdout, proc)
 
     bad = pr(1, SHA[1])
     bad['head']['sha'] = '../../evil'

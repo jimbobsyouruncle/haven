@@ -13,7 +13,9 @@ name: PR update train
 #   what releases PR_UPDATE_TOKEN.
 # - The built-in GITHUB_TOKEN gets no permissions. A branch updated with it
 #   would not start the pull_request checks, so the update uses the owner's
-#   fine-grained PAT from the pr-update-train environment.
+#   fine-grained PAT from the pr-update-train environment (Contents and Pull
+#   requests write, no Workflows; ADR-0004 amendment). It only updates
+#   branches and never merges or enables auto-merge.
 # - Without PR_UPDATE_TOKEN the run logs a notice and succeeds.
 on:
   push:
@@ -145,6 +147,7 @@ jobs:
               continue
             fi
             echo "::error::updating #$number failed: $out"
+            echo "If main changed a workflow file, the token (no Workflows permission) cannot update this PR: click Update branch on #$number."
             exit 1
           done <<< "$candidates"
 

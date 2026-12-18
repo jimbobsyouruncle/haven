@@ -259,7 +259,10 @@ policy allows `main` only. Without the secret the run logs a notice and
 succeeds. `scripts/test-pr-update-train.py` runs the workflow script against a
 fake `gh` offline; `validate.yml` and `scripts/ci-parity.sh` run it.
 
-Limits: enabling auto-merge does not start the train. When no PR is in flight,
+Limits: the token has no **Workflows** permission, so when `main` has changed
+a file under `.github/workflows/` since a PR's base, GitHub refuses that PR's
+update and the run fails. Click **Update branch** on that PR by hand; its merge
+restarts the train. Enabling auto-merge does not start the train. When no PR is in flight,
 click **Update branch** on the first PR once or run the workflow manually. An
 up-to-date green PR that auto-merge cannot merge, for example one blocked by
 another ruleset rule, holds the train until it is merged or auto-merge is
@@ -273,11 +276,9 @@ The train is off until the owner does all of the following:
    **Always suggest updating pull request branches**. Leave the `main` ruleset
    unchanged.
 2. Create a fine-grained personal access token for this repository only, with
-   an expiry, and **Contents: write** and **Pull requests: write**. A branch
-   update made with the built-in `GITHUB_TOKEN` does not start the
-   `pull_request` checks, so a PAT is required. Updating a PR when `main` has
-   changed a workflow file also needs **Workflows: write**; without it that
-   update fails the run, and the PR is updated by hand.
+   an expiry, and **Contents: write** and **Pull requests: write**. Do not
+   grant **Workflows**. A branch update made with the built-in `GITHUB_TOKEN`
+   does not start the `pull_request` checks, so a PAT is required.
 3. Create the environment `pr-update-train` with deployment branches limited
    to **Selected branches** → `main`, and add the token there as the
    environment secret `PR_UPDATE_TOKEN`. Do not add it as a repository
@@ -287,7 +288,9 @@ The train is off until the owner does all of the following:
 
 The PAT acts as the owner. With Contents and Pull requests write it could
 also merge a green, up-to-date PR or enable auto-merge, so only reviewed code
-on `main` can read it. To stop the train, delete the secret or the
+on `main` can read it. It is a scoped exception recorded in
+[ADR-0004](../docs/haven/adr/0004-github-epic-governance.md#amendment-2026-12-18-pr-update-train-token-387):
+the workflow only updates branches and never merges or enables auto-merge. To stop the train, delete the secret or the
 environment. Rotate the token before it expires.
 
 ---
