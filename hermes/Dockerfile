@@ -182,14 +182,24 @@ RUN ln -sfn "${HERMES_INSTALL_DIR}/.hermes/bin/hermes" /usr/local/bin/hermes \
 # writable by the runtime uid, and its Python is byte-compiled here with the
 # interpreter that runs it, so the server never writes bytecode at runtime (the
 # WebUI's Python can run with -I, which ignores PYTHONDONTWRITEBYTECODE). The pin
-# is the commit the Pi runs today. Upgrade = a PR bumping this commit.
+# is the commit the Pi runs today. Upgrade = a PR bumping this commit and
+# re-checking that patches/webui/0001-haven-agent-guard.patch still applies.
+#
+# The Haven WebUI patch makes every WebUI-built agent register the declared
+# pre_tool_call hooks for its profile (and refuse to start if one is not in
+# force) and caps its toolsets to the effective platform_toolsets.cli, managed
+# /etc/hermes layer included (#401). It fails the build if it does not apply.
 ARG HERMES_WEBUI_COMMIT=1e2e4dde6520e5d96bb5b20dfb2f65aa890eeb5e
+COPY patches/webui/0001-haven-agent-guard.patch /tmp/webui-patch/0001-haven-agent-guard.patch
 WORKDIR /app
 RUN set -eu; \
     git clone --quiet https://github.com/nesquena/hermes-webui.git /app \
  && git -C /app checkout --quiet --detach "${HERMES_WEBUI_COMMIT}" \
  && test "$(git -C /app rev-parse HEAD)" = "${HERMES_WEBUI_COMMIT}" \
- && rm -rf /app/.git \
+ && git -C /app apply --check /tmp/webui-patch/0001-haven-agent-guard.patch \
+ && git -C /app apply /tmp/webui-patch/0001-haven-agent-guard.patch \
+ && grep -q '_haven_install(AIAgent)' /app/api/agent_runtime.py \
+ && rm -rf /app/.git /tmp/webui-patch \
  && pip install --no-cache-dir -r /app/requirements.txt
 
 # Dedicated non-root service account. Created after the install and WORKDIR/pip

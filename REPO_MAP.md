@@ -161,6 +161,7 @@
 - hermes/docker-compose.hermes.yml - Passed through from the env file so the image's hermes uid/gid match
 - hermes/test_dependency_guard.py - Offline regression fixtures for hermes/dependency-guard.py (issue #331).
 - hermes/test_verify_pinned_extras.py - Offline fixtures for hermes/verify-pinned-extras.py (issue #331).
+- hermes/test_webui_agent_guard.py - Offline fixtures for the Haven WebUI agent guard (issue #401).
 - hermes/verify-pinned-extras.py - Fail the image build unless a Hermes extra is fully installed in the pinned payload.
 ## hermes/agent-hooks
 
@@ -168,6 +169,9 @@
 ## hermes/patches
 
 - hermes/patches/0001-kanban-prompt-body-chars.patch
+## hermes/patches/webui
+
+- hermes/patches/webui/0001-haven-agent-guard.patch
 ## openhands
 
 - openhands/AGENTS.md - OpenHands Maintenance Agent Instructions
@@ -289,6 +293,7 @@
 - scripts/test-doctor-sandbox-firewall.sh - FILE: scripts/test-doctor-sandbox-firewall.sh
 - scripts/test-doctor-sandbox-image.sh - FILE: scripts/test-doctor-sandbox-image.sh
 - scripts/test-doctor-startup-grace.sh - FILE: scripts/test-doctor-startup-grace.sh
+- scripts/test-doctor-webui-agent-guard.sh - Offline fixtures for doctor.sh's WebUI agent guard check (#401).
 - scripts/test-env-pin-migration.sh - FILE: scripts/test-env-pin-migration.sh
 - scripts/test-git-reason.sh - FILE: scripts/test-git-reason.sh
 - scripts/test-haven-env.sh - FILE: scripts/test-haven-env.sh

@@ -786,6 +786,42 @@ if [[ -d "$HERMES_DATA_DIR" ]]; then
   doctor_secret_guard_integrity "$HERMES_DATA_DIR" "${APP_DIR}/hermes/agent-hooks/secret-guard.py"
 fi
 
+# --- Hermes :: WebUI agent guard patch (#401) ----------------------------------
+# Read-only. The WebUI builds agents itself; the Haven patch makes each one
+# register the declared pre_tool_call hooks (refusing to start otherwise) and
+# caps its toolsets. Compare the module in the running image with the tracked
+# patch and confirm the loader is wired. Diagnostic only, not an assurance.
+# Called from the hermes-agent block below, once the container exists.
+doctor_webui_agent_guard() {
+  local patch="${APP_DIR}/hermes/patches/webui/0001-haven-agent-guard.patch"
+  local want have running
+  if [[ ! -f "$patch" ]]; then
+    fail "WebUI agent guard patch is missing from the checkout" "Restore hermes/patches/webui/ from the approved revision."
+    return 0
+  fi
+  want="$(awk '/^\+\+\+ b\/api\/haven_agent_guard\.py$/ {f=1; getline; next}
+               f && /^diff --git / {f=0}
+               f {print substr($0, 2)}' "$patch" | sha256sum | awk '{print $1}')"
+  running="$(docker inspect -f '{{.State.Running}}' hermes-agent 2>/dev/null || true)"
+  if [[ "$running" != "true" ]]; then
+    warn "WebUI agent guard could not be checked" "hermes-agent is not running. Start it with ./install.sh, then re-run this check."
+    return 0
+  fi
+  have="$(docker exec hermes-agent sha256sum /app/api/haven_agent_guard.py 2>/dev/null | awk '{print $1}')"
+  if [[ -z "$have" ]]; then
+    fail "WebUI agent guard is NOT present in the running hermes-agent image" \
+         "WebUI chats may run without the declared pre_tool_call guard. Rebuild Hermes from the approved revision with ./install.sh."
+  elif [[ "$have" != "$want" ]]; then
+    fail "WebUI agent guard in the running image does not match the tracked patch" \
+         "Rebuild Hermes from the approved revision with ./install.sh; do not edit the image by hand."
+  elif ! docker exec hermes-agent grep -Fq '_haven_install(AIAgent)' /app/api/agent_runtime.py 2>/dev/null; then
+    fail "WebUI agent guard is present but not wired into the agent loader" \
+         "Rebuild Hermes from the approved revision with ./install.sh."
+  else
+    pass "WebUI agent guard matches the tracked patch and is wired into the agent loader"
+  fi
+}
+
 # --- Hermes :: read-only agent-repo mount and the internal haven-coder ---------
 # Two things this change introduced, both load-bearing:
 #   1. /agent-repo is the OpenHands clone mounted READ-ONLY. If it ever became
@@ -804,6 +840,8 @@ if docker info >/dev/null 2>&1; then
       fail "Hermes has no /agent-repo mount" \
            "Add '\${OPENHANDS_WORKSPACE:?...}:/agent-repo:ro' to hermes/docker-compose.hermes.yml, then: ${COMPOSE_CMD} up -d hermes"
     fi
+
+    doctor_webui_agent_guard
 
     # The gateway ("gateway run") is the long-lived process that drains the
     # kanban queue. Read-only host probe via docker top; never docker exec.
