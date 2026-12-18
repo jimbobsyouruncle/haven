@@ -24,6 +24,14 @@ services:
     # Only the WebUI port. The image CMD binds it on 0.0.0.0:8501.
     expose:
       - "8501"
+    environment:
+      # The first-run wizard cannot finish behind Caddy: the WebUI refuses its
+      # setup and skip calls from non-local clients. This switch only marks
+      # onboarding complete; the owner enters the key in Settings > Providers.
+      # Never set HERMES_WEBUI_ONBOARDING_OPEN or HERMES_WEBUI_TRUST_FORWARDED_FOR:
+      # the same gate covers the embedded terminal and first-password setup,
+      # and persona-app-check.py rejects both.
+      HERMES_WEBUI_SKIP_ONBOARDING: "1"
     volumes:
       # Hermes keeps its private state in the persona directory.
       - type: bind

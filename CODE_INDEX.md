@@ -288,6 +288,7 @@
 - run_prune_catch_up()
 - install_secret_guard_hook()
 - verify_secret_guard_integrity()
+- install_admin_agent()
 - print_phase_summary()
 - wait_for()
 - wait_for_https()
@@ -674,6 +675,7 @@
 - def routes(apps, uid)
 - def within(path, root)
 - def check_volume(app, volume, data)
+- def environment_names(environment)
 - def check_service(app, service, uid, gid, data, route)
 - def check(config, apps, uid, gid, data, network)
 - def main(argv)
@@ -983,6 +985,7 @@
 ## scripts/test-deploy-wiring-install.sh
 - run_install()
 - reset_state()
+- reset_admin()
 
 ## scripts/test-doctor-b87-tooling.sh
 - pass()
@@ -1097,6 +1100,7 @@
 - def hardened(**service)
 - def configs(root, data)
 - def document(services)
+- def committed_definitions()
 - def main()
 
 ## scripts/test-persona-firewall.py

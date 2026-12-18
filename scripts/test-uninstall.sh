@@ -185,6 +185,8 @@ write_siblings() { # root
 R="$(new_root full)"
 write_layout "$R"; write_full_install "$R"; write_data_dirs "$R"
 touch "$R/etc/haven/stack.env"
+mkdir -p "$R/etc/systemd/system" "$R/var/lib/haven/admin-agent"
+: > "$R/etc/systemd/system/haven-admin-agent.service"
 EV="$WORK/ev-full"; : > "$EV"
 OUT="$(EVENTS="$EV" HAVEN_UNINSTALL_ROOT="$R" bash "$UNINSTALL" --yes 2>&1)"; RC=$?
 check "full install: exit 0" "0" "$RC"
@@ -194,6 +196,13 @@ EVLOG="$(cat "$EV")"
 EXPECT_DOWN="docker compose -p haven --env-file ${R}/etc/haven/stack.env --project-directory ${R}/opt/hybrid-ai -f ${R}/opt/hybrid-ai/docker-compose.yml -f ${R}/opt/hybrid-ai/openhands/docker-compose.openhands.yml -f ${R}/opt/hybrid-ai/hermes/docker-compose.hermes.yml down --remove-orphans"
 have "full install: exact compose argv in the event log" "$EVLOG" "$EXPECT_DOWN"
 have "full install: firewall unit stopped first" "$EVLOG" "systemctl disable --now haven-firewall.service"
+have "full install: admin agent stopped and disabled" "$EVLOG" "systemctl disable --now haven-admin-agent.service"
+check "full install: admin agent stopped before the containers" "1" \
+  "$(awk '/disable --now haven-admin-agent.service/{a=NR} /docker compose/{if(!c)c=NR} END{print (a && c && a<c)?1:0}' "$EV")"
+check "full install: admin agent unit file removed" "gone" \
+  "$( [[ -e "$R/etc/systemd/system/haven-admin-agent.service" ]] && echo present || echo gone )"
+check "full install: admin agent socket directory kept with the data" "kept" \
+  "$( [[ -d "$R/var/lib/haven/admin-agent" ]] && echo kept || echo lost )"
 have "full install: the app dir is gone" "$( [[ -e "$R/opt/hybrid-ai" ]] && echo present || echo gone )" "gone"
 have "full install: the data is kept" "$( [[ -e "$R/var/lib/haven/keepme.txt" ]] && echo kept || echo lost )" "kept"
 
