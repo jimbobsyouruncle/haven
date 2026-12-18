@@ -487,6 +487,17 @@ class Jobs:
             job = self._jobs.get(job_id)
             return json.loads(json.dumps(job)) if job else None
 
+    def latest(self, persona):
+        """The newest job for one persona, without step output, or None.
+
+        Jobs live in memory, so this is None after the agent restarts.
+        """
+        with self._lock:
+            for job in reversed(self._jobs.values()):
+                if job["persona"] == persona:
+                    return {key: job[key] for key in ("id", "op", "state", "created", "finished", "message")}
+        return None
+
 
 # --------------------------------------------------------------------------
 # The agent
@@ -546,9 +557,13 @@ class Agent:
 
     def read(self, op, args):
         if op == "list":
-            return {"personas": list_personas(self.cfg)}
+            personas = list_personas(self.cfg)
+            for entry in personas:
+                if entry.get("persona") and "error" not in entry:
+                    entry["last_apply"] = self.jobs.latest(entry["persona"])
+            return {"personas": personas}
         if op == "status":
-            return persona_summary(self.cfg, args["persona"])
+            return dict(persona_summary(self.cfg, args["persona"]), last_apply=self.jobs.latest(args["persona"]))
         if op == "catalog":
             return {"apps": list(reviewed_apps(self.cfg).values())}
         if op == "job":

@@ -219,6 +219,14 @@ jobs:
         # step leaving the declaration unchanged. No root, Docker or network.
         run: python3 -B admin/agent/test-haven-admin-agent
 
+      - name: Admin web console tests
+        if: steps.components.outputs.full == 'true'
+        # Offline. Real loopback HTTP server and a fake agent on a real Unix
+        # socket: zero, one and several personas, HTML escaping of every
+        # displayed value, GET/HEAD only, security headers. No root, Docker
+        # or network.
+        run: python3 -B admin/web/test-haven-admin-web
+
       - name: GPU pod wake-readiness tile tests
         if: steps.components.outputs.full == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.inference == 'true'
         # Offline, no Docker, no network. Proves status/app.py's GPU pod tile
