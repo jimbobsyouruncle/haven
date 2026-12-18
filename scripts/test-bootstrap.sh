@@ -1061,6 +1061,7 @@ cp "$REPO/scripts/lib/secret-guard-integrity.sh" "$INST_APP/scripts/lib/"
 cp "$REPO/status/Caddyfile.tmpl" "$INST_APP/status/Caddyfile.tmpl"
 cp "$REPO/docker-compose.yml.tmpl" "$INST_APP/docker-compose.yml.tmpl"
 cp "$REPO/scripts/setup-agent-workspace.sh" "$REPO/scripts/sync-agent-repos.sh" "$INST_APP/scripts/"
+cp "$REPO/scripts/lib/git-reason.sh" "$INST_APP/scripts/lib/"
 
 for d in docker git jq curl openssl sqlite3 rsync tailscale; do
   # shellcheck disable=SC2016  # $0 must expand inside the generated stub, not here

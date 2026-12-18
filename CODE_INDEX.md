@@ -569,6 +569,9 @@
 ## scripts/lib/canvas.sh
 - canvas_check_identity()
 
+## scripts/lib/git-reason.sh
+- git_reason()
+
 ## scripts/lib/haven-env.sh
 - haven_key()
 - _haven_canon()
@@ -1068,6 +1071,13 @@
 ## scripts/test-env-pin-migration.sh
 - run_install()
 - env_value()
+
+## scripts/test-git-reason.sh
+- pass()
+- fail()
+- expect_eq()
+- mkrepo()
+- run_sync()
 
 ## scripts/test-haven-env.sh
 - resolve()
