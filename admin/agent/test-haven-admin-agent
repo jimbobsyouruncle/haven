@@ -169,6 +169,13 @@ class AgentTests(unittest.TestCase):
             ({"op": "set_apps", "persona": "x", "apps": ["hermes"], "image": "evil"}, "bad_request"),
             ({"op": "list", "client": "not an ip"}, "invalid_field"),
             ({"op": "job", "id": "../../etc/passwd"}, "invalid_field"),
+            ({"op": "disable_persona"}, "bad_request"),
+            ({"op": "disable_persona", "persona": "x", "apps": []}, "bad_request"),
+            ({"op": "disable_persona", "persona": "../x"}, "invalid_field"),
+            ({"op": "enable_persona", "persona": "x"}, "bad_request"),
+            ({"op": "enable_persona", "persona": "x", "apps": []}, "invalid_field"),
+            ({"op": "enable_persona", "persona": "x", "apps": ["nope"]}, "invalid_field"),
+            ({"op": "enable_persona", "persona": "x", "apps": ["hermes"], "internet": True}, "bad_request"),
         ]
         for request, code in cases:
             with self.subTest(request=request):
@@ -303,8 +310,55 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(live.read_text(), original.replace("true", "false"))
         self.assertEqual(stat.S_IMODE(live.stat().st_mode), 0o644)
 
+    def test_disable_and_enable_keep_data(self):
+        live = self.declare("assistant", "PERSONA_ID=assistant\nPERSONA_APPS=hermes,files\nPERSONA_INTERNET=false\n",
+                            mode=0o600)
+        data = self.root / "assistant_data/projects/notes.txt"
+        data.parent.mkdir(parents=True)
+        data.write_text("kept")
+        job = self.wait_job(self.call(op="disable_persona", persona="assistant")["result"]["job"])
+        self.assertEqual(job["state"], "succeeded")
+        # The CLI disable: an empty app list, the internet setting and mode kept.
+        disabled = "PERSONA_ID=assistant\nPERSONA_APPS=\nPERSONA_INTERNET=false\n"
+        self.assertEqual(live.read_text(), disabled)
+        self.assertEqual(stat.S_IMODE(live.stat().st_mode), 0o600)
+        self.assertEqual((self.scripts / "persona-hermes.sh.stdin").read_text(), disabled)
+        self.assertEqual(self.calls(), ["provision-persona.sh --declaration", "persona-hermes.sh reconcile",
+                                        "persona-routes.sh assistant"])
+        self.assertEqual(self.call(op="disable_persona", persona="assistant")["error"], "conflict")
+        self.assertEqual(self.call(op="enable_persona", persona="ghost", apps=["files"])["error"], "not_found")
+        job = self.wait_job(self.call(op="enable_persona", persona="assistant", apps=["files"])["result"]["job"])
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual(live.read_text(), "PERSONA_ID=assistant\nPERSONA_APPS=files\nPERSONA_INTERNET=false\n")
+        self.assertEqual(self.call(op="enable_persona", persona="assistant", apps=["hermes"])["error"], "conflict")
+        # No step ever removes data; the agent never touches persona storage.
+        self.assertEqual(data.read_text(), "kept")
+        ops = [(l["op"], l["result"].split(" ")[0]) for l in self.audit_lines()]
+        self.assertIn(("disable_persona", "succeeded"), ops)
+        self.assertIn(("enable_persona", "succeeded"), ops)
+
+    def test_failed_disable_leaves_persona_enabled(self):
+        original = "PERSONA_ID=assistant\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n"
+        live = self.declare("assistant", original)
+        (self.scripts / "fail-persona-hermes.sh").touch()
+        job = self.wait_job(self.call(op="disable_persona", persona="assistant")["result"]["job"])
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("not changed", job["message"])
+        self.assertEqual(live.read_text(), original)
+
+    def test_cli_disable_and_enable_requests(self):
+        loader = importlib.machinery.SourceFileLoader("haven_admin_cli", str(HERE / "haven-admin"))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        parse = module.build_parser().parse_args
+        self.assertEqual(module.request_for(parse(["disable", "assistant"])),
+                         {"op": "disable_persona", "persona": "assistant"})
+        self.assertEqual(module.request_for(parse(["enable", "assistant", "hermes,files"])),
+                         {"op": "enable_persona", "persona": "assistant", "apps": ["hermes", "files"]})
+
     def test_missing_persona_for_change(self):
         self.assertEqual(self.call(op="set_apps", persona="ghost", apps=["hermes"])["error"], "not_found")
+        self.assertEqual(self.call(op="disable_persona", persona="ghost")["error"], "not_found")
         self.assertEqual(self.call(op="reapply_routes", persona="ghost")["error"], "not_found")
         self.assertEqual(self.calls(), [])
 

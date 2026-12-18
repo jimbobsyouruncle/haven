@@ -2,11 +2,12 @@
 
 The owner's browser console from
 [ADR-0009](../../docs/haven/adr/0009-web-admin-console.md), issue
-[#348](https://github.com/jimbobsyouruncle/haven/issues/348) and
-[#349](https://github.com/jimbobsyouruncle/haven/issues/349): a persona
-dashboard and switcher, forms to create a persona and change its apps or
-internet setting, and a job view. Nothing here is deployed or verified on a
-host yet.
+[#348](https://github.com/jimbobsyouruncle/haven/issues/348),
+[#349](https://github.com/jimbobsyouruncle/haven/issues/349) and
+[#350](https://github.com/jimbobsyouruncle/haven/issues/350): a persona
+dashboard and switcher, forms to create a persona, change its apps or
+internet setting, disable and re-enable it or one of its apps, and a job view.
+The #350 changes are not deployed or verified on a host yet.
 
 | File | Purpose |
 | --- | --- |
@@ -30,11 +31,12 @@ host yet.
 - Its only backend is the agent socket (`/run/haven-admin/agent.sock`, the
   read-only bind of `${HAVEN_DATA_DIR}/admin-agent`). It sends the reads
   `list`, `catalog`, `status` and `job`, and the writes `create_persona`,
-  `set_apps` and `set_internet`, each with the browser address Caddy
-  forwarded as `client` for the audit log.
-- `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps` and
-  `/internet`. Every other method gets `405`. Before anything reaches the
-  agent, a `POST` must have:
+  `set_apps`, `set_internet`, `disable_persona` and `enable_persona`, each
+  with the browser address Caddy forwarded as `client` for the audit log.
+- `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps`,
+  `/internet`, `/enable`, `/disable`, `/app-enable` and `/app-disable`. Every
+  other method gets `405`. Before anything reaches the agent, a `POST` must
+  have:
   - an `Origin` that equals `https://admin.<TLS_DOMAIN>` exactly, and no
     `Sec-Fetch-Site` other than `same-origin`;
   - an urlencoded body of at most 4 KiB with a known `Content-Length`;
@@ -45,7 +47,9 @@ host yet.
   - fields valid under the agent's own rules: a non-reserved persona name
     (`persona_valid_name`), apps from the agent's reviewed `catalog`, each
     once, and `internet` exactly `on` or `off`. Unknown or repeated fields
-    are refused. The agent validates everything again.
+    are refused. The agent validates everything again;
+  - for `/disable` and `/app-disable`, `confirm=yes`, which only their
+    confirmation page sends.
 - Caddy's `secure_headers` sends `Referrer-Policy: no-referrer`, which makes
   browsers send `Origin: null` on form posts. The console's pages therefore
   carry `<meta name="referrer" content="same-origin">`, so the console's own
@@ -73,8 +77,18 @@ host yet.
   or off. The browser checks the name as you type (format, reserved and
   existing names). The server checks it again.
 - **Change a persona.** For the selected enabled persona: tick its apps and
-  apply, or turn internet off or on. Re-enabling a disabled persona belongs to
-  [#350](https://github.com/jimbobsyouruncle/haven/issues/350).
+  apply, or turn internet off or on.
+- **Disable and re-enable (#350).** For the selected enabled persona, each
+  app has **Disable** and each catalog app it lacks has **Enable**. These
+  send `set_apps` with the persona's current list (read from the agent's
+  `status` just before) minus or plus that one app. The last app cannot be
+  disabled alone; disable the persona instead. **Disable persona** sends
+  `disable_persona` (`PERSONA_APPS=`). Both disable actions open a
+  confirmation page first (a `GET` that changes nothing), which says that
+  data, `projects` files, identity and network are kept. A disabled persona
+  shows only **Re-enable**, with the apps to start (`enable_persona`).
+  Nothing in the console deletes data. Restarting an app and app logs are
+  not in the console yet.
 - **Job view.** Each change becomes one agent job (provision, reconcile, then
   routes and Caddy reload) at `/job?id=<id>`. The page refreshes while the
   job runs, shows each step's state and redacted output, names the step that

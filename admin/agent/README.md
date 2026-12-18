@@ -42,13 +42,17 @@ here is deployed or verified on a host yet.
 | `create_persona` | write | `persona`, `apps`, `internet` | Apply sequence for a new declaration |
 | `set_apps` | write | `persona`, `apps` | Apply sequence with the new app list |
 | `set_internet` | write | `persona`, `internet` | Apply sequence with the new setting |
+| `disable_persona` | write | `persona` | Apply sequence with `PERSONA_APPS=`, as the CLI guide disables a persona. Its containers stop; storage, identity, network and the internet setting stay. Refused (`conflict`) if already disabled |
+| `enable_persona` | write | `persona`, `apps` | Apply sequence with the given apps for a disabled persona. Refused (`conflict`) if it is enabled |
 | `reapply_routes` | write | optional `persona` | `persona-routes.sh [persona]` |
 
 Any request may also carry `client`, the browser address Caddy forwarded. It
 must be an IP address and is recorded only in the audit log.
 
-Disabling, re-enabling and restarting apps, logs, doctor, deploy and backup
-status belong to their own child issues of epic #345.
+Disabling or re-enabling one app is `set_apps` with the new list (ADR-0009).
+No operation deletes persona data. Restarting an app and app logs need the
+narrow persona launcher subcommands ADR-0009 names, and doctor, deploy and
+backup status belong to their own child issues of epic #345.
 
 ### Apply sequence
 
@@ -91,6 +95,8 @@ sudo admin/agent/haven-admin status assistant
 sudo admin/agent/haven-admin catalog
 sudo admin/agent/haven-admin set-internet research off
 sudo admin/agent/haven-admin create research --apps hermes,files --internet on
+sudo admin/agent/haven-admin disable research
+sudo admin/agent/haven-admin enable research hermes,files
 ```
 
 Write commands wait for the job and print its result. `--no-wait` returns the

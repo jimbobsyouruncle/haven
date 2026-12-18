@@ -78,9 +78,14 @@ def build_parser():
     p = sub.add_parser("set-internet", help="turn a persona's internet on or off")
     p.add_argument("persona")
     p.add_argument("internet", type=on_off)
+    p = sub.add_parser("disable", help="disable a persona; its data, identity and network are kept")
+    p.add_argument("persona")
+    p = sub.add_parser("enable", help="re-enable a disabled persona with these apps")
+    p.add_argument("persona")
+    p.add_argument("apps", type=app_list)
     p = sub.add_parser("reapply-routes", help="regenerate persona browser routes")
     p.add_argument("persona", nargs="?")
-    for name in ("create", "set-apps", "set-internet", "reapply-routes"):
+    for name in ("create", "set-apps", "set-internet", "disable", "enable", "reapply-routes"):
         sub.choices[name].add_argument("--no-wait", action="store_true", help="return the job id at once")
     return parser
 
@@ -99,6 +104,10 @@ def request_for(args):
         return {"op": "set_apps", "persona": args.persona, "apps": args.apps}
     if command == "set-internet":
         return {"op": "set_internet", "persona": args.persona, "internet": args.internet}
+    if command == "disable":
+        return {"op": "disable_persona", "persona": args.persona}
+    if command == "enable":
+        return {"op": "enable_persona", "persona": args.persona, "apps": args.apps}
     request = {"op": "reapply_routes"}
     if args.persona:
         request["persona"] = args.persona

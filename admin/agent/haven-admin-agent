@@ -223,6 +223,10 @@ OPERATIONS = {
                        frozenset({"persona", "apps", "internet"})),
     "set_apps": ("write", frozenset({"persona", "apps"}), frozenset({"persona", "apps"})),
     "set_internet": ("write", frozenset({"persona", "internet"}), frozenset({"persona", "internet"})),
+    # Disable empties PERSONA_APPS as the CLI guide does: containers stop,
+    # storage, identity and network stay. Enable restores an app list.
+    "disable_persona": ("write", frozenset({"persona"}), frozenset({"persona"})),
+    "enable_persona": ("write", frozenset({"persona", "apps"}), frozenset({"persona", "apps"})),
     "reapply_routes": ("write", frozenset({"persona"}), frozenset()),
 }
 # Metadata any caller may add: the browser address Caddy forwarded.
@@ -611,7 +615,14 @@ class Agent:
             if current is None:
                 raise Refused("not_found", "No declaration for that persona.")
             _, mode, parsed = current
-            apps = args["apps"] if op == "set_apps" else parsed["apps"]
+            if op == "disable_persona" and not parsed["apps"]:
+                raise Refused("conflict", "That persona is already disabled.")
+            if op == "enable_persona" and parsed["apps"]:
+                raise Refused("conflict", "That persona is already enabled.")
+            if op == "disable_persona":
+                apps = []
+            else:
+                apps = args["apps"] if op in ("set_apps", "enable_persona") else parsed["apps"]
             internet = args["internet"] if op == "set_internet" else parsed["internet"]
         stage = stage_declaration(cfg, persona, apps, internet, mode)
         return {
