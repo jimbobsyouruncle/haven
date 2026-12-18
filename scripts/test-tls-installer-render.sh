@@ -106,6 +106,66 @@ assert spec["networks"]["canvas-ingress"]["internal"]'
   pass "Compose keeps Canvas behind its profile and startup grant"
 fi
 
+# The haven-admin console overlay (#378) on the TLS-on, auth-on render that
+# install.sh pairs it with: the ADR-0009 boundary holds, the parse fails closed
+# without the identity or TLS_DOMAIN, and leaving the overlay out (rollback, or
+# TLS/auth off) drops the service and the proxy's admin network.
+if [[ ${1:-} == --compose ]]; then
+  mkdir -p "$APP_DIR/admin"
+  cp "${HAVEN_APP_DIR}/admin/docker-compose.admin.yml" "$APP_DIR/admin/"
+  render "on auth" "$WORK/admin"
+  admin_env=(HAVEN_DATA_DIR="$WORK/data" HAVEN_LOG_DIR="$WORK/log"
+             BACKUP_LOG="$WORK/backup.log" BACKUP_GROUP_GID=1234
+             LOCAL_DOMAIN=jarvis.lan TLS_DOMAIN=example.test
+             HAVEN_ADMIN_UID=990 HAVEN_ADMIN_GID=990)
+  admin_base=(docker compose --project-directory "$APP_DIR" -f "$WORK/admin/docker-compose.yml")
+  admin_with=("${admin_base[@]}" -f "$APP_DIR/admin/docker-compose.admin.yml")
+  if env "${admin_env[@]}" "${admin_with[@]}" config --format json |
+       python3 -c 'import json,sys
+spec = json.load(sys.stdin)
+admin = spec["services"]["haven-admin"]
+assert admin["user"] == "990:990", admin["user"]
+assert admin["read_only"] and admin["cap_drop"] == ["ALL"]
+assert "no-new-privileges:true" in admin["security_opt"]
+assert not admin.get("ports") and not admin.get("privileged") and not admin.get("cap_add")
+assert set(admin["networks"]) == {"admin-net"}
+assert spec["networks"]["admin-net"]["internal"] and spec["networks"]["admin-net"]["name"] == "haven-admin"
+mounts = {v["target"]: v for v in admin["volumes"] if v["type"] == "bind"}
+assert set(mounts) == {"/app/haven-admin-web", "/run/haven-admin"}, mounts
+assert all(v["read_only"] and not v["bind"]["create_host_path"] for v in mounts.values())
+assert mounts["/run/haven-admin"]["source"].endswith("/data/admin-agent")
+assert not any("docker.sock" in json.dumps(v) for v in admin["volumes"])
+assert "secrets" not in admin and admin["environment"]["TLS_DOMAIN"] == "example.test"
+assert {"default", "admin-net"} <= set(spec["services"]["proxy"]["networks"])'; then
+    pass "Compose runs haven-admin as its own UID/GID, read-only, no capabilities, no socket or ports, on the internal network shared with the proxy only"
+  else
+    fail "Compose does not keep haven-admin inside the ADR-0009 boundary"
+  fi
+  if env "${admin_env[@]}" "${admin_base[@]}" config --format json |
+       python3 -c 'import json,sys
+spec = json.load(sys.stdin)
+assert "haven-admin" not in spec["services"]
+assert "admin-net" not in spec["services"]["proxy"].get("networks", {})'; then
+    pass "Without the overlay there is no haven-admin service and the proxy leaves the admin network"
+  else
+    fail "Without the overlay haven-admin or the proxy's admin network remains"
+  fi
+  for admin_var in HAVEN_ADMIN_UID HAVEN_ADMIN_GID TLS_DOMAIN; do
+    admin_without=()
+    for admin_kv in "${admin_env[@]}"; do
+      [[ "$admin_kv" == "$admin_var="* ]] || admin_without+=("$admin_kv")
+    done
+    for admin_value in unset empty; do
+      if [[ "$admin_value" == empty ]]; then admin_without+=("$admin_var="); fi
+      if env -u "$admin_var" "${admin_without[@]}" "${admin_with[@]}" config --quiet 2>/dev/null; then
+        fail "The admin overlay parsed with ${admin_var} ${admin_value}"
+      else
+        pass "The admin overlay refuses to parse with ${admin_var} ${admin_value}"
+      fi
+    done
+  done
+fi
+
 # --- TLS off ---------------------------------------------------------------
 LOCAL_DOMAIN="jarvis.lan"
 TLS_ENABLED="no"

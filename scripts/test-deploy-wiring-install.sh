@@ -27,7 +27,16 @@
 #   (i) the admin agent unit (#370): rendered with no placeholder left, 0644,
 #       socket directory 0750 (a 0777 one is repaired), enabled and restarted
 #       under the persona apply lock, idempotent; an unsafe data directory, a
-#       symlinked socket directory or a held lock never restarts the agent
+#       symlinked socket directory or a held lock never restarts the agent.
+#       Without a usable haven-admin identity it stays root:root and root-only
+#   (j) the haven-admin console identity (#378): created once with a free
+#       system UID = GID that no account, group, persona reservation or other
+#       Haven ID uses, no home, no login; HAVEN_ADMIN_UID/GID in the stack env;
+#       the socket directory root:<admin GID> 0750; a root 0600
+#       admin-agent.env with the two IDs only; an idempotent rerun creates
+#       nothing. A persona named admin, a shared UID/GID, a reserved UID, an
+#       extra group or a login shell is refused: no account is created, the
+#       IDs are empty, the directory is root:root and admin-agent.env removed
 #
 #   Against an install.sh without the wiring (the base commit) cases (a)-(c)
 #   and (h) fail.
@@ -152,28 +161,67 @@ EOF
 printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "-u" ]]; then printf "1000\\n"; exit 0; fi\nif [[ "${1:-}" == "-g" ]]; then printf "1000\\n"; exit 0; fi\nexec /usr/bin/id "$@"\n' > "$BIN/id"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN/chown"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN/sleep"
+# getent, groupadd and useradd work on a scratch passwd/group/shadow set in
+# NSS_DIR, so the haven-admin identity step runs for real against it.
 cat > "$BIN/getent" <<'EOF'
 #!/usr/bin/env bash
-case "${1:-}" in
-  group) printf 'docker:x:999:\n' ;;
+db="${1:-}" key="${2:-}"
+case "$db" in
   hosts) printf '[IP_ADDRESS] %s\n' "${2:-}" ;;
+  passwd|group|shadow)
+    file="${NSS_DIR:-/nonexistent}/$db"
+    [[ -f "$file" ]] || exit 2
+    if [[ -z "$key" ]]; then cat "$file"; exit 0; fi
+    awk -F: -v k="$key" -v db="$db" '$1 == k || (db != "shadow" && $3 == k) {print; f=1; exit} END {exit !f}' "$file" || exit 2
+    exit 0 ;;
 esac
 exit 0
+EOF
+cat > "$BIN/groupadd" <<'EOF'
+#!/usr/bin/env bash
+printf 'groupadd %s\n' "$*" >> "${NSS_ARGV_LOG:-/dev/null}"
+gid="" name=""
+while (( $# )); do
+  case "$1" in --gid) gid="$2"; shift 2 ;; --system|--) shift ;; *) name="$1"; shift ;; esac
+done
+printf '%s:x:%s:\n' "$name" "$gid" >> "$NSS_DIR/group"
+EOF
+cat > "$BIN/useradd" <<'EOF'
+#!/usr/bin/env bash
+printf 'useradd %s\n' "$*" >> "${NSS_ARGV_LOG:-/dev/null}"
+uid="" gid="" home="" shell="" name=""
+while (( $# )); do
+  case "$1" in
+    --uid) uid="$2"; shift 2 ;; --gid) gid="$2"; shift 2 ;;
+    --home-dir) home="$2"; shift 2 ;; --shell) shell="$2"; shift 2 ;;
+    --system|--no-user-group|--no-create-home|--) shift ;;
+    *) name="$1"; shift ;;
+  esac
+done
+printf '%s:x:%s:%s::%s:%s\n' "$name" "$uid" "$gid" "$home" "$shell" >> "$NSS_DIR/passwd"
+printf '%s:!:20000::::::\n' "$name" >> "$NSS_DIR/shadow"
 EOF
 printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN/curl"
 # install: record the argv, then do the real copy so the mode and the bytes are
 # genuine. CI is not root, so -o root -g root is stripped before exec'ing the
 # real install: only the argv assertion cares about the ownership flags.
+# The group asked for is remembered per path, so the root stat stub below can
+# report it back as a real chgrp would have set it.
 cat > "$BIN/install" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${INSTALL_ARGV_LOG:-/dev/null}"
-args=()
+args=() group=""
 while (( $# )); do
   case "$1" in
-    -o|-g) shift 2; continue ;;
+    -o) shift 2; continue ;;
+    -g) group="$2"; shift 2; continue ;;
   esac
   args+=("$1"); shift
 done
+if [[ -n "$group" && -n "${FAKE_GROUP_DB:-}" ]]; then
+  [[ "$group" == root ]] && group=0
+  printf '%s\t%s\n' "${args[-1]}" "$group" >> "$FAKE_GROUP_DB"
+fi
 exec /usr/bin/install "${args[@]}"
 EOF
 # systemctl: record the argv and answer from a scratch state directory. It has
@@ -215,7 +263,8 @@ cat > "$BIN_ROOT/stat" <<'EOF'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "-c" && "${2:-}" == "%u %g %a" ]]; then
   mode="$(/usr/bin/stat -c '%a' "${@:3}")" || exit 1
-  printf '%s 0 %s\n' "${STAT_FAKE_UID:-0}" "$mode"
+  group="$(awk -F'\t' -v p="${*: -1}" '$1 == p {g = $2} END {print g + 0}' "${FAKE_GROUP_DB:-/dev/null}")"
+  printf '%s %s %s\n' "${STAT_FAKE_UID:-0}" "$group" "$mode"
   exit 0
 fi
 exec /usr/bin/stat "$@"
@@ -226,6 +275,8 @@ cat > "$BIN_ROOT/flock" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${FLOCK_LOG:-/dev/null}"
 [[ "${FLOCK_BUSY:-0}" == 1 ]] && exit 75
+# The identity step locks an open descriptor: flock -x -w SECONDS FD.
+[[ "$#" == 4 && "$1 $2" == "-x -w" && "$4" =~ ^[0-9]+$ ]] && exit "${FLOCK_ID_RC:-0}"
 [[ "$1 $3" == "-E -w" ]] || exit 64
 shift 5
 exec "$@"
@@ -256,6 +307,25 @@ INSTALL_ARGV="$WORK/install-argv.log"
 SYSTEMCTL_ARGV="$WORK/systemctl-argv.log"
 SUDO_ARGV="$WORK/sudo-argv.log"
 FLOCK_ARGV="$WORK/flock-argv.log"
+NSS_DIR="$WORK/nss"
+NSS_ARGV="$WORK/nss-argv.log"
+FAKE_GROUP_DB="$WORK/fake-groups.tsv"
+ADMIN_ENV="$WORK/etc/haven/admin-agent.env"
+mkdir -p "$NSS_DIR"
+# admin-agent.env goes only into a directory with no group or other write.
+chmod 0755 "$WORK/etc/haven"
+# reset_nss [extra passwd line] [extra group line] - a clean identity database:
+# docker and haven-backup take GIDs 999 and 998, the login account 1000.
+reset_nss() {
+  printf '%s\n' 'root:x:0:0:root:/root:/bin/bash' 'fixture:x:1000:1000::/home/fixture:/bin/bash' \
+    ${1:+"$1"} > "$NSS_DIR/passwd"
+  printf '%s\n' 'root:x:0:' 'docker:x:999:' 'haven-backup:x:998:' 'fixture:x:1000:' \
+    ${2:+"$2"} > "$NSS_DIR/group"
+  printf '%s\n' 'root:*:20000::::::' > "$NSS_DIR/shadow"
+  : > "$NSS_ARGV"
+  rm -f "$WORK/data/.persona-identities"
+}
+reset_nss
 
 # run_install log rc_name [extra args...] - the caller sets RUN_PATH and
 # RUN_EXTRA for the variant.
@@ -263,6 +333,7 @@ run_install() {
   local log="$1" rc=0
   shift
   : > "$INSTALL_ARGV"; : > "$SYSTEMCTL_ARGV"; : > "$SUDO_ARGV"; : > "$FLOCK_ARGV"
+  : > "$NSS_ARGV"; : > "$FAKE_GROUP_DB"
   env -u HAVEN_APP_DIR -u HAVEN_DATA_DIR -u HAVEN_LOG_DIR \
       -u HAVEN_WORK_DIR -u HAVEN_STACK_ENV_FILE \
       -u OPENHANDS_WORKSPACE -u AGENT_REPOS_DIR -u OPENHANDS_STATE_DIR \
@@ -279,6 +350,8 @@ run_install() {
       SUDO_ARGV_LOG="$SUDO_ARGV" \
       SYSTEMCTL_LOG="$SYSTEMCTL_ARGV" \
       FLOCK_LOG="$FLOCK_ARGV" \
+      NSS_DIR="$NSS_DIR" NSS_ARGV_LOG="$NSS_ARGV" FAKE_GROUP_DB="$FAKE_GROUP_DB" \
+      HAVEN_ADMIN_AGENT_ENV="$ADMIN_ENV" \
       SYSTEMCTL_STATE="$WORK/sysstate" \
       SYSTEMCTL_UNIT_DIR="$SYSD" \
       LOCAL_DOMAIN=example.test OPENROUTER_API_KEY=stub RUNPOD_API_KEY=stub \
@@ -539,6 +612,9 @@ reset_admin() {
   chmod 0755 "$WORK/data"
 }
 reset_admin
+# A group-only haven-admin entry is not a usable identity, so (i) covers the
+# root-only agent; (j) below covers the console identity.
+reset_nss "" "haven-admin:x:995:"
 mkdir -p "$AGENT_DIR"; chmod 0777 "$AGENT_DIR"
 RUN_PATH="$ROOT_PATH"
 : > "$WORK/i.log"
@@ -569,7 +645,7 @@ else
   bad "(i) the unit differs from the template beyond the rendered path"
 fi
 check "(i) a 0777 socket directory is repaired to 0750" "750" "$(stat -c '%a' "$AGENT_DIR" 2>/dev/null)"
-if grep -qxF -- "-d -o root -g root -m 0750 $AGENT_DIR" "$INSTALL_ARGV"; then
+if grep -qxF -- "-d -o root -g 0 -m 0750 $AGENT_DIR" "$INSTALL_ARGV"; then
   ok "(i) the socket directory is made root:root 0750"
 else
   bad "(i) the socket directory was not made root:root 0750"
@@ -582,7 +658,7 @@ else
 fi
 check "(i) the restart holds the persona apply lock" \
   "-E 75 -w 300 /run/haven-persona-apply.lock systemctl restart $AGENT_UNIT" \
-  "$(cat "$FLOCK_ARGV")"
+  "$(grep -v '^-x ' "$FLOCK_ARGV")"
 if grep -qxF "restart $AGENT_UNIT" "$SYSTEMCTL_ARGV"; then
   ok "(i) the agent unit was restarted"
 else
@@ -591,7 +667,7 @@ fi
 if grep -q 'admin-agent.env' "$INSTALL_ARGV" || [[ -n "$(find "$WORK" -name 'admin-agent.env' -print -quit)" ]]; then
   bad "(i) the run wrote an admin-agent.env"
 else
-  ok "(i) the run wrote no admin-agent.env (root only until #348)"
+  ok "(i) the run wrote no admin-agent.env (root only without the identity)"
 fi
 if grep -q 'EVENT .*event=admin_agent_installed' "$WORK/log/install.log"; then
   ok "(i) admin_agent_installed was logged"
@@ -661,6 +737,142 @@ else
   bad "(i) the symlinked socket directory was followed"
 fi
 reset_admin
+
+echo
+echo "== (j) the haven-admin console identity, socket group and admin-agent.env =="
+stack_get() { grep -E "^$1=" "$STACK" | tail -1 | cut -d= -f2-; }
+expect_no_identity() {  # LABEL LOG
+  local label="$1" log="$2"
+  check "(j) $label: HAVEN_ADMIN_UID is empty" "" "$(stack_get HAVEN_ADMIN_UID)"
+  check "(j) $label: HAVEN_ADMIN_GID is empty" "" "$(stack_get HAVEN_ADMIN_GID)"
+  if grep -qE '^(useradd|groupadd)' "$NSS_ARGV"; then
+    bad "(j) $label: an account or group was created"
+  else
+    ok "(j) $label: no account or group was created"
+  fi
+  if [[ -e "$ADMIN_ENV" ]]; then
+    bad "(j) $label: admin-agent.env is present"
+  else
+    ok "(j) $label: admin-agent.env is absent (the agent is root-only)"
+  fi
+  if grep -qxF -- "-d -o root -g 0 -m 0750 $AGENT_DIR" "$INSTALL_ARGV"; then
+    ok "(j) $label: the socket directory is root:root 0750"
+  else
+    bad "(j) $label: the socket directory is not root:root 0750"
+  fi
+  if grep -q 'haven-admin console identity is unusable' "$log" &&
+     grep -q 'EVENT .*event=admin_identity_failed' "$WORK/log/install.log"; then
+    ok "(j) $label: the run warns and records admin_identity_failed"
+  else
+    bad "(j) $label: the run did not warn about the unusable identity"
+  fi
+}
+
+reset_admin
+reset_nss
+# A persona reservation the ledger holds but no account uses yet must be skipped.
+printf 'assistant:997:997\n' > "$WORK/data/.persona-identities"
+chmod 0600 "$WORK/data/.persona-identities"
+: > "$WORK/j.log"
+rc=0
+run_install "$WORK/j.log" --no-start || rc=$?
+check "(j) the run exits 0" "0" "$rc"
+check "(j) the group is created with the first free system GID" \
+  "groupadd --system --gid 996 -- haven-admin" "$(grep '^groupadd' "$NSS_ARGV")"
+check "(j) the account has no home, no login and its own group only" \
+  "useradd --system --uid 996 --gid 996 --no-user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin -- haven-admin" \
+  "$(grep '^useradd' "$NSS_ARGV")"
+check "(j) HAVEN_ADMIN_UID is in the stack env" "996" "$(stack_get HAVEN_ADMIN_UID)"
+check "(j) HAVEN_ADMIN_GID is in the stack env" "996" "$(stack_get HAVEN_ADMIN_GID)"
+check "(j) allocation holds the persona provisioning lock" "1" "$(grep -cE '^-x -w 60 [0-9]+$' "$FLOCK_ARGV")"
+if grep -qxF -- "-d -o root -g 996 -m 0750 $AGENT_DIR" "$INSTALL_ARGV"; then
+  ok "(j) the socket directory is made root:996 0750"
+else
+  bad "(j) the socket directory was not made root:<admin GID> 0750"
+  sed 's/^/      install /' "$INSTALL_ARGV" >&2
+fi
+check "(j) admin-agent.env has mode 0600" "600" "$(stat -c '%a' "$ADMIN_ENV" 2>/dev/null)"
+check "(j) admin-agent.env holds only the two IDs" \
+  $'HAVEN_ADMIN_UID=996\nHAVEN_ADMIN_GID=996' "$(grep -v '^#' "$ADMIN_ENV" 2>/dev/null)"
+check "(j) admin-agent.env leaves no temporary file" "" "$(find "${ADMIN_ENV%/*}" -name 'admin-agent.env.tmp' -print)"
+if grep -qxF "restart $AGENT_UNIT" "$SYSTEMCTL_ARGV" &&
+   grep -q 'EVENT .*event=admin_identity_created .*uid=996' "$WORK/log/install.log" &&
+   grep -q 'EVENT .*event=admin_agent_installed' "$WORK/log/install.log"; then
+  ok "(j) the agent is restarted with the identity and both events are logged"
+else
+  bad "(j) the agent was not restarted with the identity, or an event is missing"
+fi
+
+cp "$ADMIN_ENV" "$WORK/admin-env-first" 2>/dev/null || true
+cp "$STACK" "$WORK/stack-first" 2>/dev/null || true
+: > "$WORK/j2.log"
+rc=0
+run_install "$WORK/j2.log" --no-start || rc=$?
+check "(j) the rerun exits 0" "0" "$rc"
+if grep -qE '^(useradd|groupadd)' "$NSS_ARGV"; then
+  bad "(j) the rerun created an account or group"
+else
+  ok "(j) the rerun creates nothing"
+fi
+check "(j) the rerun keeps the same UID" "996" "$(stack_get HAVEN_ADMIN_UID)"
+check "(j) the stack env holds one HAVEN_ADMIN_UID and one HAVEN_ADMIN_GID" "2" \
+  "$(grep -cE '^HAVEN_ADMIN_(UID|GID)=' "$STACK")"
+if cmp -s "$WORK/admin-env-first" "$ADMIN_ENV"; then
+  ok "(j) the rerun leaves admin-agent.env byte-identical"
+else
+  bad "(j) the rerun changed admin-agent.env"
+fi
+check "(j) the rerun keeps one haven-admin account" "1" "$(grep -c '^haven-admin:' "$NSS_DIR/passwd")"
+if grep -qi 'admin' < <(grep -F '[ ! ]' "$WORK/j2.log"); then
+  bad "(j) the rerun warned about the console"
+else
+  ok "(j) the rerun printed no console warning"
+fi
+
+# Refusals. Each starts from the identity created above, then breaks it.
+refuse_case() {  # LABEL
+  : > "$WORK/j-$1.log"
+  rc=0
+  run_install "$WORK/j-$1.log" --no-start || rc=$?
+  check "(j) $1: the run exits 0" "0" "$rc"
+  expect_no_identity "$1" "$WORK/j-$1.log"
+}
+ADMIN_PW='haven-admin:x:996:996::/nonexistent:/usr/sbin/nologin'
+reset_nss "$ADMIN_PW" 'haven-admin:x:996:'
+printf 'haven-admin:!:20000::::::\n' >> "$NSS_DIR/shadow"
+printf 'admin:995:995\n' > "$WORK/data/.persona-identities"
+refuse_case persona_admin
+check "(j) persona_admin: the reason is logged" "1" "$(grep -c 'event=admin_identity_failed .*reason=persona_admin' "$WORK/log/install.log")"
+
+reset_nss "$ADMIN_PW"$'\nother:x:1234:996::/home/other:/bin/sh' 'haven-admin:x:996:'
+printf 'haven-admin:!:20000::::::\n' >> "$NSS_DIR/shadow"
+refuse_case shared_gid
+
+reset_nss "$ADMIN_PW" 'haven-admin:x:996:'
+printf 'haven-admin:!:20000::::::\n' >> "$NSS_DIR/shadow"
+printf 'assistant:996:996\n' > "$WORK/data/.persona-identities"
+refuse_case persona_uid
+
+reset_nss "$ADMIN_PW" $'haven-admin:x:996:\nstaff:x:50:haven-admin'
+printf 'haven-admin:!:20000::::::\n' >> "$NSS_DIR/shadow"
+refuse_case extra_group
+
+reset_nss 'haven-admin:x:996:996::/nonexistent:/bin/bash' 'haven-admin:x:996:'
+printf 'haven-admin:!:20000::::::\n' >> "$NSS_DIR/shadow"
+refuse_case login_shell
+
+reset_nss "$ADMIN_PW" 'haven-admin:x:996:'
+printf 'haven-admin:notlocked:20000::::::\n' >> "$NSS_DIR/shadow"
+refuse_case password_set
+
+reset_nss 'haven-admin:x:1000:1000::/nonexistent:/usr/sbin/nologin' 'haven-admin:x:1000:'
+printf 'haven-admin:!:20000::::::\n' >> "$NSS_DIR/shadow"
+refuse_case haven_uid
+
+reset_nss
+FLOCK_ID_RC=1 refuse_case lock_busy
+reset_admin
+reset_nss
 
 # ---------------------------------------------------------------------------
 echo

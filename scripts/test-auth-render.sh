@@ -84,6 +84,11 @@ if [[ "$n_import_off" == "0" ]]; then
 else
   fail "auth-off render contains ${n_import_off} 'import auth' lines (expected 0)"
 fi
+if grep -q 'haven-admin\|@haven_admin' "$WORK/off"; then
+  fail "TLS-off render carries the admin console route"
+else
+  pass "TLS-off render has no admin console route"
+fi
 
 # tls_variants must reflect the switch: off by default, "auth" appended only
 # when AUTH_ENABLED=on.
@@ -199,6 +204,41 @@ else
   pass "no literal credential or hash is written into the rendered file"
 fi
 
+# --- The haven-admin console route (ADR-0009, #378) --------------------------
+# Only in the authenticated wildcard site, after `import auth`, with the same
+# cookie and header stripping as persona routes. Absent from every other site.
+wildcard_block() {  # FILE -> the https://*.{$TLS_DOMAIN} site
+  awk '/^https:\/\/\*\.\{\$TLS_DOMAIN\} \{/{f=1} f{print} f&&/^\}$/{exit}' "$1"
+}
+# shellcheck disable=SC2016  # {$TLS_DOMAIN} is a literal Caddy placeholder
+admin_route_expected="$(printf '%s\n' \
+  '		@haven_admin host admin.{$TLS_DOMAIN}' \
+  '		handle @haven_admin {' \
+  '			reverse_proxy haven-admin:8090 {' \
+  '				header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""' \
+  '				header_up -Authorization' \
+  '				header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""' \
+  '				header_down -Clear-Site-Data' \
+  '			}' \
+  '		}')"
+n_admin_on="$(grep -c 'haven-admin:8090' "$WORK/on" || true)"
+if [[ "$n_admin_on" == "1" ]] &&
+   [[ "$(wildcard_block "$WORK/on" | grep -v '^[[:space:]]*#' | grep -A8 '@haven_admin host')" == "$admin_route_expected" ]]; then
+  pass "auth-on render routes admin.{\$TLS_DOMAIN} to haven-admin:8090 once, in the wildcard site, with haven_auth/Authorization stripped"
+else
+  fail "auth-on render does not carry exactly the expected admin route in the wildcard site"
+  wildcard_block "$WORK/on" >&2
+fi
+admin_line="$(wildcard_block "$WORK/on" | grep -n '@haven_admin host' | cut -d: -f1)"
+auth_line="$(wildcard_block "$WORK/on" | grep -n 'import auth' | cut -d: -f1)"
+trusted_line="$(wildcard_block "$WORK/on" | grep -n 'import trusted_only' | cut -d: -f1)"
+if [[ -n "$admin_line" && -n "$auth_line" && -n "$trusted_line" ]] &&
+   (( trusted_line < auth_line && auth_line < admin_line )); then
+  pass "the admin route sits after import trusted_only and import auth"
+else
+  fail "the admin route is not after import trusted_only and import auth in the wildcard site"
+fi
+
 # --- TLS ON, auth OFF: no gate and no dangling import -----------------------
 # The documented default: TLS_ENABLED=yes with AUTH_ENABLED=off. Every
 # `import auth` must be gated by the auth variant as well as defined by it, so
@@ -240,6 +280,11 @@ if cmp -s -- "$WORK/on" "$WORK/tls_authoff"; then
   fail "TLS-on/auth-off render is byte-identical to the auth-on render (the gate is not gated)"
 else
   pass "TLS-on/auth-off render differs from the auth-on render"
+fi
+if grep -q 'haven-admin\|@haven_admin' "$WORK/tls_authoff"; then
+  fail "TLS-on/auth-off render carries the admin console route (it must exist only behind the login)"
+else
+  pass "TLS-on/auth-off render has no admin console route"
 fi
 
 # --- TLS OFF, auth ON: the gate is suppressed and a warning is printed ------

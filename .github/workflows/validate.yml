@@ -287,6 +287,16 @@ jobs:
         # raise no alarm.
         run: bash scripts/test-doctor-personas.sh
 
+      - name: Doctor proxy and admin console tests
+        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        # Offline. RUNS doctor.sh against a fixture-driven curl and docker: with
+        # TLS on, port 80 must redirect and a 3xx over HTTPS fails (B77/B86).
+        # The haven-admin console (#378): a healthy container passes, a missing
+        # or unhealthy one fails, a signed-out admin.<TLS_DOMAIN> must be a 302
+        # to the apex login (a 200 fails), and nothing is probed when the
+        # console is not configured.
+        run: bash scripts/test-doctor-proxy-b77.sh
+
       - name: Doctor sandbox-firewall tests
         if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
         # Offline. RUNS doctor.sh (stubbed iptables and a recorded DOCKER-USER
