@@ -325,47 +325,22 @@ reads as an allow; that fail-open hole is closed. The stderr line names only the
 (`unparseable payload`, `unexpected event`, `unexpected payload shape`). It never echoes the payload
 and never prints a secret value. No existing block rule was softened.
 
-**Installation.** `install.sh` STEP 9a-3 places the guard at
-`profiles/<profile>/agent-hooks/secret-guard.py` with mode `0755` (the runtime executes it) in a
-root-owned `0755` directory, for every profile directory present under
-`$HAVEN_HERMES_DATA_DIR/profiles`, then declares it in that profile's `config.yaml`. Declaration
-goes through the supported CLI only, over one of two transports: a `hermes` CLI on the host PATH, or
-`docker exec` into the running `hermes-agent` container using the absolute in-container CLI path
-`/opt/hermes-agent/.hermes/bin/hermes`. The container transport passes no host `HERMES_HOME` or
-`HAVEN_HERMES_DATA_DIR` in; the container's own `/root/.hermes` is the same bind mount. The calls
-are `hermes -p <profile> config get hooks.pre_tool_call --json`, then, when the guard is not already
-there, `hermes -p <profile> config set hooks.pre_tool_call '<full list>'`. The list is read first and
-the guard entry appended to it, because `config set` replaces the whole list and a peer hook must
-never be dropped. There is no `hooks add` verb. `config.yaml` is never hand-edited. The `command`
-written is the container path the runtime executes, with `matcher: '.*'`, `timeout: 10` and
-`fail_closed: true`. The step is idempotent by content over both transports: a file whose bytes and
-mode already match is not rewritten, so the mtime the consent allowlist records stays valid. On a
-fresh device the step skips before `docker compose up` and is retried once after `stack_started`. A
-run with no transport at all (`reason=hermes_missing`) warns, records an event, and returns 0; it
-never calls `sudo` and never changes `install.sh`'s exit status.
+**Installation (ADR-0010 option B, #365).** The guard ships in the Hermes image, root-owned, at
+`/opt/haven/agent-hooks/secret-guard.py`. Its declaration (run as `/usr/local/bin/python3 -I`,
+`matcher: '.*'`, `timeout: 10`, `fail_closed: true`) and its consent (`hooks_auto_accept: true`)
+ship in the root-owned managed layer `/etc/hermes/config.yaml`, which Hermes applies to every
+profile, `default` included, and which user saves cannot change. `/etc/hermes/.env` pins process
+settings that affect hook loading, and a Haven patch fixes the managed directory at `/etc/hermes`.
+The runtime uid cannot change any of it; changing the guard means rebuilding the image. See
+[hermes/README.md](hermes/README.md) and [ADR-0010](docs/haven/adr/0010-secret-guard-integrity.md).
+The consent trade-off (it also auto-accepts hooks the runtime adds to its own config, which run as
+the runtime uid) was accepted by the owner in ADR-0010. `install.sh` no longer places or declares a
+guard per profile; it removes the legacy per-profile copies only after the check below passes.
 
-**Integrity (ADR-0010).** The runtime uid owns `profiles/<p>/` and `config.yaml`, so it can still
-rename the root-owned `agent-hooks/` aside or drop the declaration. Hermes then skips the guard
-instead of blocking. Until the root-owned profile tree from
-[ADR-0010](docs/haven/adr/0010-secret-guard-integrity.md) ships (#365), this is detected, not
-prevented. `doctor.sh` and `install.sh` STEP 9a-4 check every profile: no symlinks on the path,
-root-owned `0755` directory and file, the tracked SHA-256, and the installer's fail-closed declaration.
-Doctor FAILs on drift and the deploy fails with it. Nothing is repaired automatically. The installer
-also refuses to write the guard through a symlink. The remaining window (a guard disabled and
-restored between two checks) is an owner-accepted risk until #365.
-
-**Consent model.** A hook does not run until the owner consents to it, per profile. The allowlist is
-`~/.hermes/shell-hooks-allowlist.json`, one entry per (event, command) carrying the script's mtime.
-An unconsented hook is skipped, and the runtime logs a visible warning:
-
-```
-shell hook for <event> (<command>) not allowlisted - skipped. Use --accept-hooks / HERMES_ACCEPT_HOOKS=1 / hooks_auto_accept: true, or approve at the TTY prompt next run.
-```
-
-Consent is granted by a deliberate act: approving at the TTY prompt on the next run, or one run with
-`--accept-hooks` / `HERMES_ACCEPT_HOOKS=1`. `hooks_auto_accept: true` is never set by this
-repository: blanket silent trust would defeat the consent model. Because the allowlist pins the
-script's mtime, replacing the file with different bytes requires a fresh approval.
+**Integrity (detection).** `doctor.sh` and `install.sh` STEP 9a-4 share one read-only check
+(`scripts/lib/secret-guard-integrity.sh`): the layer's ownership, modes and tracked hashes, and the
+managed entry and consent in every profile. Drift FAILs doctor and the deploy; nothing is repaired
+automatically. It is diagnostics for the image layer, not a security assurance.
 
 **Names only.** The guard's rules and messages name credentials and credential stores; they never
 contain a value. Neither the guard, its tests, nor this document records a secret value. The guard

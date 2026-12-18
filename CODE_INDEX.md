@@ -251,6 +251,10 @@
 ## hermes/docker-compose.hermes.yml
 - hermes
 
+## hermes/managed/config.yaml
+- hooks
+- hooks_auto_accept
+
 ## hermes/test_dependency_guard.py
 - class DependencyGuardTest(TestCase)
   - def setUp(self)
@@ -302,8 +306,9 @@
 - install_deploy_polkit_rule()
 - install_prune_scheduler()
 - run_prune_catch_up()
-- install_secret_guard_hook()
 - verify_secret_guard_integrity()
+- _legacy_guard_find()
+- remove_legacy_secret_guard_copies()
 - install_admin_agent()
 - print_phase_summary()
 - wait_for()
@@ -623,9 +628,12 @@
 ## scripts/lib/secret-guard-integrity.sh
 - _sg_safe_name()
 - _sg_join()
-- _sg_check_entry()
-- _sg_transport()
-- _sg_hooks_json()
+- _sg_running()
+- _sg_exec()
+- _sg_cli_json()
+- _sg_hooks_ok()
+- _sg_layer()
+- _sg_profile()
 - secret_guard_integrity()
 
 ## scripts/lib/tailscale-resolve.sh
@@ -1263,18 +1271,14 @@
 ## scripts/test-secret-guard.sh
 - run_guard()
 - assert_block()
-- extract_function()
-- event()
-- run_step()
-- config_bytes()
-- reset_fixtures()
-- run_install_on_idata()
-- reset_integrity()
+- reset_ctr()
 - integ()
-- set_decl()
-- extract_from()
-- doctor_run()
-- verify_run()
+- extract_function()
+- pass()
+- fail()
+- doc()
+- deploy_run()
+- legacy()
 
 ## scripts/test-status-backup-log-env.sh
 - write_layout()

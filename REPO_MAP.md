@@ -166,9 +166,14 @@
 ## hermes/agent-hooks
 
 - hermes/agent-hooks/secret-guard.py - pre_tool_call guard: treat the model as adversarial.
+## hermes/managed
+
+- hermes/managed/config.yaml - Haven managed Hermes layer (ADR-0010 option B, issue #365).
+- hermes/managed/managed.env
 ## hermes/patches
 
 - hermes/patches/0001-kanban-prompt-body-chars.patch
+- hermes/patches/0002-haven-managed-scope-dir.patch
 ## hermes/patches/webui
 
 - hermes/patches/webui/0001-haven-agent-guard.patch

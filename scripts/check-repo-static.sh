@@ -25,7 +25,9 @@
 #                       fixtures (hermes/test_dependency_guard.py,
 #                       hermes/test_verify_pinned_extras.py,
 #                       hermes/test_webui_agent_guard.py) must pass; the WebUI
-#                       agent guard patch (#401) is copied and applied
+#                       agent guard patch (#401) is copied and applied; the
+#                       managed secret-guard layer (#365) is copied, installed
+#                       root-owned and checked as the runtime uid at build
 #   no-tracked-secrets  .env, local data, backup credentials and staging are
 #                       not tracked
 #
@@ -211,7 +213,15 @@ check_webui_pin() {
     'ARG HERMES_WEBUI_COMMIT=1e2e4dde6520e5d96bb5b20dfb2f65aa890eeb5e' \
     'COPY patches/webui/0001-haven-agent-guard.patch /tmp/webui-patch/0001-haven-agent-guard.patch' \
     'git -C /app apply /tmp/webui-patch/0001-haven-agent-guard.patch' \
-    "grep -q '_haven_install(AIAgent)' /app/api/agent_runtime.py"; do
+    "grep -q '_haven_install(AIAgent)' /app/api/agent_runtime.py" \
+    'COPY patches/0002-haven-managed-scope-dir.patch /tmp/haven-layer/0002-haven-managed-scope-dir.patch' \
+    'COPY agent-hooks/secret-guard.py /tmp/haven-layer/secret-guard.py' \
+    'COPY managed/config.yaml /tmp/haven-layer/config.yaml' \
+    'COPY managed/managed.env /tmp/haven-layer/managed.env' \
+    'install -o 0 -g 0 -m 0555 /tmp/haven-layer/secret-guard.py /opt/haven/agent-hooks/secret-guard.py' \
+    'install -o 0 -g 0 -m 0644 /tmp/haven-layer/config.yaml /etc/hermes/config.yaml' \
+    'install -o 0 -g 0 -m 0644 /tmp/haven-layer/managed.env /etc/hermes/.env' \
+    'HERMES_HOME="$home" hermes -p "$profile" config get hooks.pre_tool_call --json'; do
     if ! grep -Fq -- "$needle" hermes/Dockerfile; then
       echo "::error::hermes/Dockerfile is missing: ${needle}"
       fail=1

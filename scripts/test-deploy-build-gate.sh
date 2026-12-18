@@ -122,6 +122,26 @@ check "b) Dockerfile ARG change builds" "rebuild:inputs-changed" \
 cp "$WORK/Dockerfile.orig" "$FIX/hermes/Dockerfile"
 check "b) restoring the Dockerfile restores the sha" "$SHA_A" "$(current_sha "$FIX/empty.env")"
 
+echo "== b2) the secret guard or the managed layer changed -> build (#365) =="
+mkdir -p "$FIX/hermes/managed" "$FIX/hermes/agent-hooks"
+printf 'hooks: {}\n' > "$FIX/hermes/managed/config.yaml"
+check "b2) a new managed config builds" "rebuild:inputs-changed" \
+  "$(DOCKER_INSPECT_RC=0 DOCKER_LABEL="$SHA_A" decide "$FIX/empty.env")"
+SHA_B2="$(current_sha "$FIX/empty.env")"
+printf 'hooks_auto_accept: true\n' >> "$FIX/hermes/managed/config.yaml"
+check "b2) an edited managed config builds" "rebuild:inputs-changed" \
+  "$(DOCKER_INSPECT_RC=0 DOCKER_LABEL="$SHA_B2" decide "$FIX/empty.env")"
+SHA_B2="$(current_sha "$FIX/empty.env")"
+printf 'X=\n' > "$FIX/hermes/managed/managed.env"
+check "b2) a new managed env builds" "rebuild:inputs-changed" \
+  "$(DOCKER_INSPECT_RC=0 DOCKER_LABEL="$SHA_B2" decide "$FIX/empty.env")"
+SHA_B2="$(current_sha "$FIX/empty.env")"
+printf '# guard\n' > "$FIX/hermes/agent-hooks/secret-guard.py"
+check "b2) a changed secret guard builds" "rebuild:inputs-changed" \
+  "$(DOCKER_INSPECT_RC=0 DOCKER_LABEL="$SHA_B2" decide "$FIX/empty.env")"
+rm -rf "${FIX:?}/hermes/managed" "${FIX:?}/hermes/agent-hooks"
+check "b2) removing them restores the sha" "$SHA_A" "$(current_sha "$FIX/empty.env")"
+
 echo "== c) image absent (inspect fails) -> build =="
 check "c) missing image builds" "rebuild:image-absent" \
   "$(DOCKER_INSPECT_RC=1 DOCKER_LABEL="$SHA_A" decide "$FIX/empty.env")"
