@@ -56,7 +56,10 @@ PERSONA_INTERNET=true
 ### Deployment reconciliation
 
 Save each declaration as root-owned `/etc/haven/personas/<PERSONA_ID>.env`,
-mode `0644`, in a root-owned `0755` directory. The file name must match
+mode `0600`, in a root-owned `0755` directory. The web admin console's host
+agent writes new declarations this way and keeps an existing file's mode.
+Deployment also accepts an existing `0644` declaration: it requires a
+root-owned file that is not group- or other-writable. The file name must match
 `PERSONA_ID`. Each owner-merge deployment provisions and reconciles every
 declaration after `install.sh`. Compose recreates only changed or newly enabled
 services, removes the containers of disabled apps and starts stopped ones after
@@ -65,13 +68,19 @@ personas keep running. A persona network that must be replaced, for example
 when FileBrowser is first enabled, restarts that persona only. A failed
 persona fails the deployment after the others have been reconciled.
 
-To change a persona, edit its declaration and run the same reconciliation now
-or wait for the next deployment:
+To change a persona, edit its declaration with `sudoedit`, which keeps the
+file's owner and mode, and run the same reconciliation now or wait for the next
+deployment. Your shell, not `sudo`, opens a `<` redirect, so read a `0600`
+declaration inside a root shell:
 
 ```bash
-sudo ./scripts/provision-persona.sh --declaration < /etc/haven/personas/research.env
-sudo ./scripts/persona-hermes.sh reconcile < /etc/haven/personas/research.env
+sudo sh -c './scripts/provision-persona.sh --declaration < /etc/haven/personas/research.env'
+sudo sh -c './scripts/persona-hermes.sh reconcile < /etc/haven/personas/research.env'
 ```
+
+Run `sudo ./doctor.sh` to check personas. Without root, Doctor cannot read a
+`0600` declaration. It reports that persona as not readable, without a failure,
+and skips its identity, app and backup checks.
 
 - **Enable** an app by adding it to `PERSONA_APPS`. Provisioning creates its
   private directory.
