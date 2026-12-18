@@ -1,0 +1,283 @@
+# ADR-0011 — Per-persona encryption at rest and crypto-erase
+
+**Status:** The mechanism and key custody are owner decisions recorded on
+[issue #389](https://github.com/jimbobsyouruncle/haven/issues/389) on
+2026-12-18: **fscrypt**, keys managed entirely by Haven, automatic unlock at
+boot, and per-persona keys **wrapped with the Raspberry Pi 5 OTP device key**.
+Backup and restore follow the issue's scope 5, also decided on 2026-12-18. The
+rest of this ADR is the proposed design for those decisions. The owner approves
+it by merging, subject to the [open owner decisions](#open-owner-decisions).
+Nothing here is implemented, deployed or runtime-verified.
+**Related:** [HAVEN-SEC-015](../DECISIONS.md),
+[ADR-0008](0008-persona-runtime-isolation.md),
+[ADR-0009](0009-web-admin-console.md),
+[#388](https://github.com/jimbobsyouruncle/haven/issues/388) (persona delete),
+HAVEN-DATA-007 (crypto-erasure target in the [architecture](../ARCHITECTURE.md)).
+
+## Context
+
+Each persona keeps its state in `$HAVEN_DATA_DIR/<persona>_data`, a `root:root`
+`0700` directory with one `<uid>:<gid>` `0700` child per app (`persona`,
+`projects`, `files`, …), created by `scripts/provision-persona.sh`. Persona
+apps bind-mount those children (`persona-apps/*/compose.yml`). The files are
+plaintext on the Pi's SD card or SSD.
+
+#388 adds persona deletion with a "secure delete" mode of `shred` plus
+`fstrim`. On flash that is not a guarantee: wear levelling writes the overwrite
+to different cells and leaves the old ones until the controller reuses them.
+The reliable way to make deleted data unreadable on flash is crypto-erase:
+encrypt each persona with its own key and destroy the key on delete.
+
+Jarvis is a Raspberry Pi 5. Its Cortex-A76 cores have the ARMv8 crypto
+extensions, so AES costs little CPU there.
+
+## Options compared
+
+| | fscrypt (chosen) | gocryptfs per persona | LUKS loop file per persona |
+| --- | --- | --- | --- |
+| Layer | ext4 native, per directory | FUSE overlay on any filesystem | Block device in a file |
+| Needs | `encrypt` feature on the data ext4 | FUSE in the host, one mount per persona | `dm-crypt`, loop device, a filesystem per persona |
+| Pi 5 cost | Kernel AES with ARMv8 CE, no context switches | FUSE round trips on every I/O, highest CPU | Kernel AES, plus a second filesystem and journal |
+| Size | Grows with the data | Grows with the data | Fixed size, must be grown by hand |
+| Moving parts | Keys in the filesystem keyring, no mounts | A daemon per persona that must outlive every container | Loop device, `cryptsetup open`, mount per persona |
+| Bind mounts | Unchanged: same paths, plaintext while the key is present | Containers must bind the FUSE mount, not the backing dir | Containers must bind the mounted filesystem |
+| Hides | File contents and names | Contents, names, optionally sizes | Everything inside the volume |
+| Crypto-erase | Remove key from kernel and destroy the stored key | Destroy the config/master key | Destroy the LUKS header and key |
+
+fscrypt fits Haven's model best: one key per directory maps to one key per
+persona, no new mounts or daemons, and the existing provisioner checks
+(`require_unmounted`, `0:0:700`) still hold. Its main weakness, visible
+metadata, is listed under [limits](#what-this-does-not-protect).
+
+## Decision
+
+### Filesystem and tools
+
+- The filesystem that holds `$HAVEN_DATA_DIR` must be ext4 with the `encrypt`
+  feature. Enabling it (`tune2fs -O encrypt`) is a one-time owner host step,
+  confirmed in the [pre-implementation gate](#pre-implementation-gate).
+- Policies are fscrypt **v2** with AES-256-XTS for contents and AES-256-CTS for
+  names, padding 32. v1 policies are not used.
+- Haven manages raw keys itself with `fscryptctl` (Debian package). It does not
+  use the `fscrypt` tool's PAM, login protectors or `/.fscrypt` metadata
+  directory.
+
+### Keys and key store
+
+- Each persona gets one random 64-byte fscrypt master key, generated from the
+  kernel CSPRNG when its directory is first encrypted.
+- **Device key.** The key-encryption key is derived with HKDF-SHA256 from the
+  Pi 5's 256-bit OTP private key, read with `rpi-otp-private-key`, with the
+  fixed info string `haven persona key wrap v1`. Programming the OTP key is a
+  **one-time, irreversible hardware write**. It is an owner host step, never run
+  by a script, the deploy path or the admin agent. An all-zero or unreadable OTP
+  key means "not programmed", and every encryption operation refuses to run.
+- **Wrapping.** Each persona key is stored only in wrapped form: AES-256-GCM
+  under the derived key with a fresh 96-bit nonce. The associated data binds
+  the format version, the persona name and the fscrypt key identifier, so a
+  wrapped file cannot be swapped onto another persona. The implementation uses
+  the Debian `python3-cryptography` package, not hand-written crypto.
+- **Store.** `/etc/haven/persona-keys/`, `root:root` `0700`, one
+  `<persona>.key` file per persona, `root:root` `0600`, written with the same
+  stage, `sync` and rename pattern as the reservation ledger. It lies outside
+  `$HAVEN_DATA_DIR`, every persona and container mount, and the backup set
+  (`backup/backup.sh` reads nothing under `/etc/haven`). No container, including
+  `haven-admin`, mounts it.
+- **Handling.** Unwrapped keys exist only in memory. They pass to
+  `fscryptctl add_key` on standard input through a pipe and never appear in a
+  file, argument vector, environment variable, log line or audit record. Logs
+  may record the persona name and the non-secret fscrypt key identifier.
+- Keys are added to the filesystem keyring (`FS_IOC_ADD_ENCRYPTION_KEY`), not a
+  user or session keyring. Every process sees the plaintext while the key is
+  present, so ordinary ownership and modes still separate personas exactly as
+  [ADR-0008](0008-persona-runtime-isolation.md) requires today. Encryption adds
+  no isolation between running personas.
+
+### Provisioning
+
+- **Host switch.** Encryption is off until the owner has completed the host
+  steps and creates the root-owned marker `/etc/haven/persona-encryption`.
+  Until then provisioning is unchanged, and doctor reports each persona as
+  unencrypted.
+- With the marker present, `provision-persona.sh` creates every **new**
+  `<persona>_data` as an empty `root:root` `0700` directory, generates and wraps
+  the key, writes the key file, adds the key, sets the v2 policy on the empty
+  directory, verifies it with `fscryptctl get_policy`, and only then creates the
+  app children. Every child inherits the policy. If any step fails, the
+  directory is removed and provisioning fails. It never falls back to plaintext
+  while the marker is present.
+- App containers keep the same paths and mounts. Nothing in
+  `persona-apps/*/compose.yml` changes.
+- `--check`, `persona-hermes.sh` and `persona-reconcile.sh` refuse to start an
+  encrypted persona whose key is not present (`fscryptctl key_status` is not
+  `Present`). A container on a locked directory would see encoded names and get
+  `ENOKEY` on writes. Refusing is safer than starting it.
+
+### Unlock at boot and app start
+
+- A new oneshot unit, `haven-persona-keys.service`, runs at boot after local
+  filesystems are mounted and before any persona start. For each persona with a
+  key file it unwraps the key, adds it and checks `key_status`. A persona whose
+  key cannot be unwrapped stays locked. The unit fails visibly and the other
+  personas still unlock. There is no owner input and no retry loop.
+- The acceptance criterion "apps work after a reboot with no owner action"
+  needs persona apps to start at boot, which they do not do today (Compose
+  `restart: "no"`, started by deploy or the operator). This ADR proposes a
+  second oneshot, `haven-persona-start.service`, ordered after
+  `haven-persona-keys.service` and `haven-firewall.service`. It runs the
+  existing `scripts/persona-reconcile.sh`, which applies and verifies each
+  persona's firewall before starting its containers. Compose restart policies
+  stay `"no"`, so a Docker restart still cannot race the firewall. See
+  [open owner decisions](#open-owner-decisions).
+
+### Migration of an existing persona
+
+Opt-in, one persona at a time, by an owner-run command:
+
+1. Stop the persona's apps (`persona-hermes.sh down`).
+2. Provision an encrypted staging directory `<persona>_data.encrypting` beside
+   it, with its own new key.
+3. Copy with owners, modes and timestamps kept, without following symlinks or
+   crossing mount points, then compare the trees.
+4. Rename the old directory aside and the staging directory into place. Both
+   are on the same filesystem, and renaming an encrypted directory into an
+   unencrypted parent is allowed.
+5. Run `--check` and reconcile. Remove the old plaintext with #388's secure
+   delete (`shred` plus `fstrim`).
+
+Data written in plaintext before the migration may still survive in flash
+cells. Migration protects everything written afterwards. It cannot crypto-erase
+the plaintext history. Doctor and the command output say so.
+
+### Delete (#388)
+
+#388's delete applies only to a disabled persona, so its containers are already
+stopped. For an encrypted persona, delete and secure delete both crypto-erase:
+
+1. `fscryptctl remove_key`. If the kernel reports the key as incompletely
+   removed because files are still open, stop and report. Do not continue.
+2. Delete the key file and `sync` the store.
+3. Remove the ciphertext tree, then run `fstrim`.
+
+An unencrypted persona keeps #388's `shred` plus `fstrim` fallback with its
+caveat. **Archive** keeps the key: the key file moves with the archive under a
+matching name, and purging the archive later uses the steps above. Removing a
+persona from backups stays #388's separate "Also remove from backups" option.
+There is no key escrow, so there is no other key copy to remove.
+
+### Backup and restore
+
+- restic backs up the **unlocked plaintext view** of each persona, as the
+  persona capture in `backup/backup.sh` does today. restic's repository
+  encryption protects the snapshot. Snapshots contain no fscrypt key material.
+- If an encrypted persona's key is not present at backup time, its capture is
+  marked incomplete. The backup never copies encoded names or ciphertext.
+- Restore onto any Pi provisions the persona afresh there, with a new key
+  wrapped by that Pi's OTP key, then copies the snapshot's plaintext into the
+  new encrypted directory with the existing persona restore steps in
+  `backup/README.md`. No key escrow is needed. Crypto-erase therefore covers
+  this Pi's storage, not R2 snapshots.
+- This is how Haven meets [ADR-0008](0008-persona-runtime-isolation.md)'s rule
+  that backups and restores preserve applicable encryption keys. The persona's
+  encryption is preserved by a fresh key on the destination. The key itself is
+  deliberately not carried, because a backed-up key would survive the crypto-erase
+  on delete.
+
+### Doctor
+
+For each declared persona, doctor reports `encrypted` or `unencrypted`, and for
+an encrypted one whether its key is present. A locked persona, a key file
+without a policy, or a policy without a key file is a failure. A missing or
+all-zero OTP key while the marker is present is a failure. Doctor stays a
+diagnostic, not security assurance.
+
+## What this protects
+
+- **Deleted persona on stolen or discarded storage.** The kernel key is gone
+  and the key file is deleted. Any key-file bytes left in flash are wrapped and
+  useless without the OTP key in that Pi's board.
+- **Live personas on stolen storage alone.** An SD card or SSD removed from
+  Jarvis cannot be decrypted without that Pi's OTP key.
+
+## What this does not protect
+
+- **A running or compromised host.** Root can read the OTP key and every
+  persona's plaintext while the keys are present. Each persona's own UID can
+  read its own plaintext.
+- **The whole device.** Someone with the Pi board and its storage can boot it,
+  and every live persona unlocks. For a deleted persona, if lab-level flash
+  recovery finds the old wrapped key-file bytes, the OTP key unwraps them and
+  the data can be decrypted. The OTP key is write-once, so it cannot be rotated
+  to close this. Without hardware key storage that can be erased, Haven cannot
+  close this gap.
+- **Metadata.** fscrypt hides contents and names, not file sizes (rounded),
+  counts, timestamps, modes, ownership or directory shape.
+- **Data outside `<persona>_data`.** Container writable layers and Docker
+  container logs under `/var/lib/docker`, Caddy and Haven logs, swap on flash
+  and core dumps are not encrypted. Persona apps should keep state in their
+  mounted directories, and swap must be zram or off (checked in the gate).
+- **Plaintext written before migration** (see above) and **R2 backups**, which
+  keep a deleted persona until #388's backup removal or retention expiry.
+
+## Lost keys
+
+- A lost or corrupt key file, or a replaced or failed Pi board, makes the
+  affected personas' on-disk data permanently unreadable. Recovery is a restore
+  from restic onto fresh keys, which loses changes made since the last backup.
+- Doctor's backup-coverage check therefore matters more once personas are
+  encrypted. The persona capture must be `complete` for recovery to work.
+
+## Pre-implementation gate
+
+Before any code PR, the owner confirms on Jarvis with read-only commands, and
+records sanitized results on #389:
+
+1. The filesystem holding `$HAVEN_DATA_DIR` is ext4 (`findmnt -no FSTYPE`) and
+   whether `encrypt` is already in its features (`dumpe2fs -h`).
+2. The running kernel supports fscrypt v2 on that filesystem, including its
+   block size against the Pi 5 kernel's page size.
+3. `rpi-otp-private-key` is available and reports whether a key is programmed,
+   without printing the key.
+4. Swap is zram or disabled.
+
+Enabling `encrypt` and programming the OTP key are separate owner host steps
+that need their own approval. They are not part of this ADR or of any PR. The
+implementation PRs then prove, on a scratch ext4 image in CI or a scratch Pi:
+the provisioning, unlock and refusal behaviour; that persona bind mounts see
+plaintext after unlock; ciphertext without the key; crypto-erase after delete;
+a backup fixture with readable files and no key material; and a restore under a
+different device key.
+
+## Implementation sequence
+
+Each step is its own PR, after this ADR merges:
+
+1. Key tooling, provisioning behind the host marker, `--check` and start
+   refusal, doctor reporting, and the boot units, with offline fixtures.
+2. Backup's locked-persona refusal and the restore steps for encrypted personas.
+3. Opt-in migration command.
+4. Crypto-erase in #388's delete operation.
+
+## Open owner decisions
+
+Merging this ADR approves the design above. These points change existing
+behaviour or accept risk, so they are called out for an explicit decision:
+
+1. **Boot start of persona apps** through `haven-persona-start.service`
+   running `persona-reconcile.sh`. This replaces "persona apps stay stopped
+   after a host restart" and is required by the issue's reboot acceptance.
+2. **Fail-closed host switch.** Once `/etc/haven/persona-encryption` exists,
+   new personas are always encrypted, and provisioning fails rather than
+   creating plaintext.
+3. **Residual risks** listed under [limits](#what-this-does-not-protect),
+   especially the whole-device case for deleted personas and unencrypted Docker
+   layers and logs.
+
+## Rollback
+
+Until the host marker exists, nothing changes. After that, an encrypted
+persona can be returned to plaintext only by the reverse of the migration copy
+while it is unlocked. Removing the units or tooling without doing so leaves
+encrypted personas locked after the next reboot. Rollback of the code therefore
+requires first copying each encrypted persona back to plaintext, or a restore
+from backup.
