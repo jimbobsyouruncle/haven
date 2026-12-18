@@ -31,7 +31,9 @@
 #   7. For each existing clone, BEFORE any fetch, refuses a clone whose git
 #      config embeds a credential in a remote URL (scripts/check-git-remotes.sh).
 #   8. Clones missing repos and refreshes existing ones fast-forward only. It
-#      never hard-resets and never deletes anything.
+#      never hard-resets and never deletes anything. A failed clone or refresh
+#      logs the failing git step and git's first error line, with any URL
+#      credential redacted (scripts/lib/git-reason.sh).
 #   9. Writes INVENTORY.md atomically: one row per repo with the default
 #      branch, HEAD short SHA, status and last sync time (UTC).
 #
@@ -61,7 +63,8 @@
 #                        writes no file: it does not create AGENT_REPOS_DIR and
 #                        puts its throwaway API-page scratch in ${TMPDIR:-/tmp}.
 #   --check              Offline. Read INVENTORY.md and verify each listed dir
-#                        exists and its HEAD still matches. Uses no network and
+#                        exists and its HEAD still matches. Names every
+#                        skipped, stale or errored row. Uses no network and
 #                        writes nothing.
 #   --max-age-hours N    Freshness threshold for --check, in hours. Default 48.
 #                        Also read from AGENT_REPOS_MAX_AGE_HOURS.
@@ -109,6 +112,8 @@ set -Eeuo pipefail
 HAVEN_LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/lib" && pwd)"
 # shellcheck source=scripts/lib/haven-env.sh
 source "${HAVEN_LIB_DIR}/haven-env.sh"
+# shellcheck source=scripts/lib/git-reason.sh
+source "${HAVEN_LIB_DIR}/git-reason.sh"
 
 # --- Output helpers (match install.sh / setup-agent-workspace.sh) ----------
 if [[ -t 1 ]]; then
@@ -333,6 +338,14 @@ run_check() {
       skipped:*) skip=$((skip + 1)) ;;
       stale) stale=$((stale + 1)) ;;
       error) errors=$((errors + 1)) ;;
+    esac
+    # Name every row that is not a plain success, so a caller (or doctor's
+    # follow-up hint) can see WHICH repos need attention, not just how many.
+    case "$status" in
+      skipped:*|stale|error) warn "check: ${name}: ${status}" ;;
+      *) if [[ "$head" == "-" || -z "$head" || "$cur" == "-" ]]; then
+           warn "check: ${name}: no recorded HEAD"
+         fi ;;
     esac
   done < <(grep '^|' "$inv" 2>/dev/null || true)
 
@@ -668,11 +681,16 @@ for full in "${FULLNAMES[@]}"; do
     fi
 
     # -c core.hooksPath=/dev/null on every git call: a repository must never be
-    # able to run code on the host through a hook.
+    # able to run code on the host through a hook. Each step's stderr is kept
+    # so a failure names the step and git's first error line (credential-free).
     head_before="$(git -C "$dest" rev-parse HEAD 2>/dev/null || true)"
-    if git -C "$dest" -c core.hooksPath=/dev/null fetch --no-tags --prune origin >/dev/null 2>&1 \
-       && git -C "$dest" -c core.hooksPath=/dev/null checkout --detach "$branch" >/dev/null 2>&1 \
-       && git -C "$dest" -c core.hooksPath=/dev/null merge --ff-only "origin/${branch}" >/dev/null 2>&1; then
+    step=""; git_err=""
+    if step="fetch" \
+       && git_err="$(GIT_TERMINAL_PROMPT=0 git -C "$dest" -c core.hooksPath=/dev/null fetch --no-tags --prune origin 2>&1 >/dev/null)" \
+       && step="checkout ${branch}" \
+       && git_err="$(git -C "$dest" -c core.hooksPath=/dev/null checkout --detach "$branch" 2>&1 >/dev/null)" \
+       && step="merge --ff-only origin/${branch}" \
+       && git_err="$(git -C "$dest" -c core.hooksPath=/dev/null merge --ff-only "origin/${branch}" 2>&1 >/dev/null)"; then
       head_after="$(git -C "$dest" rev-parse HEAD 2>/dev/null || true)"
       if [[ -n "$head_before" && "$head_before" == "$head_after" ]]; then
         ok "${name} already up to date (${branch})"
@@ -684,7 +702,7 @@ for full in "${FULLNAMES[@]}"; do
         inv_add "$name" "$branch" "$(sha_short "$dest")" "updated" "$run_time"
       fi
     else
-      warn "Failed to refresh ${name} (${branch})."
+      warn "Failed to refresh ${name} (${branch}) at ${step}: $(git_reason "$git_err")"
       n_failed=$((n_failed + 1))
       inv_add "$name" "$branch" "$(sha_short "$dest")" "error" "$run_time"
     fi
@@ -701,21 +719,21 @@ for full in "${FULLNAMES[@]}"; do
   # Clone. No hooks (core.hooksPath=/dev/null), core.symlinks=false, no tags,
   # no submodules and no LFS smudge -- none of these may run code, plant a
   # symlink, or fetch extra data. Single branch keeps it to the default one.
-  if GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 \
+  if git_err="$(GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 \
        git -c core.hooksPath=/dev/null -c core.symlinks=false clone \
          --single-branch --branch "$branch" --no-recurse-submodules --no-tags \
-         "$url" "$dest" >/dev/null 2>&1; then
+         "$url" "$dest" 2>&1 >/dev/null)"; then
     git -C "$dest" config core.symlinks false 2>/dev/null || true
     ok "Cloned ${name} (${branch})"
     n_cloned=$((n_cloned + 1))
     inv_add "$name" "$branch" "$(sha_short "$dest")" "cloned" "$run_time"
   else
-    warn "Failed to clone ${name} (${branch})."
+    warn "Failed to clone ${name} (${branch}): $(git_reason "$git_err")"
     n_failed=$((n_failed + 1))
     inv_add "$name" "$branch" "-" "error" "$run_time"
   fi
 done
-unset owner name branch dest url full
+unset owner name branch dest url full step git_err
 
 # --- Stale: a real clone on disk that is no longer in the inventory --------
 # Only directories that are actually git clones count. A non-git directory is

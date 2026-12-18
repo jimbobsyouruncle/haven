@@ -44,6 +44,8 @@ set -Eeuo pipefail
 HAVEN_LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/lib" && pwd)"
 # shellcheck source=scripts/lib/haven-env.sh
 source "${HAVEN_LIB_DIR}/haven-env.sh"
+# shellcheck source=scripts/lib/git-reason.sh
+source "${HAVEN_LIB_DIR}/git-reason.sh"
 
 NON_INTERACTIVE=0
 CHECK_ONLY=0
@@ -177,8 +179,10 @@ if [[ -d "$WORKSPACE/.git" ]]; then
   # Refresh so the root copy of AGENTS.md (and everything else) does not go
   # stale. The hook path is disabled so a hostile or broken hook cannot run as
   # this user during the fetch. A failed fetch warns and does not abort, so a
-  # deploy with no network still completes; install.sh keeps going.
-  if workspace_git -C "$WORKSPACE" fetch --no-tags origin; then
+  # deploy with no network still completes; install.sh keeps going. Its
+  # stderr is kept so the warning names git's first error line, with any URL
+  # credential redacted, instead of echoing raw git output.
+  if git_err="$(workspace_git -C "$WORKSPACE" fetch --no-tags origin 2>&1 >/dev/null)"; then
     default_ref="$(workspace_git -C "$WORKSPACE" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)"
     default_branch="${default_ref#origin/}"
     current_branch="$(workspace_git -C "$WORKSPACE" symbolic-ref --short HEAD 2>/dev/null || true)"
@@ -193,14 +197,20 @@ if [[ -d "$WORKSPACE/.git" ]]; then
     else
       # Clean tree on the default branch: fast-forward only. Never reset,
       # stash, check out over changes, or delete anything.
-      if workspace_git -C "$WORKSPACE" merge --ff-only "origin/${default_branch}" >/dev/null 2>&1; then
+      if git_err="$(workspace_git -C "$WORKSPACE" merge --ff-only "origin/${default_branch}" 2>&1 >/dev/null)"; then
         ok "Agent workspace refreshed to the latest ${default_branch}"
       else
-        warn "Could not fast-forward ${WORKSPACE}; skipping refresh."
+        warn "Could not fast-forward ${WORKSPACE} (merge --ff-only origin/${default_branch}: $(git_reason "$git_err")); skipping refresh."
       fi
     fi
   else
-    warn "Fetch failed for ${WORKSPACE}; continuing with the existing clone."
+    reason="$(git_reason "$git_err")"
+    warn "Fetch failed for ${WORKSPACE} (fetch: ${reason}); continuing with the existing clone."
+    case "$reason" in
+      *"insufficient permission"*|*"Permission denied"*)
+        warn "Some of ${WORKSPACE}/.git is not writable by the account that runs workspace git. List the entries it does not own with: sudo find ${WORKSPACE}/.git ! -uid ${runtime_uid:-$(id -u)} -printf '%u:%g %m %p\\n' | head"
+        ;;
+    esac
   fi
 
 elif [[ -e "$WORKSPACE" ]]; then
