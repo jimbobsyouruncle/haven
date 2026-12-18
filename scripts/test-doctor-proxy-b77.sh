@@ -30,6 +30,12 @@
 #            port-80 200 on TLS off is NOT a failure;
 #     (vi)  the check never treats 401/403 as a pass where the port-80 rule
 #            never did: it is a warn, exactly like the check it replaces.
+#     (vii) the haven-admin console (#378): with TLS, AUTH_ENABLED and the
+#            identity set, a healthy container passes and a missing or
+#            unhealthy one fails; a signed-out admin.<TLS_DOMAIN> answering a
+#            302 to the apex login passes, a 200 fails, a 302 elsewhere warns;
+#            with the console not configured nothing is probed and a leftover
+#            container warns.
 #
 # USAGE:
 #   bash scripts/test-doctor-proxy-b77.sh [path-to-doctor.sh]
@@ -154,6 +160,7 @@ case "$me" in
       "https://${FIX_TLS_DOMAIN}/")                fin="${FIX_HTTPS_APEX_ROOT:-200}" ;;
       "https://status.${FIX_TLS_DOMAIN}/status/healthz") fin="${FIX_HTTPS_STATUS:-200}" ;;
       "https://hermes.${FIX_TLS_DOMAIN}/")         fin="${FIX_HTTPS_HERMES:-200}" ;;
+      "https://admin.${FIX_TLS_DOMAIN}/")          fin="${FIX_HTTPS_ADMIN:-200}" ;;
     esac
     [[ -z "$fin" ]] && fin=200
     # The Location header, as curl's %{redirect_url} reports it (absolute,
@@ -161,6 +168,7 @@ case "$me" in
     # {host} is replaced with the host actually requested, so one fixture value
     # can express "the same host" for every route without naming each one.
     floc="${FIX_HTTPS_LOC//\{host\}/$host}"
+    [[ "$host" == "admin.${FIX_TLS_DOMAIN}" ]] && floc="${FIX_HTTPS_ADMIN_LOC:-}"
     rw="code"
     for a in "$@"; do
       case "$a" in *'%{redirect_url}'*) rw="loc" ;; esac
@@ -196,6 +204,11 @@ case "$me" in
       [[ -n "${FIX_SANDBOXES:-}" ]] || exit 0
       tr ' ' '\n' <<<"$FIX_SANDBOXES"
       exit 0
+    fi
+    # The console container exists only when the fixture names its state.
+    if [[ "${*: -1}" == haven-admin ]]; then
+      [[ -n "${FIX_ADMIN_STATE:-}" ]] || exit 1
+      printf '%s\n' "$FIX_ADMIN_STATE"; exit 0
     fi
     tmpl=""; prev=""
     for a in "$@"; do [[ "$prev" == "-f" ]] && tmpl="$a"; prev="$a"; done
@@ -342,6 +355,7 @@ OPENHANDS_SANDBOX_HOST=example.test
 OPENHANDS_STATE_DIR=$WORK/ohstate
 TLS_ENABLED=$on
 TLS_DOMAIN=$dom
+${EXTRA_ENV:-}
 EOF
   chmod 600 "$APPD/.env"
 }
@@ -725,6 +739,84 @@ if grep -q 'over HTTPS returned a redirect (HTTP 308)' "$OUT"; then
 else
   fail "B86: a 308 over HTTPS was not refused"
 fi
+
+# --- (vii) the haven-admin console (#378) ----------------------------------
+HEALTHY_HTTPS=(FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX"
+  FIX_HTTPS_APEX_STATUS=200 FIX_HTTPS_APEX_HUB=200 FIX_HTTPS_APEX_APP=200
+  FIX_HTTPS_APEX_HEALTH=200 FIX_HTTPS_APEX_OPENWEBUI=200 FIX_HTTPS_APEX_ROOT=200
+  FIX_HTTPS_STATUS=200 FIX_HTTPS_HERMES=200 FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200)
+ADMIN_LOGIN="https://${TLS_DOMAIN_FIX}/auth/login?next=%2F"
+EXTRA_ENV=$'AUTH_ENABLED=on\nHAVEN_ADMIN_UID=990\nHAVEN_ADMIN_GID=990' write_env_tls yes
+
+run_doctor admin-ok "$APPD/doctor.sh" "${HEALTHY_HTTPS[@]}" \
+  FIX_ADMIN_STATE=running:healthy FIX_HTTPS_ADMIN=302 FIX_HTTPS_ADMIN_LOC="$ADMIN_LOGIN" \
+  FIX_CURL_LOG="$WORK/curl.admin-ok"
+if grep -q 'haven-admin console running and healthy' "$OUT"; then
+  pass "admin: a running, healthy console passes"
+else
+  fail "admin: a running, healthy console did not pass"
+fi
+if grep -q "signed-out https://admin.${TLS_DOMAIN_FIX}/ is sent to the Haven login" "$OUT"; then
+  pass "admin: a signed-out 302 to the apex login passes"
+else
+  fail "admin: a signed-out 302 to the apex login did not pass"
+fi
+if grep -q -- "--resolve admin.${TLS_DOMAIN_FIX}:443:" "$WORK/curl.admin-ok" &&
+   ! grep -qE -- '(^| )(-L|--location)( |$)' "$WORK/curl.admin-ok"; then
+  pass "admin: the probe pins admin.<TLS_DOMAIN> to this host and never follows"
+else
+  fail "admin: the probe did not pin admin.<TLS_DOMAIN> or followed a redirect"
+fi
+
+run_doctor admin-open "$APPD/doctor.sh" "${HEALTHY_HTTPS[@]}" \
+  FIX_ADMIN_STATE=running:healthy FIX_HTTPS_ADMIN=200
+if grep -q "Proxy: signed-out https://admin.${TLS_DOMAIN_FIX}/ was served (HTTP 200)" "$OUT" &&
+   (( FAILED > 0 )); then
+  pass "admin: a signed-out 200 (the console without the login) fails"
+else
+  fail "admin: a signed-out 200 was not reported as a failure"
+fi
+
+run_doctor admin-other-login "$APPD/doctor.sh" "${HEALTHY_HTTPS[@]}" \
+  FIX_ADMIN_STATE=running:healthy FIX_HTTPS_ADMIN=302 \
+  FIX_HTTPS_ADMIN_LOC="https://evil.example.test/auth/login"
+if grep -q "signed-out https://admin.${TLS_DOMAIN_FIX}/ returned HTTP 302, expected a 302 to the Haven login" "$OUT" &&
+   ! grep -q 'is sent to the Haven login' "$OUT"; then
+  pass "admin: a 302 to any other login host is never a pass"
+else
+  fail "admin: a 302 to another host was accepted or not reported"
+fi
+
+run_doctor admin-missing "$APPD/doctor.sh" "${HEALTHY_HTTPS[@]}" \
+  FIX_HTTPS_ADMIN=302 FIX_HTTPS_ADMIN_LOC="$ADMIN_LOGIN"
+if grep -q 'haven-admin console does not exist' "$OUT"; then
+  pass "admin: a configured console with no container fails"
+else
+  fail "admin: a configured console with no container did not fail"
+fi
+run_doctor admin-unhealthy "$APPD/doctor.sh" "${HEALTHY_HTTPS[@]}" \
+  FIX_ADMIN_STATE=running:unhealthy FIX_HTTPS_ADMIN=302 FIX_HTTPS_ADMIN_LOC="$ADMIN_LOGIN"
+if grep -q 'haven-admin console is running:unhealthy' "$OUT"; then
+  pass "admin: an unhealthy console fails"
+else
+  fail "admin: an unhealthy console did not fail"
+fi
+
+# Not configured (AUTH_ENABLED off): nothing is probed; a leftover container warns.
+EXTRA_ENV=$'AUTH_ENABLED=off\nHAVEN_ADMIN_UID=990\nHAVEN_ADMIN_GID=990' write_env_tls yes
+run_doctor admin-off "$APPD/doctor.sh" "${HEALTHY_HTTPS[@]}" FIX_CURL_LOG="$WORK/curl.admin-off"
+if ! grep -q 'admin\.' "$WORK/curl.admin-off" && ! grep -q 'haven-admin console' "$OUT"; then
+  pass "admin: with AUTH_ENABLED off nothing is probed or reported"
+else
+  fail "admin: with AUTH_ENABLED off the console was probed or reported"
+fi
+run_doctor admin-leftover "$APPD/doctor.sh" "${HEALTHY_HTTPS[@]}" FIX_ADMIN_STATE=running:healthy
+if grep -q 'haven-admin console exists (running:healthy) but is not configured' "$OUT"; then
+  pass "admin: a leftover console without the login warns"
+else
+  fail "admin: a leftover console without the login did not warn"
+fi
+EXTRA_ENV="" write_env_tls yes
 
 # --- fail-before: the same assertions against the unpatched doctor --------
 # Only possible when the caller points this harness at a real base file, so

@@ -295,6 +295,22 @@ container_env() {
 # identity settings, the stack file holds the runtime config and secrets. When
 # the two resolve to the same path, passing it twice is accepted.
 COMPOSE_CMD="docker compose -p haven --env-file ${HAVEN_ENV_FILE} --env-file ${ENV_FILE} --project-directory ${APP_DIR} -f ${APP_DIR}/docker-compose.yml -f ${APP_DIR}/openhands/docker-compose.openhands.yml -f ${APP_DIR}/hermes/docker-compose.hermes.yml"
+# The haven-admin console overlay (ADR-0009, #378) is part of the stack only
+# when install.sh deploys it: TLS and AUTH_ENABLED on and the haven-admin
+# identity in the env file. The same predicate as install.sh.
+ADMIN_CONSOLE_ON=0
+case "$(env_get TLS_ENABLED)" in
+  1|yes|YES|Yes|true|TRUE|True)
+    case "$(env_get AUTH_ENABLED)" in
+      1|yes|YES|Yes|true|TRUE|True|on|ON|On)
+        if [[ -n "$(env_get HAVEN_ADMIN_UID)" && -n "$(env_get HAVEN_ADMIN_GID)" ]]; then
+          ADMIN_CONSOLE_ON=1
+        fi ;;
+    esac ;;
+esac
+if (( ADMIN_CONSOLE_ON )); then
+  COMPOSE_CMD+=" -f ${APP_DIR}/admin/docker-compose.admin.yml"
+fi
 
 (( QUIET )) || {
   printf '%s\n' "============================================================"
@@ -722,6 +738,22 @@ if grep -Fq '  canvas:' "$APP_DIR/docker-compose.yml"; then
   fi
 fi
 
+# --- haven-admin console (ADR-0009, #378) ------------------------------------
+# Diagnostics only, not security assurance. Deployed: the container must run
+# and pass its health check. Not deployed: a leftover container is reported.
+ADMIN_STATE="$(docker inspect -f '{{.State.Status}}:{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' haven-admin 2>/dev/null || true)"
+if (( ADMIN_CONSOLE_ON )); then
+  case "$ADMIN_STATE" in
+    running:healthy) pass "haven-admin console running and healthy" ;;
+    running:starting) warn "haven-admin console still starting" "Give it a minute, then re-run this check." ;;
+    "") fail "haven-admin console does not exist" "TLS, AUTH_ENABLED and the haven-admin identity are set, so it should run. Re-run ./install.sh." ;;
+    *) fail "haven-admin console is ${ADMIN_STATE}" "Check: docker logs --tail 50 haven-admin; journalctl -u haven-admin-agent" ;;
+  esac
+elif [[ -n "$ADMIN_STATE" ]]; then
+  warn "haven-admin console exists (${ADMIN_STATE}) but is not configured" \
+       "It needs TLS, AUTH_ENABLED=on and the haven-admin identity. Re-run ./install.sh to remove it."
+fi
+
 # --- Hermes :: shellcheck is present in the image ----------------------------
 # The repo's own shell lint and the hermes harnesses assume shellcheck is in the
 # image: it is an apt package in the root layer, and the runtime uid cannot add
@@ -1111,6 +1143,28 @@ if (( PROXY_TLS_ON )); then
                    "Plain HTTP must not serve content when TLS is on. Check status/Caddyfile and: docker logs --tail 30 haven-proxy" ;;
       esac
     }
+    # The admin console (#378): a signed-out request must be sent to the
+    # Haven login, never served. Diagnostics only: this runs from the host, so
+    # it cannot show the LAN/tailnet allowlist refusing other networks.
+    if (( ADMIN_CONSOLE_ON )); then
+      admin_host="admin.${PROXY_TLS_DOMAIN}"
+      admin_code="$(proxy_https_code "https://${admin_host}/" "$admin_host")"
+      admin_loc=""
+      if [[ "$admin_code" == "302" ]]; then
+        admin_loc="$(proxy_https_location "https://${admin_host}/" "$admin_host")"
+      fi
+      if [[ "$admin_code" == "302" && "${admin_loc%%\?*}" == "https://${PROXY_TLS_DOMAIN}/auth/login" ]]; then
+        pass "Proxy: signed-out https://${admin_host}/ is sent to the Haven login (HTTP 302)"
+      elif [[ "$admin_code" == 2* ]]; then
+        fail "Proxy: signed-out https://${admin_host}/ was served (HTTP ${admin_code}) without the Haven login" \
+             "The console must sit behind the login. Check AUTH_ENABLED and status/Caddyfile (import auth before the admin route), then re-run ./install.sh."
+      else
+        warn "Proxy: signed-out https://${admin_host}/ returned HTTP ${admin_code:-none}, expected a 302 to the Haven login" \
+             "Check: docker logs --tail 30 haven-proxy; docker logs --tail 30 haven-admin"
+      fi
+      unset admin_host admin_code admin_loc
+    fi
+
     proxy_http_redirect_only "${PROXY_TLS_DOMAIN}" /hub
     proxy_http_redirect_only "status.${PROXY_TLS_DOMAIN}" /status/healthz
     proxy_http_redirect_only "hermes.${PROXY_TLS_DOMAIN}" /

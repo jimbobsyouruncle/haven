@@ -950,6 +950,158 @@ for d in "$HAVEN_OLLAMA_DATA_DIR" "$HAVEN_WEBUI_DATA_DIR" "$HAVEN_HERMES_DATA_DI
 done
 
 # ---------------------------------------------------------------------------
+# STEP 7b. The haven-admin console identity (ADR-0009, #378)
+# ---------------------------------------------------------------------------
+# The web console (admin/docker-compose.admin.yml) runs as the dedicated system
+# account haven-admin. It belongs to no persona and nothing else uses its UID or
+# GID: the agent accepts that UID on its socket, and the socket directory and
+# socket carry that GID. The account is created once, like a persona account
+# (UID = GID from the free system range, no home, no login, locked password),
+# and validated on every deploy. It is never deleted, so its IDs are never
+# reused.
+#
+# Allocation holds the persona provisioning lock on HAVEN_DATA_DIR and skips
+# every ID in the persona reservation ledger, so the two never pick the same
+# pair. A persona named "admin" maps to the same account name; its reservation
+# makes this step refuse, and provision-persona.sh refuses an existing account
+# that has no reservation.
+#
+# Fail-safe: any problem warns and leaves HAVEN_ADMIN_UID/GID empty. The console
+# is then not deployed and the agent stays root-only. Never sudo, never dies.
+ADMIN_IDENTITY_REASON=""
+admin_identity_check() {  # validate the existing account; sets the IDs
+  local account=haven-admin user group shadow passwd_entries group_entries
+  local name uid gid home login_shell gname ggid members password used n
+  user="$(getent passwd "$account")" || user=""
+  group="$(getent group "$account")" || group=""
+  if [[ -z "$user" || -z "$group" ]]; then
+    ADMIN_IDENTITY_REASON=partial_identity; return 1
+  fi
+  IFS=: read -r name _ uid gid _ home login_shell <<< "$user"
+  IFS=: read -r gname _ ggid members <<< "$group"
+  shadow="$(getent shadow "$account")" || shadow=""
+  IFS=: read -r _ password _ <<< "$shadow"
+  if [[ "$name" != "$account" || "$gname" != "$account" ||
+        ! "$uid" =~ ^[1-9][0-9]*$ || "$gid" != "$ggid" || ! "$gid" =~ ^[1-9][0-9]*$ ||
+        "$home" != /nonexistent || "$login_shell" != /usr/sbin/nologin ||
+        -n "$members" || ( "$password" != '!'* && "$password" != '*'* ) ]]; then
+    ADMIN_IDENTITY_REASON=unexpected_account; return 1
+  fi
+  passwd_entries="$(getent passwd)" || passwd_entries=""
+  group_entries="$(getent group)" || group_entries=""
+  if [[ -z "$passwd_entries" || -z "$group_entries" ]]; then
+    ADMIN_IDENTITY_REASON=nss; return 1
+  fi
+  # Nothing else may share the UID or GID, and the account is in no other group.
+  if ! awk -F: -v a="$account" -v u="$uid" -v g="$gid" \
+         '$1 != a && ($3 == u || $4 == g) {exit 1}' <<< "$passwd_entries" ||
+     ! awk -F: -v a="$account" -v g="$gid" '
+         $1 != a && $3 == g {exit 1}
+         {n = split($4, m, ","); for (i = 1; i <= n; i++) if (m[i] == a) exit 1}
+       ' <<< "$group_entries"; then
+    ADMIN_IDENTITY_REASON=shared_id; return 1
+  fi
+  for used in "${ADMIN_RESERVED_IDS[@]}"; do
+    if [[ "$used" == "$uid" || "$used" == "$gid" ]]; then
+      ADMIN_IDENTITY_REASON=shared_id; return 1
+    fi
+  done
+  for n in "${!ADMIN_LEDGER_IDS[@]}"; do
+    if [[ "$n" == "$uid" || "$n" == "$gid" ]]; then
+      ADMIN_IDENTITY_REASON=persona_id; return 1
+    fi
+  done
+  HAVEN_ADMIN_UID="$uid" HAVEN_ADMIN_GID="$gid"
+}
+
+admin_identity_resolve() {  # under the lock: validate, or create then validate
+  local account=haven-admin ledger="${HAVEN_DATA_DIR}/.persona-identities"
+  local user group passwd_entries group_entries pname puid pgid candidate=""
+  local -A taken=()
+  ADMIN_LEDGER_IDS=()
+  if [[ -e "$ledger" || -L "$ledger" ]]; then
+    if [[ -L "$ledger" || ! -f "$ledger" || ! -r "$ledger" ]]; then
+      ADMIN_IDENTITY_REASON=ledger; return 1
+    fi
+    while IFS=: read -r pname puid pgid; do
+      if [[ "$pname" == admin ]]; then ADMIN_IDENTITY_REASON=persona_admin; return 1; fi
+      if [[ "$puid" =~ ^[0-9]+$ ]]; then ADMIN_LEDGER_IDS[$puid]=1; fi
+      if [[ "$pgid" =~ ^[0-9]+$ ]]; then ADMIN_LEDGER_IDS[$pgid]=1; fi
+    done < "$ledger"
+  fi
+  user="$(getent passwd "$account")" || user=""
+  group="$(getent group "$account")" || group=""
+  if [[ -n "$user$group" ]]; then
+    admin_identity_check
+    return
+  fi
+  passwd_entries="$(getent passwd)" || passwd_entries=""
+  group_entries="$(getent group)" || group_entries=""
+  if [[ -z "$passwd_entries" || -z "$group_entries" ]]; then
+    ADMIN_IDENTITY_REASON=nss; return 1
+  fi
+  [[ -x /usr/sbin/nologin ]] || { ADMIN_IDENTITY_REASON=nologin_missing; return 1; }
+  while IFS=: read -r _ _ puid pgid _; do
+    taken[${puid:-x}]=1 taken[${pgid:-x}]=1
+  done <<< "$passwd_entries"
+  while IFS=: read -r _ _ pgid _; do taken[${pgid:-x}]=1; done <<< "$group_entries"
+  for puid in "${!ADMIN_LEDGER_IDS[@]}" "${ADMIN_RESERVED_IDS[@]}"; do taken[$puid]=1; done
+  # The same low system range and the same both-namespace test as personas.
+  for ((puid = 999; puid >= 100; puid--)); do
+    if [[ -v "taken[$puid]" ]]; then continue; fi
+    if [[ -z "$(getent passwd "$puid")$(getent group "$puid")" ]]; then
+      candidate="$puid"; break
+    fi
+  done
+  [[ -n "$candidate" ]] || { ADMIN_IDENTITY_REASON=no_free_id; return 1; }
+  if ! groupadd --system --gid "$candidate" -- "$account" ||
+     ! useradd --system --uid "$candidate" --gid "$candidate" --no-user-group \
+         --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin -- "$account"; then
+    ADMIN_IDENTITY_REASON=create_failed; return 1
+  fi
+  event "admin_identity_created" "uid=${candidate}"
+  admin_identity_check
+}
+
+ensure_admin_identity() {
+  local lock_fd id rc=0
+  HAVEN_ADMIN_UID="" HAVEN_ADMIN_GID="" ADMIN_IDENTITY_REASON=""
+  # Numbers other Haven identities already use, account or not.
+  ADMIN_RESERVED_IDS=(0)
+  for id in "${HAVEN_UID:-}" "${HAVEN_GID:-}" "${STATUS_UID:-}" "${STACK_GID:-}" \
+            "${DOCKER_GID:-}" "${BACKUP_GROUP_GID_DEFAULT:-}" "${CANVAS_UID:-}" "${CANVAS_GID:-}"; do
+    if [[ "$id" =~ ^[0-9]+$ ]]; then ADMIN_RESERVED_IDS+=("$id"); fi
+  done
+  declare -gA ADMIN_LEDGER_IDS=()
+  if [[ "$(id -u)" != 0 ]]; then
+    log "The haven-admin console identity needs root; the console is not deployed by this run."
+    event "admin_identity_skipped" "reason=not_root"
+    return 0
+  fi
+  if [[ -L "$HAVEN_DATA_DIR" || ! -d "$HAVEN_DATA_DIR" ]] ||
+     ! exec {lock_fd}<"$HAVEN_DATA_DIR"; then
+    ADMIN_IDENTITY_REASON=data_dir
+  elif ! flock -x -w 60 "$lock_fd"; then
+    exec {lock_fd}<&-
+    ADMIN_IDENTITY_REASON=lock_busy
+  else
+    admin_identity_resolve || rc=$?
+    exec {lock_fd}<&-
+  fi
+  if [[ -n "$ADMIN_IDENTITY_REASON" ]] || (( rc != 0 )); then
+    HAVEN_ADMIN_UID="" HAVEN_ADMIN_GID=""
+    warn "The haven-admin console identity is unusable (${ADMIN_IDENTITY_REASON:-error}); the console is not deployed and the admin agent stays root-only."
+    event "admin_identity_failed" "reason=${ADMIN_IDENTITY_REASON:-error}"
+    return 0
+  fi
+  ok "haven-admin console identity: uid=${HAVEN_ADMIN_UID} gid=${HAVEN_ADMIN_GID}"
+  event "admin_identity_ok" "uid=${HAVEN_ADMIN_UID}"
+  return 0
+}
+ensure_admin_identity || true
+export HAVEN_ADMIN_UID HAVEN_ADMIN_GID
+
+# ---------------------------------------------------------------------------
 # STEP 8. Write .env
 # ---------------------------------------------------------------------------
 log "Writing ${ENV_FILE} ..."
@@ -1074,6 +1226,12 @@ CANVAS_GID=${CANVAS_GID:-}
 CANVAS_SESSION_KEY=${CANVAS_SESSION_KEY:-}
 CANVAS_STATE_KEY=${CANVAS_STATE_KEY:-}
 CANVAS_PASSWORD_HASH=$(tls_compose_escape "${CANVAS_PASSWORD_HASH:-}")
+
+# --- haven-admin web console (ADR-0009, #378) --------------------------------
+# The dedicated haven-admin account, validated by install.sh on every run (not
+# a secret). Empty keeps the console undeployed and the admin agent root-only.
+HAVEN_ADMIN_UID=${HAVEN_ADMIN_UID}
+HAVEN_ADMIN_GID=${HAVEN_ADMIN_GID}
 
 # --- Docker build-cache cap ------------------------------------------------
 # haven-docker-prune.timer runs scripts/prune-docker-cache.sh daily at
@@ -1907,10 +2065,12 @@ verify_secret_guard_integrity() {
 # this checkout, replaced atomically, enabled and restarted on every deploy so
 # the running agent matches the tree.
 #
-# The socket directory ${HAVEN_DATA_DIR}/admin-agent is root:root 0750. Until
-# the haven-admin identity exists (#348) only root can connect, through the
-# haven-admin CLI. This step never writes /etc/haven/admin-agent.env; without
-# it the agent accepts UID 0 only.
+# The socket directory ${HAVEN_DATA_DIR}/admin-agent is root:<admin GID> 0750,
+# and the root-owned 0600 /etc/haven/admin-agent.env names the haven-admin UID
+# and GID (STEP 7b), so the agent also accepts the console's peer UID and makes
+# its socket 0660 with that group. The file holds no secret. Without a usable
+# identity the directory is root:root 0750 and the file is removed, so only
+# root can connect, through the haven-admin CLI.
 #
 # The restart holds /run/haven-persona-apply.lock, which every agent write job
 # holds until it ends, so a deploy never kills a persona change halfway. If a
@@ -1922,16 +2082,20 @@ verify_secret_guard_integrity() {
 # daemon-reload. Declarations and Haven keep working (ADR-0009).
 #
 # Fail-safe like the units above: never sudo, never dies, never changes this
-# script's exit status. HAVEN_SYSTEMD_UNIT_DIR is the same harness-only
-# override scripts/test-deploy-wiring-install.sh uses.
+# script's exit status. HAVEN_SYSTEMD_UNIT_DIR and HAVEN_ADMIN_AGENT_ENV are
+# harness-only overrides for scripts/test-deploy-wiring-install.sh.
 install_admin_agent() {
   local unit="haven-admin-agent.service"
   local unit_dir="${HAVEN_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
   local source_file="${APP_DIR}/admin/agent/${unit}"
   local target_file="${unit_dir}/${unit}"
   local sock_dir="${HAVEN_DATA_DIR}/admin-agent"
+  local agent_env="${HAVEN_ADMIN_AGENT_ENV:-/etc/haven/admin-agent.env}"
   local lock="/run/haven-persona-apply.lock"
-  local rendered parent_state rc=0
+  local rendered parent_state env_dir_state sock_gid=0 rc=0
+  if [[ -n "${HAVEN_ADMIN_UID:-}" && -n "${HAVEN_ADMIN_GID:-}" ]]; then
+    sock_gid="$HAVEN_ADMIN_GID"
+  fi
 
   if [[ "$(id -u)" != "0" ]]; then
     warn "${unit} needs root to install into ${unit_dir}; not calling sudo."
@@ -1968,10 +2132,38 @@ install_admin_agent() {
     event "admin_agent_install_failed" "reason=unsafe_socket_dir"
     return 0
   fi
-  if ! install -d -o root -g root -m 0750 "$sock_dir" ||
-     [[ "$(stat -c '%u %g %a' -- "$sock_dir" 2>/dev/null)" != "0 0 750" ]]; then
-    warn "Could not create ${sock_dir} as root:root 0750."
+  if ! install -d -o root -g "$sock_gid" -m 0750 "$sock_dir" ||
+     [[ "$(stat -c '%u %g %a' -- "$sock_dir" 2>/dev/null)" != "0 ${sock_gid} 750" ]]; then
+    warn "Could not create ${sock_dir} as root:${sock_gid} 0750."
     event "admin_agent_install_failed" "reason=socket_dir"
+    return 0
+  fi
+  # admin-agent.env: written only with a usable identity, removed otherwise.
+  # Its directory must be root-owned with no group or other write, and the path
+  # must not be a symlink or anything but a regular file.
+  env_dir_state="$(stat -c '%u %g %a' -- "${agent_env%/*}" 2>/dev/null)" || env_dir_state=""
+  if [[ -L "${agent_env%/*}" || ! "$env_dir_state" =~ ^0\ [0-9]+\ [0-7]*[0145][0145]$ ]] ||
+     [[ -L "$agent_env" ]] || { [[ -e "$agent_env" ]] && [[ ! -f "$agent_env" ]]; }; then
+    warn "Not installing ${unit}: ${agent_env} or its directory is not a safe root-owned path."
+    event "admin_agent_install_failed" "reason=unsafe_env_file"
+    return 0
+  fi
+  if (( sock_gid != 0 )); then
+    if ! { ( umask 077
+             { printf '# Written by install.sh (ADR-0009, #378). Not a secret.\n'
+               printf 'HAVEN_ADMIN_UID=%s\nHAVEN_ADMIN_GID=%s\n' "$HAVEN_ADMIN_UID" "$HAVEN_ADMIN_GID"
+             } > "${agent_env}.tmp" ) &&
+           chown root:root "${agent_env}.tmp" &&
+           chmod 0600 "${agent_env}.tmp" &&
+           mv -f "${agent_env}.tmp" "$agent_env"; }; then
+      rm -f "${agent_env}.tmp"
+      warn "Could not write ${agent_env}."
+      event "admin_agent_install_failed" "reason=env_file"
+      return 0
+    fi
+  elif ! rm -f -- "$agent_env"; then
+    warn "Could not remove ${agent_env}; the agent may still accept a stale console UID."
+    event "admin_agent_install_failed" "reason=env_file"
     return 0
   fi
 
@@ -2015,7 +2207,11 @@ install_admin_agent() {
     event "admin_agent_install_failed" "reason=not_active"
     return 0
   fi
-  ok "Installed and restarted ${unit} (root-only socket in ${sock_dir})."
+  if (( sock_gid != 0 )); then
+    ok "Installed and restarted ${unit} (socket in ${sock_dir} for root and the haven-admin console)."
+  else
+    ok "Installed and restarted ${unit} (root-only socket in ${sock_dir})."
+  fi
   event "admin_agent_installed"
   return 0
 }
@@ -2044,6 +2240,22 @@ COMPOSE=(
   -f "$APP_DIR/openhands/docker-compose.openhands.yml"
   -f "$APP_DIR/hermes/docker-compose.hermes.yml"
 )
+# The haven-admin console overlay (ADR-0009, #378), only behind the Haven login:
+# TLS and AUTH_ENABLED on (the admin route exists only in that render) and the
+# STEP 7b identity resolved. Otherwise the overlay is left out, so the
+# `--remove-orphans` below removes a console an earlier deploy started and the
+# proxy leaves the internal haven-admin network. Builds use the files without
+# it: haven-admin runs the status image that the status build produces, so the
+# same image is never built twice in one run.
+COMPOSE_BUILD=("${COMPOSE[@]}")
+if tls_is_on && tls_auth_is_on && [[ -n "${HAVEN_ADMIN_UID:-}" && -n "${HAVEN_ADMIN_GID:-}" ]]; then
+  COMPOSE+=(-f "$APP_DIR/admin/docker-compose.admin.yml")
+  log "haven-admin console: deployed at https://admin.${TLS_DOMAIN}"
+  event "admin_console_enabled"
+else
+  log "haven-admin console: not deployed (needs TLS, AUTH_ENABLED=on and the haven-admin identity)."
+  event "admin_console_disabled"
+fi
 # Only the firewall supervisor explicitly enables the Canvas profile.
 export COMPOSE_PROFILES=''
 
@@ -2134,7 +2346,7 @@ if [[ "$BUILD_GATE_DECISION" == "cache" ]]; then
 fi
 log "Building images..."
 haven_progress_start "build"
-if ! BUILD_INPUTS_SHA="$BUILD_GATE_SHA" "${COMPOSE[@]}" build "${build_services[@]}"; then
+if ! BUILD_INPUTS_SHA="$BUILD_GATE_SHA" "${COMPOSE_BUILD[@]}" build "${build_services[@]}"; then
   haven_progress_stop
   PHASE_BUILD=$(( SECONDS - _phase_mark ))
   event "stack_build_failed"

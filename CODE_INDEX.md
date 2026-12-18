@@ -277,6 +277,9 @@
 - event()
 - prompt_secret()
 - query_tailnet()
+- admin_identity_check()
+- admin_identity_resolve()
+- ensure_admin_identity()
 - canvas_hold_for_deploy()
 - canvas_before_render()
 - canvas_stop_for_start()
@@ -828,6 +831,7 @@
 - pass()
 - fail()
 - render()
+- wildcard_block()
 - check_fail_closed()
 
 ## scripts/test-b77-port80-dynamic.sh
@@ -983,9 +987,13 @@
 - key_left()
 
 ## scripts/test-deploy-wiring-install.sh
+- reset_nss()
 - run_install()
 - reset_state()
 - reset_admin()
+- stack_get()
+- expect_no_identity()
+- refuse_case()
 
 ## scripts/test-doctor-b87-tooling.sh
 - pass()
