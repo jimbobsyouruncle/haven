@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for the haven-admin web console (issues #348 and #349).
+"""Offline tests for the haven-admin web console (issues #348, #349 and #350).
 
 A real HTTP server on loopback talks to a fake agent on a real Unix socket in
 a temporary directory. No root, Docker, Caddy or network beyond loopback.
@@ -32,7 +32,7 @@ TOKEN = "t" * 43
 CATALOG = {"apps": [{"app": "files", "browser_route": True}, {"app": "hermes", "browser_route": True},
                     {"app": "sample-web", "browser_route": False}]}
 JOB = "0123456789abcdef0123456789abcdef"
-WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes"}
+WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disable_persona", "enable_persona"}
 
 
 def persona(name, apps=("hermes", "files"), routes=("files",), internet=False, **more):
@@ -258,7 +258,8 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn("Domain=", csrf)
         self.assertRegex(token, r"^[A-Za-z0-9_-]{43}$")
         self.assertEqual(self.token_from(body), token)
-        self.assertEqual(body.count(f'value="{token}"'), 3)  # create, apps, internet
+        # create, apps, internet, and "Enable sample-web" (the one app assistant lacks)
+        self.assertEqual(body.count(f'value="{token}"'), 4)
         self.assertIn('action="/create"', body)
         self.assertIn('pattern="[a-z][a-z0-9\\-]{0,25}"', body)
         self.assertIn('data-reserved="backup canvas deploy hermes ollama webui"', body)
@@ -275,9 +276,13 @@ class ConsoleTests(unittest.TestCase):
         _, headers, body = self.get("/", headers={"Cookie": f"__Host-haven_admin_csrf={TOKEN}"})
         self.assertEqual([c for c in headers["cookies"] if "csrf" in c], [])
         self.assertEqual(self.token_from(body), TOKEN)
-        # A disabled persona gets no change form here (re-enabling is #350).
+        # A disabled persona gets only the re-enable form, with no app ticked.
         _, _, body = self.get("/?persona=paused")
         self.assertNotIn("<h3>Change paused</h3>", body)
+        self.assertIn("<h3>Re-enable paused</h3>", body)
+        self.assertIn('action="/enable"', body)
+        self.assertNotIn(" checked", body.split('action="/enable"')[1].split("</form>")[0])
+        self.assertNotIn('href="/disable?', body)
         # Without the catalog there is no form to send.
         self.agent.replies["catalog"] = {"ok": False, "error": "internal", "message": "no catalog"}
         _, _, body = self.get("/")
@@ -385,6 +390,159 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(status, 502)
         self.assertNotIn("Location", headers)
         self.assertIn("invalid response", body)
+
+    # lifecycle (#350) -----------------------------------------------------
+
+    def lifecycle_agent(self, apps=("hermes", "files")):
+        entry = persona("assistant", apps=apps)
+        self.personas(entry)
+        self.agent.replies["status"] = {"ok": True, "result": entry}
+        for op in ("set_apps", "disable_persona", "enable_persona"):
+            self.agent.replies[op] = {"ok": True, "result": {"job": JOB}}
+
+    def test_lifecycle_controls_render(self):
+        self.lifecycle_agent()
+        _, _, body = self.get("/?persona=assistant")
+        self.assertIn('href="/disable?persona=assistant"', body)
+        self.assertIn('href="/app-disable?persona=assistant&amp;app=files"', body)
+        self.assertIn('href="/app-disable?persona=assistant&amp;app=hermes"', body)
+        self.assertIn('action="/app-enable"', body)
+        self.assertIn('name="app" value="sample-web"', body)
+        self.assertIn("Its data is kept.", body)
+        # The page links to the disable confirmation; it never posts a disable itself.
+        self.assertNotIn('action="/disable"', body)
+        self.assertNotIn('action="/app-disable"', body)
+        self.assertEqual(self.writes(), [])
+
+    def test_disable_confirmation_says_data_is_kept(self):
+        self.lifecycle_agent()
+        status, headers, body = self.get("/disable?persona=assistant",
+                                         headers={"Cookie": f"__Host-haven_admin_csrf={TOKEN}"})
+        self.assertEqual(status, 200)
+        self.assertIn("Disable assistant?", body)
+        self.assertIn("Nothing is deleted.", body)
+        self.assertIn("including the files in <code>projects</code>", body)
+        self.assertIn('action="/disable"', body)
+        self.assertIn('name="confirm" value="yes"', body)
+        self.assertEqual(self.token_from(body), TOKEN)
+        status, _, body = self.get("/app-disable?persona=assistant&app=files")
+        self.assertEqual(status, 200)
+        self.assertIn("Disable files for assistant?", body)
+        self.assertIn("Its data directory and the persona's <code>projects</code> files are kept", body)
+        self.assertIn('name="app" value="files"', body)
+        self.assertIn("Nothing is deleted.", body)
+        # Showing a confirmation never changes anything.
+        self.assertEqual(self.writes(), [])
+        # Bad or stale targets get an error, not a confirmation.
+        for path in ("/disable?persona=Bad", "/disable?persona=hermes", "/app-disable?persona=assistant&app=nope",
+                     "/app-disable?persona=assistant&app=sample-web", "/app-disable?persona=assistant",
+                     "/app-disable?persona=assistant&app=%3Cb%3E"):
+            status, _, body = self.get(path)
+            self.assertEqual(status, 400, path)
+            self.assertNotIn('name="confirm"', body, path)
+        self.lifecycle_agent(apps=("files",))
+        status, _, body = self.get("/app-disable?persona=assistant&app=files")
+        self.assertEqual(status, 400)
+        self.assertIn("Disable the persona instead", body)
+        self.lifecycle_agent(apps=())
+        status, _, body = self.get("/disable?persona=assistant")
+        self.assertEqual(status, 400)
+        self.assertIn("already disabled", body)
+        self.assertEqual(self.writes(), [])
+
+    def test_disable_post_needs_confirmation(self):
+        self.lifecycle_agent()
+        for path, fields in (
+                ("/disable", [("persona", "assistant")]),
+                ("/disable", [("persona", "assistant"), ("confirm", "no")]),
+                ("/disable", [("persona", "assistant"), ("confirm", "yes"), ("confirm", "yes")]),
+                ("/app-disable", [("persona", "assistant"), ("app", "files")]),
+                ("/app-disable", [("persona", "assistant"), ("app", "files"), ("confirm", "YES")])):
+            status, _, body = self.post(path, fields)
+            self.assertEqual(status, 400, (path, fields))
+            self.assertIn('role="alert"', body)
+        self.assertEqual(self.writes(), [])
+
+    def test_lifecycle_csrf_and_origin_refused_before_the_agent(self):
+        self.lifecycle_agent()
+        forms = {"/disable": [("persona", "assistant"), ("confirm", "yes")],
+                 "/enable": [("persona", "assistant"), ("apps", "files")],
+                 "/app-disable": [("persona", "assistant"), ("app", "files"), ("confirm", "yes")],
+                 "/app-enable": [("persona", "assistant"), ("app", "sample-web")]}
+        for path, fields in forms.items():
+            for kwargs in (dict(origin=None), dict(origin="https://assistant-files.example.test"),
+                           dict(token="u" * 43), dict(cookie=""), dict(extra={"Sec-Fetch-Site": "cross-site"})):
+                self.assertEqual(self.post(path, fields, **kwargs)[0], 403, (path, kwargs))
+        # Nothing reached the agent at all, not even a read.
+        self.assertEqual(self.agent.requests, [])
+
+    def test_lifecycle_forms_send_validated_requests(self):
+        self.lifecycle_agent()
+        for path, fields in (
+                ("/disable", [("persona", "assistant"), ("confirm", "yes")]),
+                ("/app-disable", [("persona", "assistant"), ("app", "files"), ("confirm", "yes")]),
+                ("/app-enable", [("persona", "assistant"), ("app", "sample-web")])):
+            status, headers, _ = self.post(path, fields)
+            self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"), path)
+        self.lifecycle_agent(apps=())
+        status, headers, _ = self.post("/enable", [("persona", "assistant"), ("apps", "hermes"), ("apps", "files")])
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        client = {"client": "192.0.2.7"}
+        self.assertEqual(self.writes(), [
+            dict({"op": "disable_persona", "persona": "assistant"}, **client),
+            dict({"op": "set_apps", "persona": "assistant", "apps": ["hermes"]}, **client),
+            dict({"op": "set_apps", "persona": "assistant", "apps": ["hermes", "files", "sample-web"]}, **client),
+            dict({"op": "enable_persona", "persona": "assistant", "apps": ["hermes", "files"]}, **client),
+        ])
+        # The one-app forms read the persona's current apps from the agent.
+        self.assertIn({"op": "status", "persona": "assistant", "client": "192.0.2.7"}, self.agent.requests)
+
+    def test_lifecycle_form_validation(self):
+        self.lifecycle_agent()
+        bad = {
+            "/disable": [[("persona", "Bad"), ("confirm", "yes")],
+                         [("persona", "assistant"), ("confirm", "yes"), ("apps", "files")]],
+            "/enable": [[("persona", "assistant")], [("persona", "assistant"), ("apps", "nope")],
+                        [("persona", "../x"), ("apps", "files")],
+                        [("persona", "assistant"), ("apps", "files"), ("internet", "on")]],
+            "/app-disable": [[("persona", "assistant"), ("app", "sample-web"), ("confirm", "yes")],
+                             [("persona", "assistant"), ("app", "../files"), ("confirm", "yes")],
+                             [("persona", "assistant"), ("app", "files"), ("app", "hermes"), ("confirm", "yes")],
+                             [("persona", "assistant"), ("apps", "files"), ("confirm", "yes")]],
+            "/app-enable": [[("persona", "assistant"), ("app", "files")],
+                            [("persona", "assistant"), ("app", "nginx")],
+                            [("persona", "assistant"), ("app", "sample-web"), ("image", "x")],
+                            [("persona", "hermes"), ("app", "sample-web")]],
+        }
+        for path, cases in bad.items():
+            for fields in cases:
+                status, _, body = self.post(path, fields)
+                self.assertEqual(status, 400, (path, fields))
+                self.assertIn('role="alert"', body)
+        # The last app cannot be disabled alone, and a disabled persona gets no app enabled.
+        self.lifecycle_agent(apps=("files",))
+        status, _, body = self.post("/app-disable", [("persona", "assistant"), ("app", "files"), ("confirm", "yes")])
+        self.assertEqual(status, 400)
+        self.assertIn("Disable the persona instead", body)
+        self.lifecycle_agent(apps=())
+        status, _, body = self.post("/app-enable", [("persona", "assistant"), ("app", "files")])
+        self.assertEqual(status, 400)
+        self.assertIn("Re-enable it first", body)
+        self.assertEqual(self.writes(), [])
+
+    def test_app_disable_drops_apps_missing_from_the_catalog(self):
+        self.lifecycle_agent(apps=("hermes", "files", "retired"))
+        self.post("/app-disable", [("persona", "assistant"), ("app", "files"), ("confirm", "yes")])
+        self.assertEqual(self.writes()[-1]["apps"], ["hermes"])
+
+    def test_disable_job_says_data_is_kept(self):
+        self.job("succeeded", [("provision", "succeeded", []), ("reconcile", "succeeded", []),
+                               ("routes", "succeeded", [])], message="Completed.", op="disable_persona",
+                 name="assistant")
+        self.agent.replies["status"] = {"ok": True, "result": persona("assistant", apps=(), routes=())}
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn("assistant is disabled. Its data is kept.", body)
+        self.assertIn("The declaration is saved only after provision and reconcile succeed", body)
 
     # job view -------------------------------------------------------------
 

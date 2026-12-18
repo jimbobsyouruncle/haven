@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""haven-admin: the owner's web console (ADR-0009, issues #348 and #349).
+"""haven-admin: the owner's web console (ADR-0009, issues #348, #349 and #350).
 
 An unprivileged, stateless HTTP service behind Caddy at admin.<TLS_DOMAIN>.
 Caddy enforces the LAN/tailnet allowlist and the Haven login before any
@@ -7,9 +7,10 @@ request arrives here, and strips the haven_auth cookie. This service holds no
 secrets, no Docker socket and no persona storage. Its only backend is the
 haven-admin-agent Unix socket.
 
-Pages: the persona dashboard and switcher, the create and change forms, and
-a job view. Every displayed value is HTML-escaped. The only state-changing
-requests are three form POSTs. Each needs the exact console Origin and a CSRF
+Pages: the persona dashboard and switcher, the create and change forms, the
+disable confirmation and a job view. Every displayed value is HTML-escaped.
+The only state-changing requests are the form POSTs in FORMS. Each needs the
+exact console Origin and a CSRF
 token matching the console's __Host- cookie, and every field is checked
 against the agent's own rules before anything reaches the agent. The agent
 checks them again. Python standard library only.
@@ -52,7 +53,17 @@ FORMS = {
     "/create": ("create_persona", frozenset({"csrf", "persona", "apps", "internet"})),
     "/apps": ("set_apps", frozenset({"csrf", "persona", "apps"})),
     "/internet": ("set_internet", frozenset({"csrf", "persona", "internet"})),
+    "/enable": ("enable_persona", frozenset({"csrf", "persona", "apps"})),
+    "/disable": ("disable_persona", frozenset({"csrf", "persona", "confirm"})),
+    # One app at a time: the console derives the new app list from the
+    # persona's current one and sends set_apps.
+    "/app-enable": ("set_apps", frozenset({"csrf", "persona", "app"})),
+    "/app-disable": ("set_apps", frozenset({"csrf", "persona", "app", "confirm"})),
 }
+# Disable actions are posted only from their confirmation page (GET on the
+# same path), which says that data is kept. The POST needs confirm=yes.
+CONFIRM = ("/disable", "/app-disable")
+APPLY_OPS = ("create_persona", "set_apps", "set_internet", "disable_persona", "enable_persona")
 STEP_LABELS = {
     "provision": "Provision identity and storage",
     "reconcile": "Start apps and apply the internet setting",
@@ -165,12 +176,42 @@ def valid_internet(value):
     return value == "on"
 
 
-def build_request(path, fields, catalog):
-    """The agent request for one form, every value validated; or FormError."""
+def changed_apps(path, app, catalog, current):
+    """The app list after enabling or disabling one app; or FormError."""
+    if not APP_NAME.fullmatch(app):
+        raise FormError("Pick an app from the list.")
+    # Apps no longer in the reviewed catalog are dropped, as on "Apply apps".
+    kept = [name for name in current if name in catalog]
+    if path == "/app-disable":
+        if app not in current:
+            raise FormError("That app is not enabled for this persona.")
+        apps = [name for name in kept if name != app]
+        if not apps:
+            raise FormError("That is the persona's only app. Disable the persona instead.")
+    else:
+        if not current:
+            raise FormError("This persona is disabled. Re-enable it first.")
+        if app in current:
+            raise FormError("That app is already enabled.")
+        if app not in catalog:
+            raise FormError("Pick apps only from the reviewed catalog, each once.")
+        apps = kept + [app]
+    return valid_apps(apps, catalog)
+
+
+def build_request(path, fields, catalog, current=None):
+    """The agent request for one form, every value validated; or FormError.
+
+    current is the persona's app list from the agent, for the one-app forms.
+    """
     op, allowed = FORMS[path]
     if set(fields) - allowed:
         raise FormError("The form has an unexpected field.")
+    if "confirm" in allowed and one(fields, "confirm") != "yes":
+        raise FormError("Confirm the change on its confirmation page.")
     request = {"op": op, "persona": valid_persona(one(fields, "persona"))}
+    if "app" in allowed:
+        request["apps"] = changed_apps(path, one(fields, "app"), catalog, current or [])
     if "apps" in allowed:
         request["apps"] = valid_apps(fields.get("apps", []), catalog)
     if "internet" in allowed:
@@ -325,13 +366,46 @@ def app_choices(catalog, checked):
     return "".join(items)
 
 
+def query_link(path, **params):
+    return f"{path}?{urllib.parse.urlencode(params)}"
+
+
+def app_actions(name, apps, catalog, csrf):
+    """Disable (through its confirmation page) or enable one app at a time."""
+    items = []
+    for app in apps:
+        if APP_NAME.fullmatch(app):
+            items.append(f'<li><strong>{e(app)}</strong> {badge("enabled", "ok")} '
+                         f'<a class="button" href="{e(query_link("/app-disable", persona=name, app=app))}">'
+                         f'Disable {e(app)}</a></li>')
+    for app in sorted(set(catalog) - set(apps)):
+        items.append(f'<li><form method="post" action="/app-enable">{hidden("csrf", csrf)}{hidden("persona", name)}'
+                     f'{hidden("app", app)}<strong>{e(app)}</strong> {badge("off", "muted")} '
+                     f'<button type="submit">Enable {e(app)}</button></form></li>')
+    return (f'<div class="panel"><p><strong>Apps one at a time</strong></p><ul class="actions">{"".join(items)}</ul>'
+            '<p class="hint">Disabling an app removes its container. Its data and the persona\'s '
+            '<code>projects</code> files are kept, and enabling it again reuses them.</p></div>')
+
+
+def enable_form(name, catalog, csrf):
+    """Re-enable a disabled persona with the apps the owner picks."""
+    return (f'<h3>Re-enable {e(name)}</h3>'
+            f'<form method="post" action="/enable" class="panel" data-need-app>{hidden("csrf", csrf)}'
+            f'{hidden("persona", name)}<fieldset><legend>Apps to start</legend>{app_choices(catalog, ())}</fieldset>'
+            '<p class="hint">This persona is disabled. Its data, <code>projects</code> files, identity and '
+            'network were kept, and its apps reuse them.</p>'
+            '<button type="submit">Re-enable persona</button></form>')
+
+
 def edit_forms(entry, catalog, csrf):
-    """Change one enabled persona's apps or internet setting."""
+    """Change one persona: its apps, internet setting, or enabled state."""
     name = entry.get("persona")
-    if not csrf or not isinstance(name, str) or not PERSONA_NAME.fullmatch(name) or not entry.get("apps"):
+    if not csrf or not isinstance(name, str) or not PERSONA_NAME.fullmatch(name):
         return ""
     if not catalog:
         return '<p class="empty">The reviewed app catalog is not available, so changes are off.</p>'
+    if not entry.get("apps"):
+        return enable_form(name, catalog, csrf)
     apps = [app for app in entry.get("apps") or [] if isinstance(app, str)]
     unknown = [app for app in apps if app not in catalog]
     internet = bool(entry.get("internet"))
@@ -345,7 +419,31 @@ def edit_forms(entry, catalog, csrf):
             f'<form method="post" action="/internet" class="panel">{hidden("csrf", csrf)}{hidden("persona", name)}'
             f'{hidden("internet", "off" if internet else "on")}'
             f'<p>Internet is {badge("on" if internet else "off", "warn" if internet else "ok")}</p>'
-            f'<button type="submit">Turn internet {"off" if internet else "on"}</button></form>')
+            f'<button type="submit">Turn internet {"off" if internet else "on"}</button></form>'
+            + app_actions(name, apps, catalog, csrf)
+            + f'<div class="panel"><p><strong>Disable {e(name)}</strong>: stop all its apps. Its data is kept.</p>'
+            f'<a class="button" href="{e(query_link("/disable", persona=name))}">Disable persona</a></div>')
+
+
+def render_confirm(domain, path, persona, app, csrf):
+    """The confirmation step for a disable action, worded to say data is kept."""
+    if path == "/disable":
+        title = f"Disable {persona}?"
+        text = ("All of this persona's apps stop and their containers are removed. Its data, including the "
+                "files in <code>projects</code>, its identity and its network are kept. You can re-enable "
+                "it from this console.")
+        button = "Disable persona"
+    else:
+        title = f"Disable {app} for {persona}?"
+        text = (f"The {e(app)} container is removed and its browser route goes away. Its data directory and the "
+                "persona's <code>projects</code> files are kept, and enabling the app again reuses them.")
+        button = f"Disable {app}"
+    fields = hidden("csrf", csrf) + hidden("persona", persona) + (hidden("app", app) if app else "")
+    back = f"/?persona={urllib.parse.quote(persona)}"
+    return page(domain, "Haven admin: confirm", f'<h2>{e(title)}</h2><p>{text}</p>'
+                f'<p><strong>Nothing is deleted.</strong></p>'
+                f'<form method="post" action="{e(path)}" class="panel">{fields}{hidden("confirm", "yes")}'
+                f'<button type="submit">{e(button)}</button> <a href="{e(back)}">Cancel</a></form>')
 
 
 def create_form(personas, catalog, csrf):
@@ -447,10 +545,12 @@ def render_job(domain, job, entry=None, error=None):
         items.append(f'<li><strong>{e(STEP_LABELS.get(step.get("name"), step.get("name")))}</strong> '
                      f'{badge(step_state, step_tone)}{detail}</li>')
     parts.append(f'<ol class="steps">{"".join(items)}</ol>')
-    if state in ("succeeded", "failed") and job.get("op") in ("create_persona", "set_apps", "set_internet"):
+    if state in ("succeeded", "failed") and job.get("op") in APPLY_OPS:
         parts.append('<p class="hint">The declaration is saved only after provision and reconcile succeed. '
                      'A failure before that leaves the previous working state in place.</p>')
-    if state == "succeeded" and isinstance(entry, dict):
+    if state == "succeeded" and job.get("op") == "disable_persona":
+        parts.append(f'<p>{e(persona)} is disabled. Its data is kept. Re-enable it from the console.</p>')
+    elif state == "succeeded" and isinstance(entry, dict):
         tiles, _ = app_tiles(entry, domain)
         parts.append(f'<h3>Open {e(persona)}</h3>' + (f'<ul class="tiles">{"".join(tiles)}</ul>' if tiles else
                      '<p class="empty">This persona has no browser routes.</p>'))
@@ -500,6 +600,10 @@ button{font:inherit;padding:.5rem 1rem;border-radius:.4rem;border:1px solid var(
 color:var(--bg);min-height:2.75rem;cursor:pointer}
 .hint{color:var(--muted);font-size:.85rem}.hint.bad{color:var(--bad)}
 .steps{padding-left:1.2rem}.steps li{margin:.5rem 0}
+.actions{list-style:none;padding:0;margin:0}.actions li{padding:.35rem 0;border-bottom:1px solid var(--line)}
+.actions form{margin:0}
+a.button{display:inline-block;padding:.45rem .9rem;border-radius:.4rem;border:1px solid var(--accent);
+text-decoration:none;min-height:2.75rem;line-height:1.8}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);border:1px solid var(--line);padding:.5rem;
 font-size:.8rem;max-height:24rem;overflow:auto}
 """
@@ -674,6 +778,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.respond(200 if job else 404, render_job(self.server.domain, job, entry, error),
                             "text/html; charset=utf-8")
 
+    def current_apps(self, persona):
+        """The persona's app list from the agent, names checked again."""
+        status = self.agent({"op": "status", "persona": persona})
+        apps = status.get("apps") if isinstance(status, dict) else None
+        if not isinstance(apps, list):
+            raise AgentError("The admin agent sent an invalid response.")
+        return [app for app in apps if isinstance(app, str) and APP_NAME.fullmatch(app)]
+
+    def confirm(self, path, query):
+        """GET on a disable path: the confirmation page, nothing changes."""
+        params = urllib.parse.parse_qs(query, max_num_fields=4)
+        persona = (params.get("persona") or [""])[0]
+        app = (params.get("app") or [""])[0] if path == "/app-disable" else None
+        try:
+            valid_persona(persona)
+            current = self.current_apps(persona)
+            if path == "/disable" and not current:
+                raise FormError("That persona is already disabled.")
+            if path == "/app-disable":
+                changed_apps(path, app, catalog_apps(self.agent({"op": "catalog"})), current)
+        except FormError as error:
+            return self.home(persona if PERSONA_NAME.fullmatch(persona) else None, error=str(error), status=400)
+        except AgentError as failure:
+            return self.home(error=str(failure), status=failure.status)
+        token, csrf_cookie = self.csrf()
+        return self.respond(200, render_confirm(self.server.domain, path, persona, app, token),
+                            "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
+
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/healthz":
@@ -684,6 +816,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(200, JS, "text/javascript; charset=utf-8")
         if parsed.path == "/job":
             return self.job(parsed.query)
+        if parsed.path in CONFIRM:
+            return self.confirm(parsed.path, parsed.query)
         if parsed.path != "/":
             return self.respond(404, "Not found.\n")
         query = urllib.parse.parse_qs(parsed.query, max_num_fields=4)
@@ -741,10 +875,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(403, "Refused: the form is out of date. Reload the console and try again.\n")
         requested = None
         try:
-            catalog = {}
-            if "apps" in FORMS[path][1]:
+            catalog, current = {}, None
+            allowed = FORMS[path][1]
+            if "apps" in allowed or "app" in allowed:
                 catalog = catalog_apps(self.agent({"op": "catalog"}))
-            request = build_request(path, fields, catalog)
+            if "app" in allowed and set(fields) <= allowed:
+                current = self.current_apps(valid_persona(one(fields, "persona")))
+            request = build_request(path, fields, catalog, current)
             requested = request["persona"] if path != "/create" else None
             result = self.agent(request)
         except FormError as error:
