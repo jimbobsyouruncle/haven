@@ -21,6 +21,7 @@
 #   Shell syntax check            scripts/check-repo-static.sh shell-syntax
 #   Python syntax check           scripts/check-repo-static.sh python-syntax
 #   Component selection tests     scripts/test-ci-components.py
+#   PR update train tests         scripts/test-pr-update-train.py (needs jq)
 #   Identity inventory tests      docs/haven/identity/test_inventory.py
 #   Generated pipe in sync        openwebui/build_pipe.py --check
 #   Private Backups socket tests  status/test_backup_socket.py
@@ -206,6 +207,7 @@ STATIC=(bash scripts/check-repo-static.sh)
 run_gate "Shell syntax check" "${STATIC[@]}" shell-syntax
 run_gate "Python syntax check" "${STATIC[@]}" python-syntax
 run_gate "Component selection regression tests" python3 scripts/test-ci-components.py
+run_gate "PR update train tests" python3 scripts/test-pr-update-train.py
 run_gate "Identity inventory safety tests" python3 docs/haven/identity/test_inventory.py
 run_gate "Generated pipe is in sync with its sources" python3 openwebui/build_pipe.py --check
 run_gate "Private Backups socket tests" python3 status/test_backup_socket.py

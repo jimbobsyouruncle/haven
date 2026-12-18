@@ -1,0 +1,151 @@
+name: PR update train
+
+# After each merge to main, bring ONE auto-merge pull request up to date, so
+# its required checks run once and auto-merge lands it. That merge pushes main
+# again and starts the next update. See .github/CICD.md ("PR update train").
+#
+# Security shape:
+# - No checkout and no pull request code runs. The job only calls the GitHub
+#   API with numbers and SHAs it validates first.
+# - No pull_request or pull_request_target trigger, so a branch cannot run its
+#   own copy of this file with the token. workflow_dispatch from another ref is
+#   refused by the environment's main-only deployment branch policy, which is
+#   what releases PR_UPDATE_TOKEN.
+# - The built-in GITHUB_TOKEN gets no permissions. A branch updated with it
+#   would not start the pull_request checks, so the update uses the owner's
+#   fine-grained PAT from the pr-update-train environment.
+# - Without PR_UPDATE_TOKEN the run logs a notice and succeeds.
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions: {}
+
+# Serialize runs; a newer main push queues behind the current one.
+concurrency:
+  group: pr-update-train
+  cancel-in-progress: false
+
+jobs:
+  update-next:
+    name: Update the next auto-merge PR
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: pr-update-train
+    env:
+      GH_TOKEN: ${{ secrets.PR_UPDATE_TOKEN }}
+      REPO: ${{ github.repository }}
+      # Must match the required checks of the main ruleset and
+      # REQUIRED_CHECKS in scripts/deploy-provenance.py.
+      REQUIRED_CHECKS: "Check agent context maps|Security & SAST gate"
+      GITHUB_ACTIONS_APP: "15368"
+      CONFLICT_LABEL: needs-update
+    steps:
+      - name: Update the next behind PR
+        run: |
+          set -euo pipefail
+
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::notice::PR_UPDATE_TOKEN is not set; the PR update train is off."
+            exit 0
+          fi
+
+          # checks_state SHA -> pending | success | failure (required checks only)
+          checks_state() {
+            local sha="$1" name state="success" runs names
+            IFS='|' read -r -a names <<< "$REQUIRED_CHECKS"
+            for name in "${names[@]}"; do
+              runs="$(gh api -X GET "repos/$REPO/commits/$sha/check-runs" \
+                -f check_name="$name" -f filter=latest -F per_page=100 |
+                jq -r --arg name "$name" --argjson app "$GITHUB_ACTIONS_APP" \
+                  '.check_runs[] | select(.name == $name and .app.id == $app)
+                   | "\(.status) \(.conclusion)"')"
+              if [ -z "$runs" ]; then
+                state="pending"
+                continue
+              fi
+              while read -r status conclusion; do
+                if [ "$status" != "completed" ]; then
+                  state="pending"
+                elif [ "$conclusion" != "success" ]; then
+                  echo "failure"
+                  return 0
+                fi
+              done <<< "$runs"
+            done
+            echo "$state"
+          }
+
+          remove_conflict_label() {
+            gh api -X DELETE "repos/$REPO/issues/$1/labels/$CONFLICT_LABEL" >/dev/null
+          }
+
+          main_sha="$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)"
+          [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad main SHA"; exit 1; }
+
+          # Open, non-draft, same-repository PRs into main with auto-merge on,
+          # oldest first: "number head_sha has_conflict_label".
+          candidates="$(gh api --paginate \
+            "repos/$REPO/pulls?state=open&base=main&sort=created&direction=asc&per_page=100" |
+            jq -r --arg repo "$REPO" --arg label "$CONFLICT_LABEL" \
+              '.[] | select(.draft == false and .auto_merge != null
+                            and .head.repo.full_name == $repo)
+               | "\(.number) \(.head.sha) \([.labels[].name] | index($label) != null)"')"
+
+          if [ -z "$candidates" ]; then
+            echo "No open pull request has auto-merge enabled."
+            exit 0
+          fi
+
+          while read -r number head labelled; do
+            if ! [[ "$number" =~ ^[1-9][0-9]*$ && "$head" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::unexpected pull request record"
+              exit 1
+            fi
+            behind="$(gh api "repos/$REPO/compare/$main_sha...$head" --jq .behind_by)"
+            [[ "$behind" =~ ^[0-9]+$ ]] || { echo "::error::bad compare for #$number"; exit 1; }
+
+            if [ "$behind" -eq 0 ]; then
+              state="$(checks_state "$head")"
+              if [ "$state" = "failure" ]; then
+                echo "#$number is up to date but a required check failed; skipping."
+                continue
+              fi
+              if [ "$labelled" = "true" ]; then
+                remove_conflict_label "$number"
+              fi
+              echo "#$number is up to date with checks $state; it is in flight."
+              exit 0
+            fi
+
+            rc=0
+            out="$(gh api -X PUT "repos/$REPO/pulls/$number/update-branch" \
+              -f expected_head_sha="$head" 2>&1)" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              if [ "$labelled" = "true" ]; then
+                remove_conflict_label "$number"
+              fi
+              echo "Updated #$number ($behind commit(s) behind main)."
+              exit 0
+            fi
+            if [[ "$out" == *"HTTP 422"* && "$out" == *"expected head sha"* ]]; then
+              echo "::notice::#$number changed while updating; the next main push or a manual run retries."
+              exit 0
+            fi
+            if [[ "$out" == *"HTTP 422"* && "$out" == *"merge conflict"* ]]; then
+              echo "::warning::#$number conflicts with main; labelled $CONFLICT_LABEL."
+              if [ "$labelled" != "true" ]; then
+                gh api -X POST "repos/$REPO/issues/$number/labels" \
+                  -f "labels[]=$CONFLICT_LABEL" >/dev/null
+                gh api -X POST "repos/$REPO/issues/$number/comments" \
+                  -f body="This branch conflicts with \`main\`, so the PR update train skipped it. Merge \`main\` into the branch, resolve the conflict and push; the train picks it up again after the next merge." >/dev/null
+              fi
+              continue
+            fi
+            echo "::error::updating #$number failed: $out"
+            exit 1
+          done <<< "$candidates"
+
+          echo "No pull request needed an update."

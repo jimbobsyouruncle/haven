@@ -29,6 +29,9 @@
 ## .github/workflows/open-webui-arm64.yml
 - webui
 
+## .github/workflows/pr-update-train.yml
+- update-next
+
 ## .github/workflows/sandbox-image.yml
 - build
 
@@ -1145,6 +1148,24 @@
 
 ## scripts/test-persona-routes.sh
 - calls()
+
+## scripts/test-pr-update-train.py
+- def run_script()
+- def job_env()
+- def pr(number, sha, auto, draft, fork, labels)
+- def checks(conclusion, status, app, names)
+- class Harness()
+  - def __init__(self)
+  - def run(self, pulls, behind, check_map, update, token)
+- def writes(calls)
+- def put(number, sha)
+- def label(number)
+- def comment(calls, number)
+- def unlabel(number)
+- def case(name, condition, proc)
+- def static_checks()
+- def behaviour_checks(h)
+- def main()
 
 ## scripts/test-provision-persona.sh
 - provision()
