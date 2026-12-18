@@ -9,7 +9,9 @@ integration.
 
 from __future__ import annotations
 
+import importlib.util
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -97,8 +99,13 @@ class HavenAgentGuardTest(unittest.TestCase):
                     sys.modules[name] = mod
 
         self.addCleanup(restore)
-        self.guard = types.ModuleType("haven_agent_guard")
-        exec(compile(_module_source(), str(PATCH), "exec"), self.guard.__dict__)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        module_path = Path(tmp.name) / "haven_agent_guard.py"
+        module_path.write_text(_module_source(), encoding="utf-8")
+        spec = importlib.util.spec_from_file_location("haven_agent_guard", module_path)
+        self.guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.guard)
 
         class Agent:
             def __init__(self, *, model=None, enabled_toolsets=None):
