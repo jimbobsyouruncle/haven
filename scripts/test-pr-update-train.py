@@ -148,7 +148,7 @@ class Harness:
         gh = os.path.join(self.bin, 'gh')
         with open(gh, 'w', encoding='utf-8') as f:
             f.write('#!' + sys.executable + '\n' + FAKE_GH)
-        os.chmod(gh, 0o755)
+        os.chmod(gh, 0o700)  # owner-only; the fake gh lives in a private temp dir
         self.script = os.path.join(self.tmp, 'run.sh')
         with open(self.script, 'w', encoding='utf-8') as f:
             f.write(run_script())
