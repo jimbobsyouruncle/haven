@@ -143,7 +143,7 @@ Keep credentials out of it.
 ```bash
 sudo install -d -m 0755 /etc/haven/personas
 printf 'PERSONA_ID=research\nPERSONA_APPS=hermes,files\nPERSONA_INTERNET=true\n' |
-  sudo install -m 0644 /dev/stdin /etc/haven/personas/research.env
+  sudo install -m 0600 /dev/stdin /etc/haven/personas/research.env
 ```
 
 The file name must match `PERSONA_ID`. Names use lowercase letters, digits and
@@ -152,12 +152,11 @@ hyphens. `canvas` is reserved for Agent Canvas.
 ### 2. Deploy it
 
 The next owner-merge deployment provisions and starts every declaration. To
-apply one now:
+apply one now, open it inside a root shell, because only root can read it:
 
 ```bash
-d=/etc/haven/personas/research.env
-sudo ./scripts/provision-persona.sh --declaration < "$d"
-sudo ./scripts/persona-hermes.sh reconcile < "$d"
+sudo sh -c './scripts/provision-persona.sh --declaration < /etc/haven/personas/research.env'
+sudo sh -c './scripts/persona-hermes.sh reconcile < /etc/haven/personas/research.env'
 ```
 
 Provisioning reserves a stable UID/GID and creates
@@ -175,7 +174,8 @@ app's configuration does not affect another's.
   `sudo docker exec -it "$(sudo docker ps -q --filter label=com.docker.compose.project=haven-persona-research --filter label=com.docker.compose.service=hermes)" hermes`.
   Hermes reads provider keys from `research_data/persona/.env`. Edit that file
   as root and keep it owned by the persona UID with mode `0600`. Then restart
-  the persona's apps with `sudo ./scripts/persona-hermes.sh up < "$d"`.
+  the persona's apps with
+  `sudo sh -c './scripts/persona-hermes.sh up < /etc/haven/personas/research.env'`.
   Reconcile alone does not restart an unchanged app.
 - **Browser routes (Hermes, FileBrowser, `sample-web`):** after reconcile, write the
   persona's Caddy route file and reload Caddy with
@@ -209,12 +209,12 @@ Internet access is on by default. Turning it off keeps same-persona traffic and
 the authenticated browser route working.
 
 ```bash
-d=/etc/haven/personas/research.env
+sudo sh -c 'd=/etc/haven/personas/research.env
 next="$(mktemp)"
-sudo ./scripts/persona-hermes.sh internet-off < "$d" > "$next" &&
-  sudo install -m 0644 "$next" "$d" &&
-  sudo ./scripts/persona-hermes.sh reconcile < "$d"
-rm -f -- "$next"
+./scripts/persona-hermes.sh internet-off < "$d" > "$next" &&
+  install -m 0600 "$next" "$d" &&
+  ./scripts/persona-hermes.sh reconcile < "$d"
+rm -f -- "$next"'
 ```
 
 Use `internet-on` to turn it back on. The setting stays in the declaration, so
