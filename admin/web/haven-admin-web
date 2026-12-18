@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
-"""haven-admin: the owner's web console (ADR-0009, issue #348).
+"""haven-admin: the owner's web console (ADR-0009, issues #348 and #349).
 
 An unprivileged, stateless HTTP service behind Caddy at admin.<TLS_DOMAIN>.
 Caddy enforces the LAN/tailnet allowlist and the Haven login before any
 request arrives here, and strips the haven_auth cookie. This service holds no
 secrets, no Docker socket and no persona storage. Its only backend is the
-haven-admin-agent Unix socket, and it sends only read operations.
+haven-admin-agent Unix socket.
 
-Pages: the persona dashboard and the persona switcher. Every displayed value
-is HTML-escaped. There are no state-changing requests: anything other than
-GET or HEAD is refused. Python standard library only.
+Pages: the persona dashboard and switcher, the create and change forms, and
+a job view. Every displayed value is HTML-escaped. The only state-changing
+requests are three form POSTs. Each needs the exact console Origin and a CSRF
+token matching the console's __Host- cookie, and every field is checked
+against the agent's own rules before anything reaches the agent. The agent
+checks them again. Python standard library only.
 """
+import hmac
 import html
 import http.server
 import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import sys
 import urllib.parse
@@ -30,8 +35,29 @@ PERSONA_NAME = re.compile(r"[a-z][a-z0-9-]{0,25}")
 APP_NAME = re.compile(r"[a-z][a-z0-9-]{0,15}")
 ROUTE_HOST = re.compile(r"[a-z][a-z0-9-]{0,62}")
 DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
+RESERVED_PERSONAS = ("backup", "canvas", "deploy", "hermes", "ollama", "webui")
+MAX_APPS = 16
+JOB_ID = re.compile(r"[0-9a-f]{32}")
 COOKIE = "haven_admin_persona"
 COOKIE_AGE = 365 * 24 * 3600
+# Double-submit CSRF token. __Host- means only admin.<TLS_DOMAIN> itself can
+# set it (Secure, Path=/, no Domain), so a persona app on a sibling subdomain
+# cannot plant one. The Origin check is the other half.
+CSRF_COOKIE = "__Host-haven_admin_csrf"
+TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
+MAX_BODY = 4096
+
+# path -> (agent operation, form fields)
+FORMS = {
+    "/create": ("create_persona", frozenset({"csrf", "persona", "apps", "internet"})),
+    "/apps": ("set_apps", frozenset({"csrf", "persona", "apps"})),
+    "/internet": ("set_internet", frozenset({"csrf", "persona", "internet"})),
+}
+STEP_LABELS = {
+    "provision": "Provision identity and storage",
+    "reconcile": "Start apps and apply the internet setting",
+    "routes": "Write routes and reload Caddy",
+}
 
 # Shared Haven services, each on its existing route.
 SHARED = (
@@ -45,6 +71,14 @@ SHARED = (
 
 class AgentError(Exception):
     """The agent could not be reached or refused the request."""
+
+    def __init__(self, message, status=502):
+        super().__init__(message)
+        self.status = status
+
+
+class FormError(Exception):
+    """A form value failed validation. The message never echoes the value."""
 
 
 def call_agent(path, request, timeout=AGENT_TIMEOUT):
@@ -73,8 +107,75 @@ def call_agent(path, request, timeout=AGENT_TIMEOUT):
         raise AgentError("The admin agent sent an invalid response.")
     if not response.get("ok"):
         message = response.get("message")
-        raise AgentError(message if isinstance(message, str) else "The admin agent refused the request.")
+        raise AgentError(message if isinstance(message, str) else "The admin agent refused the request.", 409)
     return response.get("result")
+
+
+def catalog_apps(result):
+    """{app: browser_route} from the agent's catalog, names checked again."""
+    apps = {}
+    for item in (result or {}).get("apps", []) if isinstance(result, dict) else []:
+        if isinstance(item, dict) and isinstance(item.get("app"), str) and APP_NAME.fullmatch(item["app"]):
+            apps[item["app"]] = bool(item.get("browser_route"))
+    return apps
+
+
+# --------------------------------------------------------------------------
+# Form validation: the agent's own rules, applied before any write request.
+# --------------------------------------------------------------------------
+
+def parse_form(body):
+    """Return {name: [values]} from an urlencoded body, or raise FormError."""
+    try:
+        pairs = urllib.parse.parse_qsl(body.decode("ascii"), keep_blank_values=True, strict_parsing=bool(body),
+                                       max_num_fields=MAX_APPS + 8, errors="strict")
+    except (UnicodeDecodeError, ValueError):
+        raise FormError("The form could not be read.") from None
+    fields = {}
+    for key, value in pairs:
+        fields.setdefault(key, []).append(value)
+    return fields
+
+
+def one(fields, name):
+    values = fields.get(name) or []
+    if len(values) != 1:
+        raise FormError("The form is missing a field or repeats one.")
+    return values[0]
+
+
+def valid_persona(value):
+    if not PERSONA_NAME.fullmatch(value) or value in RESERVED_PERSONAS:
+        raise FormError("Use a persona name of 1 to 26 lowercase letters, digits or hyphens that starts "
+                        "with a letter and is not reserved.")
+    return value
+
+
+def valid_apps(values, catalog):
+    if not values:
+        raise FormError("Pick at least one app. Disabling a persona is a separate step.")
+    if len(values) > MAX_APPS or len(set(values)) != len(values) or any(app not in catalog for app in values):
+        raise FormError("Pick apps only from the reviewed catalog, each once.")
+    return list(values)
+
+
+def valid_internet(value):
+    if value not in ("on", "off"):
+        raise FormError("Internet must be on or off.")
+    return value == "on"
+
+
+def build_request(path, fields, catalog):
+    """The agent request for one form, every value validated; or FormError."""
+    op, allowed = FORMS[path]
+    if set(fields) - allowed:
+        raise FormError("The form has an unexpected field.")
+    request = {"op": op, "persona": valid_persona(one(fields, "persona"))}
+    if "apps" in allowed:
+        request["apps"] = valid_apps(fields.get("apps", []), catalog)
+    if "internet" in allowed:
+        request["internet"] = valid_internet(one(fields, "internet"))
+    return request
 
 
 # --------------------------------------------------------------------------
@@ -115,12 +216,13 @@ def state_summary(entry):
 def last_apply(entry):
     job = entry.get("last_apply")
     if not isinstance(job, dict):
-        return "none since the agent started", "muted"
+        return "none since the agent started", "muted", None
     tone = {"succeeded": "ok", "running": "warn"}.get(job.get("state"), "bad")
     text = f"{job.get('op')} {job.get('state')}"
     if job.get("finished"):
         text += f" at {job['finished']}"
-    return text, tone
+    job_id = job.get("id")
+    return text, tone, (job_id if isinstance(job_id, str) and JOB_ID.fullmatch(job_id) else None)
 
 
 def badge(text, tone):
@@ -129,8 +231,7 @@ def badge(text, tone):
 
 def dashboard_rows(personas, selected):
     if not personas:
-        return ('<p class="empty">No personas are declared yet. Create one with '
-                '<code>sudo admin/agent/haven-admin create NAME --apps APPS --internet off</code>.</p>')
+        return '<p class="empty">No personas are declared yet. Create one below.</p>'
     rows = []
     for entry in personas:
         name = entry.get("persona")
@@ -141,7 +242,10 @@ def dashboard_rows(personas, selected):
         apps = ", ".join(entry.get("apps") or []) or "none"
         internet = "on" if entry.get("internet") else "off"
         state, tone = state_summary(entry)
-        apply_text, apply_tone = last_apply(entry)
+        apply_text, apply_tone, job_id = last_apply(entry)
+        apply_cell = badge(apply_text, apply_tone)
+        if job_id:
+            apply_cell = f'<a href="/job?id={e(job_id)}">{apply_cell}</a>'
         link = f'<a href="/?persona={e(urllib.parse.quote(name))}">{e(name)}</a>' if name else e("(invalid)")
         current = ' aria-current="true" class="current"' if name == selected else ""
         rows.append(
@@ -149,7 +253,7 @@ def dashboard_rows(personas, selected):
             f'<td data-label="Internet">{badge(internet, "ok" if internet == "off" else "warn")}</td>'
             f'<td data-label="State">{badge(state, tone)}</td>'
             f'<td data-label="Backup">{badge(entry.get("backup", "unknown"), "ok" if entry.get("backup") == "covered" else "warn")}</td>'
-            f'<td data-label="Last apply">{badge(apply_text, apply_tone)}</td></tr>')
+            f'<td data-label="Last apply">{apply_cell}</td></tr>')
     return ('<table class="personas"><thead><tr><th scope="col">Persona</th><th scope="col">Apps</th>'
             '<th scope="col">Internet</th><th scope="col">State</th><th scope="col">Backup</th>'
             '<th scope="col">Last apply</th></tr></thead><tbody>' + "".join(rows) + "</tbody></table>")
@@ -166,14 +270,8 @@ def chip(name, selected):
     return f'<a {attrs} href="/?persona={e(urllib.parse.quote(name))}">{e(name)}</a>'
 
 
-def switcher(personas, selected, domain):
-    names = persona_names(personas)
-    if not names:
-        return ""
-    choices = "".join(chip(name, selected) for name in names)
-    entry = next((p for p in personas if p.get("persona") == selected and not p.get("error")), None)
-    if entry is None:
-        return f'<nav class="chips" aria-label="Personas">{choices}</nav>'
+def app_tiles(entry, domain):
+    """Tiles for a persona's routed apps, and the set of apps they cover."""
     tiles = []
     routed = set()
     containers = entry.get("containers") if isinstance(entry.get("containers"), dict) else {}
@@ -188,6 +286,18 @@ def switcher(personas, selected, domain):
             f'<strong>{e(app)}</strong><span class="host">{e(route["host"])}.{e(domain)}</span></a>'
             f'<span class="meta">container {badge(state, "ok" if state == "running" else "warn")} '
             f'route <span class="probe badge muted">not checked</span></span></li>')
+    return tiles, routed
+
+
+def switcher(personas, selected, domain, catalog=None, csrf=None):
+    names = persona_names(personas)
+    if not names:
+        return ""
+    choices = "".join(chip(name, selected) for name in names)
+    entry = next((p for p in personas if p.get("persona") == selected and not p.get("error")), None)
+    if entry is None:
+        return f'<nav class="chips" aria-label="Personas">{choices}</nav>'
+    tiles, routed = app_tiles(entry, domain)
     notes = [f'<li><strong>{e(app)}</strong>: no browser route. It runs in the background for this persona.</li>'
              for app in entry.get("apps") or [] if app not in routed]
     if not entry.get("apps"):
@@ -197,7 +307,66 @@ def switcher(personas, selected, domain):
     return (f'<nav class="chips" aria-label="Personas">{choices}</nav>'
             f'<h3>{e(selected)}</h3>'
             + (f'<ul class="tiles">{"".join(tiles)}</ul>' if tiles else "")
-            + (f'<ul class="notes">{"".join(notes)}</ul>' if notes else ""))
+            + (f'<ul class="notes">{"".join(notes)}</ul>' if notes else "")
+            + edit_forms(entry, catalog, csrf))
+
+
+def hidden(name, value):
+    return f'<input type="hidden" name="{e(name)}" value="{e(value)}">'
+
+
+def app_choices(catalog, checked):
+    items = []
+    for app in sorted(catalog):
+        mark = " checked" if app in checked else ""
+        note = "browser route" if catalog[app] else "no browser route"
+        items.append(f'<label class="check"><input type="checkbox" name="apps" value="{e(app)}"{mark}> '
+                     f'{e(app)} <span class="meta">{e(note)}</span></label>')
+    return "".join(items)
+
+
+def edit_forms(entry, catalog, csrf):
+    """Change one enabled persona's apps or internet setting."""
+    name = entry.get("persona")
+    if not csrf or not isinstance(name, str) or not PERSONA_NAME.fullmatch(name) or not entry.get("apps"):
+        return ""
+    if not catalog:
+        return '<p class="empty">The reviewed app catalog is not available, so changes are off.</p>'
+    apps = [app for app in entry.get("apps") or [] if isinstance(app, str)]
+    unknown = [app for app in apps if app not in catalog]
+    internet = bool(entry.get("internet"))
+    dropped = (f'<p class="hint">Not in the reviewed catalog, removed on apply: {e(", ".join(unknown))}.</p>'
+               if unknown else "")
+    return (f'<h3>Change {e(name)}</h3>'
+            f'<form method="post" action="/apps" class="panel" data-need-app>{hidden("csrf", csrf)}'
+            f'{hidden("persona", name)}<fieldset><legend>Apps</legend>{app_choices(catalog, apps)}</fieldset>'
+            f'{dropped}<p class="hint">Persona data is never deleted.</p>'
+            '<button type="submit">Apply apps</button></form>'
+            f'<form method="post" action="/internet" class="panel">{hidden("csrf", csrf)}{hidden("persona", name)}'
+            f'{hidden("internet", "off" if internet else "on")}'
+            f'<p>Internet is {badge("on" if internet else "off", "warn" if internet else "ok")}</p>'
+            f'<button type="submit">Turn internet {"off" if internet else "on"}</button></form>')
+
+
+def create_form(personas, catalog, csrf):
+    if not csrf:
+        return ""
+    if not catalog:
+        return '<p class="empty">The reviewed app catalog is not available, so a persona cannot be created now.</p>'
+    taken = " ".join(p["persona"] for p in personas
+                     if isinstance(p.get("persona"), str) and PERSONA_NAME.fullmatch(p["persona"]))
+    rule = "1 to 26 lowercase letters, digits or hyphens, starting with a letter."
+    return (f'<form method="post" action="/create" class="panel" data-create data-need-app '
+            f'data-reserved="{e(" ".join(RESERVED_PERSONAS))}" data-taken="{e(taken)}">{hidden("csrf", csrf)}'
+            '<label for="new-persona">Name</label>'
+            '<input id="new-persona" name="persona" required maxlength="26" pattern="[a-z][a-z0-9\\-]{0,25}" '
+            'autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="new-persona-hint">'
+            f'<p id="new-persona-hint" class="hint" aria-live="polite" data-rule="{e(rule)}">{e(rule)}</p>'
+            f'<fieldset><legend>Apps</legend>{app_choices(catalog, ())}</fieldset>'
+            '<fieldset><legend>Internet</legend>'
+            '<label class="check"><input type="radio" name="internet" value="off" checked> Off</label>'
+            '<label class="check"><input type="radio" name="internet" value="on"> On</label></fieldset>'
+            '<button type="submit">Create persona</button></form>')
 
 
 def shared_links(domain):
@@ -208,34 +377,88 @@ def shared_links(domain):
     return f'<ul class="tiles">{items}</ul>'
 
 
-def render_page(domain, personas, selected, error=None):
-    banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
+def page(domain, title, body, refresh=False):
+    # The meta referrer policy overrides Caddy's no-referrer header for this
+    # page only, so the browser sends the real Origin on the console's own
+    # POSTs (no-referrer makes it "null"). Cross-origin links still send none.
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Haven admin</title>
+<meta name="referrer" content="same-origin">
+{'<meta http-equiv="refresh" content="2">' if refresh else ""}
+<title>{e(title)}</title>
 <link rel="stylesheet" href="/static/console.css">
 <script src="/static/console.js" defer></script>
 </head>
 <body>
-<header><h1>Haven admin</h1><span class="host">admin.{e(domain)}</span></header>
+<header><h1><a href="/">Haven admin</a></h1><span class="host">admin.{e(domain)}</span></header>
 <main>
-{banner}
-<section aria-labelledby="switch"><h2 id="switch">Open a persona's apps</h2>
-{switcher(personas, selected, domain) or '<p class="empty">No persona to open yet.</p>'}
-</section>
-<section aria-labelledby="personas"><h2 id="personas">Personas</h2>
-{dashboard_rows(personas, selected)}
-</section>
-<section aria-labelledby="shared"><h2 id="shared">Shared Haven services</h2>
-{shared_links(domain)}
-</section>
+{body}
 </main>
 </body>
 </html>
 """
+
+
+def render_page(domain, personas, selected, error=None, catalog=None, csrf=None):
+    banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
+    return page(domain, "Haven admin", f"""{banner}
+<section aria-labelledby="switch"><h2 id="switch">Open a persona's apps</h2>
+{switcher(personas, selected, domain, catalog, csrf) or '<p class="empty">No persona to open yet.</p>'}
+</section>
+<section aria-labelledby="personas"><h2 id="personas">Personas</h2>
+{dashboard_rows(personas, selected)}
+</section>
+<section aria-labelledby="create"><h2 id="create">Create a persona</h2>
+{create_form(personas, catalog, csrf)}
+</section>
+<section aria-labelledby="shared"><h2 id="shared">Shared Haven services</h2>
+{shared_links(domain)}
+</section>""")
+
+
+def render_job(domain, job, entry=None, error=None):
+    """One job: each step's state and redacted output, and app links once done."""
+    if not isinstance(job, dict):
+        return page(domain, "Haven admin: job", f'<p class="banner" role="alert">{e(error or "Unknown job.")}</p>'
+                    '<p><a href="/">Back to the console</a></p>')
+    state = job.get("state")
+    persona = job.get("persona") if isinstance(job.get("persona"), str) and PERSONA_NAME.fullmatch(job["persona"]) else None
+    tone = {"succeeded": "ok", "running": "warn"}.get(state, "bad")
+    steps = [s for s in job.get("steps") or [] if isinstance(s, dict)]
+    failed = next((s for s in steps if s.get("state") == "failed"), None)
+    parts = [f'<h2>{e(job.get("op"))} {e(persona or "")} {badge(state, tone)}</h2>']
+    if failed is not None:
+        label = STEP_LABELS.get(failed.get("name"), failed.get("name"))
+        parts.append(f'<p class="banner" role="alert">Failed at step: {e(label)}. {e(job.get("message"))}</p>')
+    elif job.get("message"):
+        parts.append(f'<p>{e(job["message"])}</p>')
+    if state == "running":
+        parts.append('<p class="hint">This page refreshes every 2 seconds until the job ends.</p>')
+    items = []
+    for step in steps:
+        step_state = step.get("state")
+        step_tone = {"succeeded": "ok", "running": "warn", "pending": "muted"}.get(step_state, "bad")
+        output = [line for line in step.get("output") or [] if isinstance(line, str)]
+        detail = (f'<details{" open" if step_state == "failed" else ""}><summary>Output</summary>'
+                  f'<pre>{e(chr(10).join(output))}</pre></details>' if output else "")
+        items.append(f'<li><strong>{e(STEP_LABELS.get(step.get("name"), step.get("name")))}</strong> '
+                     f'{badge(step_state, step_tone)}{detail}</li>')
+    parts.append(f'<ol class="steps">{"".join(items)}</ol>')
+    if state in ("succeeded", "failed") and job.get("op") in ("create_persona", "set_apps", "set_internet"):
+        parts.append('<p class="hint">The declaration is saved only after provision and reconcile succeed. '
+                     'A failure before that leaves the previous working state in place.</p>')
+    if state == "succeeded" and isinstance(entry, dict):
+        tiles, _ = app_tiles(entry, domain)
+        parts.append(f'<h3>Open {e(persona)}</h3>' + (f'<ul class="tiles">{"".join(tiles)}</ul>' if tiles else
+                     '<p class="empty">This persona has no browser routes.</p>'))
+    elif error:
+        parts.append(f'<p class="banner" role="alert">{e(error)}</p>')
+    back = f"/?persona={urllib.parse.quote(persona)}" if persona else "/"
+    parts.append(f'<p><a href="{e(back)}">Back to the console</a></p>')
+    return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running")
 
 
 CSS = """\
@@ -266,6 +489,19 @@ tr.current th{border-left:3px solid var(--accent)}
 @media (max-width:40rem){thead{display:none}table,tbody,tr,th,td{display:block}
 tr{border-bottom:1px solid var(--line)}td{border:0;padding:.2rem .65rem}
 td::before{content:attr(data-label) ": ";color:var(--muted)}}
+h1 a{color:inherit;text-decoration:none}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.75rem;margin:0 0 .75rem}
+fieldset{border:1px solid var(--line);border-radius:.4rem;margin:.75rem 0;padding:.5rem .75rem}
+label{display:block;font-weight:600}.check{font-weight:400;padding:.35rem 0;min-height:2.25rem}
+input[type=text],input:not([type]){font:inherit;width:100%;max-width:20rem;padding:.45rem;border:1px solid var(--line);
+border-radius:.35rem;background:var(--bg);color:var(--fg)}
+input[type=checkbox],input[type=radio]{width:1.1rem;height:1.1rem;vertical-align:middle}
+button{font:inherit;padding:.5rem 1rem;border-radius:.4rem;border:1px solid var(--accent);background:var(--accent);
+color:var(--bg);min-height:2.75rem;cursor:pointer}
+.hint{color:var(--muted);font-size:.85rem}.hint.bad{color:var(--bad)}
+.steps{padding-left:1.2rem}.steps li{margin:.5rem 0}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);border:1px solid var(--line);padding:.5rem;
+font-size:.8rem;max-height:24rem;overflow:auto}
 """
 
 # Live reachability: one no-cors request per routed app. It proves only that
@@ -281,6 +517,38 @@ document.querySelectorAll("[data-probe]").forEach(function (tile) {
     .then(function () { out.textContent = "answers"; out.className = "probe badge ok"; })
     .catch(function () { out.textContent = "unreachable"; out.className = "probe badge bad"; })
     .finally(function () { clearTimeout(timer); });
+});
+
+// Live name check with the provisioner's rules. The server and the agent
+// check again; this only explains a refusal before the form is sent.
+document.querySelectorAll("form[data-create]").forEach(function (form) {
+  var input = form.querySelector("input[name=persona]");
+  var hint = document.getElementById("new-persona-hint");
+  var reserved = (form.getAttribute("data-reserved") || "").split(" ");
+  var taken = (form.getAttribute("data-taken") || "").split(" ");
+  function check() {
+    var v = input.value, msg = "";
+    if (v && !/^[a-z][a-z0-9-]{0,25}$/.test(v)) { msg = "Not allowed. " + hint.getAttribute("data-rule"); }
+    else if (v && reserved.indexOf(v) >= 0) { msg = "That name is reserved for Haven."; }
+    else if (v && taken.indexOf(v) >= 0) { msg = "A persona with that name already exists."; }
+    input.setCustomValidity(msg);
+    hint.textContent = msg || hint.getAttribute("data-rule");
+    hint.className = msg ? "hint bad" : "hint";
+  }
+  input.addEventListener("input", check);
+  check();
+});
+
+// At least one app: a persona with none is disabled, which is a separate step.
+document.querySelectorAll("form[data-need-app]").forEach(function (form) {
+  var boxes = form.querySelectorAll("input[name=apps]");
+  if (!boxes.length) { return; }
+  function check() {
+    var any = Array.prototype.some.call(boxes, function (b) { return b.checked; });
+    boxes[0].setCustomValidity(any ? "" : "Pick at least one app.");
+  }
+  boxes.forEach(function (b) { b.addEventListener("change", check); });
+  check();
 });
 """
 
@@ -299,12 +567,14 @@ def choose_persona(personas, query_value, cookie_value):
     return (names[0] if names else None), False
 
 
-def read_cookie(header):
+def read_cookie(header, name=COOKIE, pattern=PERSONA_NAME):
+    """The cookie's value if it appears exactly once and matches pattern."""
+    values = []
     for part in (header or "").split(";"):
         key, _, value = part.strip().partition("=")
-        if key == COOKIE and PERSONA_NAME.fullmatch(value):
-            return value
-    return None
+        if key == name:
+            values.append(value)
+    return values[0] if len(values) == 1 and pattern.fullmatch(values[0]) else None
 
 
 def client_address(header):
@@ -318,6 +588,7 @@ def client_address(header):
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "haven-admin"
     sys_version = ""
+    timeout = 30  # a slow or idle client cannot hold a thread
 
     def headers_common(self, content_type, length):
         domain = self.server.domain
@@ -325,11 +596,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
+        # same-origin: the browser must send the real Origin on the console's POSTs.
+        self.send_header("Referrer-Policy", "same-origin")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
-                         f"connect-src https://*.{domain}; base-uri 'none'; form-action 'none'; "
+                         f"connect-src https://*.{domain}; base-uri 'none'; form-action 'self'; "
                          "frame-ancestors 'none'")
 
     def respond(self, status, body, content_type="text/plain; charset=utf-8", extra=()):
@@ -342,6 +614,66 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
+    def agent(self, request):
+        """Call the agent with the browser address Caddy forwarded, for its audit log."""
+        client = client_address(self.headers.get("X-Forwarded-For"))
+        if client:
+            request = dict(request, client=client)
+        return call_agent(self.server.agent_socket, request)
+
+    def csrf(self):
+        """Return (token, Set-Cookie value or None): reuse a valid cookie, else mint one."""
+        token = read_cookie(self.headers.get("Cookie"), CSRF_COOKIE, TOKEN)
+        if token:
+            return token, None
+        token = secrets.token_urlsafe(32)
+        return token, f"{CSRF_COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict"
+
+    def home(self, requested=None, error=None, status=200):
+        personas, catalog = [], None
+        try:
+            result = self.agent({"op": "list"})
+            personas = [p for p in (result or {}).get("personas", []) if isinstance(p, dict)]
+        except AgentError as failure:
+            error = error or str(failure)
+        except (AttributeError, TypeError):
+            error = error or "The admin agent sent an invalid response."
+        if not error or personas:
+            try:
+                catalog = catalog_apps(self.agent({"op": "catalog"}))
+            except AgentError as failure:
+                error = error or str(failure)
+        selected, remember = choose_persona(personas, requested, read_cookie(self.headers.get("Cookie")))
+        token, csrf_cookie = self.csrf()
+        extra = [("Set-Cookie", csrf_cookie)] if csrf_cookie else []
+        if remember:
+            extra.append(("Set-Cookie", f"{COOKIE}={selected}; Path=/; Max-Age={COOKIE_AGE}; "
+                                        "Secure; HttpOnly; SameSite=Lax"))
+        return self.respond(status, render_page(self.server.domain, personas, selected, error, catalog, token),
+                            "text/html; charset=utf-8", extra)
+
+    def job(self, query):
+        ids = urllib.parse.parse_qs(query, max_num_fields=4).get("id") or []
+        if len(ids) != 1 or not JOB_ID.fullmatch(ids[0]):
+            return self.respond(404, "Unknown job.\n")
+        job, entry, error = None, None, None
+        try:
+            job = self.agent({"op": "job", "id": ids[0]})
+            if not isinstance(job, dict):
+                job, error = None, "The admin agent sent an invalid response."
+        except AgentError as failure:
+            error = str(failure)
+        persona = job.get("persona") if job else None
+        if job and job.get("state") == "succeeded" and isinstance(persona, str) and PERSONA_NAME.fullmatch(persona) \
+                and persona not in RESERVED_PERSONAS:
+            try:
+                entry = self.agent({"op": "status", "persona": persona})
+                entry = entry if isinstance(entry, dict) else None
+            except AgentError as failure:
+                error = f"The app links are not available: {failure}"
+        return self.respond(200 if job else 404, render_job(self.server.domain, job, entry, error),
+                            "text/html; charset=utf-8")
+
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/healthz":
@@ -350,36 +682,84 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(200, CSS, "text/css; charset=utf-8")
         if parsed.path == "/static/console.js":
             return self.respond(200, JS, "text/javascript; charset=utf-8")
+        if parsed.path == "/job":
+            return self.job(parsed.query)
         if parsed.path != "/":
             return self.respond(404, "Not found.\n")
         query = urllib.parse.parse_qs(parsed.query, max_num_fields=4)
-        requested = (query.get("persona") or [None])[0]
-        request = {"op": "list"}
-        client = client_address(self.headers.get("X-Forwarded-For"))
-        if client:
-            request["client"] = client
-        personas, error = [], None
-        try:
-            result = call_agent(self.server.agent_socket, request)
-            personas = [p for p in (result or {}).get("personas", []) if isinstance(p, dict)]
-        except AgentError as failure:
-            error = str(failure)
-        except (AttributeError, TypeError):
-            error = "The admin agent sent an invalid response."
-        selected, remember = choose_persona(personas, requested, read_cookie(self.headers.get("Cookie")))
-        extra = []
-        if remember:
-            extra.append(("Set-Cookie", f"{COOKIE}={selected}; Path=/; Max-Age={COOKIE_AGE}; "
-                                        "Secure; HttpOnly; SameSite=Lax"))
-        return self.respond(200, render_page(self.server.domain, personas, selected, error),
-                            "text/html; charset=utf-8", extra)
+        return self.home((query.get("persona") or [None])[0])
 
     do_HEAD = do_GET
 
-    def refuse(self):
-        self.respond(405, "Method not allowed.\n", extra=[("Allow", "GET, HEAD")])
+    def cross_site(self):
+        """Why a POST is refused as possibly cross-site, or None (ADR-0009)."""
+        if self.headers.get("Origin") != f"https://admin.{self.server.domain}":
+            return "Refused: the change did not come from the admin console page.\n"
+        fetch_site = self.headers.get("Sec-Fetch-Site")
+        if fetch_site is not None and fetch_site != "same-origin":
+            return "Refused: the change did not come from the admin console page.\n"
+        return None
 
-    do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = refuse
+    def read_body(self):
+        """The bounded urlencoded body, or (status, message)."""
+        content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if content_type != "application/x-www-form-urlencoded":
+            return None, (415, "Send the console's form.\n")
+        if self.headers.get("Transfer-Encoding") is not None:
+            return None, (411, "Length required.\n")
+        length = self.headers.get("Content-Length") or ""
+        if not length.isdigit():
+            return None, (411, "Length required.\n")
+        if int(length) > MAX_BODY:
+            return None, (413, "The form is too large.\n")
+        try:
+            body = self.rfile.read(int(length))
+        except OSError:
+            return None, (400, "The form could not be read.\n")
+        if len(body) != int(length):
+            return None, (400, "The form could not be read.\n")
+        return body, None
+
+    def do_POST(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path not in FORMS:
+            return self.respond(404, "Not found.\n")
+        # Origin first, then the CSRF token: nothing reaches the agent before both pass.
+        refusal = self.cross_site()
+        if refusal:
+            return self.respond(403, refusal)
+        body, failure = self.read_body()
+        if failure:
+            return self.respond(*failure)
+        try:
+            fields = parse_form(body)
+        except FormError as error:
+            return self.respond(400, f"{error}\n")
+        cookie = read_cookie(self.headers.get("Cookie"), CSRF_COOKIE, TOKEN)
+        sent = fields.get("csrf") or []
+        if not cookie or len(sent) != 1 or not hmac.compare_digest(cookie.encode(), sent[0].encode()):
+            return self.respond(403, "Refused: the form is out of date. Reload the console and try again.\n")
+        requested = None
+        try:
+            catalog = {}
+            if "apps" in FORMS[path][1]:
+                catalog = catalog_apps(self.agent({"op": "catalog"}))
+            request = build_request(path, fields, catalog)
+            requested = request["persona"] if path != "/create" else None
+            result = self.agent(request)
+        except FormError as error:
+            return self.home(error=str(error), status=400)
+        except AgentError as failure:
+            return self.home(requested, error=str(failure), status=failure.status)
+        job_id = result.get("job") if isinstance(result, dict) else None
+        if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
+            return self.home(requested, error="The admin agent sent an invalid response.", status=502)
+        return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
+
+    def refuse(self):
+        self.respond(405, "Method not allowed.\n", extra=[("Allow", "GET, HEAD, POST")])
+
+    do_PUT = do_PATCH = do_DELETE = do_OPTIONS = refuse
 
     def log_message(self, fmt, *args):
         # Method, path without query, status. No cookies, headers or bodies.

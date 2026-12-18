@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for the haven-admin web console (issue #348).
+"""Offline tests for the haven-admin web console (issues #348 and #349).
 
 A real HTTP server on loopback talks to a fake agent on a real Unix socket in
 a temporary directory. No root, Docker, Caddy or network beyond loopback.
@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -25,7 +26,13 @@ web = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.na
 _loader.exec_module(web)
 
 DOMAIN = "example.test"
+ORIGIN = "https://admin.example.test"
 HOSTILE = '<script>alert("x")</script>'
+TOKEN = "t" * 43
+CATALOG = {"apps": [{"app": "files", "browser_route": True}, {"app": "hermes", "browser_route": True},
+                    {"app": "sample-web", "browser_route": False}]}
+JOB = "0123456789abcdef0123456789abcdef"
+WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes"}
 
 
 def persona(name, apps=("hermes", "files"), routes=("files",), internet=False, **more):
@@ -43,11 +50,15 @@ class FakeAgent(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     def __init__(self, path):
         self.requests = []
         self.reply = {"ok": True, "result": {"personas": []}}
+        # Replies for other operations; "list" (and anything unset) gets self.reply.
+        self.replies = {"catalog": {"ok": True, "result": CATALOG}}
 
         class Handler(socketserver.StreamRequestHandler):
             def handle(handler):
-                self.requests.append(json.loads(handler.rfile.readline()))
-                reply = self.reply if isinstance(self.reply, bytes) else json.dumps(self.reply).encode()
+                request = json.loads(handler.rfile.readline())
+                self.requests.append(request)
+                reply = self.replies.get(request.get("op"), self.reply)
+                reply = reply if isinstance(reply, bytes) else json.dumps(reply).encode()
                 handler.wfile.write(reply + b"\n")
 
         super().__init__(path, Handler)
@@ -72,14 +83,32 @@ class ConsoleTests(unittest.TestCase):
     def personas(self, *entries):
         self.agent.reply = {"ok": True, "result": {"personas": list(entries)}}
 
-    def get(self, path="/", method="GET", headers=None):
+    def get(self, path="/", method="GET", headers=None, body=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
         try:
-            conn.request(method, path, headers=headers or {})
+            conn.request(method, path, body=body, headers=headers or {})
             response = conn.getresponse()
-            return response.status, dict(response.getheaders()), response.read().decode()
+            headers = dict(response.getheaders())
+            headers["cookies"] = response.headers.get_all("Set-Cookie") or []
+            return response.status, headers, response.read().decode()
         finally:
             conn.close()
+
+    def post(self, path, fields, token=TOKEN, cookie=None, origin=ORIGIN, extra=None):
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "X-Forwarded-For": "192.0.2.7"}
+        if origin is not None:
+            headers["Origin"] = origin
+        headers["Cookie"] = cookie if cookie is not None else f"__Host-haven_admin_csrf={TOKEN}"
+        if token is not None:
+            fields = [("csrf", token)] + list(fields)
+        headers.update(extra or {})
+        return self.get(path, "POST", headers, urllib.parse.urlencode(fields))
+
+    def writes(self):
+        return [r for r in self.agent.requests if r.get("op") in WRITES]
+
+    def persona_cookie(self, headers):
+        return [c for c in headers["cookies"] if c.startswith("haven_admin_persona=")]
 
     # rendering ------------------------------------------------------------
 
@@ -88,7 +117,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("No personas are declared yet", body)
         self.assertIn("No persona to open yet", body)
-        self.assertNotIn("Set-Cookie", headers)
+        self.assertEqual(self.persona_cookie(headers), [])
         for link in ("https://example.test/", "https://hermes.example.test/", "https://canvas.example.test/",
                      "https://status.example.test/status", "https://example.test/hub"):
             self.assertIn(f'href="{link}"', body)
@@ -104,7 +133,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("<strong>hermes</strong>: no browser route", body)
         self.assertIn("2/2 running", body)
         self.assertIn("none since the agent started", body)
-        self.assertEqual(self.agent.requests, [{"op": "list"}])
+        self.assertEqual(self.agent.requests, [{"op": "list"}, {"op": "catalog"}])
 
     def test_several_personas_switch_and_remember(self):
         self.personas(persona("assistant"), persona("research", apps=("hermes",), routes=("hermes",), internet=True,
@@ -117,20 +146,20 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn("assistant-files.example.test", body)
         self.assertIn("set_internet failed at 2026-12-17T10:00:00Z", body)
         self.assertIn("disabled", body)
-        cookie = headers["Set-Cookie"]
+        [cookie] = self.persona_cookie(headers)
         self.assertTrue(cookie.startswith("haven_admin_persona=research;"))
         for flag in ("Secure", "HttpOnly", "SameSite=Lax", "Path=/"):
             self.assertIn(flag, cookie)
         # The remembered persona is chosen on the next visit, without a new cookie.
         _, headers, body = self.get("/", headers={"Cookie": "a=b; haven_admin_persona=research"})
         self.assertIn('href="https://research-hermes.example.test/"', body)
-        self.assertNotIn("Set-Cookie", headers)
+        self.assertEqual(self.persona_cookie(headers), [])
         # Unknown, reserved or malformed choices fall back to the first persona.
         for path, cookie in (("/?persona=nobody", ""), ("/", "haven_admin_persona=../x"),
                              ("/?persona=%3Cb%3E", "haven_admin_persona=nobody")):
             _, headers, body = self.get(path, headers={"Cookie": cookie})
             self.assertIn("assistant-files.example.test", body)
-            self.assertNotIn("Set-Cookie", headers)
+            self.assertEqual(self.persona_cookie(headers), [])
         _, _, body = self.get("/?persona=paused")
         self.assertIn("This persona is disabled", body)
 
@@ -172,17 +201,20 @@ class ConsoleTests(unittest.TestCase):
 
     # HTTP -----------------------------------------------------------------
 
-    def test_only_reads_reach_the_agent(self):
-        for method in ("POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
+    def test_methods_and_paths(self):
+        for method in ("PUT", "PATCH", "DELETE", "OPTIONS"):
             status, headers, _ = self.get("/", method=method)
-            self.assertEqual((status, headers.get("Allow")), (405, "GET, HEAD"), method)
+            self.assertEqual((status, headers.get("Allow")), (405, "GET, HEAD, POST"), method)
+        for path in ("/", "/job", "/create/", "/static/console.js"):
+            self.assertEqual(self.post(path, [("persona", "research")])[0], 404, path)
         self.assertEqual(self.get("/static/../etc/passwd")[0], 404)
         self.assertEqual(self.get("/favicon.ico")[0], 404)
         self.assertEqual(self.agent.requests, [])
         self.get("/", headers={"X-Forwarded-For": "192.0.2.7"})
         self.get("/", headers={"X-Forwarded-For": "192.0.2.7, 198.51.100.1"})
         self.get("/", method="HEAD")
-        self.assertEqual(self.agent.requests, [{"op": "list", "client": "192.0.2.7"}, {"op": "list"}, {"op": "list"}])
+        self.assertEqual([r for r in self.agent.requests if r["op"] == "list"],
+                         [{"op": "list", "client": "192.0.2.7"}, {"op": "list"}, {"op": "list"}])
 
     def test_security_headers_and_static(self):
         status, headers, body = self.get("/healthz")
@@ -194,7 +226,10 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("frame-ancestors 'none'", csp)
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertEqual(headers["X-Frame-Options"], "DENY")
-        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        self.assertIn("form-action 'self'", csp)
+        # Caddy sets no-referrer, which makes browsers send "Origin: null" on
+        # POST; the page's meta policy restores the real Origin for its own forms.
+        self.assertEqual(headers["Referrer-Policy"], "same-origin")
         status, headers, body = self.get("/static/console.js")
         self.assertEqual((status, headers["Content-Type"]), (200, "text/javascript; charset=utf-8"))
         self.assertIn('mode: "no-cors"', body)
@@ -202,8 +237,213 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual((status, headers["Content-Type"]), (200, "text/css; charset=utf-8"))
         _, _, body = self.get("/")
         self.assertIn('name="viewport"', body)
+        self.assertIn('<meta name="referrer" content="same-origin">', body)
         self.assertNotIn("<style", body)
         self.assertNotIn("<script>", body)
+
+    # forms (#349) ---------------------------------------------------------
+
+    def token_from(self, body):
+        marker = 'name="csrf" value="'
+        start = body.index(marker) + len(marker)
+        return body[start:body.index('"', start)]
+
+    def test_forms_render_with_csrf_and_catalog(self):
+        self.personas(persona("assistant"), persona("paused", apps=(), routes=()))
+        _, headers, body = self.get("/")
+        [csrf] = [c for c in headers["cookies"] if c.startswith("__Host-haven_admin_csrf=")]
+        token = csrf.split(";")[0].split("=", 1)[1]
+        for flag in ("Path=/", "Secure", "HttpOnly", "SameSite=Strict"):
+            self.assertIn(flag, csrf)
+        self.assertNotIn("Domain=", csrf)
+        self.assertRegex(token, r"^[A-Za-z0-9_-]{43}$")
+        self.assertEqual(self.token_from(body), token)
+        self.assertEqual(body.count(f'value="{token}"'), 3)  # create, apps, internet
+        self.assertIn('action="/create"', body)
+        self.assertIn('pattern="[a-z][a-z0-9\\-]{0,25}"', body)
+        self.assertIn('data-reserved="backup canvas deploy hermes ollama webui"', body)
+        self.assertIn('data-taken="assistant paused"', body)
+        for app in ("files", "hermes", "sample-web"):
+            self.assertIn(f'name="apps" value="{app}"', body)
+        # The selected persona's change forms reflect its current state.
+        self.assertIn("<h3>Change assistant</h3>", body)
+        self.assertIn('name="apps" value="hermes" checked', body)
+        self.assertIn('name="apps" value="sample-web">', body)
+        self.assertIn('name="internet" value="on"', body)
+        self.assertIn("Turn internet on", body)
+        # A valid token cookie is reused, not replaced.
+        _, headers, body = self.get("/", headers={"Cookie": f"__Host-haven_admin_csrf={TOKEN}"})
+        self.assertEqual([c for c in headers["cookies"] if "csrf" in c], [])
+        self.assertEqual(self.token_from(body), TOKEN)
+        # A disabled persona gets no change form here (re-enabling is #350).
+        _, _, body = self.get("/?persona=paused")
+        self.assertNotIn("<h3>Change paused</h3>", body)
+        # Without the catalog there is no form to send.
+        self.agent.replies["catalog"] = {"ok": False, "error": "internal", "message": "no catalog"}
+        _, _, body = self.get("/")
+        self.assertNotIn('action="/create"', body)
+        self.assertNotIn('action="/apps"', body)
+        self.assertIn("catalog is not available", body)
+
+    def test_csrf_and_origin_refused_before_the_agent(self):
+        good = [("persona", "research"), ("apps", "files"), ("internet", "off")]
+        cases = {
+            "no origin": dict(origin=None),
+            "null origin": dict(origin="null"),
+            "persona app origin": dict(origin="https://assistant-files.example.test"),
+            "http origin": dict(origin="http://admin.example.test"),
+            "origin with port": dict(origin="https://admin.example.test:8443"),
+            "suffix origin": dict(origin="https://admin.example.test.evil.test"),
+            "cross-site fetch": dict(extra={"Sec-Fetch-Site": "same-site"}),
+            "no token": dict(token=None),
+            "no cookie": dict(cookie=""),
+            "wrong token": dict(token="u" * 43),
+            "short token": dict(token="t" * 42, cookie="__Host-haven_admin_csrf=" + "t" * 42),
+            "plain cookie name": dict(cookie=f"haven_admin_csrf={TOKEN}"),
+            "two cookies": dict(cookie=f"__Host-haven_admin_csrf={TOKEN}; __Host-haven_admin_csrf={TOKEN}"),
+        }
+        for name, kwargs in cases.items():
+            status, _, body = self.post("/create", good, **kwargs)
+            self.assertEqual(status, 403, name)
+            self.assertIn("Refused", body, name)
+        status, _, _ = self.post("/create", good + [("csrf", TOKEN)])
+        self.assertEqual(status, 403)
+        self.assertEqual(self.agent.requests, [])
+        # The same request with the exact Origin and a matching token goes through.
+        self.agent.replies["create_persona"] = {"ok": True, "result": {"job": JOB}}
+        status, headers, _ = self.post("/create", good, extra={"Sec-Fetch-Site": "same-origin"})
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+
+    def test_form_validation_never_sends_an_unvalidated_value(self):
+        self.personas(persona("assistant"))
+        bad = {
+            "uppercase": [("persona", "Research"), ("apps", "files"), ("internet", "off")],
+            "leading digit": [("persona", "1abc"), ("apps", "files"), ("internet", "off")],
+            "too long": [("persona", "a" * 27), ("apps", "files"), ("internet", "off")],
+            "path": [("persona", "../etc"), ("apps", "files"), ("internet", "off")],
+            "space": [("persona", "a b"), ("apps", "files"), ("internet", "off")],
+            "newline": [("persona", "abc\nPERSONA_APPS=x"), ("apps", "files"), ("internet", "off")],
+            "empty name": [("persona", ""), ("apps", "files"), ("internet", "off")],
+            "reserved": [("persona", "hermes"), ("apps", "files"), ("internet", "off")],
+            "reserved canvas": [("persona", "canvas"), ("apps", "files"), ("internet", "off")],
+            "two names": [("persona", "a"), ("persona", "b"), ("apps", "files"), ("internet", "off")],
+            "no apps": [("persona", "research"), ("internet", "off")],
+            "unknown app": [("persona", "research"), ("apps", "nginx"), ("internet", "off")],
+            "app path": [("persona", "research"), ("apps", "../files"), ("internet", "off")],
+            "duplicate app": [("persona", "research"), ("apps", "files"), ("apps", "files"), ("internet", "off")],
+            "internet maybe": [("persona", "research"), ("apps", "files"), ("internet", "true")],
+            "no internet": [("persona", "research"), ("apps", "files")],
+            "extra field": [("persona", "research"), ("apps", "files"), ("internet", "off"), ("image", "x")],
+        }
+        for name, fields in bad.items():
+            status, _, body = self.post("/create", fields)
+            self.assertEqual(status, 400, name)
+            self.assertIn('class="banner" role="alert"', body, name)
+            self.assertNotIn("PERSONA_APPS=x", body, name)
+        for path, fields in (("/apps", [("persona", "assistant")]),
+                             ("/apps", [("persona", "assistant"), ("apps", "files"), ("internet", "on")]),
+                             ("/internet", [("persona", "assistant"), ("internet", "1")]),
+                             ("/internet", [("persona", "-x"), ("internet", "on")])):
+            self.assertEqual(self.post(path, fields)[0], 400, (path, fields))
+        # Malformed bodies are refused before parsing reaches validation.
+        base = {"Origin": ORIGIN, "Cookie": f"__Host-haven_admin_csrf={TOKEN}"}
+        form = "application/x-www-form-urlencoded"
+        for headers, body, code in (
+                (dict(base, **{"Content-Type": "application/json"}), '{"persona":"x"}', 415),
+                (dict(base, **{"Content-Type": form}), "a" * 5000, 413),
+                (dict(base, **{"Content-Type": form}), f"csrf={TOKEN}&persona=%ff", 400),
+                (dict(base, **{"Content-Type": form}), "&".join(["apps=files"] * 40), 400)):
+            self.assertEqual(self.get("/create", "POST", headers, body)[0], code)
+        self.assertEqual(self.writes(), [])
+
+    def test_valid_forms_send_typed_values(self):
+        self.personas(persona("assistant"))
+        for op in ("create_persona", "set_apps", "set_internet"):
+            self.agent.replies[op] = {"ok": True, "result": {"job": JOB}}
+        for path, fields in (
+                ("/create", [("persona", "research"), ("apps", "hermes"), ("apps", "files"), ("internet", "off")]),
+                ("/apps", [("persona", "assistant"), ("apps", "files")]),
+                ("/internet", [("persona", "assistant"), ("internet", "on")])):
+            status, headers, _ = self.post(path, fields)
+            self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"), path)
+        self.assertEqual(self.writes(), [
+            {"op": "create_persona", "persona": "research", "apps": ["hermes", "files"], "internet": False,
+             "client": "192.0.2.7"},
+            {"op": "set_apps", "persona": "assistant", "apps": ["files"], "client": "192.0.2.7"},
+            {"op": "set_internet", "persona": "assistant", "internet": True, "client": "192.0.2.7"},
+        ])
+
+    def test_agent_refusal_and_bad_reply_are_shown(self):
+        self.personas(persona("assistant"))
+        self.agent.replies["create_persona"] = {"ok": False, "error": "busy", "message": HOSTILE}
+        status, _, body = self.post("/create", [("persona", "research"), ("apps", "files"), ("internet", "on")])
+        self.assertEqual(status, 409)
+        self.assertIn('role="alert">&lt;script&gt;', body)
+        self.assertNotIn("<script>alert", body)
+        self.agent.replies["set_internet"] = {"ok": True, "result": {"job": "../../x"}}
+        status, headers, body = self.post("/internet", [("persona", "assistant"), ("internet", "on")])
+        self.assertEqual(status, 502)
+        self.assertNotIn("Location", headers)
+        self.assertIn("invalid response", body)
+
+    # job view -------------------------------------------------------------
+
+    def job(self, state, steps, message=None, op="create_persona", name="research"):
+        self.agent.replies["job"] = {"ok": True, "result": {
+            "id": JOB, "op": op, "persona": name, "state": state, "created": "2026-12-18T10:00:00Z",
+            "finished": None if state == "running" else "2026-12-18T10:01:00Z", "message": message,
+            "steps": [{"name": n, "state": s, "output": o} for n, s, o in steps]}}
+
+    def test_job_running_refreshes(self):
+        self.job("running", [("provision", "succeeded", ["ok"]), ("reconcile", "running", []),
+                             ("routes", "pending", [])])
+        status, _, body = self.get(f"/job?id={JOB}")
+        self.assertEqual(status, 200)
+        self.assertIn('<meta http-equiv="refresh" content="2">', body)
+        self.assertIn("Provision identity and storage", body)
+        self.assertIn("Write routes and reload Caddy", body)
+        self.assertIn('badge muted">pending', body)
+        self.assertEqual(self.agent.requests[-1], {"op": "job", "id": JOB})
+        self.assertNotIn({"op": "status", "persona": "research"}, self.agent.requests)
+
+    def test_job_failure_names_the_step(self):
+        self.job("failed", [("provision", "succeeded", []), ("reconcile", "failed", [HOSTILE, "exit 1"]),
+                            ("routes", "pending", [])], message="A step failed. The declaration was not changed.")
+        status, _, body = self.get(f"/job?id={JOB}")
+        self.assertEqual(status, 200)
+        self.assertIn("Failed at step: Start apps and apply the internet setting. "
+                      "A step failed. The declaration was not changed.", body)
+        self.assertIn("<details open><summary>Output</summary><pre>&lt;script&gt;", body)
+        self.assertNotIn("<script>alert", body)
+        self.assertNotIn('http-equiv="refresh"', body)
+        self.assertIn('href="/?persona=research"', body)
+
+    def test_job_success_shows_app_links(self):
+        self.job("succeeded", [("provision", "succeeded", []), ("reconcile", "succeeded", []),
+                               ("routes", "succeeded", [])], message="Completed.")
+        self.agent.replies["status"] = {"ok": True, "result": persona("research")}
+        status, _, body = self.get(f"/job?id={JOB}")
+        self.assertEqual(status, 200)
+        self.assertIn("Completed.", body)
+        self.assertIn('href="https://research-files.example.test/"', body)
+        self.assertEqual(self.agent.requests[-1], {"op": "status", "persona": "research"})
+
+    def test_job_ids_are_checked(self):
+        for path in ("/job", "/job?id=", "/job?id=../x", f"/job?id={JOB}&id={JOB}", f"/job?id={JOB.upper()}",
+                     f"/job?id={JOB}0"):
+            self.assertEqual(self.get(path)[0], 404, path)
+        self.assertEqual(self.agent.requests, [])
+        self.agent.replies["job"] = {"ok": False, "error": "not_found", "message": "Unknown job id."}
+        status, _, body = self.get(f"/job?id={JOB}")
+        self.assertEqual(status, 404)
+        self.assertIn("Unknown job id.", body)
+
+    def test_dashboard_links_last_apply(self):
+        self.personas(persona("assistant", last_apply={"id": JOB, "op": "set_apps", "state": "succeeded"}),
+                      persona("other", last_apply={"id": "../x", "op": "set_apps", "state": "failed"}))
+        _, _, body = self.get("/")
+        self.assertIn(f'<a href="/job?id={JOB}">', body)
+        self.assertNotIn("/job?id=../x", body)
 
 
 class ConfigTests(unittest.TestCase):
