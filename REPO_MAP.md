@@ -112,6 +112,7 @@
 - docs/haven/DECISIONS.md - Haven architecture decision register
 - docs/haven/MIGRATION.md - Haven platform migration and evidence gates
 - docs/haven/evidence-completion.md - Haven evidence-based issue completion
+- docs/haven/hermes-profile-write-inventory.md - Hermes per-profile write inventory (#365, step 1)
 ## docs/haven/adr
 
 - docs/haven/adr/0001-project-scoped-coder.md - ADR-0001 — Persona-scoped coding access and restricted inference
