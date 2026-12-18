@@ -139,6 +139,15 @@ jobs:
         # and that every isolation case is refused.
         run: bash scripts/test-haven-env.sh
 
+      - name: Agent repo sync and workspace refresh tests
+        if: steps.components.outputs.full == 'true'
+        # Offline: every remote is a local bare repo, no GitHub API call. Covers
+        # clone/ff/skip/lock/inventory/--check, the failing git step and
+        # reason in refresh warnings, and credential redaction of git errors.
+        run: |
+          bash scripts/test-sync-agent-repos.sh
+          bash scripts/test-git-reason.sh
+
       - name: Readability probe tests
         if: steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true' || steps.components.outputs.status == 'true'
         # Offline. Proves the open(2)-based readability probe used in system

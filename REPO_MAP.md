@@ -287,6 +287,7 @@
 - scripts/test-doctor-sandbox-image.sh - FILE: scripts/test-doctor-sandbox-image.sh
 - scripts/test-doctor-startup-grace.sh - FILE: scripts/test-doctor-startup-grace.sh
 - scripts/test-env-pin-migration.sh - FILE: scripts/test-env-pin-migration.sh
+- scripts/test-git-reason.sh - FILE: scripts/test-git-reason.sh
 - scripts/test-haven-env.sh - FILE: scripts/test-haven-env.sh
 - scripts/test-hermes-nonroot-preflight.sh - FILE: scripts/test-hermes-nonroot-preflight.sh
 - scripts/test-install-auth-env-leak.sh - FILE: scripts/test-install-auth-env-leak.sh
@@ -323,6 +324,7 @@
 
 - scripts/lib/build-gate.sh - FILE: scripts/lib/build-gate.sh
 - scripts/lib/canvas.sh - Shared by installer preflight and the boot supervisor.
+- scripts/lib/git-reason.sh - FILE: scripts/lib/git-reason.sh
 - scripts/lib/haven-env.sh - FILE: scripts/lib/haven-env.sh
 - scripts/lib/hybrid-ai-env.sh - Transitional import for installed legacy callers; no independent defaults.
 - scripts/lib/installer-env-render.sh - Render installer-owned settings to stdout. The installer owns the private
