@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# Real fscrypt fixture for ADR-0011 on a scratch ext4 image. Run as root in a
+# disposable environment with fscryptctl, e2fsprogs and python3-cryptography.
+# Accounts and the Pi OTP device key are fixtures; nothing touches /etc.
+set -euo pipefail
+umask 077
+
+(( EUID == 0 )) || { echo 'This fixture needs root to mount a scratch filesystem.' >&2; exit 1; }
+for tool in fscryptctl mkfs.ext4 mount; do
+  command -v "$tool" >/dev/null || { echo "Missing $tool." >&2; exit 1; }
+done
+scripts="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+scratch="$(mktemp -d /tmp/haven-encryption-test.XXXXXXXX)"
+data="$scratch/data"
+finish() {
+  if mountpoint -q -- "$data"; then umount -- "$data"; fi
+  rm -rf -- "$scratch"
+}
+trap finish EXIT
+
+export FIXTURE="$scratch/nss"
+export HAVEN_ENV_FILE="$scratch/layout.env"
+export HAVEN_PERSONA_KEYS="$scratch/etc/persona-keys"
+export HAVEN_PERSONA_ENCRYPTION="$scratch/etc/persona-encryption"
+mkdir "$FIXTURE" "$data" "$scratch/bin" "$scratch/etc"
+chmod 0755 "$scratch/etc"
+printf 'HAVEN_DATA_DIR=%s\n' "$data" > "$HAVEN_ENV_FILE"
+: > "$FIXTURE/passwd"
+: > "$FIXTURE/group"
+: > "$FIXTURE/shadow"
+
+truncate -s 64M "$scratch/fs.img"
+mkfs.ext4 -q -F -b 4096 -O encrypt "$scratch/fs.img"
+mount -o loop -- "$scratch/fs.img" "$data"
+chmod 0755 "$data"
+rmdir -- "$data/lost+found"
+
+cat > "$scratch/bin/getent" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+db="$1"
+if (( $# == 1 )); then cat "$FIXTURE/$db"; exit; fi
+awk -F: -v key="$2" -v db="$db" '
+  $1 == key || (db != "shadow" && $3 == key) {print; found=1}
+  END {if (!found) exit 2}
+' "$FIXTURE/$db"
+STUB
+cat > "$scratch/bin/groupadd" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+printf '%s:x:%s:\n' "$5" "$3" >> "$FIXTURE/group"
+STUB
+cat > "$scratch/bin/useradd" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+printf '%s:x:%s:%s::%s:%s\n' "${13}" "$3" "$5" "$9" "${11}" >> "$FIXTURE/passwd"
+printf '%s:!:::::::\n' "${13}" >> "$FIXTURE/shadow"
+STUB
+cat > "$scratch/bin/id" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+getent passwd "$2" | cut -d: -f4
+STUB
+# The Pi tool prints the OTP key as hex; the fixture's device key is a file.
+cat > "$scratch/bin/rpi-otp-private-key" <<STUB
+#!/usr/bin/env bash
+cat -- "$scratch/otp"
+STUB
+chmod +x "$scratch/bin/"*
+export PATH="$scratch/bin:$PATH"
+
+device_a="$(printf '%064x' 0xa11ce)"
+device_b="$(printf '%064x' 0xb0b)"
+set_device() { printf '%s\n' "$1" > "$scratch/otp"; }
+provision() { "$scripts/provision-persona.sh" "$@"; }
+keys() { python3 -IB "$scripts/persona-keys.py" "$@"; }
+reject() {
+  local expected="$1"
+  shift
+  if "$@" > "$scratch/error" 2>&1; then
+    printf 'Unexpected success for %s\n' "$*" >&2
+    exit 1
+  fi
+  grep -Fq -- "$expected" "$scratch/error" || { cat "$scratch/error" >&2; exit 1; }
+}
+key_id() { cut -d' ' -f3 "$HAVEN_PERSONA_KEYS/$1.key"; }
+
+# Without the host marker nothing changes: plaintext, no key store.
+set_device "$device_a"
+provision plain >/dev/null
+[[ "$(keys status plain "$data/plain_data")" == unencrypted ]]
+[[ ! -e "$HAVEN_PERSONA_KEYS" ]]
+
+# The marker must be a root-owned regular file.
+ln -s "$scratch/otp" "$HAVEN_PERSONA_ENCRYPTION"
+reject 'encryption marker' provision plain --check
+rm -- "$HAVEN_PERSONA_ENCRYPTION"
+install -m 0600 /dev/null "$HAVEN_PERSONA_ENCRYPTION"
+
+# An unprogrammed device key fails closed: no directory and no key file.
+set_device "$(printf '%064d' 0)"
+reject 'not programmed' provision zero
+[[ ! -e "$data/zero_data" && ! -e "$HAVEN_PERSONA_KEYS/zero.key" ]]
+[[ -z "$(find "$data" -maxdepth 1 -name '.persona-provision.*')" ]]
+
+# A new persona is encrypted with a v2 policy and its own wrapped key.
+set_device "$device_a"
+result="$(provision beta)"
+[[ "$result" == "persona=beta uid="*" data_dir=$data" ]]
+IFS=: read -r _ uid gid < <(awk -F: '$1 == "beta"' "$data/.persona-identities")
+[[ "$(keys status beta "$data/beta_data")" == encrypted ]]
+[[ "$(stat -c '%u:%g:%a' "$HAVEN_PERSONA_KEYS")" == 0:0:700 ]]
+[[ "$(stat -c '%u:%g:%a:%h' "$HAVEN_PERSONA_KEYS/beta.key")" == 0:0:600:1 ]]
+id_beta="$(key_id beta)"
+policy="$(fscryptctl get_policy "$data/beta_data")"
+grep -q 'Policy version: 2' <<< "$policy"
+grep -q "$id_beta" <<< "$policy"
+grep -q 'AES-256-XTS' <<< "$policy"
+grep -q 'AES-256-CTS' <<< "$policy"
+[[ "$(stat -c '%u:%g:%a' "$data/beta_data")" == 0:0:700 ]]
+for child in persona projects; do
+  [[ "$(stat -c '%u:%g:%a' "$data/beta_data/$child")" == "$uid:$gid:700" ]]
+done
+# Existing plaintext personas stay plaintext; migration is a separate step.
+provision plain --check >/dev/null
+[[ "$(keys status plain "$data/plain_data")" == unencrypted ]]
+
+# A new app directory is created inside the encrypted persona.
+printf 'PERSONA_ID=beta\nPERSONA_APPS=hermes,files\n' | provision --declaration >/dev/null
+[[ "$(stat -c '%u:%g:%a' "$data/beta_data/files")" == "$uid:$gid:700" ]]
+[[ "$(find "$data/beta_data" -maxdepth 1 -name '.persona-provision.*')" == '' ]]
+grep -q "$id_beta" <<< "$(fscryptctl get_policy "$data/beta_data/files")"
+
+marker_name="haven-name-marker-$RANDOM$RANDOM"
+marker_text="haven-content-marker-$RANDOM$RANDOM"
+control_text="haven-control-marker-$RANDOM$RANDOM"
+printf '%s\n' "$marker_text" > "$data/beta_data/persona/$marker_name"
+printf '%s\n' "$control_text" > "$data/plain_data/persona/control"
+# Simulated reboot: unmounting drops every key from the filesystem keyring.
+umount -- "$data"
+# Control: the image holds the plaintext persona's bytes, not the encrypted ones.
+grep -aqF "$control_text" "$scratch/fs.img"
+for text in "$marker_text" "$marker_name"; do
+  if grep -aqF "$text" "$scratch/fs.img"; then
+    echo 'Encrypted persona data is readable on disk.' >&2; exit 1
+  fi
+done
+mount -o loop -- "$scratch/fs.img" "$data"
+
+# Locked: encoded names, unreadable content, and every start is refused.
+[[ "$(keys status beta "$data/beta_data" || true)" == locked ]]
+[[ ! -e "$data/beta_data/persona" ]]
+reject 'locked' provision beta --check
+reject 'locked' provision beta
+printf 'PERSONA_ID=beta\nPERSONA_APPS=hermes\n' > "$scratch/beta.env"
+reject 'locked' "$scripts/persona-hermes.sh" up < "$scratch/beta.env"
+
+# Another device key cannot unlock it, and the persona stays locked.
+set_device "$device_b"
+reject 'stays locked' keys unlock "$data"
+[[ "$(keys status beta "$data/beta_data" || true)" == locked ]]
+# The boot unlock with this Pi's key restores access with no owner input.
+set_device "$device_a"
+[[ "$(keys unlock "$data")" == 'persona beta: unlocked' ]]
+[[ "$(cat "$data/beta_data/persona/$marker_name")" == "$marker_text" ]]
+provision beta --check >/dev/null
+# Unlock is idempotent.
+keys unlock "$data" >/dev/null
+
+# A key file swapped onto another persona is refused.
+provision gamma >/dev/null
+cp -- "$HAVEN_PERSONA_KEYS/gamma.key" "$scratch/gamma.key"
+cp -- "$HAVEN_PERSONA_KEYS/beta.key" "$HAVEN_PERSONA_KEYS/gamma.key"
+reject 'disagree' provision gamma --check
+cp -- "$scratch/gamma.key" "$HAVEN_PERSONA_KEYS/gamma.key"
+provision gamma --check >/dev/null
+
+# An existing key file for a new persona is never overwritten.
+printf 'keep\n' > "$HAVEN_PERSONA_KEYS/delta.key"
+reject 'key file already exists' provision delta
+[[ ! -e "$data/delta_data" && "$(cat "$HAVEN_PERSONA_KEYS/delta.key")" == keep ]]
+rm -- "$HAVEN_PERSONA_KEYS/delta.key"
+
+# Crypto-erase: the kernel key and the key file are gone, and even this Pi's
+# device key cannot bring the data back.
+keys discard beta "$data/beta_data"
+[[ ! -e "$HAVEN_PERSONA_KEYS/beta.key" ]]
+[[ "$(fscryptctl key_status "$id_beta" "$data")" == Absent ]]
+[[ ! -e "$data/beta_data/persona" ]]
+reject 'disagree' keys status beta "$data/beta_data"
+keys unlock "$data" >/dev/null
+[[ ! -e "$data/beta_data/persona" ]]
+if grep -aqF "$marker_name" "$scratch/fs.img"; then
+  echo 'Encrypted file name is readable on disk.' >&2; exit 1
+fi
+
+printf 'Persona encryption fixtures passed.\n'

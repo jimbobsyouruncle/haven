@@ -88,6 +88,18 @@ state="$data/${persona}_data"
 uid='' gid=''
 declare -A used_uid=() used_gid=()
 exists() { [[ -e "$1" || -L "$1" ]]; }
+# ADR-0011: once the owner creates the root-owned host marker, every new persona
+# directory is encrypted with its own fscrypt key, and provisioning fails rather
+# than create plaintext. Existing personas keep their current state.
+keys=(python3 -IB "$script_dir/persona-keys.py")
+marker="${HAVEN_PERSONA_ENCRYPTION:-/etc/haven/persona-encryption}"
+encrypt_new=''
+if exists "$marker"; then
+  [[ -f "$marker" && ! -L "$marker" && "$(stat -c '%u' -- "$marker")" == 0 ]] ||
+    die "The persona encryption marker must be a root-owned regular file."
+  encrypt_new=1
+fi
+encryption=''
 require_unmounted() {
   local result=0
   mountpoint -q -- "$1" || result=$?
@@ -173,6 +185,12 @@ if exists "$state"; then
   [[ -d "$state" && ! -L "$state" && "$(metadata "$state")" == 0:0:700 ]] ||
     die "Unsafe persona data directory."
   require_unmounted "$state"
+  # A locked directory shows encoded names and refuses writes, so never start
+  # or modify a persona whose key is not present.
+  result=0
+  encryption="$("${keys[@]}" status "$persona" "$state")" || result=$?
+  (( result != 3 )) || die "Persona data is locked: its encryption key is not present."
+  (( result == 0 )) || die "Persona data encryption could not be verified."
   shopt -s nullglob dotglob
   for entry in "$state"/*; do
     name="${entry##*/}"
@@ -198,9 +216,13 @@ if [[ -n "$check" ]]; then
     [[ -d "$state/$app" ]] || die "Storage for app $app is missing. Provision this declaration first."
   done
 else
-  stage=""
+  stage="" child_stage="" new_key=""
   cleanup() {
+    if [[ -n "$child_stage" ]]; then rm -rf -- "$child_stage"; fi
     if [[ -n "$stage" ]]; then rm -rf -- "$stage"; fi
+    # Undo a key whose directory never reached its final place.
+    if [[ -n "$new_key" ]]; then "${keys[@]}" discard "$persona" "$data" || true; fi
+    child_stage="" stage="" new_key=""
   }
   trap cleanup EXIT
   make_stage() {
@@ -224,15 +246,39 @@ else
     useradd --system --uid "$uid" --gid "$gid" --no-user-group --no-create-home \
       --home-dir /nonexistent --shell "$shell" -- "$account"
   fi
-  directories=("$state" "$state/persona" "$state/projects")
-  for app in "${app_dirs[@]}"; do directories+=("$state/$app"); done
+  children=(persona projects "${app_dirs[@]}")
+  if ! exists "$state" && [[ -n "$encrypt_new" ]]; then
+    # Encrypt the empty directory, then fill and publish it in one rename.
+    [[ -n "$stage" ]] || make_stage
+    mkdir -m 0700 -- "$stage/directory"
+    # create undoes its own steps on failure. Never discard a key file that
+    # existed before, such as an archived persona's.
+    "${keys[@]}" create "$persona" "$stage/directory" >/dev/null
+    new_key=1
+    for child in "${children[@]}"; do
+      mkdir -m 0700 -- "$stage/directory/$child"
+      chown -- "$uid:$gid" "$stage/directory/$child"
+    done
+    mv -T -- "$stage/directory" "$state"
+    new_key="" encryption=encrypted
+  fi
+  directories=("$state")
+  for child in "${children[@]}"; do directories+=("$state/$child"); done
   for entry in "${directories[@]}"; do
-    if ! exists "$entry"; then
-      [[ -n "$stage" ]] || make_stage
-      mkdir -m 0700 -- "$stage/directory"
-      if [[ "$entry" != "$state" ]]; then chown -- "$uid:$gid" "$stage/directory"; fi
-      mv -T -- "$stage/directory" "$entry"
+    if exists "$entry"; then continue; fi
+    if [[ "$encryption" == encrypted ]]; then
+      # A plaintext directory cannot be renamed into an encrypted one, so
+      # stage a new app directory inside the persona directory instead.
+      child_stage="$(mktemp -d -- "$state/.persona-provision.XXXXXXXX")"
+      chown -- "$uid:$gid" "$child_stage"
+      mv -T -- "$child_stage" "$entry"
+      child_stage=""
+      continue
     fi
+    [[ -n "$stage" ]] || make_stage
+    mkdir -m 0700 -- "$stage/directory"
+    if [[ "$entry" != "$state" ]]; then chown -- "$uid:$gid" "$stage/directory"; fi
+    mv -T -- "$stage/directory" "$entry"
   done
   # Re-open in check mode after dropping the exclusive directory lock.
   cleanup

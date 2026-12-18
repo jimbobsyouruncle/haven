@@ -9,6 +9,8 @@ scratch="$(mktemp -d /tmp/haven-provision-test.XXXXXXXX)"
 trap 'rm -rf -- "$scratch"' EXIT
 export FIXTURE="$scratch/nss"
 export HAVEN_ENV_FILE="$scratch/layout.env"
+# Encryption stays off here; test-persona-encryption.sh covers it on ext4.
+export HAVEN_PERSONA_KEYS="$scratch/persona-keys" HAVEN_PERSONA_ENCRYPTION="$scratch/no-marker"
 data="$scratch/data"
 mkdir "$FIXTURE" "$data" "$scratch/bin"
 printf 'HAVEN_DATA_DIR=%s\n' "$data" > "$HAVEN_ENV_FILE"

@@ -701,6 +701,36 @@
 ## scripts/persona-hermes.sh
 - prepare_network()
 
+## scripts/persona-keys.py
+- class KeyError_(Exception)
+- def fail(message)
+- def check_name(persona)
+- def parse_device_key(output)
+- def read_device_key()
+- def wrapping_key(device_key)
+- def associated_data(persona, identifier)
+- def wrap(kek, persona, identifier, key)
+- def parse_record(data)
+- def unwrap(kek, persona, data)
+- def check_store(create)
+- def key_path(persona)
+- def read_key_file(persona)
+- def sync_store()
+- def write_key_file(persona, record)
+- def delete_key_file(persona)
+- def mount_root(path)
+- def open_directory(path)
+- def get_policy(path)
+- def fscryptctl(args, key)
+- def add_key(mount, key)
+- def key_present(identifier, mount)
+- def require_root_directory(path, empty)
+- def create(persona, path)
+- def status(persona, path)
+- def unlock(data_dir)
+- def discard(persona, path)
+- def main(argv)
+
 ## scripts/persona-reconcile.sh
 - trusted()
 
@@ -1124,6 +1154,14 @@
 - def committed_definitions()
 - def main()
 
+## scripts/test-persona-encryption.sh
+- finish()
+- set_device()
+- provision()
+- keys()
+- reject()
+- key_id()
+
 ## scripts/test-persona-firewall.py
 - def check(label, condition)
 - def prepare(networks, routes)
@@ -1132,6 +1170,13 @@
 - wait_for_webui()
 - verify_mounts()
 - container_id()
+
+## scripts/test-persona-keys.py
+- class DeviceKey(TestCase)
+- class Wrapping(TestCase)
+  - def setUp(self)
+- class Names(TestCase)
+- class Store(TestCase)
 
 ## scripts/test-persona-launcher.sh
 - launch()

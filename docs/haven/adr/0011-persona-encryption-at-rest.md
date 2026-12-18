@@ -261,6 +261,31 @@ Each step is its own PR, after this ADR merges:
 3. Opt-in migration command.
 4. Crypto-erase in #388's delete operation.
 
+### Step 1 status
+
+Gate results on Jarvis (owner, 2026-12-18): the data filesystem is ext4 with
+`encrypt` off, the kernel supports ext4 encryption, the block size is 4096 with
+a 16384 page size, the OTP key is not programmed, and swap is zram.
+
+The first code PR adds the lane D part of step 1:
+
+- `scripts/persona-keys.py`: `create`, `status`, `unlock` and `discard`, with
+  keys wrapped as described above and reaching `fscryptctl` only on standard
+  input.
+- `provision-persona.sh`: encrypts every new persona while the host marker
+  exists, and refuses `--check`, provisioning and therefore every start when an
+  encrypted persona is locked or its key file and policy disagree.
+- Offline wrapping tests and a root fixture on a scratch ext4 image in CI.
+
+Still open in step 1: the two boot units and their installation, the
+`fscryptctl` and `python3-cryptography` host packages, and doctor reporting.
+They belong to lane A (`install.sh`, `doctor.sh`). Until they ship, an encrypted
+persona stays locked after a reboot until root runs
+`scripts/persona-keys.py unlock "$HAVEN_DATA_DIR"`, so the owner should not
+create the host marker before then. CI proves the behaviour on amd64 with equal
+block and page sizes. The Pi's 4096-byte blocks on 16384-byte pages need a
+check on a scratch Pi before the marker is created.
+
 ## Owner decisions (2026-12-18)
 
 These points change existing behaviour or accept risk. The owner decided each
