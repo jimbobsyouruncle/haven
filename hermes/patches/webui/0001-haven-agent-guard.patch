@@ -1,0 +1,135 @@
+diff --git a/api/agent_runtime.py b/api/agent_runtime.py
+index 65c929c3..f4078627 100644
+--- a/api/agent_runtime.py
++++ b/api/agent_runtime.py
+@@ -440,9 +440,12 @@ def require_ai_agent_class():
+     """Import ``AIAgent`` after proving the loaded source revision is current."""
+     ensure_agent_runtime_current()
+     from run_agent import AIAgent  # noqa: PLC0415
++    from api.haven_agent_guard import install as _haven_install  # noqa: PLC0415
+ 
+     _capture_loaded_agent_revision()
+-    return AIAgent
++    # Haven: declared pre_tool_call hooks and the managed tool policy apply
++    # to every WebUI-built agent (hermes/patches/webui, fail closed).
++    return _haven_install(AIAgent)
+ 
+ 
+ def get_ai_agent_class():
+diff --git a/api/haven_agent_guard.py b/api/haven_agent_guard.py
+new file mode 100644
+index 00000000..d317f591
+--- /dev/null
++++ b/api/haven_agent_guard.py
+@@ -0,0 +1,111 @@
++"""Haven: apply the agent's declared tool policy to every WebUI-built agent.
++
++Haven-local patch (hermes/patches/webui/). The gateway and the CLI register
++config-declared shell hooks and read the administrator-managed layer
++(/etc/hermes) through ``hermes_cli.config.load_config``; the WebUI builds
++``AIAgent`` directly. This module wraps ``AIAgent.__init__`` once per loaded
++class so that, in the Hermes home scope the agent is built in:
++
++1. the declared shell hooks are registered, and construction is refused when
++   any declared ``pre_tool_call`` hook is not registered (fail closed);
++2. ``enabled_toolsets`` is capped to the effective ``platform_toolsets.cli``
++   (managed layer included). ``None`` (all toolsets) becomes that set; an
++   explicit list, such as a per-session override, keeps only entries inside
++   it. An explicit empty list stays empty.
++"""
++
++from __future__ import annotations
++
++import functools
++import logging
++
++logger = logging.getLogger(__name__)
++
++HAVEN_AGENT_GUARD_VERSION = "1"
++_MARK = "_haven_agent_guard_installed"
++
++
++class HavenAgentGuardError(RuntimeError):
++    """A declared pre_tool_call hook could not be put in force."""
++
++
++def _effective_config() -> dict:
++    from hermes_cli.config import load_config  # noqa: PLC0415  (managed overlay applied)
++
++    cfg = load_config()
++    return cfg if isinstance(cfg, dict) else {}
++
++
++def _register_declared_hooks(cfg: dict) -> None:
++    from agent import shell_hooks  # noqa: PLC0415
++
++    shell_hooks.register_from_config(cfg, accept_hooks=False)
++    declared = [s for s in shell_hooks.iter_configured_hooks(cfg) if s.event == "pre_tool_call"]
++    if not declared:
++        return
++    home = shell_hooks._home_key()
++    with shell_hooks._registered_lock:
++        missing = [
++            s.command for s in declared
++            if (home, s.event, s.matcher, s.command) not in shell_hooks._registered
++        ]
++    if missing:
++        raise HavenAgentGuardError(
++            f"{len(missing)} declared pre_tool_call hook(s) are not registered for this "
++            "profile (missing consent, safe mode or a load error); refusing to start the agent."
++        )
++
++
++def _allowed_toolsets(cfg: dict) -> list:
++    from hermes_cli.tools_config import _get_platform_tools  # noqa: PLC0415
++
++    return sorted(str(t) for t in _get_platform_tools(cfg, "cli"))
++
++
++def _cap_toolsets(requested, allowed: list):
++    if requested is None:
++        return list(allowed)
++    from toolsets import resolve_toolset  # noqa: PLC0415
++
++    allowed_set = set(allowed)
++    allowed_tools = set()
++    for name in allowed:
++        allowed_tools.update(resolve_toolset(name) or ())
++    kept, dropped = [], []
++    for name in requested:
++        name = str(name)
++        if name in allowed_set:
++            kept.append(name)
++            continue
++        tools = set(resolve_toolset(name) or ())
++        (kept if tools and tools <= allowed_tools else dropped).append(name)
++    if dropped:
++        logger.warning("haven agent guard: dropped toolsets outside the allowed set: %s",
++                       ", ".join(sorted(dropped)))
++    return kept
++
++
++def _prepare(kwargs: dict) -> None:
++    cfg = _effective_config()
++    _register_declared_hooks(cfg)
++    kwargs["enabled_toolsets"] = _cap_toolsets(kwargs.get("enabled_toolsets"), _allowed_toolsets(cfg))
++
++
++def install(agent_class):
++    """Wrap ``agent_class.__init__`` once; return the same class."""
++    if agent_class is None or agent_class.__dict__.get(_MARK):
++        return agent_class
++    original = agent_class.__init__
++
++    @functools.wraps(original)
++    def __init__(self, *args, **kwargs):
++        if args:
++            # Every WebUI call site passes keywords; refuse positional calls
++            # rather than guess which argument holds the toolsets.
++            raise HavenAgentGuardError("AIAgent must be constructed with keyword arguments.")
++        _prepare(kwargs)
++        original(self, **kwargs)
++
++    agent_class.__init__ = __init__
++    setattr(agent_class, _MARK, True)
++    return agent_class

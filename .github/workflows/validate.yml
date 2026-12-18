@@ -341,6 +341,14 @@ jobs:
         # doctor.sh without the probe.
         run: bash scripts/test-doctor-sandbox-image.sh
 
+      - name: Doctor WebUI agent guard tests
+        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        # Offline. RUNS doctor.sh's WebUI agent guard check (#401) against a
+        # docker stub and the tracked patch: a matching, wired module passes; a
+        # missing, altered or unwired module fails; a stopped container warns;
+        # a checkout without the patch fails.
+        run: bash scripts/test-doctor-webui-agent-guard.sh
+
       - name: Doctor Hermes tooling and deployed-backup tests
         if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
         # Offline. RUNS doctor.sh (a docker stub that answers only the exact
