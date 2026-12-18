@@ -4,8 +4,11 @@ A persona is a named, isolated workspace. It has its own non-root UID/GID,
 private storage and private Docker network. You choose its name, purpose and
 apps. "Assistant", "finance" and "research" are only example names. Apps in one
 persona share its identity, its `projects` folder and its network. Other
-personas cannot reach them. Run every command below as the host administrator
-from the deployed checkout, `/opt/haven`.
+personas cannot reach them.
+
+Use the [web console](#use-the-web-console) for routine work. The
+[command-line steps](#command-line-steps) after it run the same scripts. They
+remain the fallback, and some tasks still need them.
 
 The detailed reference is in [deploying a persona](../deploy/README.md#declaring-an-additional-persona),
 the [app contract](README.md) and [restoring persona data](../backup/README.md#declared-persona-app-data).
@@ -22,7 +25,117 @@ the [app contract](README.md) and [restoring persona data](../backup/README.md#d
 its own reviewed `compose.yml` and `route` files. Enable it only to try the
 workflow.
 
-## 1. Create a persona
+## Use the web console
+
+The console is the owner's browser page for personas, described in
+[ADR-0009](../docs/haven/adr/0009-web-admin-console.md). The deployment
+serves it only when TLS and the Haven login are on. Every change it makes runs
+the same provision, reconcile and route scripts as the command-line steps.
+
+**Who can use it.** Anyone with a valid Haven login session on the LAN or
+tailnet can open the console and run every operation it offers. There is no
+separate admin password and no confirmation step, so treat the Haven login as
+the key to every persona. The console cannot delete persona data, run
+arbitrary commands or start apps outside the reviewed catalog. ADR-0009
+records this trust model and the accepted risk.
+
+### Open the console and a persona's apps
+
+1. Open `https://admin.<TLS_DOMAIN>` from the LAN or tailnet and sign in to
+   Haven if asked.
+2. Under **Open a persona's apps**, choose a persona. The console remembers
+   the last choice.
+3. Each app with a browser route has a tile that opens
+   `https://<persona>-<app>.<TLS_DOMAIN>/` in a new tab, for example
+   `research-files`. The Haven login covers it, so there is no second Haven
+   sign-in. The tile shows the app's container state, and its route badge
+   shows whether the route answered the browser. Apps without a browser route
+   are listed with a note.
+4. The **Personas** table lists every persona with its apps, internet setting,
+   state, backup coverage and **Last apply** result. Select the last apply
+   result to open that job. Jobs are forgotten when the host admin agent
+   restarts.
+5. **Shared Haven services** links Open WebUI, Hermes, Canvas, Status and the
+   hub.
+
+### Create a persona
+
+1. Under **Create a persona**, enter a **Name**: 1 to 26 lowercase letters,
+   digits or hyphens, starting with a letter. The form flags a reserved name
+   (`backup`, `canvas`, `deploy`, `hermes`, `ollama`, `webui`) or an existing
+   one as you type. Avoid `admin` too: it clashes with the console's own host
+   account, so provisioning fails.
+2. Under **Apps**, tick at least one app. The list is the reviewed
+   `persona-apps/` catalog.
+3. Under **Internet**, choose **Off** (the console's default) or **On**. A
+   cloud model provider needs **On**.
+4. Select **Create persona**. The console opens the job view.
+
+### Read the job view
+
+Each change is one job at `https://admin.<TLS_DOMAIN>/job?id=<id>`. The page
+refreshes every 2 seconds while the job runs. Its steps are:
+
+1. **Provision identity and storage** (`provision-persona.sh`)
+2. **Start apps and apply the internet setting** (`persona-hermes.sh reconcile`)
+3. **Write routes and reload Caddy** (`persona-routes.sh`)
+
+Each step shows `pending`, `running`, `succeeded` or `failed`. Open
+**Output** to see its redacted output. When every step succeeds, the page
+links the persona's apps under **Open** and the persona's name.
+
+When a step fails, the page shows **Failed at step:** with the step's name,
+and that step's output is open.
+
+- **Provision or reconcile failed:** the declaration was not changed. An
+  existing persona keeps its previous working state, and a new persona is not
+  declared. Fix the cause shown in the output, then submit the form again.
+- **Routes failed:** the new declaration is already saved and the apps are
+  running. `persona-routes.sh` restores the previous route file on a
+  validation or reload error. The next apply or deployment tries again. To
+  retry now, run `sudo ./scripts/persona-routes.sh <persona>` as in
+  [step 3](#3-configure-and-use-each-app).
+
+Select **Back to the console** to return to the persona.
+
+### Change a persona's apps or internet setting
+
+Choose an enabled persona in the switcher. Under **Change** and the persona's
+name:
+
+- **Apps:** tick or untick apps, then select **Apply apps**. Keep at least
+  one. A removed app's container is removed. Its directory and `projects` are
+  kept, and adding it back reuses them. Persona data is never deleted. An app
+  that is no longer in the reviewed catalog is named and dropped on apply.
+- **Internet:** the form shows whether internet is on or off. Select
+  **Turn internet off** or **Turn internet on**. Same-persona traffic and the
+  browser routes keep working when it is off.
+
+Each change opens the job view.
+
+### What still needs the command line
+
+The console does not do these yet:
+
+- **Disable, re-enable or restart** a persona or an app
+  ([#350](https://github.com/jimbobsyouruncle/haven/issues/350)). Use
+  [step 5](#5-change-update-or-disable-apps) to disable or re-enable, and
+  `persona-hermes.sh up` from [step 3](#3-configure-and-use-each-app) to
+  restart. The console lists a disabled persona but offers no changes for it.
+- **App first-run setup**, such as FileBrowser's own account
+  ([#352](https://github.com/jimbobsyouruncle/haven/issues/352)). See
+  [step 3](#3-configure-and-use-each-app).
+- **Doctor, deployment and backup status**
+  ([#353](https://github.com/jimbobsyouruncle/haven/issues/353)). Run
+  `sudo ./doctor.sh`. The console's **Backup** column shows only whether the
+  latest capture covered each persona.
+
+## Command-line steps
+
+Run every command as the host administrator from the deployed checkout,
+`/opt/haven`. The examples use a persona named `research`.
+
+### 1. Create a persona
 
 Write a declaration with the persona name, its apps and its internet setting.
 Keep credentials out of it.
@@ -36,7 +149,7 @@ printf 'PERSONA_ID=research\nPERSONA_APPS=hermes,files\nPERSONA_INTERNET=true\n'
 The file name must match `PERSONA_ID`. Names use lowercase letters, digits and
 hyphens. `canvas` is reserved for Agent Canvas.
 
-## 2. Deploy it
+### 2. Deploy it
 
 The next owner-merge deployment provisions and starts every declaration. To
 apply one now:
@@ -53,7 +166,7 @@ nothing. Reconcile checks the app definitions, applies the persona firewall and
 starts the apps. Then run `sudo ./doctor.sh`. Its Personas section should pass
 the persona's identity, storage and running apps.
 
-## 3. Configure and use each app
+### 3. Configure and use each app
 
 Each app keeps its own settings and credentials in its private directory. One
 app's configuration does not affect another's.
@@ -90,7 +203,7 @@ app's configuration does not affect another's.
 - **Shared files:** Hermes sees `projects` as `/root/workspace` and FileBrowser
   as `/folder`. Files saved there survive container updates and recreation.
 
-## 4. Turn internet access off or on
+### 4. Turn internet access off or on
 
 Internet access is on by default. Turning it off keeps same-persona traffic and
 the authenticated browser route working.
@@ -107,7 +220,7 @@ rm -f -- "$next"
 Use `internet-on` to turn it back on. The setting stays in the declaration, so
 later deployments keep it.
 
-## 5. Change, update or disable apps
+### 5. Change, update or disable apps
 
 Edit `PERSONA_APPS` in the declaration, then run step 2 or wait for the next
 deployment.
@@ -144,13 +257,13 @@ its `/28` first. Hermes' data in `persona/` is kept. Then run
 deployment, after the upgrade recreates Hermes once with the new setting.
 Hermes' data in `persona/` is kept.
 
-## 6. Add another persona
+### 6. Add another persona
 
 Repeat steps 1 to 5 with a different name. No Haven code changes are needed.
 Each persona gets its own UID/GID, storage and network. Its apps cannot reach
 another persona's containers, files or services.
 
-## 7. Add a new kind of app
+### 7. Add a new kind of app
 
 Add `persona-apps/<app>/compose.yml` in a pull request, following the
 [app contract](README.md). For a browser route, also add
