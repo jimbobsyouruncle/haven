@@ -1900,10 +1900,131 @@ verify_secret_guard_integrity() {
   return 0
 }
 
+# ---------------------------------------------------------------------------
+# STEP 9a-3. Install the host admin agent (ADR-0009, #370)
+# ---------------------------------------------------------------------------
+# admin/agent/haven-admin-agent.service is rendered with @HAVEN_APP_DIR@ set to
+# this checkout, replaced atomically, enabled and restarted on every deploy so
+# the running agent matches the tree.
+#
+# The socket directory ${HAVEN_DATA_DIR}/admin-agent is root:root 0750. Until
+# the haven-admin identity exists (#348) only root can connect, through the
+# haven-admin CLI. This step never writes /etc/haven/admin-agent.env; without
+# it the agent accepts UID 0 only.
+#
+# The restart holds /run/haven-persona-apply.lock, which every agent write job
+# holds until it ends, so a deploy never kills a persona change halfway. If a
+# job is still running after the wait, the old agent keeps running until the
+# next deploy.
+#
+# Uninstall: scripts/uninstall.sh stops and removes the unit; by hand,
+# systemctl disable --now haven-admin-agent.service, remove the unit and
+# daemon-reload. Declarations and Haven keep working (ADR-0009).
+#
+# Fail-safe like the units above: never sudo, never dies, never changes this
+# script's exit status. HAVEN_SYSTEMD_UNIT_DIR is the same harness-only
+# override scripts/test-deploy-wiring-install.sh uses.
+install_admin_agent() {
+  local unit="haven-admin-agent.service"
+  local unit_dir="${HAVEN_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
+  local source_file="${APP_DIR}/admin/agent/${unit}"
+  local target_file="${unit_dir}/${unit}"
+  local sock_dir="${HAVEN_DATA_DIR}/admin-agent"
+  local lock="/run/haven-persona-apply.lock"
+  local rendered parent_state rc=0
+
+  if [[ "$(id -u)" != "0" ]]; then
+    warn "${unit} needs root to install into ${unit_dir}; not calling sudo."
+    event "admin_agent_install_failed" "reason=not_root"
+    return 0
+  fi
+  if ! command -v systemctl >/dev/null 2>&1; then
+    warn "systemctl is unavailable; install ${unit} by hand."
+    event "admin_agent_install_failed" "reason=systemctl_missing"
+    return 0
+  fi
+  if [[ ! -f "$source_file" ]]; then
+    warn "Missing admin agent unit template: ${source_file}"
+    event "admin_agent_install_failed" "reason=template_missing"
+    return 0
+  fi
+  # The path goes into a unit file: allow only characters systemd and the
+  # placeholder substitution treat literally.
+  if [[ ! "$APP_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+    warn "Not installing ${unit}: the checkout path has characters a unit file cannot hold safely."
+    event "admin_agent_install_failed" "reason=unsafe_app_dir"
+    return 0
+  fi
+  # Only root may be able to replace the socket directory, so its parent must
+  # be root-owned with no group or other write (the FHS /var/lib/haven layout).
+  parent_state="$(stat -c '%u %g %a' -- "$HAVEN_DATA_DIR" 2>/dev/null)" || parent_state=""
+  if [[ -L "$HAVEN_DATA_DIR" || ! "$parent_state" =~ ^0\ [0-9]+\ [0-7]*[0145][0145]$ ]]; then
+    warn "Not installing ${unit}: ${HAVEN_DATA_DIR} must be a root-owned directory with no group or other write."
+    event "admin_agent_install_failed" "reason=unsafe_data_dir"
+    return 0
+  fi
+  if [[ -L "$sock_dir" ]] || { [[ -e "$sock_dir" ]] && [[ ! -d "$sock_dir" ]]; }; then
+    warn "Not installing ${unit}: ${sock_dir} exists and is not a plain directory."
+    event "admin_agent_install_failed" "reason=unsafe_socket_dir"
+    return 0
+  fi
+  if ! install -d -o root -g root -m 0750 "$sock_dir" ||
+     [[ "$(stat -c '%u %g %a' -- "$sock_dir" 2>/dev/null)" != "0 0 750" ]]; then
+    warn "Could not create ${sock_dir} as root:root 0750."
+    event "admin_agent_install_failed" "reason=socket_dir"
+    return 0
+  fi
+
+  rendered="$(<"$source_file")"
+  rendered="${rendered//@HAVEN_APP_DIR@/$APP_DIR}"
+  if [[ "$rendered" == *@HAVEN_* ]]; then
+    warn "The rendered ${unit} still holds a placeholder; not installing it."
+    event "admin_agent_install_failed" "reason=placeholder_left"
+    return 0
+  fi
+  if ! { printf '%s\n' "$rendered" > "${target_file}.tmp" &&
+         chmod 0644 "${target_file}.tmp" &&
+         mv -f "${target_file}.tmp" "$target_file"; }; then
+    rm -f "${target_file}.tmp"
+    warn "Could not install ${unit} into ${unit_dir}."
+    event "admin_agent_install_failed" "reason=copy_failed"
+    return 0
+  fi
+  if ! systemctl daemon-reload; then
+    warn "system daemon reload failed; ${unit} is installed but may not be visible yet."
+    event "admin_agent_install_failed" "reason=daemon_reload"
+    return 0
+  fi
+  if ! systemctl enable "$unit" >/dev/null 2>&1; then
+    warn "Could not enable ${unit}."
+    event "admin_agent_install_failed" "reason=enable"
+    return 0
+  fi
+  if ! command -v flock >/dev/null 2>&1; then
+    warn "flock is unavailable; not restarting ${unit} without the persona apply lock."
+    event "admin_agent_install_failed" "reason=flock_missing"
+    return 0
+  fi
+  flock -E 75 -w 300 "$lock" systemctl restart "$unit" || rc=$?
+  if (( rc == 75 )); then
+    warn "A persona change is still running; ${unit} was not restarted and keeps its previous code until the next deploy."
+    event "admin_agent_install_failed" "reason=lock_busy"
+    return 0
+  elif (( rc != 0 )) || [[ "$(systemctl is-active "$unit" 2>/dev/null)" != "active" ]]; then
+    warn "${unit} did not start. Check: journalctl -u ${unit}"
+    event "admin_agent_install_failed" "reason=not_active"
+    return 0
+  fi
+  ok "Installed and restarted ${unit} (root-only socket in ${sock_dir})."
+  event "admin_agent_installed"
+  return 0
+}
+
 install_firewall_unit || true
 install_deploy_unit || true
 install_deploy_polkit_rule || true
 install_prune_scheduler || true
+install_admin_agent || true
 SECRET_GUARD_HOOK_RETRY_AFTER_START=0
 install_secret_guard_hook || true
 

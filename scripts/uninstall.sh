@@ -21,7 +21,8 @@
 #     hermes-agent and haven-openhands; on a re-run, the OpenHands
 #     sandboxes named oh-agent-server*
 #   * Docker networks haven and haven-coder
-#   * the haven-* systemd units in /etc/systemd/system, and the login user's
+#   * the haven-* systemd units in /etc/systemd/system (the admin agent is
+#     stopped first), and the login user's
 #     haven backup and check user units
 #   * the polkit rule 50-haven-deploy.rules
 #   * ONLY the DOCKER-USER rules tagged haven-sandbox-egress
@@ -322,7 +323,9 @@ COMPOSE_FILES=(
 CONTAINER_NAMES=( ollama open-webui haven-status haven-proxy hermes-agent haven-openhands )
 SANDBOX_FILTER="oh-agent-server"
 NETWORKS=( haven haven-coder )
+# The admin agent goes first so no persona change starts during the teardown.
 SYSTEM_UNITS=(
+  haven-admin-agent.service
   haven-firewall.service
   haven-prune.service
   haven-prune.timer
@@ -507,7 +510,7 @@ decide_data() {
   return 0
 }
 
-# --- Step: stop the scheduled jobs and the boot firewall unit --------------
+# --- Step: stop the admin agent, the scheduled jobs and the firewall unit --
 # This runs FIRST, before the containers go, so no timer fires mid-teardown.
 step_stop_units() {
   local u uid_num

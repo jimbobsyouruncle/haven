@@ -284,6 +284,7 @@
 - run_prune_catch_up()
 - install_secret_guard_hook()
 - verify_secret_guard_integrity()
+- install_admin_agent()
 - print_phase_summary()
 - wait_for()
 - wait_for_https()
@@ -980,6 +981,7 @@
 ## scripts/test-deploy-wiring-install.sh
 - run_install()
 - reset_state()
+- reset_admin()
 
 ## scripts/test-doctor-b87-tooling.sh
 - pass()
