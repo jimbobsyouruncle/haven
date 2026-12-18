@@ -31,6 +31,10 @@ SERVICE_KEYS = {
     "platform", "pull_policy",
 }
 BUILD_KEYS = {"context", "dockerfile", "args", "target"}
+# Hermes WebUI switches that open its local-only gate (first-run setup, first
+# password and the embedded terminal) to any client behind Caddy. Any value,
+# even an empty one, is refused.
+FORBIDDEN_ENV = {"HERMES_WEBUI_ONBOARDING_OPEN", "HERMES_WEBUI_TRUST_FORWARDED_FOR"}
 BIND_KEYS = {"type", "source", "target", "read_only", "bind"}
 TMPFS_KEYS = {"type", "target", "tmpfs"}
 # A route's host label has no hyphen, so <persona>-<host> names one pair only.
@@ -125,10 +129,23 @@ def check_volume(app, volume, data):
     raise Rejected(f"app {app} mounts a path outside its persona storage")
 
 
+def environment_names(environment):
+    """Variable names from Compose's map form or the raw KEY[=VALUE] list form."""
+    if isinstance(environment, dict):
+        return set(environment)
+    if isinstance(environment, list):
+        return {str(item).split("=", 1)[0] for item in environment}
+    if environment is None:
+        return set()
+    raise Rejected("app environment must be a map or a list")
+
+
 def check_service(app, service, uid, gid, data, route):
     extra = unexpected(service, SERVICE_KEYS)
     if extra:
         raise Rejected(f"app {app} requests unsupported settings: {', '.join(extra)}")
+    if environment_names(service.get("environment")) & FORBIDDEN_ENV:
+        raise Rejected(f"app {app} may not open the Hermes WebUI local-only gate")
     if service.get("user") != f"{uid}:{gid}":
         raise Rejected(f"app {app} must run as the persona UID/GID")
     if "ALL" not in [str(cap).upper() for cap in service.get("cap_drop") or []]:
