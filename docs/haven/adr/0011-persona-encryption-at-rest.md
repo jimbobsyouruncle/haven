@@ -5,8 +5,9 @@
 2026-12-18: **fscrypt**, keys managed entirely by Haven, automatic unlock at
 boot, and per-persona keys **wrapped with the Raspberry Pi 5 OTP device key**.
 Backup and restore follow the issue's scope 5, also decided on 2026-12-18. The
-rest of this ADR is the proposed design for those decisions. The owner approves
-it by merging, subject to the [open owner decisions](#open-owner-decisions).
+rest of this ADR is the design for those decisions. On 2026-12-18 the owner
+also approved the boot start of persona apps, the fail-closed host switch and
+the residual risks (see [owner decisions](#owner-decisions-2026-12-18)).
 Nothing here is implemented, deployed or runtime-verified.
 **Related:** [HAVEN-SEC-015](../DECISIONS.md),
 [ADR-0008](0008-persona-runtime-isolation.md),
@@ -127,8 +128,8 @@ metadata, is listed under [limits](#what-this-does-not-protect).
   `haven-persona-keys.service` and `haven-firewall.service`. It runs the
   existing `scripts/persona-reconcile.sh`, which applies and verifies each
   persona's firewall before starting its containers. Compose restart policies
-  stay `"no"`, so a Docker restart still cannot race the firewall. See
-  [open owner decisions](#open-owner-decisions).
+  stay `"no"`, so a Docker restart still cannot race the firewall. The owner
+  approved this on 2026-12-18 (see [owner decisions](#owner-decisions-2026-12-18)).
 
 ### Migration of an existing persona
 
@@ -216,6 +217,8 @@ diagnostic, not security assurance.
   container logs under `/var/lib/docker`, Caddy and Haven logs, swap on flash
   and core dumps are not encrypted. Persona apps should keep state in their
   mounted directories, and swap must be zram or off (checked in the gate).
+  Hardening of these paths is tracked in
+  [#398](https://github.com/jimbobsyouruncle/haven/issues/398).
 - **Plaintext written before migration** (see above) and **R2 backups**, which
   keep a deleted persona until #388's backup removal or retention expiry.
 
@@ -258,20 +261,25 @@ Each step is its own PR, after this ADR merges:
 3. Opt-in migration command.
 4. Crypto-erase in #388's delete operation.
 
-## Open owner decisions
+## Owner decisions (2026-12-18)
 
-Merging this ADR approves the design above. These points change existing
-behaviour or accept risk, so they are called out for an explicit decision:
+These points change existing behaviour or accept risk. The owner decided each
+one explicitly on 2026-12-18, during the pre-PR security review for #389:
 
-1. **Boot start of persona apps** through `haven-persona-start.service`
-   running `persona-reconcile.sh`. This replaces "persona apps stay stopped
-   after a host restart" and is required by the issue's reboot acceptance.
-2. **Fail-closed host switch.** Once `/etc/haven/persona-encryption` exists,
-   new personas are always encrypted, and provisioning fails rather than
+1. **Boot start of persona apps: approved.** `haven-persona-start.service`
+   runs `persona-reconcile.sh` after the key and firewall units. This replaces
+   "persona apps stay stopped after a host restart", which the issue's reboot
+   acceptance requires.
+2. **Fail-closed host switch: approved.** Once `/etc/haven/persona-encryption`
+   exists, new personas are always encrypted. Provisioning fails rather than
    creating plaintext.
-3. **Residual risks** listed under [limits](#what-this-does-not-protect),
-   especially the whole-device case for deleted personas and unencrypted Docker
-   layers and logs.
+3. **Residual risks: accepted as written** under
+   [limits](#what-this-does-not-protect), including the whole-device case for
+   deleted personas and the unencrypted Docker layers, logs, swap and core
+   dumps. Hardening is tracked in
+   [#398](https://github.com/jimbobsyouruncle/haven/issues/398) (P3). Revisit
+   the risk if Jarvis gains erasable hardware key storage, or if a persona's
+   data needs protection against physical theft of the whole device.
 
 ## Rollback
 
