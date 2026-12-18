@@ -13,8 +13,10 @@ Commands:
   discard PERSONA DIR  Remove PERSONA's key from the keyring and delete its key
                        file. Used to roll back a failed provisioning.
 
-Unwrapped keys exist only in memory and reach fscryptctl on standard input.
-They are never written to a file, an argument, the environment or a log.
+Unwrapped keys exist only in this process's memory and reach the kernel
+directly through FS_IOC_ADD_ENCRYPTION_KEY. They are never written to a file,
+an argument, the environment, a pipe or a log, and the ioctl buffer that held
+one is zeroed after use. No fscrypt userspace tool is needed.
 """
 import errno
 import fcntl
@@ -45,13 +47,21 @@ RESERVED = {'backup', 'deploy', 'hermes', 'ollama', 'webui'}
 MASTER_KEY_BYTES = 64
 NONCE_BYTES = 12
 
-# <linux/fscrypt.h>: FS_IOC_GET_ENCRYPTION_POLICY_EX = _IOWR('f', 22, __u8[9]).
-GET_POLICY_EX = 0xC0096616
+# <linux/fscrypt.h> ioctls on any file of the filesystem. The numbers encode
+# the argument struct sizes and are checked against the header in the tests.
+SET_POLICY = 0x800C6613            # _IOR('f', 19, struct fscrypt_policy_v1)
+GET_POLICY_EX = 0xC0096616         # _IOWR('f', 22, __u8[9])
+ADD_KEY = 0xC0506617               # _IOWR('f', 23, struct fscrypt_add_key_arg), 80
+REMOVE_KEY_ALL_USERS = 0xC0406619  # _IOWR('f', 25, struct fscrypt_remove_key_arg), 64
+GET_KEY_STATUS = 0xC080661A        # _IOWR('f', 26, struct fscrypt_get_key_status_arg), 128
+KEY_SPEC_TYPE_IDENTIFIER = 2
+KEY_STATUS_ABSENT = 1
+KEY_STATUS_PRESENT = 2
+REMOVAL_FILES_BUSY = 0x1
 POLICY_V2 = 2
 MODE_AES_256_XTS = 1
 MODE_AES_256_CTS = 4
 FLAGS_PAD_32 = 0x03
-POLICY_ARGS = ['--contents=AES-256-XTS', '--filenames=AES-256-CTS', '--padding=32']
 
 
 class KeyError_(Exception):
@@ -249,34 +259,73 @@ def get_policy(path):
             fail('The encryption policy could not be read.')
     finally:
         os.close(fd)
-    version, contents, filenames, flags = buffer[8:12]
+    version, contents, filenames, flags, data_unit = buffer[8:13]
     if (version != POLICY_V2 or contents != MODE_AES_256_XTS
-            or filenames != MODE_AES_256_CTS or flags != FLAGS_PAD_32):
+            or filenames != MODE_AES_256_CTS or flags != FLAGS_PAD_32 or data_unit != 0):
         fail('The persona data directory has an unexpected encryption policy.')
     return bytes(buffer[16:32]).hex()
 
 
-def fscryptctl(args, key=None):
+def policy_v2(identifier):
+    """struct fscrypt_policy_v2 for Haven's fixed modes, 24 bytes."""
+    return struct.pack('=5B3x', POLICY_V2, MODE_AES_256_XTS, MODE_AES_256_CTS,
+                       FLAGS_PAD_32, 0) + bytes.fromhex(identifier)
+
+
+def key_specifier(identifier=None):
+    """struct fscrypt_key_specifier by v2 identifier, 40 bytes."""
+    spec = bytes.fromhex(identifier) if identifier else bytes(16)
+    return struct.pack('=II', KEY_SPEC_TYPE_IDENTIFIER, 0) + spec + bytes(16)
+
+
+def filesystem_ioctl(path, request, buffer, action):
+    fd = open_directory(path)
     try:
-        result = subprocess.run(
-            ['fscryptctl', *args], input=key, capture_output=True, check=False, timeout=60,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        fail('fscryptctl is not available.')
-    if result.returncode != 0:
-        fail(f'fscryptctl {args[0]} failed.')
-    return result.stdout.decode('ascii', 'replace').strip()
+        fcntl.ioctl(fd, request, buffer)
+    except OSError as error:
+        fail(f'The kernel refused to {action} ({errno.errorcode.get(error.errno, error.errno)}).')
+    finally:
+        os.close(fd)
 
 
 def add_key(mount, key):
-    identifier = fscryptctl(['add_key', mount], key=key)
-    if not IDENTIFIER.fullmatch(identifier):
-        fail('fscryptctl returned an unexpected key identifier.')
+    """Add a raw key to the filesystem keyring and return its identifier."""
+    if len(key) != MASTER_KEY_BYTES:
+        fail('Invalid persona key length.')
+    # struct fscrypt_add_key_arg (80 bytes) followed by raw[raw_size].
+    buffer = bytearray(key_specifier() + struct.pack('=II', len(key), 0) + bytes(32))
+    buffer += key
+    try:
+        filesystem_ioctl(mount, ADD_KEY, buffer, 'add the persona key')
+        identifier = bytes(buffer[8:24]).hex()
+    finally:
+        buffer[:] = bytes(len(buffer))
+    if not IDENTIFIER.fullmatch(identifier) or not any(bytes.fromhex(identifier)):
+        fail('The kernel returned an unexpected key identifier.')
     return identifier
 
 
+def key_status(identifier, mount):
+    buffer = bytearray(key_specifier(identifier) + bytes(128 - 40))
+    filesystem_ioctl(mount, GET_KEY_STATUS, buffer, 'report the key status')
+    return struct.unpack_from('=I', buffer, 64)[0]
+
+
 def key_present(identifier, mount):
-    return fscryptctl(['key_status', identifier, mount]).startswith('Present')
+    return key_status(identifier, mount) == KEY_STATUS_PRESENT
+
+
+def remove_key(identifier, mount):
+    """Remove the key for every user. Refuse if files still hold it open."""
+    buffer = bytearray(key_specifier(identifier) + bytes(64 - 40))
+    filesystem_ioctl(mount, REMOVE_KEY_ALL_USERS, buffer, 'remove the persona key')
+    if struct.unpack_from('=I', buffer, 40)[0] & REMOVAL_FILES_BUSY:
+        fail('The persona key is still in use. Stop its users and retry.')
+
+
+def set_policy(path, identifier):
+    filesystem_ioctl(path, SET_POLICY, bytearray(policy_v2(identifier)),
+                     'set the encryption policy')
 
 
 # --- Commands ---------------------------------------------------------------
@@ -306,7 +355,7 @@ def create(persona, path):
         write_key_file(persona, wrap(kek, persona, identifier, key))
         stored = True
         del key
-        fscryptctl(['set_policy', *POLICY_ARGS, identifier, path])
+        set_policy(path, identifier)
         if get_policy(path) != identifier:
             fail('The encryption policy could not be verified.')
         if not key_present(identifier, mount):
@@ -315,7 +364,7 @@ def create(persona, path):
         if stored:
             delete_key_file(persona)
         try:
-            fscryptctl(['remove_key', identifier, mount])
+            remove_key(identifier, mount)
         except KeyError_:
             pass
         raise
@@ -385,9 +434,9 @@ def discard(persona, path):
         return 0
     identifier = parse_record(record)[0]
     mount = mount_root(path)
-    if key_present(identifier, mount):
-        fscryptctl(['remove_key', identifier, mount])
-        if fscryptctl(['key_status', identifier, mount]) != 'Absent':
+    if key_status(identifier, mount) != KEY_STATUS_ABSENT:
+        remove_key(identifier, mount)
+        if key_status(identifier, mount) != KEY_STATUS_ABSENT:
             fail('The persona key is still in use. Stop its users and retry.')
     delete_key_file(persona)
     return 0

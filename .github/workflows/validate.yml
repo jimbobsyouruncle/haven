@@ -130,7 +130,7 @@ jobs:
         # wrong device key refused and crypto-erase on discard.
         run: |
           sudo -n apt-get update -q
-          sudo -n apt-get install -y fscryptctl python3-cryptography
+          sudo -n apt-get install -y python3-cryptography
           /usr/bin/python3 scripts/test-persona-keys.py
           sudo -n bash scripts/test-persona-encryption.sh
 

@@ -59,9 +59,14 @@ metadata, is listed under [limits](#what-this-does-not-protect).
   confirmed in the [pre-implementation gate](#pre-implementation-gate).
 - Policies are fscrypt **v2** with AES-256-XTS for contents and AES-256-CTS for
   names, padding 32. v1 policies are not used.
-- Haven manages raw keys itself with `fscryptctl` (Debian package). It does not
-  use the `fscrypt` tool's PAM, login protectors or `/.fscrypt` metadata
-  directory.
+- Haven manages raw keys itself. `scripts/persona-keys.py` calls the kernel's
+  fscrypt ioctls directly: `FS_IOC_ADD_ENCRYPTION_KEY`,
+  `FS_IOC_REMOVE_ENCRYPTION_KEY_ALL_USERS`, `FS_IOC_GET_ENCRYPTION_KEY_STATUS`,
+  `FS_IOC_SET_ENCRYPTION_POLICY` and `FS_IOC_GET_ENCRYPTION_POLICY_EX`. No
+  fscrypt userspace tool is installed or used. Haven does not use the
+  `fscrypt` tool's PAM, login protectors or `/.fscrypt` metadata directory.
+  *Amended 2026-12-18 (owner decision on PR #403):* the design first named
+  `fscryptctl` as a Debian package, but neither Debian nor Ubuntu packages it.
 
 ### Keys and key store
 
@@ -84,9 +89,10 @@ metadata, is listed under [limits](#what-this-does-not-protect).
   `$HAVEN_DATA_DIR`, every persona and container mount, and the backup set
   (`backup/backup.sh` reads nothing under `/etc/haven`). No container, including
   `haven-admin`, mounts it.
-- **Handling.** Unwrapped keys exist only in memory. They pass to
-  `fscryptctl add_key` on standard input through a pipe and never appear in a
-  file, argument vector, environment variable, log line or audit record. Logs
+- **Handling.** Unwrapped keys exist only in the memory of the root key tool.
+  They pass straight to the kernel in the `FS_IOC_ADD_ENCRYPTION_KEY` argument
+  buffer, which is zeroed after the call, and never appear in a file, pipe,
+  argument vector, environment variable, log line or audit record. Logs
   may record the persona name and the non-secret fscrypt key identifier.
 - Keys are added to the filesystem keyring (`FS_IOC_ADD_ENCRYPTION_KEY`), not a
   user or session keyring. Every process sees the plaintext while the key is
@@ -103,15 +109,15 @@ metadata, is listed under [limits](#what-this-does-not-protect).
 - With the marker present, `provision-persona.sh` creates every **new**
   `<persona>_data` as an empty `root:root` `0700` directory, generates and wraps
   the key, writes the key file, adds the key, sets the v2 policy on the empty
-  directory, verifies it with `fscryptctl get_policy`, and only then creates the
+  directory, reads it back with `FS_IOC_GET_ENCRYPTION_POLICY_EX`, and only then creates the
   app children. Every child inherits the policy. If any step fails, the
   directory is removed and provisioning fails. It never falls back to plaintext
   while the marker is present.
 - App containers keep the same paths and mounts. Nothing in
   `persona-apps/*/compose.yml` changes.
 - `--check`, `persona-hermes.sh` and `persona-reconcile.sh` refuse to start an
-  encrypted persona whose key is not present (`fscryptctl key_status` is not
-  `Present`). A container on a locked directory would see encoded names and get
+  encrypted persona whose key is not present (`FS_IOC_GET_ENCRYPTION_KEY_STATUS`
+  is not `PRESENT`). A container on a locked directory would see encoded names and get
   `ENOKEY` on writes. Refusing is safer than starting it.
 
 ### Unlock at boot and app start
@@ -155,8 +161,9 @@ the plaintext history. Doctor and the command output say so.
 #388's delete applies only to a disabled persona, so its containers are already
 stopped. For an encrypted persona, delete and secure delete both crypto-erase:
 
-1. `fscryptctl remove_key`. If the kernel reports the key as incompletely
-   removed because files are still open, stop and report. Do not continue.
+1. Remove the key for all users (`FS_IOC_REMOVE_ENCRYPTION_KEY_ALL_USERS`). If
+   the kernel reports files still busy, or the status is not `ABSENT`
+   afterwards, stop and report. Do not continue.
 2. Delete the key file and `sync` the store.
 3. Remove the ciphertext tree, then run `fstrim`.
 
@@ -270,19 +277,21 @@ a 16384 page size, the OTP key is not programmed, and swap is zram.
 The first code PR adds the lane D part of step 1:
 
 - `scripts/persona-keys.py`: `create`, `status`, `unlock` and `discard`, with
-  keys wrapped as described above and reaching `fscryptctl` only on standard
-  input.
+  keys wrapped as described above and reaching the kernel only through the
+  fscrypt ioctls.
 - `provision-persona.sh`: encrypts every new persona while the host marker
   exists, and refuses `--check`, provisioning and therefore every start when an
   encrypted persona is locked or its key file and policy disagree.
-- Offline wrapping tests and a root fixture on a scratch ext4 image in CI.
+- Offline wrapping tests, ioctl numbers and struct layouts checked against the
+  build host's `<linux/fscrypt.h>`, and a root fixture on a scratch ext4 image
+  in CI that reads the kernel back with independent raw ioctls.
 - The key store and host marker paths are fixed. The fixtures can relocate
   them with `HAVEN_PERSONA_KEYS` and `HAVEN_PERSONA_ENCRYPTION` only while
   `HAVEN_PERSONA_ENCRYPTION_TEST=1` is set, and tests prove both are ignored
   otherwise.
 
 Still open in step 1: the two boot units and their installation, the
-`fscryptctl` and `python3-cryptography` host packages, and doctor reporting.
+`python3-cryptography` host package, and doctor reporting.
 They belong to lane A (`install.sh`, `doctor.sh`). Until they ship, an encrypted
 persona stays locked after a reboot until root runs
 `scripts/persona-keys.py unlock "$HAVEN_DATA_DIR"`, so the owner should not

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Real fscrypt fixture for ADR-0011 on a scratch ext4 image. Run as root in a
-# disposable environment with fscryptctl, e2fsprogs and python3-cryptography.
+# disposable environment with e2fsprogs and python3-cryptography. No fscrypt
+# userspace tool is used; the kernel is read back with raw ioctls below.
 # Accounts and the Pi OTP device key are fixtures; nothing touches /etc.
 set -euo pipefail
 umask 077
 
 (( EUID == 0 )) || { echo 'This fixture needs root to mount a scratch filesystem.' >&2; exit 1; }
-for tool in fscryptctl mkfs.ext4 mount; do
+for tool in mkfs.ext4 mount lsattr; do
   command -v "$tool" >/dev/null || { echo "Missing $tool." >&2; exit 1; }
 done
 scripts="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -76,6 +77,26 @@ device_b="$(printf '%064x' 0xb0b)"
 set_device() { printf '%s\n' "$1" > "$scratch/otp"; }
 provision() { "$scripts/provision-persona.sh" "$@"; }
 keys() { python3 -IB "$scripts/persona-keys.py" "$@"; }
+# Independent kernel views, written from <linux/fscrypt.h> rather than through
+# persona-keys.py: the raw v2 policy bytes of a directory, and a key's status.
+raw_policy() {
+  python3 -IB -c '
+import fcntl, os, struct, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+buffer = bytearray(struct.pack("=Q", 24) + bytes(24))
+fcntl.ioctl(fd, 0xC0096616, buffer)
+print(bytes(buffer[8:32]).hex())' "$1"
+}
+raw_key_status() {
+  python3 -IB -c '
+import fcntl, os, struct, sys
+fd = os.open(sys.argv[2], os.O_RDONLY | os.O_DIRECTORY)
+buffer = bytearray(struct.pack("=II", 2, 0) + bytes.fromhex(sys.argv[1]) + bytes(16 + 88))
+fcntl.ioctl(fd, 0xC080661A, buffer)
+print({1: "Absent", 2: "Present", 3: "Incompletely removed"}[struct.unpack_from("=I", buffer, 64)[0]])' "$1" "$2"
+}
+# Policy v2, AES-256-XTS (1), AES-256-CTS (4), padding 32 (3), default data unit.
+expected_policy() { printf '0201040300000000%s\n' "$1"; }
 reject() {
   local expected="$1"
   shift
@@ -114,11 +135,9 @@ IFS=: read -r _ uid gid < <(awk -F: '$1 == "beta"' "$data/.persona-identities")
 [[ "$(stat -c '%u:%g:%a' "$HAVEN_PERSONA_KEYS")" == 0:0:700 ]]
 [[ "$(stat -c '%u:%g:%a:%h' "$HAVEN_PERSONA_KEYS/beta.key")" == 0:0:600:1 ]]
 id_beta="$(key_id beta)"
-policy="$(fscryptctl get_policy "$data/beta_data")"
-grep -q 'Policy version: 2' <<< "$policy"
-grep -q "$id_beta" <<< "$policy"
-grep -q 'AES-256-XTS' <<< "$policy"
-grep -q 'AES-256-CTS' <<< "$policy"
+[[ "$(raw_policy "$data/beta_data")" == "$(expected_policy "$id_beta")" ]]
+[[ "$(raw_key_status "$id_beta" "$data")" == Present ]]
+lsattr -d "$data/beta_data" | cut -d' ' -f1 | grep -q E
 [[ "$(stat -c '%u:%g:%a' "$data/beta_data")" == 0:0:700 ]]
 for child in persona projects; do
   [[ "$(stat -c '%u:%g:%a' "$data/beta_data/$child")" == "$uid:$gid:700" ]]
@@ -136,7 +155,7 @@ provision plain --check >/dev/null
 printf 'PERSONA_ID=beta\nPERSONA_APPS=hermes,files\n' | provision --declaration >/dev/null
 [[ "$(stat -c '%u:%g:%a' "$data/beta_data/files")" == "$uid:$gid:700" ]]
 [[ "$(find "$data/beta_data" -maxdepth 1 -name '.persona-provision.*')" == '' ]]
-grep -q "$id_beta" <<< "$(fscryptctl get_policy "$data/beta_data/files")"
+[[ "$(raw_policy "$data/beta_data/files")" == "$(expected_policy "$id_beta")" ]]
 
 marker_name="haven-name-marker-$RANDOM$RANDOM"
 marker_text="haven-content-marker-$RANDOM$RANDOM"
@@ -192,7 +211,7 @@ rm -- "$HAVEN_PERSONA_KEYS/delta.key"
 # device key cannot bring the data back.
 keys discard beta "$data/beta_data"
 [[ ! -e "$HAVEN_PERSONA_KEYS/beta.key" ]]
-[[ "$(fscryptctl key_status "$id_beta" "$data")" == Absent ]]
+[[ "$(raw_key_status "$id_beta" "$data")" == Absent ]]
 [[ ! -e "$data/beta_data/persona" ]]
 reject 'disagree' keys status beta "$data/beta_data"
 keys unlock "$data" >/dev/null

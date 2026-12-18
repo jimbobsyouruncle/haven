@@ -5,9 +5,13 @@ Needs python3-cryptography. Runs without root and touches no keyring.
 """
 import importlib.util
 import os
+import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location('persona_keys', os.path.join(HERE, 'persona-keys.py'))
@@ -76,6 +80,125 @@ class Names(unittest.TestCase):
         for name in ('', 'Alpha', '../x', 'a/b', 'hermes', 'backup', 'a' * 27, '.key'):
             with self.subTest(name=name), self.assertRaises(keys.KeyError_):
                 keys.check_name(name)
+
+
+def ioc(direction, number, size):
+    return direction << 30 | size << 16 | ord('f') << 8 | number
+
+
+HEADER = '/usr/include/linux/fscrypt.h'
+ABI_PROBE = r'''
+#include <stdio.h>
+#include <stddef.h>
+#include <linux/fscrypt.h>
+int main(void) {
+  printf("%lu %lu %lu %lu %lu\n",
+    (unsigned long)FS_IOC_SET_ENCRYPTION_POLICY, (unsigned long)FS_IOC_GET_ENCRYPTION_POLICY_EX,
+    (unsigned long)FS_IOC_ADD_ENCRYPTION_KEY, (unsigned long)FS_IOC_REMOVE_ENCRYPTION_KEY_ALL_USERS,
+    (unsigned long)FS_IOC_GET_ENCRYPTION_KEY_STATUS);
+  printf("%zu %zu %zu %zu %zu %zu %zu %zu %zu\n",
+    sizeof(struct fscrypt_key_specifier), offsetof(struct fscrypt_key_specifier, u),
+    sizeof(struct fscrypt_add_key_arg), offsetof(struct fscrypt_add_key_arg, raw_size),
+    offsetof(struct fscrypt_remove_key_arg, removal_status_flags),
+    sizeof(struct fscrypt_get_key_status_arg), offsetof(struct fscrypt_get_key_status_arg, status),
+    sizeof(struct fscrypt_policy_v2), offsetof(struct fscrypt_policy_v2, master_key_identifier));
+  printf("%d %d %d %d %d %d %d %d\n", FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER, FSCRYPT_KEY_STATUS_ABSENT,
+    FSCRYPT_KEY_STATUS_PRESENT, FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY, FSCRYPT_POLICY_V2,
+    FSCRYPT_MODE_AES_256_XTS, FSCRYPT_MODE_AES_256_CTS, FSCRYPT_POLICY_FLAGS_PAD_32);
+  return 0;
+}
+'''
+
+
+class KernelInterface(unittest.TestCase):
+    IDENTIFIER = 'a1' * 16
+
+    def test_request_numbers_encode_the_struct_sizes(self):
+        self.assertEqual(keys.SET_POLICY, ioc(2, 19, 12))
+        self.assertEqual(keys.GET_POLICY_EX, ioc(3, 22, 9))
+        self.assertEqual(keys.ADD_KEY, ioc(3, 23, 80))
+        self.assertEqual(keys.REMOVE_KEY_ALL_USERS, ioc(3, 25, 64))
+        self.assertEqual(keys.GET_KEY_STATUS, ioc(3, 26, 128))
+
+    def test_structures(self):
+        spec = keys.key_specifier(self.IDENTIFIER)
+        self.assertEqual(len(spec), 40)
+        self.assertEqual(spec[:8], struct.pack('=II', 2, 0))
+        self.assertEqual(spec[8:24].hex(), self.IDENTIFIER)
+        self.assertEqual(spec[24:], bytes(16))
+        self.assertEqual(keys.key_specifier(), struct.pack('=II', 2, 0) + bytes(32))
+        policy = keys.policy_v2(self.IDENTIFIER)
+        self.assertEqual(policy, bytes([2, 1, 4, 3, 0, 0, 0, 0]) + bytes.fromhex(self.IDENTIFIER))
+
+    def test_matches_the_kernel_header(self):
+        compiler = shutil.which('cc') or shutil.which('gcc')
+        if not compiler or not os.path.exists(HEADER):
+            self.skipTest('needs a C compiler and the Linux UAPI headers')
+        with tempfile.TemporaryDirectory() as scratch:
+            source = os.path.join(scratch, 'abi.c')
+            binary = os.path.join(scratch, 'abi')
+            with open(source, 'w') as handle:
+                handle.write(ABI_PROBE)
+            subprocess.run([compiler, '-o', binary, source], check=True)
+            lines = subprocess.run([binary], check=True, capture_output=True,
+                                   text=True).stdout.split('\n')
+        numbers, layout, values = ([int(x) for x in line.split()] for line in lines[:3])
+        self.assertEqual(numbers, [keys.SET_POLICY, keys.GET_POLICY_EX, keys.ADD_KEY,
+                                   keys.REMOVE_KEY_ALL_USERS, keys.GET_KEY_STATUS])
+        self.assertEqual(layout, [40, 8, 80, 40, 40, 128, 64, 24, 8])
+        self.assertEqual(values, [keys.KEY_SPEC_TYPE_IDENTIFIER, keys.KEY_STATUS_ABSENT,
+                                  keys.KEY_STATUS_PRESENT, keys.REMOVAL_FILES_BUSY,
+                                  keys.POLICY_V2, keys.MODE_AES_256_XTS,
+                                  keys.MODE_AES_256_CTS, keys.FLAGS_PAD_32])
+
+    def test_add_key_zeroes_the_buffer_and_returns_the_identifier(self):
+        seen = []
+
+        def fake_ioctl(path, request, buffer, action):
+            self.assertEqual(request, keys.ADD_KEY)
+            self.assertEqual(struct.unpack_from('=II', buffer, 40), (64, 0))
+            self.assertEqual(bytes(buffer[80:]), key)
+            buffer[8:24] = bytes.fromhex(self.IDENTIFIER)
+            seen.append(buffer)
+
+        key = os.urandom(keys.MASTER_KEY_BYTES)
+        with mock.patch.object(keys, 'filesystem_ioctl', fake_ioctl):
+            self.assertEqual(keys.add_key('/', key), self.IDENTIFIER)
+        self.assertEqual(bytes(seen[0]), bytes(80 + 64))
+
+    def test_add_key_zeroes_the_buffer_on_failure(self):
+        seen = []
+
+        def refuse(path, request, buffer, action):
+            seen.append(buffer)
+            keys.fail('refused')
+
+        with mock.patch.object(keys, 'filesystem_ioctl', refuse):
+            with self.assertRaises(keys.KeyError_):
+                keys.add_key('/', os.urandom(keys.MASTER_KEY_BYTES))
+        self.assertEqual(bytes(seen[0]), bytes(80 + 64))
+
+    def test_wrong_key_length_is_refused(self):
+        with self.assertRaises(keys.KeyError_):
+            keys.add_key('/', bytes(32))
+
+    def test_remove_refuses_busy_files(self):
+        def busy(path, request, buffer, action):
+            self.assertEqual(request, keys.REMOVE_KEY_ALL_USERS)
+            struct.pack_into('=I', buffer, 40, keys.REMOVAL_FILES_BUSY)
+
+        with mock.patch.object(keys, 'filesystem_ioctl', busy):
+            with self.assertRaises(keys.KeyError_):
+                keys.remove_key(self.IDENTIFIER, '/')
+
+    def test_key_status_reads_the_status_field(self):
+        def present(path, request, buffer, action):
+            self.assertEqual(request, keys.GET_KEY_STATUS)
+            self.assertEqual(len(buffer), 128)
+            struct.pack_into('=I', buffer, 64, keys.KEY_STATUS_PRESENT)
+
+        with mock.patch.object(keys, 'filesystem_ioctl', present):
+            self.assertTrue(keys.key_present(self.IDENTIFIER, '/'))
 
 
 class TestOnlyOverrides(unittest.TestCase):
