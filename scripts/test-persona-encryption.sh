@@ -20,6 +20,8 @@ trap finish EXIT
 
 export FIXTURE="$scratch/nss"
 export HAVEN_ENV_FILE="$scratch/layout.env"
+# The path overrides are honoured only with the test-only flag.
+export HAVEN_PERSONA_ENCRYPTION_TEST=1
 export HAVEN_PERSONA_KEYS="$scratch/etc/persona-keys"
 export HAVEN_PERSONA_ENCRYPTION="$scratch/etc/persona-encryption"
 mkdir "$FIXTURE" "$data" "$scratch/bin" "$scratch/etc"
@@ -121,6 +123,11 @@ grep -q 'AES-256-CTS' <<< "$policy"
 for child in persona projects; do
   [[ "$(stat -c '%u:%g:%a' "$data/beta_data/$child")" == "$uid:$gid:700" ]]
 done
+# Without the test flag the key store override is ignored: the fixed host
+# store holds no key for beta, so its policy has no matching key file.
+[[ ! -e /etc/haven/persona-keys ]] ||
+  { echo 'This host has a persona key store; use a disposable environment.' >&2; exit 1; }
+HAVEN_PERSONA_ENCRYPTION_TEST='' reject 'disagree' keys status beta "$data/beta_data"
 # Existing plaintext personas stay plaintext; migration is a separate step.
 provision plain --check >/dev/null
 [[ "$(keys status plain "$data/plain_data")" == unencrypted ]]

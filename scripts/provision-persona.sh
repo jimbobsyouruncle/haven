@@ -92,7 +92,11 @@ exists() { [[ -e "$1" || -L "$1" ]]; }
 # directory is encrypted with its own fscrypt key, and provisioning fails rather
 # than create plaintext. Existing personas keep their current state.
 keys=(python3 -IB "$script_dir/persona-keys.py")
-marker="${HAVEN_PERSONA_ENCRYPTION:-/etc/haven/persona-encryption}"
+marker=/etc/haven/persona-encryption
+# Only the test fixtures may relocate the marker, and only with the test flag.
+if [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 && -n "${HAVEN_PERSONA_ENCRYPTION:-}" ]]; then
+  marker="$HAVEN_PERSONA_ENCRYPTION"
+fi
 encrypt_new=''
 if exists "$marker"; then
   [[ -f "$marker" && ! -L "$marker" && "$(stat -c '%u' -- "$marker")" == 0 ]] ||

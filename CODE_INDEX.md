@@ -702,6 +702,7 @@
 - prepare_network()
 
 ## scripts/persona-keys.py
+- def host_path(variable, default, environ)
 - class KeyError_(Exception)
 - def fail(message)
 - def check_name(persona)
@@ -1176,6 +1177,7 @@
 - class Wrapping(TestCase)
   - def setUp(self)
 - class Names(TestCase)
+- class TestOnlyOverrides(TestCase)
 - class Store(TestCase)
 
 ## scripts/test-persona-launcher.sh

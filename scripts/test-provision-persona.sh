@@ -10,6 +10,8 @@ trap 'rm -rf -- "$scratch"' EXIT
 export FIXTURE="$scratch/nss"
 export HAVEN_ENV_FILE="$scratch/layout.env"
 # Encryption stays off here; test-persona-encryption.sh covers it on ext4.
+# The path overrides are honoured only with the test-only flag.
+export HAVEN_PERSONA_ENCRYPTION_TEST=1
 export HAVEN_PERSONA_KEYS="$scratch/persona-keys" HAVEN_PERSONA_ENCRYPTION="$scratch/no-marker"
 data="$scratch/data"
 mkdir "$FIXTURE" "$data" "$scratch/bin"
@@ -118,6 +120,16 @@ rmdir "$data/retired_data/persona"
 reject 'provisioning is incomplete' retired --check
 provision retired
 provision retired --check
+# Without the test flag the marker override is ignored: a symlink marker, which
+# is refused when honoured, is never read and the fixed host path is used.
+[[ ! -e /etc/haven/persona-encryption && ! -e /etc/haven/persona-keys ]] ||
+  { echo 'This host has persona encryption; use a disposable environment.' >&2; exit 1; }
+ln -s "$scratch/nowhere" "$scratch/bad-marker"
+HAVEN_PERSONA_ENCRYPTION_TEST='' HAVEN_PERSONA_ENCRYPTION="$scratch/bad-marker" \
+  provision retired --check >/dev/null
+HAVEN_PERSONA_ENCRYPTION_TEST=yes HAVEN_PERSONA_ENCRYPTION="$scratch/bad-marker" \
+  provision retired --check >/dev/null
+HAVEN_PERSONA_ENCRYPTION="$scratch/bad-marker" reject 'encryption marker' retired --check
 provision first > "$scratch/first" &
 first=$!
 provision second > "$scratch/second" &

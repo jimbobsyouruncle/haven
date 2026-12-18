@@ -276,6 +276,10 @@ The first code PR adds the lane D part of step 1:
   exists, and refuses `--check`, provisioning and therefore every start when an
   encrypted persona is locked or its key file and policy disagree.
 - Offline wrapping tests and a root fixture on a scratch ext4 image in CI.
+- The key store and host marker paths are fixed. The fixtures can relocate
+  them with `HAVEN_PERSONA_KEYS` and `HAVEN_PERSONA_ENCRYPTION` only while
+  `HAVEN_PERSONA_ENCRYPTION_TEST=1` is set, and tests prove both are ignored
+  otherwise.
 
 Still open in step 1: the two boot units and their installation, the
 `fscryptctl` and `python3-cryptography` host packages, and doctor reporting.

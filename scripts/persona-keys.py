@@ -25,7 +25,18 @@ import struct
 import subprocess
 import sys
 
-STORE = os.environ.get('HAVEN_PERSONA_KEYS', '/etc/haven/persona-keys')
+# Test fixtures may relocate host paths only with the test-only flag set.
+# Production callers cannot redirect the key store through the environment.
+TEST_FLAG = 'HAVEN_PERSONA_ENCRYPTION_TEST'
+
+
+def host_path(variable, default, environ=os.environ):
+    if environ.get(TEST_FLAG) == '1' and environ.get(variable):
+        return environ[variable]
+    return default
+
+
+STORE = host_path('HAVEN_PERSONA_KEYS', '/etc/haven/persona-keys')
 FORMAT = 'haven-persona-key v1'
 WRAP_INFO = b'haven persona key wrap v1'
 NAME = re.compile(r'[a-z][a-z0-9-]{0,25}')

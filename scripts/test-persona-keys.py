@@ -5,6 +5,8 @@ Needs python3-cryptography. Runs without root and touches no keyring.
 """
 import importlib.util
 import os
+import subprocess
+import sys
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -74,6 +76,38 @@ class Names(unittest.TestCase):
         for name in ('', 'Alpha', '../x', 'a/b', 'hermes', 'backup', 'a' * 27, '.key'):
             with self.subTest(name=name), self.assertRaises(keys.KeyError_):
                 keys.check_name(name)
+
+
+class TestOnlyOverrides(unittest.TestCase):
+    DEFAULT = '/etc/haven/persona-keys'
+
+    def test_override_needs_the_test_flag(self):
+        override = {'HAVEN_PERSONA_KEYS': '/tmp/elsewhere'}
+        for flag in (None, '', '0', 'true', 'yes'):
+            environ = dict(override)
+            if flag is not None:
+                environ[keys.TEST_FLAG] = flag
+            with self.subTest(flag=flag):
+                self.assertEqual(
+                    keys.host_path('HAVEN_PERSONA_KEYS', self.DEFAULT, environ), self.DEFAULT)
+        environ = dict(override, **{keys.TEST_FLAG: '1'})
+        self.assertEqual(
+            keys.host_path('HAVEN_PERSONA_KEYS', self.DEFAULT, environ), '/tmp/elsewhere')
+        self.assertEqual(
+            keys.host_path('HAVEN_PERSONA_KEYS', self.DEFAULT, {keys.TEST_FLAG: '1'}),
+            self.DEFAULT)
+
+    def test_store_ignores_the_environment_without_the_flag(self):
+        code = ('import importlib.util, sys; '
+                's = importlib.util.spec_from_file_location("k", sys.argv[1]); '
+                'm = importlib.util.module_from_spec(s); s.loader.exec_module(m); '
+                'print(m.STORE)')
+        path = os.path.join(HERE, 'persona-keys.py')
+        environ = {k: v for k, v in os.environ.items() if k != keys.TEST_FLAG}
+        environ['HAVEN_PERSONA_KEYS'] = '/tmp/elsewhere'
+        result = subprocess.run([sys.executable, '-IB', '-c', code, path], env=environ,
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.strip(), self.DEFAULT)
 
 
 class Store(unittest.TestCase):
