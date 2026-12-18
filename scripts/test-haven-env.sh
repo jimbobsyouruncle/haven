@@ -474,6 +474,7 @@ echo "== isolation guards =="
 APPD="${TMPROOT}/app"
 mkdir -p "${APPD}/scripts/lib" "${APPD}/backup" "${APPD}/openhands" "${APPD}/hermes"
 cp "$HELPER" "${APPD}/scripts/lib/"
+cp "${REPO}/scripts/lib/git-reason.sh" "${APPD}/scripts/lib/"   # sourced by the workspace and sync scripts
 cp "${REPO}/scripts/setup-agent-workspace.sh" "${APPD}/scripts/"
 cp "${REPO}/scripts/sync-agent-repos.sh" "${APPD}/scripts/"
 cp "${REPO}/doctor.sh" "${APPD}/"
