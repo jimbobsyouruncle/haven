@@ -156,6 +156,7 @@ printf 'synthetic: config\n' > "$STUB_DATA/alpha_data/.secrets/files-config.yaml
 chmod 400 "$STUB_DATA/alpha_data/.secrets/files-config.yaml"
 if launch reconcile "$files"; then check "a config with the wrong owner is refused" false; fi
 check "a config with the wrong owner is refused" grep -q 'secret config has unsafe ownership or mode' "$scratch/out"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
 check "the refusal prints no secret path or content" \
   bash -c '! grep -Eq "synthetic|\.secrets" "$1"' _ "$scratch/out"
 check "a refused config starts nothing" test "$(calls ' up ')" = 0

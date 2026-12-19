@@ -315,8 +315,9 @@ else
     fi
     if [[ -n "$generate" ]] || exists "$files_password"; then
       template="$script_dir/../persona-apps/files/filebrowser.yaml"
-      [[ -f "$template" && ! -L "$template" ]] && ! grep -q '^auth:' -- "$template" ||
+      if [[ ! -f "$template" || -L "$template" ]] || grep -q '^auth:' -- "$template"; then
         die "The reviewed FileBrowser configuration is unusable."
+      fi
       if ! exists "$secrets_dir"; then mkdir -m 0700 -- "$secrets_dir"; fi
       [[ -d "$secrets_dir" && ! -L "$secrets_dir" && "$(metadata "$secrets_dir")" == 0:0:700 ]] ||
         die "Unsafe persona secrets directory."

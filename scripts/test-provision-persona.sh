@@ -218,7 +218,7 @@ password="$secrets/files-admin-password" config="$secrets/files-config.yaml"
 [[ "$(wc -l < "$password")" == 1 ]]
 grep -Eqx '[A-Za-z0-9_-]{24,}' "$password"
 # The config is the reviewed file plus only the auth block, and the reviewed file has none.
-! grep -q '^auth:' "$scripts/../persona-apps/files/filebrowser.yaml"
+if grep -q '^auth:' "$scripts/../persona-apps/files/filebrowser.yaml"; then exit 1; fi
 head -n -4 "$config" | cmp -s - "$scripts/../persona-apps/files/filebrowser.yaml"
 tail -n 1 "$config" | grep -Fq "adminPassword: \"$(cat "$password")\""
 [[ "$(tail -n 4 "$config" | head -n 3 | tr -d ' \n')" == 'auth:methods:password:' ]]
@@ -232,13 +232,13 @@ for _ in 1 2; do
 done
 cmp -s -- "$password" "$scratch/password-before"
 [[ "$(stat -c '%i:%z' "$password" "$config")" == "$before" ]]
-! grep -Fq -- "$leak" "$scratch/out"
+if grep -Fq -- "$leak" "$scratch/out"; then exit 1; fi
 # A deleted rendered config is restored from the record, not from a new password.
 rm -- "$config"
 declare_persona alpha hermes,files > "$scratch/out" 2>&1
 cmp -s -- "$password" "$scratch/password-before"
 [[ "$(stat -c '%u:%g:%a:%h' -- "$config")" == "$alpha_uid:$alpha_gid:400:1" ]]
-! grep -Fq -- "$leak" "$scratch/out"
+if grep -Fq -- "$leak" "$scratch/out"; then exit 1; fi
 # A hermes-only persona has no secrets directory and a disabled files app keeps its record.
 [[ ! -e "$data/beta_data/.secrets" || -d "$data/beta_data/files" ]]
 [[ "$(declare_persona alpha hermes)" == "$alpha" ]]
@@ -256,7 +256,7 @@ for mode in 640 604 660; do
     exit 1
   fi
   grep -Fq 'Unsafe persona secret file' "$scratch/out"
-  ! grep -Fq -- "$leak" "$scratch/out"
+  if grep -Fq -- "$leak" "$scratch/out"; then exit 1; fi
   chmod 600 -- "$password"
 done
 chmod 440 -- "$config"

@@ -163,10 +163,10 @@ def secret_config_checks():
         expect("the rendered FileBrowser config is accepted read-only", True, attempt())
         expect("the rendered config must be read-only", False, attempt(read_only=False))
         expect("another app cannot mount the FileBrowser config", False, attempt(app="notes"))
-        record = secrets / "files-admin-password"
-        record.write_text("synthetic\n")
+        record = secrets / "files-record"
+        record.write_text("x\n")
         record.chmod(0o600)
-        expect("the root-only password record is never mountable", False, attempt(source=record))
+        expect("the root-only record is never mountable", False, attempt(source=record))
         for mode in (0o440, 0o404, 0o600):
             config.chmod(mode)
             expect(f"a {mode:o} config is refused", False, attempt())

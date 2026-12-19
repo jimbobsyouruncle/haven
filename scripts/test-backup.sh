@@ -1229,6 +1229,7 @@ assert "Persona root-only secrets are staged" cmp -s \
   "$PERSONA_FIXTURE_ROOT/.secrets/files-admin-password" "$STAGE/files/personas/alpha/.secrets/files-admin-password"
 assert "Staged persona secrets are private" test "$(stat -c %a "$STAGE/files/personas/alpha/.secrets" "$STAGE/files/personas/alpha/.secrets/files-admin-password" | tr '\n' ' ')" = '700 600 '
 assert "Persona secrets capture does not mark the run incomplete" grep -Eq '^persona_capture +: complete' "$STAGE/MANIFEST.txt"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
 assert "Persona secrets stay out of the run output" bash -c '! grep -Fq synthetic-secret-value "$1"' _ "$TMPROOT/out"
 assert "Retired personas without storage are skipped" test ! -e "$STAGE/files/personas/retired"
 # shellcheck disable=SC2016 # Arguments are passed to the child shell.
