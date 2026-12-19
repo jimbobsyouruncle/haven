@@ -33,7 +33,17 @@ CATALOG = {"apps": [{"app": "files", "browser_route": True}, {"app": "hermes", "
                     {"app": "sample-web", "browser_route": False}]}
 JOB = "0123456789abcdef0123456789abcdef"
 WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disable_persona", "enable_persona",
-          "archive_persona"}
+          "archive_persona", "doctor"}
+SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
+DOCTOR_RESULT = {
+    "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
+    "groups": {
+        "pass": [{"section": "Host", "text": "Disk 40% full"}],
+        "warn": [{"section": "Host", "text": "memory API_TOKEN=supersecretvalue123"}],
+        "fail": [{"section": HOSTILE, "text": f"{HOSTILE} is down password=hunter2"}],
+    },
+    "remedies": [{"level": "fail", "text": "Authorization: Bearer abcdefghijklmnop0123 <img src=x onerror=alert(1)>"}],
+}
 
 
 def persona(name, apps=("hermes", "files"), routes=("files",), internet=False, **more):
@@ -661,6 +671,78 @@ class ConsoleTests(unittest.TestCase):
         _, _, body = self.get("/?persona=assistant")
         self.assertNotIn(">assistant<", body)
 
+    # Hermes and internet (#386) -----------------------------------------------
+
+    WARNING = ("Hermes needs internet to reach any model provider. "
+               "With internet off it can&#x27;t use cloud models or the host&#x27;s Ollama.")
+
+    def create_section(self, body):
+        return body.split('action="/create"')[1].split("</form>")[0]
+
+    def test_hermes_preselected_defaults_internet_on_with_warning(self):
+        self.personas(persona("assistant"))
+        _, _, body = self.get("/?with=hermes")
+        form = self.create_section(body)
+        self.assertIn('name="apps" value="hermes" checked', form)
+        self.assertIn('name="internet" value="on" checked', form)
+        self.assertNotIn('name="internet" value="off" checked', form)
+        self.assertIn(f'data-hermes-warning>{self.WARNING}</p>', form)
+        self.assertNotIn("<p hidden", form)
+        self.assertEqual(self.writes(), [])
+
+    def test_other_creates_keep_internet_off(self):
+        self.personas(persona("assistant"))
+        for path in ("/", "/?with=files", "/?with=nope", f"/?with={urllib.parse.quote(HOSTILE)}"):
+            _, _, body = self.get(path)
+            form = self.create_section(body)
+            self.assertIn('name="internet" value="off" checked', form, path)
+            self.assertNotIn('name="internet" value="on" checked', form, path)
+            self.assertNotIn('value="hermes" checked', form, path)
+            self.assertIn("<p hidden", form, path)  # warning present for JavaScript, but hidden
+            self.assertNotIn("<script>alert", body)
+        _, _, body = self.get("/?with=files")
+        self.assertIn('name="apps" value="files" checked', self.create_section(body))
+        # The no-JavaScript fallback names the warning for a ticked Hermes.
+        self.assertIn(f"<noscript><p class=\"hint warn\">If you pick Hermes: {self.WARNING}", self.create_section(body))
+        self.assertIn('href="/?with=hermes#create"', body)
+
+    def test_hermes_with_internet_off_is_accepted_and_warned_on_result(self):
+        self.personas(persona("assistant"))
+        self.agent.replies["create_persona"] = {"ok": True, "result": {"job": JOB}}
+        status, headers, _ = self.post("/create", [("persona", "research"), ("apps", "hermes"),
+                                                   ("internet", "off")])
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        # The request to the agent is the unchanged schema.
+        self.assertEqual(self.writes(), [{"op": "create_persona", "persona": "research", "apps": ["hermes"],
+                                          "internet": False, "client": "192.0.2.7"}])
+        self.job("succeeded", [("provision", "succeeded", []), ("reconcile", "succeeded", []),
+                               ("routes", "succeeded", [])], message="Completed.")
+        self.agent.replies["status"] = {"ok": True, "result": persona("research", apps=("hermes",))}
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn(self.WARNING, body)
+        # Internet on, or no Hermes: no warning on the result page.
+        self.agent.replies["status"] = {"ok": True, "result": persona("research", apps=("hermes",), internet=True)}
+        self.assertNotIn(self.WARNING, self.get(f"/job?id={JOB}")[2])
+        self.agent.replies["status"] = {"ok": True, "result": persona("research", apps=("files",))}
+        self.assertNotIn(self.WARNING, self.get(f"/job?id={JOB}")[2])
+
+    def test_persona_page_warns_beside_internet_button_only_with_hermes(self):
+        self.personas(persona("assistant", internet=True))
+        _, _, body = self.get("/?persona=assistant")
+        form = body.split('action="/internet"')[1].split("</form>")[0]
+        self.assertIn(self.WARNING, form)
+        self.assertIn("Turn internet off", form)
+        self.assertIn('name="internet" value="off"', form)
+        self.personas(persona("assistant", apps=("files",), internet=True))
+        _, _, body = self.get("/?persona=assistant")
+        self.assertNotIn(self.WARNING, body.split('action="/internet"')[1].split("</form>")[0])
+        # Turning internet off for Hermes is still allowed: the agent gets the unchanged request.
+        self.agent.replies["set_internet"] = {"ok": True, "result": {"job": JOB}}
+        status, _, _ = self.post("/internet", [("persona", "assistant"), ("internet", "off")])
+        self.assertEqual(status, 303)
+        self.assertEqual(self.writes(), [{"op": "set_internet", "persona": "assistant", "internet": False,
+                                          "client": "192.0.2.7"}])
+
     # job view -------------------------------------------------------------
 
     def job(self, state, steps, message=None, op="create_persona", name="research"):
@@ -712,6 +794,122 @@ class ConsoleTests(unittest.TestCase):
         status, _, body = self.get(f"/job?id={JOB}")
         self.assertEqual(status, 404)
         self.assertIn("Unknown job id.", body)
+
+    # doctor, deploy status and backup status -------------------------------
+
+    def doctor_job(self, **more):
+        job = {"id": JOB, "op": "doctor", "persona": None, "state": "succeeded", "message": "Doctor found failures.",
+               "steps": [{"name": "doctor", "state": "succeeded", "output": []}], "result": DOCTOR_RESULT}
+        job.update(more)
+        self.agent.replies["job"] = {"ok": True, "result": job}
+
+    def test_system_page_shows_deploy_and_backup_status(self):
+        sha = "ab" * 20
+        self.agent.replies["deploy_status"] = {"ok": True, "result": {
+            "state": "failed", "commit": sha, "time": "2026-12-19T10:00:00Z", "result": "failed"}}
+        self.agent.replies["backup_status"] = {"ok": True, "result": {
+            "state": "warn", "last_success": "2026-12-18T02:00:00Z", "age_hours": 30, "last_event": "backup_incomplete",
+            "last_event_time": "2026-12-19T02:00:00Z", "failures_since_success": 0, "incomplete_since_success": 1}}
+        status, headers, body = self.get("/system")
+        self.assertEqual(status, 200)
+        self.assertIn(sha[:12], body)
+        self.assertNotIn(sha, body)
+        self.assertIn("2026-12-19T10:00:00Z", body)
+        self.assertIn("(30 h ago)", body)
+        self.assertIn("1 incomplete run(s)", body)
+        self.assertIn('<form method="post" action="/doctor">', body)
+        self.assertIn(f'name="csrf" value="', body)
+        self.assertTrue(any(c.startswith("__Host-haven_admin_csrf=") for c in headers["cookies"]))
+        self.assertEqual([r["op"] for r in self.agent.requests], ["deploy_status", "backup_status"])
+        self.assertNotIn("Start a backup", body)
+
+    def test_system_page_escapes_and_masks_agent_values(self):
+        self.agent.replies["deploy_status"] = {"ok": True, "result": {
+            "state": HOSTILE, "commit": HOSTILE, "time": HOSTILE, "result": HOSTILE}}
+        self.agent.replies["backup_status"] = {"ok": True, "result": {
+            "state": HOSTILE, "last_success": HOSTILE + " token=hunter2", "age_hours": HOSTILE,
+            "last_event": HOSTILE, "last_event_time": "A1" * 20, "failures_since_success": HOSTILE}}
+        _, _, body = self.get("/system")
+        self.assertNotIn("<script>alert", body)
+        for secret in SECRETS:
+            self.assertNotIn(secret, body)
+
+    def test_system_page_survives_agent_errors(self):
+        self.agent.replies["deploy_status"] = {"ok": False, "error": "internal", "message": HOSTILE}
+        self.agent.replies["backup_status"] = b"not json"
+        status, _, body = self.get("/system")
+        self.assertEqual(status, 200)
+        self.assertNotIn("<script>alert", body)
+        self.assertIn("Deploy status is not available.", body)
+        self.assertIn("Backup status is not available.", body)
+
+    def test_doctor_post_starts_one_fixed_request(self):
+        self.agent.replies["doctor"] = {"ok": True, "result": {"job": JOB}}
+        status, headers, _ = self.post("/doctor", [])
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        self.assertEqual(self.agent.requests, [{"op": "doctor", "client": "192.0.2.7"}])
+
+    def test_doctor_post_refuses_bad_origin_and_csrf_before_the_agent(self):
+        for kwargs in ({"origin": None}, {"origin": "https://evil.example.test"}, {"origin": ORIGIN + ".evil.test"},
+                       {"origin": "null"}, {"token": None}, {"token": "x" * 43}, {"cookie": ""},
+                       {"extra": {"Sec-Fetch-Site": "cross-site"}}):
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(self.post("/doctor", [], **kwargs)[0], 403)
+        self.assertEqual(self.agent.requests, [])
+        # A GET never starts doctor.
+        self.assertNotIn("doctor", [r["op"] for r in self.agent.requests])
+        self.get("/doctor")
+        self.assertEqual(self.agent.requests, [])
+
+    def test_doctor_post_refuses_extra_fields(self):
+        for fields in ([("persona", "assistant")], [("args", "--cloud")], [("op", "set_apps")], [("extra", "x")]):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.post("/doctor", fields)[0], 400)
+        # The refusal page only lists personas; nothing was started.
+        self.assertTrue(all(r["op"] in ("list", "catalog") for r in self.agent.requests))
+
+    def test_doctor_already_running_is_shown_on_the_system_page(self):
+        self.agent.replies["doctor"] = {"ok": False, "error": "busy", "message": "Doctor is already running. Try again when it finishes."}
+        status, _, body = self.post("/doctor", [])
+        self.assertEqual(status, 409)
+        self.assertIn("Doctor is already running", body)
+        self.assertIn('action="/doctor"', body)
+
+    def test_doctor_job_groups_results_and_escapes_html(self):
+        self.doctor_job()
+        status, _, body = self.get(f"/job?id={JOB}")
+        self.assertEqual(status, 200)
+        self.assertLess(body.index("Failures (1)"), body.index("Warnings (1)"))
+        self.assertLess(body.index("Warnings (1)"), body.index("Passed (1)"))
+        self.assertIn("1 passed, 1 warning(s), 1 failure(s).", body)
+        self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; is down", body)
+        self.assertNotIn("<script>alert", body)
+        self.assertNotIn("<img", body)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", body)
+        for secret in SECRETS:
+            self.assertNotIn(secret, body)
+        self.assertEqual([r["op"] for r in self.agent.requests], ["job"])
+
+    def test_doctor_job_running_and_failed(self):
+        self.doctor_job(state="running", result=None, message=None,
+                        steps=[{"name": "doctor", "state": "running", "output": []}])
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn('http-equiv="refresh"', body)
+        self.assertNotIn("Failures", body)
+        self.doctor_job(state="failed", result=None, message="Doctor could not run to the end.",
+                        steps=[{"name": "doctor", "state": "failed", "output": []}])
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn("Failed at step: Run doctor.sh. Doctor could not run to the end.", body)
+        self.assertNotIn('http-equiv="refresh"', body)
+
+    def test_doctor_job_tolerates_malformed_results(self):
+        for result in ({"groups": "x"}, {"groups": {"fail": ["x", None, {"text": 5}]}, "summary": []},
+                       {"groups": {}, "overall": HOSTILE, "summary": {"pass": HOSTILE}}):
+            with self.subTest(result=result):
+                self.doctor_job(result=result)
+                status, _, body = self.get(f"/job?id={JOB}")
+                self.assertEqual(status, 200)
+                self.assertNotIn("<script>alert", body)
 
     def test_dashboard_links_last_apply(self):
         self.personas(persona("assistant", last_apply={"id": JOB, "op": "set_apps", "state": "succeeded"}),
