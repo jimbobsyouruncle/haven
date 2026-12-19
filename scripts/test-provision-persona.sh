@@ -220,7 +220,7 @@ grep -Eqx '[A-Za-z0-9_-]{24,}' "$password"
 # The config is the reviewed file plus only the auth block, and the reviewed file has none.
 if grep -q '^auth:' "$scripts/../persona-apps/files/filebrowser.yaml"; then exit 1; fi
 head -n -4 "$config" | cmp -s - "$scripts/../persona-apps/files/filebrowser.yaml"
-tail -n 1 "$config" | grep -Fq "adminPassword: \"$(cat "$password")\""
+[[ "$(tail -n 1 "$config")" == "      adminPassword: \"$(cat "$password")\"" ]]
 [[ "$(tail -n 4 "$config" | head -n 3 | tr -d ' \n')" == 'auth:methods:password:' ]]
 # Re-provisioning leaves the password and the rendered config untouched.
 cp -p -- "$password" "$scratch/password-before"

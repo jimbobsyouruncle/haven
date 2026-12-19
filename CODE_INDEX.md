@@ -1212,7 +1212,7 @@
 - def configs(root, data)
 - def document(services)
 - def committed_definitions()
-- def secret_config_checks()
+- def rendered_config_checks()
 - def main()
 
 ## scripts/test-persona-archive.sh
