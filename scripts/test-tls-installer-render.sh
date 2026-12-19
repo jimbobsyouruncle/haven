@@ -117,8 +117,8 @@ if [[ ${1:-} == --compose ]]; then
   admin_env=(HAVEN_DATA_DIR="$WORK/data" HAVEN_LOG_DIR="$WORK/log"
              BACKUP_LOG="$WORK/backup.log" BACKUP_GROUP_GID=1234
              LOCAL_DOMAIN=jarvis.lan TLS_DOMAIN=example.test
-             HAVEN_ADMIN_UID=990 HAVEN_ADMIN_GID=990
-             HAVEN_ADMIN_CODE_SHA=$(sha256sum "${HAVEN_APP_DIR}/admin/web/haven-admin-web" | cut -d" " -f1))
+             HAVEN_ADMIN_UID=990 HAVEN_ADMIN_GID=990)
+  admin_env+=("HAVEN_ADMIN_CODE_SHA=$(sha256sum "${HAVEN_APP_DIR}/admin/web/haven-admin-web" | cut -d" " -f1)")
   admin_base=(docker compose --project-directory "$APP_DIR" -f "$WORK/admin/docker-compose.yml")
   admin_with=("${admin_base[@]}" -f "$APP_DIR/admin/docker-compose.admin.yml")
   if env "${admin_env[@]}" "${admin_with[@]}" config --format json |
