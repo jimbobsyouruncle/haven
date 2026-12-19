@@ -148,8 +148,59 @@ def apply_proxy_prerouting(bridge, backends):
     apply("iptables", "raw", bridge, hooks, chains)
 
 
+def bridge_name(name):
+    return "hp" + sha256(name.encode()).hexdigest()[:12]
+
+
+def strip(family, table, bridge, chains):
+    """Delete this bridge's tagged hooks and chains; leave every other rule."""
+    listing = firewall.rules(family, table)
+    lines = []
+    for chain, entries in listing.items():
+        for rule in entries:
+            if bridge in rule and "haven-persona" in rule and chain not in chains:
+                lines.append(f"-D {chain} " + " ".join(rule))
+    for chain in chains:
+        if chain not in listing:
+            continue
+        if any("haven-persona" not in rule for rule in listing[chain]):
+            raise ValueError("refusing to remove a foreign firewall chain")
+        lines.extend((f"-F {chain}", f"-X {chain}"))
+    if lines:
+        command(family + "-restore", "-w", "5", "--noflush",
+                data="\n".join([f"*{table}", *lines, "COMMIT", ""]))
+    after = firewall.rules(family, table)
+    if any(chain in after for chain in chains) or any(
+            bridge in rule for entries in after.values() for rule in entries):
+        raise ValueError("persona firewall rules remain after removal")
+    return bool(lines)
+
+
+def remove(name):
+    """Remove an archived persona's network, then its firewall hooks and chains.
+
+    The network goes first, so no traffic can use the bridge once its policy is
+    gone. Docker refuses to remove a network that still has a container.
+    """
+    bridge = bridge_name(name)
+    removed = []
+    if network(name, bridge) is not None:
+        command(*DOCKER, "network", "rm", name)
+        removed.append("network")
+    if Path(f"/sys/class/net/{bridge}").exists():
+        raise ValueError("the persona bridge still exists")
+    changed = False
+    for family in ("ip6tables", "iptables"):
+        for table in ("mangle", "filter"):
+            changed |= strip(family, table, bridge, (f"{bridge}-out", f"{bridge}-in"))
+    changed |= strip("iptables", "raw", bridge, (bridge,))
+    if changed:
+        removed.append("firewall rules")
+    return removed
+
+
 def prepare(name, internet, uid=None, routes=()):
-    bridge = "hp" + sha256(name.encode()).hexdigest()[:12]
+    bridge = bridge_name(name)
     # A reserved, non-reused UID identifies one /28. Keep Docker's dynamic
     # allocation in the upper half so it cannot take a route address (slots
     # 2-7). A network from the former /29 layout is replaced below.
@@ -206,6 +257,15 @@ def parse_routes(values):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--remove"]:
+        if len(sys.argv) != 3 or not re.fullmatch(r"haven-persona-[a-z][a-z0-9-]{0,25}", sys.argv[2]):
+            sys.exit("usage: persona-firewall.py --remove haven-persona-NAME")
+        try:
+            print("removed: " + (", ".join(remove(sys.argv[2])) or "nothing left"))
+        except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+            reason = str(error) if type(error) is ValueError else type(error).__name__
+            sys.exit(f"Persona firewall: removal failed ({reason})")
+        sys.exit(0)
     routed = len(sys.argv) > 3
     routes = parse_routes(sys.argv[4:]) if routed else ()
     if (len(sys.argv) < 3

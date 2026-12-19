@@ -122,6 +122,8 @@ The console does not do these yet:
   [step 5](#5-change-update-or-disable-apps) to disable or re-enable, and
   `persona-hermes.sh up` from [step 3](#3-configure-and-use-each-app) to
   restart. The console lists a disabled persona but offers no changes for it.
+- **Archive a persona** ([#388](https://github.com/jimbobsyouruncle/haven/issues/388)).
+  See [step 8](#8-archive-or-restore-a-persona).
 - **App first-run setup**, such as FileBrowser's own account
   ([#352](https://github.com/jimbobsyouruncle/haven/issues/352)). See
   [step 3](#3-configure-and-use-each-app).
@@ -232,8 +234,9 @@ deployment.
   request. The deployment recreates only that app.
 - **Disable the persona:** set `PERSONA_APPS=`. All its containers stop. Its
   identity, data and network stay. To re-enable it, restore the app list.
-- **Remove the declaration:** disable the persona first. Haven never deletes
-  persona data.
+- **Retire the persona:** disable it, then archive it with
+  [step 8](#8-archive-or-restore-a-persona). Do not just delete the
+  declaration. Haven never deletes persona data.
 
 To remove an app's browser route, remove the app and run
 `sudo ./scripts/persona-routes.sh research`. A persona with no routed apps,
@@ -271,6 +274,88 @@ Add `persona-apps/<app>/compose.yml` in a pull request, following the
 definitions that break the contract before it changes anything. After the PR
 merges, add the app name to a declaration. `sample-web` is a worked example. Some products also need their
 own setup inside the app after the first start.
+
+### 8. Archive or restore a persona
+
+Archiving takes a persona you no longer use out of service without deleting
+anything. Disable it first ([step 5](#5-change-update-or-disable-apps)) and
+deploy, so its apps are stopped. Then run:
+
+```bash
+sudo ./scripts/persona-archive.sh research
+```
+
+The script reports each step:
+
+1. It refuses an enabled persona, a running container, an invalid or reserved
+   name, Canvas, and a data directory that is a symlink or a mount point.
+2. It removes the persona's stopped containers, its route file (Caddy is
+   reloaded), its network and its firewall rules.
+3. It creates `$HAVEN_DATA_DIR/persona-archive/research-<UTC time>/`, owned by
+   root with mode `0700`, and renames `research_data` into it. Nothing is
+   copied. It moves an encrypted persona's key file to
+   `/etc/haven/persona-keys/archived/research-<UTC time>.key`.
+4. It removes the `haven-research` user and group if they are exactly what
+   provisioning created and nothing runs as them. Otherwise it leaves them and
+   says why. The UID/GID reservation stays, so the IDs are never reused.
+5. It moves the declaration into the archive and writes an `ARCHIVE` summary
+   there.
+
+If a step fails, fix the cause and run the same command again. It resumes the
+same archive. Doctor, the backup and the console stop listing the persona.
+
+**Backups.** New backups do not include the archive. Earlier snapshots still
+hold the persona's data until retention expires, about six months. To keep an
+archive for longer, copy it somewhere safe yourself.
+
+**Restore an archive.** The persona name must not be in use. Set `ARCHIVE` to
+the directory the archive command printed, then run the steps below in a root
+shell (`sudo -i`) from `/opt/haven`:
+
+```bash
+ARCHIVE=/path/from/output/research-20261219T120000Z PERSONA=research
+DATA_DIR=${ARCHIVE%/persona-archive/*}
+KEYS=/etc/haven/persona-keys DECLARATIONS=/etc/haven/personas
+cat "$ARCHIVE/ARCHIVE"
+mv -T -- "$ARCHIVE/${PERSONA}_data" "$DATA_DIR/${PERSONA}_data"
+mv -T -- "$ARCHIVE/$PERSONA.env" "$DECLARATIONS/$PERSONA.env"
+if [[ -e "$KEYS/archived/${ARCHIVE##*/}.key" ]]; then
+  mv -T -- "$KEYS/archived/${ARCHIVE##*/}.key" "$KEYS/$PERSONA.key"
+  python3 -IB scripts/persona-keys.py unlock "$DATA_DIR"
+fi
+rm -- "$ARCHIVE/ARCHIVE" && rmdir -- "$ARCHIVE"
+./scripts/provision-persona.sh "$PERSONA"
+./scripts/provision-persona.sh "$PERSONA" --check
+```
+
+Provisioning recreates the user and group with the reserved IDs, so the files
+keep their owner. The persona comes back disabled. Restore its app list in the
+declaration and run [step 2](#2-deploy-it) to start it and
+`sudo ./scripts/persona-routes.sh research` to restore its routes.
+
+**Remove an archived persona from backups.** Only the owner can do this, from
+the command line. The console and the admin agent never hold the backup
+password or the R2 keys. Pause the backup timers, load the restic repository
+environment as in [recovering a single file](../backup/README.md#recovering-a-single-file)
+(a system-mode host keeps it in `/etc/credstore/haven-backup/`), then rewrite
+every snapshot without the persona and prune:
+
+```bash
+restic rewrite --dry-run --exclude '/**/files/personas/research'
+restic rewrite --forget --exclude '/**/files/personas/research'
+restic prune
+```
+
+Run the dry run first and check that it lists only the persona's files. Prune
+is slow on a Pi. If the bucket uses
+[R2 Object Lock](../backup/README.md#ransomware-resistance), the Pi's token
+cannot delete, so run these from the trusted machine that runs retention. The
+locked objects stay in R2 until their lock expires. Snapshots keep the
+persona's name and UID/GID in `env/persona-identities`, which holds no data.
+
+Deleting a persona's data on the Pi, including secure delete and crypto-erase,
+waits for re-authentication in the console
+([#362](https://github.com/jimbobsyouruncle/haven/issues/362)).
 
 ## Backups and recovery
 

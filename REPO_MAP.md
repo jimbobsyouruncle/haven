@@ -250,6 +250,7 @@
 - scripts/generate-agent-context.py - Generate Haven's architectural maps with the pinned shared generator.
 - scripts/no-masked-literals-baseline.txt
 - scripts/persona-app-check.py - Check enabled persona app definitions against Haven's persona boundary.
+- scripts/persona-archive.sh - Archive a disabled persona as root (ADR-0009 archive_persona, issue #402).
 - scripts/persona-firewall.py - Apply Haven's existing bridge-firewall model to a persona network.
 - scripts/persona-hermes.sh - Manage one provisioned persona Compose project from a trusted operator declaration.
 - scripts/persona-keys.py - Manage per-persona fscrypt keys as root (ADR-0011).
@@ -310,6 +311,7 @@
 - scripts/test-install-health.sh - FILE: scripts/test-install-health.sh
 - scripts/test-install-tailscale-migration.sh - FILE: scripts/test-install-tailscale-migration.sh
 - scripts/test-persona-app-check.py - Offline checks for persona app declarations (scripts/persona-app-check.py).
+- scripts/test-persona-archive.sh - Offline fixture for persona-archive.sh (#402). Run as root in a disposable
 - scripts/test-persona-encryption.sh - Real fscrypt fixture for ADR-0011 on a scratch ext4 image. Run as root in a
 - scripts/test-persona-firewall.py - Offline checks for persona route addressing and rules (scripts/persona-firewall.py).
 - scripts/test-persona-hermes.sh - Run on the disposable ARM runner beside the existing Hermes smoke container.

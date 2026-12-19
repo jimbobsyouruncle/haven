@@ -169,7 +169,11 @@ stopped. For an encrypted persona, delete and secure delete both crypto-erase:
 
 An unencrypted persona keeps #388's `shred` plus `fstrim` fallback with its
 caveat. **Archive** keeps the key: the key file moves with the archive under a
-matching name, and purging the archive later uses the steps above. Removing a
+matching name, and purging the archive later uses the steps above.
+`persona-archive.sh` (#402) moves it to
+`persona-keys/archived/<persona>-<UTC timestamp>.key` in the key store. The
+boot unlock skips that directory, so an archive stays locked after a reboot
+until the owner restores it. Removing a
 persona from backups stays #388's separate "Also remove from backups" option.
 There is no key escrow, so there is no other key copy to remove.
 

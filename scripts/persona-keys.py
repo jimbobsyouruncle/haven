@@ -12,6 +12,9 @@ Commands:
                        DATA_DIR/<persona>_data uses it. Used at boot.
   discard PERSONA DIR  Remove PERSONA's key from the keyring and delete its key
                        file. Used to roll back a failed provisioning.
+  archive PERSONA NAME Move PERSONA's key file to archived/NAME.key in the store,
+                       where NAME is PERSONA-<UTC timestamp> (persona-archive.sh).
+                       The key stays wrapped and is never deleted.
 
 Unwrapped keys exist only in this process's memory and reach the kernel
 directly through FS_IOC_ADD_ENCRYPTION_KEY. They are never written to a file,
@@ -442,14 +445,51 @@ def discard(persona, path):
     return 0
 
 
+def archive(persona, name):
+    check_name(persona)
+    if not re.fullmatch(re.escape(persona) + r'-[0-9]{8}T[0-9]{6}Z', name):
+        fail('The archive name must be PERSONA-<UTC timestamp>.')
+    record = read_key_file(persona)
+    archived = os.path.join(STORE, 'archived')
+    target = os.path.join(archived, f'{name}.key')
+    if record is None:
+        print('key=archived' if os.path.lexists(target) else 'key=none')
+        return 0
+    parse_record(record)
+    try:
+        os.mkdir(archived, 0o700)
+        os.chown(archived, 0, 0)
+    except FileExistsError:
+        pass
+    info = os.lstat(archived)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        fail('The archived key directory must be a root:root 0700 directory.')
+    # Never replace an archived key. unlock skips this directory, so an
+    # archived persona stays locked until its key is restored by hand.
+    if os.path.lexists(target):
+        fail('An archived key with this name already exists.')
+    os.link(key_path(persona), target)
+    os.unlink(key_path(persona))
+    for directory in (archived, STORE):
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    print('key=archived')
+    return 0
+
+
 def main(argv):
     if os.geteuid() != 0:
         fail('Run as root.')
     os.umask(0o077)
     commands = {'create': (create, 2), 'status': (status, 2),
-                'unlock': (unlock, 1), 'discard': (discard, 2)}
+                'unlock': (unlock, 1), 'discard': (discard, 2), 'archive': (archive, 2)}
     if len(argv) < 1 or argv[0] not in commands or len(argv) - 1 != commands[argv[0]][1]:
-        fail('Usage: persona-keys.py {create|status|discard} PERSONA DIR | unlock DATA_DIR')
+        fail('Usage: persona-keys.py {create|status|discard} PERSONA DIR | '
+             'archive PERSONA NAME | unlock DATA_DIR')
     function, _ = commands[argv[0]]
     return function(*argv[1:]) or 0
 
