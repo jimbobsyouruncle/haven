@@ -18,6 +18,8 @@
 #   Inputs, hashed in this order with LC_ALL=C sorting for patches:
 #     * hermes/Dockerfile, full content
 #     * every file under hermes/patches/, as "<relative path> <sha256>"
+#     * the secret guard and the managed /etc/hermes layer the image ships
+#       (#365), as "<relative path> <sha256>" or "<relative path> absent"
 #     * HERMES_COMMIT, HERMES_INSTALL_SHA256, HERMES_WEBUI_COMMIT, resolved as
 #       environment value, else env-file value, else Dockerfile ARG default
 #     * the base image digest parsed from the FROM line
@@ -141,6 +143,15 @@ build_gate_inputs_sha() {
       body+="patch ${rel} ${sha}"$'\n'
     done < <(cd "$root" && LC_ALL=C find hermes/patches -type f | LC_ALL=C sort)
   fi
+
+  for rel in hermes/agent-hooks/secret-guard.py hermes/managed/config.yaml hermes/managed/managed.env; do
+    if [[ -f "$root/$rel" ]]; then
+      sha="$(build_gate_file_sha "$root/$rel")" || return 1
+      body+="input ${rel} ${sha}"$'\n'
+    else
+      body+="input ${rel} absent"$'\n'
+    fi
+  done
 
   body+="arg HERMES_COMMIT $(build_gate_arg_value "$dockerfile" "$envfile" HERMES_COMMIT)"$'\n'
   body+="arg HERMES_INSTALL_SHA256 $(build_gate_arg_value "$dockerfile" "$envfile" HERMES_INSTALL_SHA256)"$'\n'

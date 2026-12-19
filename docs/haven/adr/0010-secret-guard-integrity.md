@@ -54,9 +54,10 @@ The owner approved option B in
    `hermes config get hooks.pre_tool_call` returns the managed entry for every
    profile, `default` included. Drift still fails and is never auto-repaired.
 7. Migration and rollback: `install.sh` stops placing and declaring the
-   per-profile guard. The old `profiles/<p>/agent-hooks/` copies are removed
-   only after the new check passes, so redeploying the previous image remains
-   a rollback until then. Changing the guard means rebuilding the image.
+   per-profile guard. The old `profiles/<p>/agent-hooks/` copies are left in
+   place (the owner chose not to delete them automatically as root): they are
+   inert under the layer, and redeploying the previous image remains a
+   rollback. Changing the guard means rebuilding the image.
 8. The layer applies to every persona runtime built from the same image
    (ADR-0008).
 
@@ -64,6 +65,18 @@ The owner approved option B in
 with synthetic profiles only, must show that the gateway and the WebUI both
 register and enforce a guard declared only in `/etc/hermes`. If either does
 not, stop and return to the owner before implementing.
+
+**Implementation notes (#365 PR; not deployed or runtime-verified on a host).**
+Within the decision above: the guard runs as
+`/usr/local/bin/python3 -I /opt/haven/agent-hooks/secret-guard.py`, so values
+in a profile `.env` cannot change the interpreter or its imports; a Haven
+patch fixes the managed directory at `/etc/hermes`, so no environment variable
+selects or disables it; `/etc/hermes/.env` pins `HERMES_SAFE_MODE=0` and empty
+dynamic-loader variables. The image build fails unless the runtime uid gets
+the managed entry and consent in a `default` and a named profile. Detection
+(item 6), migration (item 7) and remediation are in
+[SECURITY.md](../../../SECURITY.md#the-pre_tool_call-secret-guard) and
+[Troubleshooting](../../TROUBLESHOOTING.md#secret-guard-integrity-drift).
 
 The sections below record the 2026-12-17 decision. Its option A text is
 superseded by this section; option C and the accepted risk still apply.

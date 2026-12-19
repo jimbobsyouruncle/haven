@@ -698,8 +698,11 @@ fi
 #
 # hermes_data: when a non-root HAVEN_UID is configured, Hermes runs as that
 # uid, so the tree goes to HAVEN_UID[:HAVEN_GID] whoever ran the restore. The
-# secret guard that install.sh places in profiles/<p>/agent-hooks/ is then put
-# back to root:root 0755, so the runtime can run it but not replace it. Without
+# guard itself ships in the Hermes image (#365) and is not in any backup. A
+# backup from an earlier revision can still hold its legacy per-profile copy in
+# profiles/<p>/agent-hooks/; that is put back to root:root 0755, the state
+# install.sh expects; it is inert under the image layer and keeps a rollback to
+# that revision working. Without
 # a configured uid (the legacy root runtime) the invoking user is kept, as
 # before. Symlinks are never followed, and a guard path that is a symlink or of
 # the wrong type is left alone (doctor.sh then reports it).

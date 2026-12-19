@@ -1,0 +1,24 @@
+# Haven managed Hermes layer (ADR-0010 option B, issue #365).
+#
+# The image installs this file root-owned 0644 at /etc/hermes/config.yaml.
+# Hermes overlays it on every profile's config, `default` included, and wins
+# per leaf; a list such as hooks.pre_tool_call replaces the profile's own list.
+# User saves of these keys are refused, and the runtime uid cannot write here.
+#
+# Changing anything below means rebuilding the image. Keep it in step with
+# SECRET_GUARD_MANAGED_HOOKS in scripts/lib/secret-guard-integrity.sh;
+# scripts/test-secret-guard.sh fails when they differ.
+#
+# The guard runs under the image's own interpreter in isolated mode (-I), so
+# PATH and PYTHON* values in a profile .env cannot change what runs.
+#
+# hooks_auto_accept pins hook consent here, owner-accepted in ADR-0010: it
+# also auto-accepts hooks the runtime adds to its own config, which run as the
+# runtime uid that already controls them.
+hooks:
+  pre_tool_call:
+    - command: /usr/local/bin/python3 -I /opt/haven/agent-hooks/secret-guard.py
+      matcher: ".*"
+      timeout: 10
+      fail_closed: true
+hooks_auto_accept: true

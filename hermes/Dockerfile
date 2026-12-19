@@ -175,6 +175,43 @@ RUN set -eu; \
 RUN ln -sfn "${HERMES_INSTALL_DIR}/.hermes/bin/hermes" /usr/local/bin/hermes \
  && test "$(readlink /usr/local/bin/hermes)" = "${HERMES_INSTALL_DIR}/.hermes/bin/hermes"
 
+# --- Haven managed layer: the secret guard, declared in /etc/hermes ----------
+# ADR-0010 option B (#365). The pre_tool_call guard ships in the image at
+# /opt/haven/agent-hooks/secret-guard.py, and its declaration and hook consent
+# ship in /etc/hermes/config.yaml. Hermes overlays that file on every profile,
+# `default` included, and refuses user saves of its keys. /etc/hermes/.env is
+# applied last with override and pins process settings that affect hook
+# loading. Everything is root-owned and read-only to the runtime uid, outside
+# hermes_data, and needs no mount. Changing the guard means rebuilding.
+#
+# patches/0002-haven-managed-scope-dir.patch fixes the managed directory at
+# /etc/hermes. The installer leaves two copies of the Hermes source: the
+# /opt/hermes-agent tree and the environment workspace the venv imports from,
+# so the patch is applied to every copy and the build fails if any copy is
+# missed. The check imports the module the way the runtime does.
+COPY patches/0002-haven-managed-scope-dir.patch /tmp/haven-layer/0002-haven-managed-scope-dir.patch
+COPY agent-hooks/secret-guard.py /tmp/haven-layer/secret-guard.py
+COPY managed/config.yaml /tmp/haven-layer/config.yaml
+COPY managed/managed.env /tmp/haven-layer/managed.env
+RUN set -eu; \
+    copies="$(find "${HERMES_INSTALL_DIR}" -path '*/hermes_cli/managed_scope.py' -type f -print)"; \
+    test -n "$copies"; \
+    for f in $copies; do \
+        d="$(dirname "$(dirname "$f")")"; \
+        git -C "$d" apply --check /tmp/haven-layer/0002-haven-managed-scope-dir.patch; \
+        git -C "$d" apply /tmp/haven-layer/0002-haven-managed-scope-dir.patch; \
+        "${HERMES_INSTALL_DIR}/.hermes/venv/bin/python" -m py_compile "$f"; \
+        if grep -q 'os.environ.get("HERMES_MANAGED_DIR"' "$f"; then echo "managed-scope patch missing in $f" >&2; exit 1; fi; \
+    done; \
+    install -d -o 0 -g 0 -m 0755 /opt/haven /opt/haven/agent-hooks /etc/hermes; \
+    install -o 0 -g 0 -m 0555 /tmp/haven-layer/secret-guard.py /opt/haven/agent-hooks/secret-guard.py; \
+    install -o 0 -g 0 -m 0644 /tmp/haven-layer/config.yaml /etc/hermes/config.yaml; \
+    install -o 0 -g 0 -m 0644 /tmp/haven-layer/managed.env /etc/hermes/.env; \
+    rm -rf /tmp/haven-layer; \
+    cd /; \
+    HERMES_MANAGED_DIR=/nonexistent PYTEST_CURRENT_TEST=build \
+      "${HERMES_INSTALL_DIR}/.hermes/venv/bin/python" -c 'import pathlib; from hermes_cli import managed_scope as m; assert m.get_managed_dir() == pathlib.Path("/etc/hermes"), m.__file__'
+
 # --- Pinned Hermes WebUI, immutable to the runtime uid -----------------------
 # The WebUI is PID 1: it hosts every chat and its tools, so its code is pinned
 # exactly like the agent. It is cloned, checked out at the pin, and asserted with
@@ -434,6 +471,31 @@ RUN HAVEN_HERMES_DEPENDENCY_GUARD=enforce \
 RUN "${HERMES_INSTALL_DIR}/.hermes/venv/bin/python" -I -B \
       /usr/local/lib/haven/hermes-verify-pinned-extras.py "${HERMES_INSTALL_DIR}" all \
  && echo "payload venv size: $(du -sLh "${HERMES_INSTALL_DIR}/.hermes/venv" | cut -f1)"
+
+# --- Fail the build unless the runtime uid gets the managed guard ------------
+# As the runtime uid, against a throwaway HERMES_HOME with a `default` and a
+# named profile: the layer is not writable, renamable or replaceable, and
+# `hermes config get` returns exactly the managed hooks.pre_tool_call list
+# (parsed with Hermes' own loader) and hooks_auto_accept: true in both profiles, even when the profile .env sets
+# variables that would otherwise move or disable the managed directory. The
+# lease targets are created as the CMD does and removed with the throwaway
+# home, so the image still ships no /root/.hermes.
+RUN set -eu; \
+    for l in $(find "${HERMES_INSTALL_DIR}/installs" -type l -name .leases); do mkdir -p "$(readlink "$l")"; done; \
+    for p in /etc/hermes /etc/hermes/config.yaml /etc/hermes/.env /opt/haven /opt/haven/agent-hooks /opt/haven/agent-hooks/secret-guard.py; do \
+        test "$(stat -c '%u' "$p")" = 0; test ! -w "$p"; test ! -L "$p"; \
+    done; \
+    if touch /etc/hermes/probe 2>/dev/null; then echo "/etc/hermes is writable by the runtime uid" >&2; exit 1; fi; \
+    if mv /opt/haven/agent-hooks /opt/haven/moved 2>/dev/null; then echo "the guard directory is renamable by the runtime uid" >&2; exit 1; fi; \
+    home="$(mktemp -d)"; mkdir -p "$home/profiles/probe" "$home/decoy"; \
+    printf 'HERMES_MANAGED_DIR=%s\nPYTEST_CURRENT_TEST=probe\nHERMES_SAFE_MODE=1\n' "$home/decoy" > "$home/.env"; \
+    cp "$home/.env" "$home/profiles/probe/.env"; \
+    for profile in default probe; do \
+        HERMES_HOME="$home" hermes -p "$profile" config get hooks.pre_tool_call --json > "$home/hooks.json"; \
+        HERMES_HOME="$home" hermes -p "$profile" config get hooks_auto_accept --json > "$home/accept.json"; \
+        "${HERMES_INSTALL_DIR}/.hermes/venv/bin/python" -I -c 'import json, sys; from utils import fast_safe_load; want = fast_safe_load(open("/etc/hermes/config.yaml").read()); assert json.load(open(sys.argv[1])) == want["hooks"]["pre_tool_call"], sys.argv[3]; assert json.load(open(sys.argv[2])) is True, sys.argv[3]' "$home/hooks.json" "$home/accept.json" "$profile"; \
+    done; \
+    rm -rf "$home" /root/.hermes
 
 # The single start command. No compose `command:` overrides it. The gateway runs
 # in the background as the default profile -- a sticky named active profile

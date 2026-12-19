@@ -108,12 +108,13 @@ env_key_state() {
 }
 
 # hermes_data_ownership_counts DIR UID -- prints "<foreign> <guard>".
-# <foreign> counts entries under DIR (DIR included) not owned by UID. install.sh
-# (install_secret_guard_hook) makes each profile's agent-hooks/ directory and
-# agent-hooks/secret-guard.py root-owned 0755 on purpose, so the runtime uid can
-# run the guard but not replace it. Exactly those paths, owned by uid 0, with
-# mode exactly 0755 and of the expected type (directory, regular file), are
-# counted as <guard> instead. A guard entry with any other owner, mode or type
+# <foreign> counts entries under DIR (DIR included) not owned by UID. Earlier
+# revisions of install.sh placed each profile's agent-hooks/ directory and
+# agent-hooks/secret-guard.py root-owned 0755. The guard now ships in the image
+# (#365); install.sh leaves these legacy copies in place (inert under the image
+# layer). While they remain (or after a restore of an older backup) exactly those
+# paths, owned by uid 0, with mode exactly 0755 and of the expected type
+# (directory, regular file), are counted as <guard> instead. A guard entry with any other owner, mode or type
 # (a symlink, a setuid bit, a uid-1000 copy) stays <foreign>. Counts only.
 hermes_data_ownership_counts() {
   local dir="$1" uid="$2" entry e_uid e_mode e_type e_rel foreign=0 guard=0
@@ -137,52 +138,52 @@ hermes_data_ownership_counts() {
   printf '%s %s\n' "$foreign" "$guard"
 }
 
-# doctor_secret_guard_integrity DATA SOURCE [OWNER_UID] -- ONE pass/warn/fail
-# line for the pre_tool_call secret guard (ADR-0010 interim control C, #359).
-# This is separate from the hermes_data ownership count: a count says nothing
-# about whether the guard is the tracked one or still declared. Drift is a
-# FAIL; a check that could not decide (no Hermes CLI transport, unreadable
-# tree) is a WARN. OWNER_UID defaults to 0; only offline tests pass another.
+# doctor_secret_guard_integrity DATA APP [OWNER_UID] -- ONE pass/warn/fail line
+# for the pre_tool_call secret guard, plus at most one line each for drift and
+# unverified parts (ADR-0010 option B with detection C, #365). The guard ships
+# in the Hermes image; this checks the running container's layer against the
+# tracked files and the managed entry and consent in every profile. Separate
+# from the hermes_data ownership count. Drift is a FAIL; a check that could
+# not decide is a WARN, never a PASS. OWNER_UID defaults to 0; only offline
+# tests pass another.
 doctor_secret_guard_integrity() {
-  local data="$1" source_file="$2" owner="${3:-0}" line status name reason
-  local ok=0 drift=0 unverified=0 drift_list="" unv_list="" top=""
+  local data="$1" app="$2" owner="${3:-0}" line status name reason
+  local ok=0 layer="" drift=0 unverified=0 drift_list="" unv_list=""
   while IFS= read -r line; do
     status="${line%% *}"; line="${line#* }"
     name="${line%% *}"; reason=""
     [[ "$line" == *" "* ]] && reason="${line#* }"
-    if [[ "$name" == "-" ]]; then top="${status} ${reason}"; continue; fi
+    if [[ "$name" == "-" ]]; then
+      case "$status" in
+        ok) layer="ok" ;;
+        drift) layer="drift"; drift=$(( drift + 1 )); drift_list+="${drift_list:+; }image layer: ${reason}" ;;
+        *) [[ -n "$layer" ]] || layer="unverified"
+           unverified=$(( unverified + 1 )); unv_list+="${unv_list:+; }${reason}" ;;
+      esac
+      continue
+    fi
     case "$status" in
       ok) ok=$(( ok + 1 )) ;;
       drift) drift=$(( drift + 1 )); drift_list+="${drift_list:+; }${name}: ${reason}" ;;
       *) unverified=$(( unverified + 1 )); unv_list+="${unv_list:+; }${name}: ${reason}" ;;
     esac
-  done < <(secret_guard_integrity "$data" "$source_file" "$owner")
+  done < <(secret_guard_integrity "$data" "$app" "$owner")
 
-  case "$top" in
-    "drift profiles_symlink")
-      fail "Secret guard integrity: hermes_data/profiles is a symlink" \
-           "The Hermes runtime may have redirected its profiles (issue #359). Investigate privately, restore a real profiles/ directory as root, re-run ./install.sh and re-grant hook consent. See docs/TROUBLESHOOTING.md (secret-guard integrity drift)."
-      return 0 ;;
-    "unverified unreadable")
-      warn "Secret guard integrity not checked: hermes_data/profiles is not readable by this user" \
-           "Run ./doctor.sh as root to verify the secret guard."
-      return 0 ;;
-    "unverified no_profiles_dir"|"unverified no_profiles")
-      warn "Secret guard integrity not checked: no Hermes profiles under hermes_data" \
-           "Create a Hermes profile, then re-run ./install.sh so the secret guard is installed and declared."
-      return 0 ;;
-  esac
-
+  if [[ "$unv_list" == "no_transport" ]]; then
+    warn "Secret guard not checked: hermes-agent is not running" \
+         "Start it with ./install.sh, then re-run ./doctor.sh."
+    return 0
+  fi
   if (( drift > 0 )); then
-    fail "Secret guard DRIFT in ${drift} profile(s): ${drift_list}" \
-         "The Hermes runtime may have disabled its own secret guard (issue #359). Investigate privately before changing anything, move a drifted agent-hooks/ aside as root, re-run ./install.sh, then re-grant hook consent per profile. See docs/TROUBLESHOOTING.md (secret-guard integrity drift)."
+    fail "Secret guard DRIFT: ${drift_list}" \
+         "The guard may not be in force. Investigate privately before changing anything, then rebuild Hermes from the approved revision with ./install.sh. Never edit the image by hand. See docs/TROUBLESHOOTING.md (secret-guard integrity drift)."
   fi
   if (( unverified > 0 )); then
-    warn "Secret guard integrity unverified in ${unverified} profile(s): ${unv_list}" \
-         "Start hermes-agent (or put the hermes CLI on PATH) and re-run ./doctor.sh so the hook declaration can be read."
+    warn "Secret guard check incomplete: ${unv_list}" \
+         "Re-run ./doctor.sh as root with hermes-agent running. See docs/TROUBLESHOOTING.md (secret-guard integrity drift)."
   fi
-  if (( drift == 0 && unverified == 0 )); then
-    pass "Secret guard intact in ${ok} profile(s): root-owned 0755, tracked hash, declared fail-closed"
+  if (( drift == 0 && unverified == 0 )) && [[ "$layer" == "ok" ]]; then
+    pass "Secret guard in force from the image layer in ${ok} profile(s): root-owned, tracked hashes, managed fail-closed entry and consent"
   fi
   return 0
 }
@@ -778,12 +779,13 @@ else
   fi
 fi
 
-# --- Hermes :: secret-guard integrity (ADR-0010 interim control C) -----------
-# Read-only. The runtime uid owns profiles/<p>/ and config.yaml, so it can move
-# the root-owned guard aside or drop its declaration; Hermes then skips the
-# guard instead of blocking. This detects that drift; it does not prevent it.
+# --- Hermes :: secret guard from the image layer (ADR-0010, #365) -----------
+# Read-only. The guard, its declaration and consent ship root-owned in the
+# image (/opt/haven, /etc/hermes). This detects a wrong image or a container
+# changed by hand; the root-owned layer is what prevents the runtime from
+# changing them.
 if [[ -d "$HERMES_DATA_DIR" ]]; then
-  doctor_secret_guard_integrity "$HERMES_DATA_DIR" "${APP_DIR}/hermes/agent-hooks/secret-guard.py"
+  doctor_secret_guard_integrity "$HERMES_DATA_DIR" "$APP_DIR"
 fi
 
 # --- Hermes :: WebUI agent guard patch (#401) ----------------------------------
@@ -887,17 +889,17 @@ if docker info >/dev/null 2>&1; then
     esac
 
     # hermes_data should be owned by the configured non-root uid. Count only,
-    # never names: the report must not leak directory contents. The expected
-    # root-owned secret-guard entries are verified, not counted (see
+    # never names: the report must not leak directory contents. Legacy
+    # root-owned secret-guard copies are counted separately (see
     # hermes_data_ownership_counts).
     CFG_UID="$(env_get HAVEN_UID)"
     if [[ -n "$CFG_UID" && "$CFG_UID" != "0" && "$CFG_UID" =~ ^[0-9]+$ && -d "$HERMES_DATA_DIR" ]]; then
       read -r FOREIGN GUARD_ENTRIES <<<"$(hermes_data_ownership_counts "$HERMES_DATA_DIR" "$CFG_UID")"
       if [[ "${FOREIGN:-0}" -gt 0 ]]; then
         warn "hermes_data has ${FOREIGN} entries owned by a UID other than HAVEN_UID=${CFG_UID}" \
-             "Privately verify the intended owner, group, mount and read requirements for each affected entry, including credentials. Use the reviewed identity procedure for any targeted correction. Expected root-owned 0755 secret-guard entries are not counted."
+             "Privately verify the intended owner, group, mount and read requirements for each affected entry, including credentials. Use the reviewed identity procedure for any targeted correction. Legacy root-owned 0755 secret-guard copies are not counted."
       else
-        pass "hermes_data is owned by HAVEN_UID=${CFG_UID} (${GUARD_ENTRIES:-0} expected root-owned 0755 secret-guard entries not counted)"
+        pass "hermes_data is owned by HAVEN_UID=${CFG_UID} (${GUARD_ENTRIES:-0} legacy root-owned secret-guard entries not counted; inert under the image layer)"
       fi
     fi
   else

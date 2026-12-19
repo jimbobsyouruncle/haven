@@ -12,6 +12,10 @@ the OpenHands API by service name over a private network.
 | `patches/0001-kanban-prompt-body-chars.patch` | The one local patch the build applies to the pinned Hermes checkout |
 | `patches/webui/0001-haven-agent-guard.patch` | The local patch the build applies to the pinned WebUI checkout: every WebUI-built agent registers the declared `pre_tool_call` hooks for its profile (and refuses to start if one is not registered) and is capped to the effective `platform_toolsets.cli` (#401) |
 | `test_webui_agent_guard.py` | Offline fixtures for that patch, read from the patch itself |
+| `patches/0002-haven-managed-scope-dir.patch` | Fixes the Hermes managed configuration directory at `/etc/hermes`; no environment variable selects or disables it (#365). Applied to every copy of the Hermes source in the image |
+| `agent-hooks/secret-guard.py` | The `pre_tool_call` secret guard. The image installs it root-owned `0555` at `/opt/haven/agent-hooks/secret-guard.py` (#365) |
+| `managed/config.yaml` | The root-owned managed layer, installed at `/etc/hermes/config.yaml`: declares the guard for every profile, fail-closed, and pins hook consent (ADR-0010 option B) |
+| `managed/managed.env` | Installed at `/etc/hermes/.env`: pins process settings that affect hook loading, applied after every profile `.env` |
 
 The image installs the base CLI tooling its own harnesses need: `git`, `curl`, `coreutils`,
 `findutils`, `build-essential`, `libxi6`, plus **`sqlite3`**, **`jq`**, **`rsync`** and
@@ -49,7 +53,7 @@ builds **two** pinned trees, both root-owned and outside every mount:
 
 | Tree | Path | Pin |
 |---|---|---|
-| Hermes Agent | `/opt/hermes-agent` | `HERMES_COMMIT=3d0a61ac94e1181985177fdd975c4efeb478e9b7`, plus the local patch in `patches/` |
+| Hermes Agent | `/opt/hermes-agent` | `HERMES_COMMIT=3d0a61ac94e1181985177fdd975c4efeb478e9b7`, plus the local patches in `patches/` |
 | Hermes WebUI | `/app` | `HERMES_WEBUI_COMMIT=1e2e4dde6520e5d96bb5b20dfb2f65aa890eeb5e` |
 
 This is deliberate:
@@ -256,7 +260,10 @@ An upgrade is a pull request that changes the pins and re-checks the patch:
 1. **Agent:** set `HERMES_COMMIT` in `hermes/Dockerfile` to the new commit and
    `HERMES_INSTALL_SHA256` to the sha256 of
    `https://raw.githubusercontent.com/NousResearch/hermes-agent/<sha>/scripts/install.sh`.
-   Confirm `patches/0001-kanban-prompt-body-chars.patch` still applies at that commit.
+   Confirm `patches/0001-kanban-prompt-body-chars.patch` and
+   `patches/0002-haven-managed-scope-dir.patch` still apply at that commit (the build fails if
+   the managed-scope patch does not apply to every source copy, or if the runtime uid does not get
+   the managed guard).
 2. **WebUI:** set `HERMES_WEBUI_COMMIT` to the new commit. The build asserts `git rev-parse`.
    Confirm `patches/webui/0001-haven-agent-guard.patch` still applies (the build fails if it
    does not) and that every agent the WebUI builds still comes from `require_ai_agent_class`.
@@ -282,7 +289,8 @@ on line 1 of `hermes/Dockerfile`. A moved tag cannot change the image silently; 
 base bump is a reviewed line change.
 
 The image also carries `org.hybrid-ai.build-inputs-sha`, the sha256 of the
-Dockerfile, `patches/**`, the three pinned ARGs and that base digest. A deploy
+Dockerfile, `patches/**`, the secret guard and `managed/` (#365), the three pinned ARGs and that
+base digest. A deploy
 recomputes the same sha and skips `docker compose build` when it matches, so an
 unchanged pin costs no rebuild. Change any of those inputs and the next deploy
 rebuilds. The gate never records a cause for a mismatch; treat a mismatch as
@@ -296,6 +304,7 @@ rebuilds. The gate never records a cause for a mismatch; treat a mismatch as
 | Host path | Container path | Mode | Notes |
 |---|---|---|---|
 | *none (baked into the image)* | `/opt/hermes-agent` | **read-only to the runtime uid** | The pinned Hermes Agent code and its toolchain. Root-owned, outside every mount, so the runtime never writes here. The WebUI is pinned to it with `HERMES_WEBUI_AGENT_DIR`. |
+| *none (baked into the image)* | `/etc/hermes`, `/opt/haven/agent-hooks` | **read-only to the runtime uid** | The managed layer and the secret guard (ADR-0010 option B, #365). Root-owned, outside every mount. Changing either means rebuilding the image. |
 | *none (baked into the image)* | `/app` | **read-only to the runtime uid** | The pinned Hermes WebUI code (the container PID 1). Root-owned; byte-compiled at build. `.git` is removed, so it carries no checkout fingerprint. |
 | `${HAVEN_DATA_DIR}/hermes_data` | `/root/.hermes` | read-write | Persistent memory, SQLite state, FTS5 indexes and acquired skills. With the default layout this is `./hermes_data` under the deployment directory — see the gaps below. The image's own `/root/.hermes` is empty; the code is not stored here. |
 | `${HAVEN_DATA_DIR}/hermes_data/workspace` | `/root/workspace` | read-write | Persistent WebUI workspace; the same host folder the container also sees at `/root/.hermes/workspace`. |

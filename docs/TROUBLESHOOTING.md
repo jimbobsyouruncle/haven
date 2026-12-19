@@ -725,8 +725,8 @@ EOF
 ```
 
 `./doctor.sh` should then report
-`✓ hermes_data is owned by HAVEN_UID=<uid> (N expected root-owned 0755 secret-guard entries not counted)`,
-where N is normally two per profile. The guard entries are not counted, and any
+`✓ hermes_data is owned by HAVEN_UID=<uid> (N legacy root-owned secret-guard entries not counted; ...)`,
+where N is two per profile that still holds the legacy copies (#365), 0 once removed. The guard entries are not counted, and any
 other entry not owned by the uid is. This line reports ownership only. It does
 not prove the guard is intact or still declared.
 
@@ -2416,155 +2416,51 @@ by hand with `userdel`/`groupdel` if you are sure nothing else uses them.
 
 ## The secret-guard hook is skipped or not blocking
 
-`hermes/agent-hooks/secret-guard.py` is a `pre_tool_call` hook. It only runs when
-it is installed into the profile AND declared in that profile's `config.yaml`
-AND allowlisted for that profile. Start with what the runtime thinks it has:
+`hermes/agent-hooks/secret-guard.py` is the `pre_tool_call` hook. Since #365 it
+ships in the Hermes image with its declaration and consent in the root-owned
+managed layer (`/etc/hermes/config.yaml`), so every profile gets it with no
+per-profile install, declaration or consent step. Check what a profile sees:
 
 ```bash
-hermes -p <profile> hooks list          # is the guard declared?
-hermes -p <profile> hooks doctor        # does the runtime consider it healthy?
+docker exec hermes-agent hermes -p <profile> hooks list
+docker exec hermes-agent hermes -p <profile> config get hooks.pre_tool_call --json
 ```
 
-### The visible skip warning
-
-An unconsented hook does not run. The runtime logs this line and carries on:
-
-```
-shell hook for <event> (<command>) not allowlisted - skipped. Use --accept-hooks / HERMES_ACCEPT_HOOKS=1 / hooks_auto_accept: true, or approve at the TTY prompt next run.
-```
-
-Reading it:
-
-| Part | Meaning |
-|---|---|
-| `<event>` | The event the hook is registered for. For this guard it is `pre_tool_call`. |
-| `<command>` | The hook's `command` value. For this guard it should be `/root/.hermes/profiles/<profile>/agent-hooks/secret-guard.py`. |
-
-If the warning is absent and the guard is declared, consent is in place. If the
-warning is absent and the guard is NOT declared, the install step never ran for
-that profile — check the install log for a `secret_guard_hook_*` event.
-
-### `reason=hermes_missing` in the install log
-
-`install.sh` declares the guard through one of two transports. It uses a host
-`hermes` CLI when one is on PATH. Otherwise it uses `docker exec` into the
-running `hermes-agent` container, with the absolute in-container CLI path
-`/opt/hermes-agent/.hermes/bin/hermes`. Neither passes host environment values
-into the container.
-
-An event of
-
-```
-event=secret_guard_hook_failed reason=hermes_missing
-```
-
-therefore means NEITHER a host `hermes` CLI NOR a running `hermes-agent`
-container was available. It is not a failure of the deploy: `install.sh` warns,
-records the event and continues.
-
-On a fresh device this event is expected at STEP 9a-3, which runs before
-`docker compose up`. The step is retried once immediately after `stack_started`,
-when the container is running, and that retry installs the guard. If the event is
-the LAST word in the log, check:
-
-```bash
-docker inspect -f '{{.State.Running}}' hermes-agent   # expect: true
-docker exec hermes-agent /opt/hermes-agent/.hermes/bin/hermes --version
-```
-
-If the container is not running, start the stack and re-run `install.sh`. If it
-is running but the exec fails, the image is missing the CLI at that path — check
-the image tag in `.env`.
-
-### The allowlist file
-
-Consent lives at `~/.hermes/shell-hooks-allowlist.json` — one entry per (event,
-command) pair, each carrying the script's mtime. Check it with:
-
-```bash
-jq -r 'keys[]' ~/.hermes/shell-hooks-allowlist.json 2>/dev/null
-```
-
-Treat this file as sensitive metadata: it names credentials-adjacent paths. Do
-not paste its contents into an issue.
-
-### mtime drift invalidates consent
-
-The allowlist pins the script's modification time. Replacing the file with
-different bytes — a deploy that rewrote it, or a hand copy — leaves the allowlist
-entry stale, and the hook is skipped until the owner approves it again. That is
-intended: an edited hook must not inherit an approval given to the old one.
-
-`install.sh` STEP 9a-3 therefore leaves an installed guard alone when its bytes
-and mode already match the tracked source. A second install run does not touch
-the file, so the recorded mtime stays valid. If a deploy DID change the bytes,
-expect to grant consent again on the next run.
-
-### Grant consent again, per profile
-
-Approve at the TTY prompt on the next run, or accept for one run only:
-
-```bash
-HERMES_ACCEPT_HOOKS=1 hermes -p <profile> ...        # one run; or pass --accept-hooks
-```
-
-Never set `hooks_auto_accept: true`. It skips the per-profile decision and grants
-blanket trust to whatever the config names.
-
-### Interpreting `hermes hooks doctor`
-
-`doctor` reports the registered hooks and their state for one profile. Read it
-per profile, not once for the host:
-
-| Output | Meaning | Action |
-|---|---|---|
-| The guard is listed with its `command` and `timeout` | The declaration is in place. | Nothing. |
-| The guard is missing from the list | The install step never declared it, or the wrong profile was queried. | Check the install log for `secret_guard_hook_*`; run `install.sh` again. |
-| A "not allowlisted" or "skipped" note | Consent is absent or stale. | Approve at the TTY prompt, or run once with `HERMES_ACCEPT_HOOKS=1`. |
-| A `command` path the profile cannot execute | The file is not there, or is not mode `0755`. | Check `ls -l` on the path; `install -m 0755` it from the tree. |
-| A timeout warning | The `timeout` value is too small for the guard's work. | The declared default is 10 seconds; raise it in that profile's config (never below 10: doctor's integrity check treats a lower value as drift). |
+Expect one entry, `/usr/local/bin/python3 -I /opt/haven/agent-hooks/secret-guard.py`,
+with `matcher='.*'`, `timeout=10s` and `✓ allowed`. Anything else is drift: run
+`./doctor.sh` and see [Secret-guard integrity drift](#secret-guard-integrity-drift).
+The managed value wins over the profile's own `config.yaml`, so editing that
+file cannot change it; to change the guard, rebuild the image from an approved
+revision. A `not allowlisted - skipped` log line for the guard means the
+managed layer is not in force in that process. WebUI chats refuse to start in
+that state (#401).
 
 ### Secret-guard integrity drift
 
-`doctor.sh` prints one line for the secret guard, separate from the
-hermes_data ownership count. `install.sh` STEP 9a-4 runs the same check after
-the stack starts and records `secret_guard_integrity_ok`, `_failed` or
-`_unverified`. The deploy fails on drift, because `scripts/deploy-remote.sh`
-runs doctor. See [ADR-0010](haven/adr/0010-secret-guard-integrity.md). Nothing
-is repaired automatically.
+The guard, its declaration and its consent ship root-owned in the Hermes image
+(`/opt/haven/agent-hooks/`, `/etc/hermes/`; ADR-0010 option B, #365). `doctor.sh`
+and `install.sh` STEP 9a-4 check the running `hermes-agent` against the tracked
+files and every profile's effective config. Drift fails doctor and the deploy.
+Nothing is repaired automatically.
 
-`Secret guard DRIFT in N profile(s): <profile>: <reason>[,<reason>]` means the
-guard may not be running for that profile. The runtime uid owns
-`profiles/<p>/` and `config.yaml`, so drift can mean that a manipulated agent
-turned off its own guard. Treat it as a possible incident:
-
-1. Investigate privately before changing anything. Check what the runtime did
-   recently in that profile. Do not paste file contents, config values or logs
-   into issues.
-2. For a `hooks_*`, `guard_*` or `*_symlink` reason, stop `hermes-agent`. As
-   root, move the drifted path aside, keeping it for the investigation, and
-   re-run `./install.sh`. `install -d` keeps an existing directory's owner, so
-   a re-run alone does not fix a runtime-owned `agent-hooks/`, and the
-   installer refuses to write through a symlink.
-3. For `decl_missing`, re-run `./install.sh`. It appends the exact entry again.
-   An entry that was weakened rather than removed (`fail_closed: false`,
-   another matcher or command, a timeout below 10) still counts as missing, but the
-   installer does not rewrite it. Remove it through `hermes config set` first.
-4. Re-grant hook consent per profile, because the guard's mtime changed.
-   Then re-run `./doctor.sh` and confirm the PASS line.
+`Secret guard DRIFT: image layer: <reasons>` means the running image or
+container is not the approved one (for example a hand edit or a wrong build);
+`<profile>: <reasons>` means that profile does not get the managed entry or
+consent. Treat either as a possible incident: investigate privately without
+pasting config values or logs into issues, then rebuild Hermes from the approved
+revision with `./install.sh`. Never edit the image or container by hand.
 
 | Reason | Meaning |
 |---|---|
-| `hooks_owner`, `guard_owner` | Not owned by root. This is the rename route: `agent-hooks/` was moved aside and recreated. |
-| `hooks_mode`, `guard_mode` | The mode is not exactly `0755`. |
-| `guard_hash` | The guard differs from the tracked `hermes/agent-hooks/secret-guard.py`. |
-| `hooks_missing`, `guard_missing` | The directory or the guard is absent. A profile created after the last deploy also shows this until `./install.sh` runs. |
-| `profile_symlink`, `hooks_symlink`, `guard_symlink` | A symlink sits on the guard path. |
-| `decl_missing` | `hooks.pre_tool_call` lacks the installer entry: the container command, `matcher: '.*'`, `fail_closed: true` and a numeric `timeout` of at least 10. |
+| `<part>_missing`, `_symlink`, `_type`, `_owner`, `_mode`, `_hash` | A layer part (`etc_dir`, `managed_config`, `managed_env`, `haven_dir`, `hooks_dir`, `guard`) differs from the image build. |
+| `dir_override` | The managed directory followed the process environment: the image lacks the managed-scope patch. |
+| `managed_entry_missing`, `consent_missing` | The profile's effective `hooks.pre_tool_call` or `hooks_auto_accept` is not the managed value. |
 
-A WARN (`unverified`) means the check could not decide. `no_transport`: neither
-a host `hermes` CLI nor a running `hermes-agent` container was available to
-read the declaration. `config_get_failed`: Hermes could not read it.
+A WARN means the check could not decide: `hermes-agent` is not running
+(`no_transport`), the layer or a profile config could not be read, or a tracked
+file is missing. Legacy per-profile copies under `profiles/<p>/agent-hooks/` are
+inert and left in place, which keeps a rollback to the previous revision
+working. The owner may delete them by hand once no rollback is needed.
 `unreadable`: doctor was not run as root. A WARN is never a pass.
 
 ### The guard blocks a call you expected to pass

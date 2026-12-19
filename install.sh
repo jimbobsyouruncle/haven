@@ -1798,261 +1798,55 @@ run_prune_catch_up() {
 }
 
 # ---------------------------------------------------------------------------
-# STEP 9a-3. Install and declare the pre_tool_call secret-guard hook
+# STEP 9a-3. The pre_tool_call secret guard ships in the Hermes image
 # ---------------------------------------------------------------------------
-# The guard (hermes/agent-hooks/secret-guard.py) is tracked source; on the host
-# it is inert until it is placed under a profile AND declared in that profile's
-# config.yaml. Nothing declared it before, so it never ran.
+# ADR-0010 option B (#365). The guard, its declaration and its hook consent
+# are part of the image: /opt/haven/agent-hooks/secret-guard.py and
+# /etc/hermes/config.yaml, root-owned and read-only to the runtime uid, and
+# applied by Hermes to every profile. This script no longer places a guard in
+# any profile or writes any profile's config, so a redeploy changes nothing
+# that consent depends on.
 #
-# Two halves, both per profile present under ${HAVEN_HERMES_DATA_DIR}/profiles:
-#   1. place the file at profiles/<p>/agent-hooks/secret-guard.py, mode 0755
-#      (the runtime executes it, so 0644 is dead weight);
-#   2. declare it through the SUPPORTED path only -- `hermes config get` then
-#      `hermes config set`. There is no `hermes hooks add` verb. `config set`
-#      on hooks.pre_tool_call REPLACES the list, so the current value is read
-#      first, the guard entry is appended to it, and the whole list is written
-#      back: a peer hook is never dropped.
-#
-# The `command` written is the CONTAINER path (/root/.hermes/profiles/<p>/...),
-# because that is the path the runtime executes. hermes_data is bind-mounted at
-# /root/.hermes (hermes/docker-compose.hermes.yml), so HERMES_HOME points the
-# CLI at that same tree on the host.
-#
-# TWO TRANSPORTS, resolved once before the loop:
-#   1. a `hermes` CLI on the host PATH -- run it directly with
-#      HERMES_HOME=${HAVEN_HERMES_DATA_DIR} so it sees the bind-mounted tree;
-#   2. otherwise, if `docker` exists and the `hermes-agent` container reports
-#      State.Running=true -- run the SAME calls inside that container through
-#      `docker exec` and the absolute in-container CLI path
-#      (/opt/hermes-agent/.hermes/bin/hermes). No host HERMES_HOME is passed in:
-#      the container's own /root/.hermes profile root already points at the
-#      bind mount.
-# Neither transport available: warn and record reason=hermes_missing, leaving
-# the host exactly as it was.
-#
-# On a fresh boot STEP 9a-3 runs BEFORE `docker compose up`, so the container
-# does not exist yet and only the skip is possible there. The skip sets
-# SECRET_GUARD_HOOK_RETRY_AFTER_START=1, and install.sh calls this function a
-# second time right after the stack starts. The second call is a no-op when the
-# first one had a transport.
-#
-# Idempotent by CONTENT, not just by presence: an installed file whose bytes and
-# mode already match is left untouched, because the consent allowlist records
-# the script's mtime -- rewriting the same bytes every deploy would silently
-# invalidate the owner's approval. A second run installs nothing, writes no
-# config and leaves the tree byte-identical.
-#
-# Consent is NOT granted here. hooks_auto_accept is never set: the owner grants
-# it per profile (TTY approval, or --accept-hooks / HERMES_ACCEPT_HOOKS=1 for one
-# run). An unconsented hook is skipped with a visible warning, by design.
-#
-# Fail-safe, never fail-closed: no sudo, never dies, never changes this script's
-# exit status. A missing CLI, a missing profiles dir, an unreadable config or a
-# failed `config get/set` warns and records an event, leaving the host exactly
-# as it was.
-install_secret_guard_hook() {
-  local source_file="${APP_DIR}/hermes/agent-hooks/secret-guard.py"
-  local profiles_root="${HAVEN_HERMES_DATA_DIR}/profiles"
-  local guard_name="secret-guard.py"
-  local profile_dir profile target_dir target config_file existing merged
-  local container_command installed=0 declared=0 skipped=0
-  local transport="none" container_cli="/opt/hermes-agent/.hermes/bin/hermes"
-  local get_rc set_rc
-
-  SECRET_GUARD_HOOK_RETRY_AFTER_START=0
-
-  if [[ ! -f "$source_file" ]]; then
-    warn "Missing tracked secret guard: ${source_file}; nothing to install."
-    event "secret_guard_hook_failed" "reason=template_missing"
-    return 0
-  fi
-
-  # The runtime uid owns hermes_data, so it can plant a symlink on this path.
-  # Root must never write the guard through one (ADR-0010).
-  if [[ -L "$profiles_root" ]]; then
-    warn "${profiles_root} is a symlink; refusing to install the secret guard through it."
-    event "secret_guard_hook_skipped" "reason=symlink_on_path"
-    return 0
-  fi
-
-  if [[ ! -d "$profiles_root" ]]; then
-    warn "No Hermes profiles under ${profiles_root} yet; secret guard not installed."
-    event "secret_guard_hook_skipped" "reason=no_profiles"
-    return 0
-  fi
-
-  # Resolve the transport ONCE, before the profile loop. The `command -v` probes
-  # are guarded so `set -e` cannot trip on a missing binary.
-  if command -v hermes >/dev/null 2>&1; then
-    transport="host"
-  elif command -v docker >/dev/null 2>&1 \
-    && [[ "$(docker inspect -f '{{.State.Running}}' hermes-agent 2>/dev/null)" == "true" ]]; then
-    transport="docker"
-  fi
-
-  if [[ "$transport" == "none" ]]; then
-    warn "No hermes transport: neither a host hermes CLI nor a running hermes-agent container."
-    warn "The secret guard cannot be declared in any profile yet."
-    warn "It is declared on the next deploy once either is available: hermes -p <profile> config set hooks.pre_tool_call ..."
-    event "secret_guard_hook_failed" "reason=hermes_missing"
-    SECRET_GUARD_HOOK_RETRY_AFTER_START=1
-    return 0
-  fi
-
-  for profile_dir in "$profiles_root"/*/; do
-    [[ -d "$profile_dir" ]] || continue
-    profile="$(basename -- "$profile_dir")"
-    case "$profile" in .*) continue ;; esac
-
-    target_dir="${profile_dir%/}/agent-hooks"
-    target="${target_dir}/${guard_name}"
-
-    # profiles/<p>/ belongs to the runtime uid, which can swap any of these for
-    # a symlink. Refuse rather than let root write through it; doctor and the
-    # post-install integrity check report the profile as drifted (ADR-0010).
-    if [[ -L "${profile_dir%/}" || -L "$target_dir" || -L "$target" ]]; then
-      warn "Profile '${profile}': a symlink sits on the secret guard path; refusing to write through it."
-      event "secret_guard_hook_skipped" "reason=symlink_on_path" "profile=${profile}"
-      skipped=$(( skipped + 1 ))
-      continue
-    fi
-
-    # 1. Place the guard, 0755 in a root-owned 0755 directory. The runtime MUST
-    # be able to read and execute it -- it runs as HAVEN_UID, which is not
-    # root on a migrated host -- while the directory stays unwritable to that
-    # uid, so the agent cannot replace the guard that constrains it.
-    if [[ -f "$target" && "$(stat -c '%a' "$target" 2>/dev/null)" == "755" ]] \
-       && cmp -s "$source_file" "$target"; then
-      :
-    else
-      if ! install -d -m 0755 "$target_dir" \
-         || ! install -m 0755 "$source_file" "$target"; then
-        warn "Could not install the secret guard for profile '${profile}' at ${target}."
-        event "secret_guard_hook_failed" "reason=install_failed" "profile=${profile}"
-        continue
-      fi
-    fi
-    installed=$(( installed + 1 ))
-
-    # 2. Declare it in this profile's config, read-then-append-then-write.
-    config_file="${profile_dir%/}/config.yaml"
-    if [[ ! -f "$config_file" || ! -r "$config_file" ]]; then
-      warn "Profile '${profile}' has no readable config.yaml; secret guard not declared."
-      event "secret_guard_hook_skipped" "reason=config_unreadable" "profile=${profile}"
-      skipped=$(( skipped + 1 ))
-      continue
-    fi
-
-    container_command="/root/.hermes/profiles/${profile}/agent-hooks/${guard_name}"
-
-    get_rc=0
-    if [[ "$transport" == "docker" ]]; then
-      existing="$(docker exec hermes-agent "$container_cli" \
-        -p "$profile" config get hooks.pre_tool_call --json 2>&1)" || get_rc=$?
-    else
-      existing="$(HERMES_HOME="$HAVEN_HERMES_DATA_DIR" \
-        hermes -p "$profile" config get hooks.pre_tool_call --json 2>&1)" || get_rc=$?
-    fi
-    # Hermes exits 1 for an absent key. Accept only that exact diagnostic;
-    # transport, permission, parse and all other errors must not erase hooks.
-    # Keep diagnostics captured (never log config values or raw CLI output).
-    if (( get_rc == 1 )) && [[ "$existing" == 'Config key not set: hooks.pre_tool_call' ]]; then
-      existing='[]'
-      get_rc=0
-    fi
-    if (( get_rc != 0 )); then
-      warn "Could not read hooks.pre_tool_call for profile '${profile}'; not declared."
-      event "secret_guard_hook_failed" "reason=config_get_failed" "profile=${profile}"
-      skipped=$(( skipped + 1 ))
-      continue
-    fi
-
-    if printf '%s' "$existing" | jq -e --arg cmd "$container_command" \
-        'type == "array" and any(.[]?; type == "object" and (.command? // "") == $cmd)' \
-        >/dev/null 2>&1; then
-      declared=$(( declared + 1 ))
-      continue
-    fi
-
-    # A value that is neither a list nor null is a shape this step does not
-    # understand; refuse rather than overwrite a peer hook.
-    if ! printf '%s' "$existing" | jq -e 'type == "array" or . == null' >/dev/null 2>&1; then
-      warn "hooks.pre_tool_call for profile '${profile}' is not a list; refusing to replace it."
-      event "secret_guard_hook_skipped" "reason=unexpected_config_shape" "profile=${profile}"
-      skipped=$(( skipped + 1 ))
-      continue
-    fi
-
-    if ! merged="$(printf '%s' "$existing" | jq -c --arg cmd "$container_command" \
-        '((if type == "array" then . else [] end) + [{"command": $cmd, "matcher": ".*", "timeout": 10, "fail_closed": true}])')"; then
-      warn "Could not build the hooks.pre_tool_call list for profile '${profile}'."
-      event "secret_guard_hook_failed" "reason=config_merge_failed" "profile=${profile}"
-      skipped=$(( skipped + 1 ))
-      continue
-    fi
-
-    set_rc=0
-    if [[ "$transport" == "docker" ]]; then
-      docker exec hermes-agent "$container_cli" \
-        -p "$profile" config set hooks.pre_tool_call "$merged" >/dev/null 2>&1 || set_rc=$?
-    else
-      HERMES_HOME="$HAVEN_HERMES_DATA_DIR" \
-        hermes -p "$profile" config set hooks.pre_tool_call "$merged" >/dev/null 2>&1 || set_rc=$?
-    fi
-    if (( set_rc != 0 )); then
-      warn "Could not declare the secret guard in profile '${profile}'."
-      event "secret_guard_hook_failed" "reason=config_set_failed" "profile=${profile}"
-      skipped=$(( skipped + 1 ))
-      continue
-    fi
-    declared=$(( declared + 1 ))
-  done
-
-  if (( installed == 0 && declared == 0 )); then
-    warn "Secret guard: nothing installed and nothing declared (${skipped} profile(s) skipped)."
-    event "secret_guard_hook_failed" "reason=no_profile_updated"
-    return 0
-  fi
-
-  ok "Secret guard: ${installed} profile(s) installed, ${declared} declared, ${skipped} skipped."
-  warn "Grant consent per profile (unconsented hooks are skipped): run hermes -p <profile> hooks list, then approve at the TTY prompt or run once with HERMES_ACCEPT_HOOKS=1."
-  event "secret_guard_hook_installed" "installed=${installed}" "declared=${declared}" "skipped=${skipped}"
-  return 0
-}
+# Earlier revisions placed a root-owned copy at profiles/<p>/agent-hooks/ and
+# declared it in each profile's config.yaml. The managed list replaces those
+# declarations, so they are inert. The copies stay until the image-layer check
+# below passes, so redeploying the previous revision remains a rollback until
+# then (it re-places them and its declarations are still there).
 
 # ---------------------------------------------------------------------------
-# STEP 9a-4. Verify secret-guard integrity (ADR-0010 interim control C, #359)
+# STEP 9a-4. Verify the image-layer secret guard (ADR-0010, #359, #365)
 # ---------------------------------------------------------------------------
-# Read-only. The runtime uid owns profiles/<p>/ and config.yaml, so it can
-# rename the root-owned agent-hooks/ aside or drop the hook declaration, and
-# STEP 9a-3 does not undo either: `install -d` keeps a runtime-owned directory
-# and the step only appends a missing declaration. This reports every drifted
-# profile and records an event. It never repairs and never aborts the deploy
-# here, so the later steps (the sandbox firewall above all) still run; the
-# deploy FAILS on drift because scripts/deploy-remote.sh runs doctor.sh, which
-# fails on the same check.
+# Read-only. Runs after the stack starts: the layer, its hashes against the
+# tracked files, and the managed entry and consent in every profile. It
+# records secret_guard_integrity_ok, _failed or _unverified and warns on
+# drift. It never repairs and never aborts the deploy here, so the later
+# steps (the sandbox firewall above all) still run; the deploy FAILS on drift
+# because scripts/deploy-remote.sh runs doctor.sh, which fails on the same
+# check. Its outcome is the recorded event.
 verify_secret_guard_integrity() {
-  local owner="${1:-0}" line status drift=0 unverified=0 ok_n=0
-  local source_file="${APP_DIR}/hermes/agent-hooks/secret-guard.py"
+  local owner="${1:-0}" line status rest drift=0 unverified=0 ok_n=0
   [[ -d "$HAVEN_HERMES_DATA_DIR" ]] || return 0
   while IFS= read -r line; do
-    status="${line%% *}"
+    status="${line%% *}"; rest="${line#* }"
     case "$status" in
-      ok) ok_n=$(( ok_n + 1 )) ;;
+      ok) [[ "$rest" == "-" ]] || ok_n=$(( ok_n + 1 )) ;;
       drift)
         drift=$(( drift + 1 ))
-        warn "Secret guard DRIFT: ${line#drift }"
+        warn "Secret guard DRIFT: ${rest}"
+        if [[ "$rest" == *consent_missing* ]]; then
+          warn "Hook consent is not in force for that profile; the image's /etc/hermes layer pins it. Rebuild Hermes from the approved revision."
+        fi
         ;;
       *) unverified=$(( unverified + 1 )) ;;
     esac
-  done < <(secret_guard_integrity "$HAVEN_HERMES_DATA_DIR" "$source_file" "$owner")
+  done < <(secret_guard_integrity "$HAVEN_HERMES_DATA_DIR" "$APP_DIR" "$owner")
   if (( drift > 0 )); then
-    warn "The Hermes runtime may have disabled its secret guard. Investigate privately; see docs/TROUBLESHOOTING.md (secret-guard integrity drift)."
+    warn "The secret guard may not be in force. Investigate privately; see docs/TROUBLESHOOTING.md (secret-guard integrity drift)."
     event "secret_guard_integrity_failed" "drift=${drift}" "unverified=${unverified}" "ok=${ok_n}"
   elif (( unverified > 0 )); then
     event "secret_guard_integrity_unverified" "unverified=${unverified}" "ok=${ok_n}"
   else
-    ok "Secret guard integrity verified in ${ok_n} profile(s)."
+    ok "Secret guard in force from the image layer in ${ok_n} profile(s)."
     event "secret_guard_integrity_ok" "ok=${ok_n}"
   fi
   return 0
@@ -2221,8 +2015,6 @@ install_deploy_unit || true
 install_deploy_polkit_rule || true
 install_prune_scheduler || true
 install_admin_agent || true
-SECRET_GUARD_HOOK_RETRY_AFTER_START=0
-install_secret_guard_hook || true
 
 if (( NO_START )); then
   hr; ok "--no-start requested. Environment prepared; Docker untouched."
@@ -2402,13 +2194,9 @@ fi
 PHASE_UP=$(( SECONDS - _phase_mark )); _phase_mark=$SECONDS
 event "stack_started"
 
-# STEP 9a-3 ran before the stack existed, so on a bare device it could only skip
-# for lack of a transport. Retry now that the hermes-agent container is up. The
-# flag is set only by the hermes_missing path, so this is a no-op whenever the
-# first call had a transport.
-if (( ${SECRET_GUARD_HOOK_RETRY_AFTER_START:-0} )); then
-  install_secret_guard_hook || true
-fi
+# STEP 9a-4: verify the image-layer guard now that hermes-agent runs. Legacy
+# per-profile copies from earlier revisions are left in place: they are inert
+# under the image layer and keep a rollback to the previous revision working.
 verify_secret_guard_integrity || true
 
 
