@@ -156,6 +156,13 @@ jobs:
         # and that every isolation case is refused.
         run: bash scripts/test-haven-env.sh
 
+      - name: Hermes non-root preflight tests
+        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        # Offline. Proves the install.sh preflight reads the real hermes_data on
+        # a split layout, sets aside only the root-owned 0755 secret-guard
+        # entries (sudo builds them), and matches doctor.sh's ownership rule.
+        run: bash scripts/test-hermes-nonroot-preflight.sh
+
       - name: Agent repo sync and workspace refresh tests
         if: steps.components.outputs.full == 'true'
         # Offline: every remote is a local bare repo, no GitHub API call. Covers
@@ -164,6 +171,13 @@ jobs:
         run: |
           bash scripts/test-sync-agent-repos.sh
           bash scripts/test-git-reason.sh
+
+      - name: Workspace .git ACL fixtures
+        if: steps.components.outputs.full == 'true'
+        # Offline. install.sh's runtime uid grant on the workspace .git: bad
+        # uids and a symlinked .git are refused; as root, two synthetic uids
+        # prove sandbox- and root-owned object dirs become writable.
+        run: sudo -n bash scripts/test-workspace-git-acl.sh
 
       - name: Readability probe tests
         if: steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true' || steps.components.outputs.status == 'true'
@@ -303,6 +317,13 @@ jobs:
         # without declarations and declarations newer than the last capture
         # raise no alarm.
         run: bash scripts/test-doctor-personas.sh
+
+      - name: Doctor agent repo reference-tree tests
+        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        # Offline. RUNS doctor.sh, which runs the real sync-agent-repos.sh
+        # --check on fixture inventories: the WARN names each repo by status,
+        # never a path, and the exit-0 path still passes.
+        run: bash scripts/test-doctor-agent-repos.sh
 
       - name: Doctor proxy and admin console tests
         if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'

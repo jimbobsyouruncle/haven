@@ -300,6 +300,7 @@
 - canvas_hold_for_deploy()
 - canvas_before_render()
 - canvas_stop_for_start()
+- grant_workspace_git_acl()
 - prepare_openhands_workspace()
 - install_firewall_unit()
 - install_deploy_unit()
@@ -604,6 +605,9 @@
 - _haven_resolve_scalar()
 - haven_env_dirs()
 - haven_env_load()
+
+## scripts/lib/hermes-data-ownership.sh
+- hermes_data_ownership_counts()
 
 ## scripts/lib/hybrid-ai-env.sh
 - (no symbols)
@@ -1070,6 +1074,15 @@
 - expect_no_identity()
 - refuse_case()
 
+## scripts/test-doctor-agent-repos.sh
+- pass()
+- fail()
+- head_of()
+- inventory()
+- summary_count()
+- run_doctor()
+- expect()
+
 ## scripts/test-doctor-b87-tooling.sh
 - pass()
 - fail()
@@ -1172,8 +1185,11 @@
 
 ## scripts/test-hermes-nonroot-preflight.sh
 - run_check()
+- run_split()
 - pass()
 - fail()
+- root_case()
+- fn_body()
 
 ## scripts/test-install-auth-env-leak.sh
 - seed_stack()
@@ -1431,6 +1447,13 @@
 - write_full_install()
 - write_data_dirs()
 - write_siblings()
+
+## scripts/test-workspace-git-acl.sh
+- pass()
+- fail()
+- has_entry()
+- new_ws()
+- as_uid()
 
 ## scripts/tls-alert.sh
 - usage()
