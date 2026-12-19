@@ -118,6 +118,7 @@ if [[ ${1:-} == --compose ]]; then
              BACKUP_LOG="$WORK/backup.log" BACKUP_GROUP_GID=1234
              LOCAL_DOMAIN=jarvis.lan TLS_DOMAIN=example.test
              HAVEN_ADMIN_UID=990 HAVEN_ADMIN_GID=990)
+  admin_env+=("HAVEN_ADMIN_CODE_SHA=$(sha256sum "${HAVEN_APP_DIR}/admin/web/haven-admin-web" | cut -d" " -f1)")
   admin_base=(docker compose --project-directory "$APP_DIR" -f "$WORK/admin/docker-compose.yml")
   admin_with=("${admin_base[@]}" -f "$APP_DIR/admin/docker-compose.admin.yml")
   if env "${admin_env[@]}" "${admin_with[@]}" config --format json |
@@ -150,7 +151,31 @@ assert "admin-net" not in spec["services"]["proxy"].get("networks", {})'; then
   else
     fail "Without the overlay haven-admin or the proxy's admin network remains"
   fi
-  for admin_var in HAVEN_ADMIN_UID HAVEN_ADMIN_GID TLS_DOMAIN; do
+  # #431: a console source change alters the rendered config (so `up -d`
+  # recreates haven-admin); an unchanged source renders identically.
+  admin_src="$WORK/admin-src"
+  cp "${HAVEN_APP_DIR}/admin/web/haven-admin-web" "$admin_src"
+  admin_render() {  # SOURCE-FILE: render haven-admin with that file's hash
+    local sha
+    sha=$(sha256sum "$1" | cut -d" " -f1)
+    env "${admin_env[@]}" HAVEN_ADMIN_CODE_SHA="$sha" "${admin_with[@]}" config --format json |
+      python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["services"]["haven-admin"], sort_keys=True))'
+  }
+  admin_before=$(admin_render "$admin_src")
+  admin_same=$(admin_render "$admin_src")
+  printf '\n# changed\n' >> "$admin_src"
+  admin_after=$(admin_render "$admin_src")
+  if [[ -n "$admin_before" && "$admin_before" == "$admin_same" ]]; then
+    pass "The haven-admin config is identical when the console source is unchanged"
+  else
+    fail "The haven-admin config differs although the console source is unchanged"
+  fi
+  if [[ -n "$admin_after" && "$admin_before" != "$admin_after" ]]; then
+    pass "The haven-admin config changes when the console source changes"
+  else
+    fail "The haven-admin config did not change with the console source"
+  fi
+  for admin_var in HAVEN_ADMIN_UID HAVEN_ADMIN_GID HAVEN_ADMIN_CODE_SHA TLS_DOMAIN; do
     admin_without=()
     for admin_kv in "${admin_env[@]}"; do
       [[ "$admin_kv" == "$admin_var="* ]] || admin_without+=("$admin_kv")

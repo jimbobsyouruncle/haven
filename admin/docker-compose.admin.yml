@@ -33,6 +33,11 @@ services:
     command: ["python", "-I", "-u", "/app/haven-admin-web"]
     expose:
       - "8090"
+    # Console source hash (#431), set by install.sh. A code change alters this
+    # label, so `up -d` recreates the container (a fresh bind mount and a fresh
+    # process). Required: no constant fallback, or deploys would go stale again.
+    labels:
+      dev.haven.admin-code: ${HAVEN_ADMIN_CODE_SHA:?HAVEN_ADMIN_CODE_SHA must be set - run ./install.sh}
     mem_limit: 128m
     cpus: "0.25"
     pids_limit: 64
