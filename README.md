@@ -188,7 +188,7 @@ Hermes reads repository code from the reference tree at `/agent-repos` (mounted 
 
 The project included a separate OpenHands service for natural-language code maintenance. It works in a separate clone at `~/haven-agent` (on a bootstrapped host, `/var/lib/haven-agent`); the deployment directory is not visible to the agent, creates isolated agent-server containers, and supports an inspect, branch, edit, test, and commit workflow.
 
-The OpenHands controller uses the Docker socket to create sandboxes. Docker-socket access is effectively host-level control. Keep human review and branch protection enabled. See [openhands/README.md](openhands/README.md).
+The legacy OpenHands controller, which used the Docker socket, is retired ([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)). See [openhands/README.md](openhands/README.md) for Agent Canvas.
 
 
 ### Conversation directories and the quarantine sweep
@@ -488,8 +488,7 @@ git clone https://github.com/jimbobsyouruncle/haven.git haven
 cd haven
 chmod +x install.sh doctor.sh collect-diagnostics.sh \
          backup/backup.sh backup/restore.sh \
-         scripts/setup-agent-workspace.sh \
-         openhands/scripts/openhands-control.sh
+         scripts/setup-agent-workspace.sh
 
 sudo tailscale up          # follow the printed URL to authenticate
 tailscale ip -4            # note this address for later
@@ -601,7 +600,7 @@ Put that in a password manager. Rehearse a restore before you need one:
 | `status/` | Status page and reverse proxy | [`status/README.md`](status/README.md) |
 | `runpod/` | Guide to the rented-GPU worker. The worker's `start.sh`, `Dockerfile` and build workflow live in [`jimbobsyouruncle/runpod-hybrid-worker`](https://github.com/jimbobsyouruncle/runpod-hybrid-worker) | [`runpod/README.md`](runpod/README.md) |
 | `hermes/` | Hermes Agent system orchestrator | [hermes/README.md](hermes/README.md) |
-| `openhands/` | Natural-language code-maintenance agent | [openhands/README.md](openhands/README.md) |
+| `openhands/` | Agent Canvas ingress, tests and runbook (legacy OpenHands retired) | [openhands/README.md](openhands/README.md) |
 | `backup/` | Encrypted backups to Cloudflare R2 | [`backup/README.md`](backup/README.md) |
 | `deploy/` | Headless deploy pieces (**active after bootstrap**) | [`deploy/README.md`](deploy/README.md) |
 | `webui_data/` | **Your data.** Chats, documents, vectors | Created at runtime, never committed |
