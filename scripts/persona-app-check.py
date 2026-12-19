@@ -10,6 +10,7 @@ from pathlib import Path
 import json
 import os
 import re
+import stat
 import sys
 
 APPS_DIR = Path(__file__).resolve().parent.parent / "persona-apps"
@@ -102,7 +103,7 @@ def within(path, root):
     return path == root or root in path.parents
 
 
-def check_volume(app, volume, data):
+def check_volume(app, volume, data, uid, gid):
     kind = volume.get("type")
     if kind == "tmpfs":
         if unexpected(volume, TMPFS_KEYS):
@@ -126,6 +127,21 @@ def check_volume(app, volume, data):
     if (within(source, own) and source != own and volume.get("read_only") is True
             and not Path(raw).is_symlink() and Path(raw).is_file()):
         return
+    # A rendered, persona-owned config under the root-only secrets directory. The
+    # launcher passes it only when provisioning created it; refuse links and
+    # any other owner or mode.
+    secret = data / ".secrets" / f"{app}-config.yaml"
+    if source == secret and volume.get("read_only") is True:
+        try:
+            directory, config = (data / ".secrets").lstat(), secret.lstat()
+        except OSError:
+            raise Rejected(f"app {app} secret config is unreadable")
+        if (stat.S_ISDIR(directory.st_mode) and directory.st_uid == 0
+                and stat.S_IMODE(directory.st_mode) == 0o700 and stat.S_ISREG(config.st_mode)
+                and config.st_uid == int(uid) and config.st_gid == int(gid)
+                and stat.S_IMODE(config.st_mode) == 0o400 and config.st_nlink == 1):
+            return
+        raise Rejected(f"app {app} secret config has unsafe ownership or mode")
     raise Rejected(f"app {app} mounts a path outside its persona storage")
 
 
@@ -178,7 +194,7 @@ def check_service(app, service, uid, gid, data, route):
     elif not DIGEST.fullmatch(service.get("image") or ""):
         raise Rejected(f"app {app} must pin its image by digest")
     for volume in service.get("volumes") or []:
-        check_volume(app, volume, data)
+        check_volume(app, volume, data, uid, gid)
 
 
 def check(config, apps, uid, gid, data, network):

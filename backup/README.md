@@ -730,6 +730,9 @@ afterwards. The manifest's `persona_capture` line and the
 whether the copy was `paused` or `online`. Unexpected names, symlinks or
 ownership mark the run incomplete. The copy omits `node_modules/`,
 `__pycache__/` and `.cache/` directories. Snapshot files do not record owners.
+The root-owned `.secrets` directory (for example FileBrowser's generated admin
+password) is captured too, as `files/personas/<persona>/.secrets`. Restore it as
+root-owned, not as the persona (see the loop below).
 `env/persona-identities` supplies the UID/GID for a restore. Secrets an app
 keeps in its own directory, such as Hermes's `.env`, are inside the encrypted
 snapshot, so restore them only into the same persona.
@@ -744,6 +747,13 @@ repository environment from [restoring](#restoring):
 restic restore SNAPSHOT_ID --target "$SCRATCH" --include '/**/files/personas/research'
 sudo ./scripts/persona-hermes.sh down < /etc/haven/personas/research.env
 src=$(find "$SCRATCH" -type d -path '*/files/personas/research' -print -quit)
+# Root-only secrets: restore only the password record, owned by root. The
+# provisioner below re-renders the persona-owned config from it.
+if [ -d "$src/.secrets" ]; then
+  install -d -m 0700 -o 0 -g 0 -- "$HAVEN_DATA_DIR/research_data/.secrets"
+  rsync -a --chown=0:0 --chmod=Du=rwx,Dgo=,Fu=rw,Fgo= -- \
+    "$src/.secrets/files-admin-password" "$HAVEN_DATA_DIR/research_data/.secrets/"
+fi
 for dir in "$src"/*/; do
   name=$(basename "$dir")
   rsync -a --chown=UID:GID --chmod=Du=rwx,Dgo=,Fu+rw,Fgo= -- "$dir" "$HAVEN_DATA_DIR/research_data/$name/"
