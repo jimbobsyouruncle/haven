@@ -10,8 +10,17 @@
 #   clear message) if either:
 #     * the uid does not resolve to an account whose shell is nologin/false AND
 #       whose uid is below UID_MIN (read from /etc/login.defs); or
-#     * the hermes_data directory contains entries not owned by that uid. It
-#       reports a COUNT only -- never a name.
+#     * the hermes_data directory contains entries not owned by that uid,
+#       other than the legacy root-owned 0755 secret-guard entries doctor.sh
+#       also sets aside (scripts/lib/hermes-data-ownership.sh). It reports a
+#       COUNT only -- never a name.
+#
+#   hermes_data is the directory install.sh itself uses: HAVEN_HERMES_DATA_DIR
+#   (${HAVEN_DATA_DIR}/hermes_data), taken from the environment install.sh
+#   exports, or else resolved through scripts/lib/haven-env.sh. It is never a
+#   cwd-relative default: on a split layout (data dir != app dir) a relative
+#   'hermes_data' does not exist, and the ownership check used to check
+#   nothing (#360). A relative path is refused.
 #
 #   It is read-only: it changes nothing, starts nothing, and needs no sudo.
 #
@@ -21,7 +30,11 @@
 # ENVIRONMENT:
 #   HAVEN_UID         the target non-root uid. Unset/empty/0 -> no-op.
 #   HAVEN_GID         not required here (informational only).
-#   HERMES_DATA_DIR       the host data directory (default: hermes_data).
+#   HERMES_DATA_DIR   explicit hermes_data path (scripts/bootstrap.sh and the
+#                     offline tests). Must be absolute.
+#   HAVEN_HERMES_DATA_DIR  hermes_data as install.sh resolved it; used when
+#                     HERMES_DATA_DIR is unset. When both are unset the path is
+#                     resolved through scripts/lib/haven-env.sh.
 #   LOGIN_DEFS            path to login.defs (default: /etc/login.defs).
 #
 # EXIT CODES:
@@ -38,10 +51,11 @@ if [[ -v HAVEN_UID && -v HYBRID_AI_UID &&
 fi
 HAVEN_UID="${HAVEN_UID-${HYBRID_AI_UID-}}"
 HAVEN_UID="${HAVEN_UID:-}"
-HERMES_DATA_DIR="${HERMES_DATA_DIR:-hermes_data}"
 LOGIN_DEFS="${LOGIN_DEFS:-/etc/login.defs}"
 
 err() { printf '[ X ] %s\n' "$*" >&2; }
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # No-op unless a real, non-zero uid is configured.
 if [[ -z "$HAVEN_UID" || "$HAVEN_UID" == "0" ]]; then
@@ -83,14 +97,48 @@ if (( HAVEN_UID >= UID_MIN )); then
 fi
 
 # --- 2. hermes_data must be owned by that uid (count only, never names) ------
-if [[ -d "$HERMES_DATA_DIR" ]]; then
-  FOREIGN="$(find "$HERMES_DATA_DIR" ! -uid "$HAVEN_UID" 2>/dev/null | wc -l | tr -d ' ')"
-  if [[ "${FOREIGN:-0}" -gt 0 ]]; then
-    err "hermes_data has ${FOREIGN} entr(ies) not owned by uid ${HAVEN_UID}."
-    err "Fix ownership before starting, e.g.: sudo chown -R ${HAVEN_UID}:${HAVEN_UID} ${HERMES_DATA_DIR}"
+# Resolve the directory install.sh uses. haven-env.sh runs in a subshell so it
+# can change nothing here but this one path; its own refusal is a refusal.
+if [[ -z "${HERMES_DATA_DIR:-}" ]]; then
+  HERMES_DATA_DIR="${HAVEN_HERMES_DATA_DIR:-}"
+fi
+if [[ -z "$HERMES_DATA_DIR" ]]; then
+  if ! HERMES_DATA_DIR="$(
+         # shellcheck source=scripts/lib/haven-env.sh
+         { source "${SCRIPT_DIR}/lib/haven-env.sh"; } >&2 &&
+         printf '%s' "${HAVEN_HERMES_DATA_DIR:-}"
+       )"; then
+    err "Could not resolve HAVEN_HERMES_DATA_DIR through scripts/lib/haven-env.sh."
     exit 1
   fi
 fi
+if [[ "$HERMES_DATA_DIR" != /* ]]; then
+  err "The hermes_data path is empty or relative; refusing to check a cwd-relative path."
+  err "Set HAVEN_DATA_DIR (or HERMES_DATA_DIR) to an absolute path."
+  exit 1
+fi
 
-printf '[ OK ] HAVEN_UID=%s is a system account and hermes_data is owned by it.\n' "$HAVEN_UID"
+if [[ ! -d "$HERMES_DATA_DIR" ]]; then
+  printf '[ OK ] HAVEN_UID=%s is a system account; %s is not present yet.\n' \
+    "$HAVEN_UID" "$HERMES_DATA_DIR"
+  exit 0
+fi
+
+# shellcheck source=scripts/lib/hermes-data-ownership.sh
+source "${SCRIPT_DIR}/lib/hermes-data-ownership.sh"
+read -r FOREIGN GUARD_ENTRIES <<<"$(hermes_data_ownership_counts "$HERMES_DATA_DIR" "$HAVEN_UID")"
+if [[ ! "${FOREIGN:-}" =~ ^[0-9]+$ || ! "${GUARD_ENTRIES:-}" =~ ^[0-9]+$ ]]; then
+  err "Could not count the ownership of ${HERMES_DATA_DIR}."
+  exit 1
+fi
+if (( FOREIGN > 0 )); then
+  err "${HERMES_DATA_DIR} has ${FOREIGN} entr(ies) not owned by uid ${HAVEN_UID}."
+  err "Legacy root-owned 0755 secret-guard entries are not counted. Privately verify"
+  err "the intended owner of each affected entry and correct it with the reviewed"
+  err "identity procedure before starting; run ./doctor.sh to recheck."
+  exit 1
+fi
+
+printf '[ OK ] HAVEN_UID=%s is a system account and %s is owned by it (%s legacy root-owned secret-guard entries not counted).\n' \
+  "$HAVEN_UID" "$HERMES_DATA_DIR" "$GUARD_ENTRIES"
 exit 0

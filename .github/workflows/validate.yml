@@ -155,6 +155,13 @@ jobs:
         # and that every isolation case is refused.
         run: bash scripts/test-haven-env.sh
 
+      - name: Hermes non-root preflight tests
+        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        # Offline. Proves the install.sh preflight reads the real hermes_data on
+        # a split layout, sets aside only the root-owned 0755 secret-guard
+        # entries (sudo builds them), and matches doctor.sh's ownership rule.
+        run: bash scripts/test-hermes-nonroot-preflight.sh
+
       - name: Agent repo sync and workspace refresh tests
         if: steps.components.outputs.full == 'true'
         # Offline: every remote is a local bare repo, no GitHub API call. Covers

@@ -343,6 +343,7 @@
 - scripts/lib/canvas.sh - Shared by installer preflight and the boot supervisor.
 - scripts/lib/git-reason.sh - FILE: scripts/lib/git-reason.sh
 - scripts/lib/haven-env.sh - FILE: scripts/lib/haven-env.sh
+- scripts/lib/hermes-data-ownership.sh - FILE: scripts/lib/hermes-data-ownership.sh
 - scripts/lib/hybrid-ai-env.sh - Transitional import for installed legacy callers; no independent defaults.
 - scripts/lib/installer-env-render.sh - Render installer-owned settings to stdout. The installer owns the private
 - scripts/lib/persona-reservations.sh - Shared snapshot and provisioner validation. Records are name:uid:gid.
