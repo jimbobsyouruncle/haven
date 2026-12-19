@@ -7,12 +7,13 @@
 #   that after every reboot.
 #
 #   It installs the tagged rule set scripts/sandbox-firewall.sh owns: the
-#   control-path ACCEPTs, the two DNS ACCEPTs (UDP/53 and TCP/53) that sit above
+#   stateful ACCEPT, the two DNS ACCEPTs (UDP/53 and TCP/53) that sit above
 #   the CIDR DROPs, and the DROPs that keep sandbox ports off the LAN, keep
-#   sandboxes off the RFC1918 supernets, the Tailscale/CGNAT range and the other
-#   Docker networks. The script owns 14 rules in total and is idempotent: it
-#   never touches a foreign rule, so running it again after a manual apply is a
-#   no-op.
+#   sandboxes off the RFC1918 supernets, the Tailscale/CGNAT range and the
+#   stack's Docker networks. The retired OpenHands control-path ACCEPTs
+#   (ADR-0012) are no longer part of it. The script owns 10 rules on a host
+#   with only the haven network and is idempotent: it never touches a foreign
+#   rule, so running it again after a manual apply is a no-op.
 #
 #   It runs AFTER docker.service and Wants= it, so DOCKER-USER exists. If Docker
 #   still has not created the chain, the script exits 4 with a clear message and

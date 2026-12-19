@@ -58,7 +58,7 @@ APPD="$WORK/app"
 mkdir -p "$BIN" "$FIXDIR" "$APPD/scripts/lib" "$WORK/home" "$WORK/ws" "$WORK/ohstate"
 
 SKIP_RE='sandbox firewall check skipped'
-PASS_RE='Sandbox firewall: DOCKER-USER: all 14 current policy rules present'
+PASS_RE='Sandbox firewall: DOCKER-USER: all 10 current policy rules present'
 WARN_RE='Sandbox firewall: current policy not verified'
 
 # --- stubs ------------------------------------------------------------------
@@ -435,8 +435,8 @@ run_parent_apply() { # state-file
 STATE_PRESENT="$FIXDIR/chain.present"
 : > "$STATE_PRESENT"
 run_parent_apply "$STATE_PRESENT"
-if [[ "$RC" != 0 || "$(wc -l < "$STATE_PRESENT")" != 14 ]]; then
-  fail "real apply must generate 14 current rules: $(cat "$WORK/parent-apply.log")"
+if [[ "$RC" != 0 || "$(wc -l < "$STATE_PRESENT")" != 10 ]]; then
+  fail "real apply must generate 10 current rules: $(cat "$WORK/parent-apply.log")"
 fi
 STATE_NONE="$FIXDIR/chain.none"
 : > "$STATE_NONE"
@@ -537,8 +537,8 @@ assert_warn() {
 }
 run_doctor none "$APPD/doctor.sh" "$STATE_NONE"
 assert_warn none 'missing rule:'
-# Each of the 14 rules independently: detects partial sets, not merely counts.
-for n in {1..14}; do
+# Each of the 10 rules independently: detects partial sets, not merely counts.
+for n in {1..10}; do
   st="$FIXDIR/missing.$n"
   sed "${n}d" "$STATE_PRESENT" > "$st"
   run_doctor "missing.$n" "$APPD/doctor.sh" "$st"
@@ -551,10 +551,10 @@ for n in {1..14}; do
   fi
 done
 # Same total count with a duplicate replacing a missing rule cannot pass.
-{ head -n 13 "$STATE_PRESENT"; head -n 1 "$STATE_PRESENT"; } > "$FIXDIR/duplicate"
+{ head -n 9 "$STATE_PRESENT"; head -n 1 "$STATE_PRESENT"; } > "$FIXDIR/duplicate"
 run_doctor duplicate "$APPD/doctor.sh" "$FIXDIR/duplicate"
 assert_warn duplicate 'duplicate rule:'
-{ tail -n 1 "$STATE_PRESENT"; head -n 13 "$STATE_PRESENT"; } > "$FIXDIR/reordered"
+{ tail -n 1 "$STATE_PRESENT"; head -n 9 "$STATE_PRESENT"; } > "$FIXDIR/reordered"
 run_doctor reordered "$APPD/doctor.sh" "$FIXDIR/reordered"
 assert_warn reordered 'ACCEPT below DROP'
 for target in RETURN ACCEPT DROP; do
@@ -572,6 +572,11 @@ fi
 { cat "$STATE_PRESENT"; echo '-i docker0 ! -o docker0 -m comment --comment haven-sandbox-egress -j DROP'; } > "$FIXDIR/legacy"
 run_doctor legacy "$APPD/doctor.sh" "$FIXDIR/legacy"
 assert_warn legacy 'out-of-policy tagged rule'
+# A retired OpenHands ACCEPT (ADR-0012) left on a host before the deploy's
+# apply removes it is drift, not a pass.
+{ cat "$STATE_PRESENT"; echo '-i docker0 -o br-aaaaaaaaaaaa -p tcp --dport 3000 -m comment --comment haven-sandbox-egress -j ACCEPT'; } > "$FIXDIR/retired"
+run_doctor retired "$APPD/doctor.sh" "$FIXDIR/retired"
+assert_warn retired 'out-of-policy tagged rule'
 # Kernel listing form: implied modules, destination before interface, reversed
 # conntrack state order, quoted comment (the stub quotes comments on output).
 sed -e 's/-p tcp /-p tcp -m tcp /g' -e 's/-p udp /-p udp -m udp /g' \
@@ -584,7 +589,7 @@ else
   fail "kernel-normalised rule listing rejected"
 fi
 # Matching ports alone cannot hide a widened ACCEPT.
-sed 's/--dport 3000/--dport 3000:3999/' "$STATE_PRESENT" > "$FIXDIR/widened"
+sed 's/--dport 53 /--dport 53:54 /' "$STATE_PRESENT" > "$FIXDIR/widened"
 run_doctor widened "$APPD/doctor.sh" "$FIXDIR/widened"
 assert_warn widened 'missing rule:'
 

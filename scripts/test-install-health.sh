@@ -117,9 +117,8 @@ printf '%s\n' "$*" >> "${DOCKER_COMPOSE_ARGV_LOG:-/dev/null}"
 printf '%s stub\n' "$0"
 exit 0
 EOF
-# sudo logs its argv and then swallows the call, exactly as before. The rest of
-# install.sh does use sudo (prepare_openhands_workspace), so this asserts about
-# the firewall step only, never "sudo was never called".
+# sudo logs its argv and then swallows the call, exactly as before. This
+# asserts about the firewall step only, never "sudo was never called".
 cat > "$BIN/sudo" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${SUDO_ARGV_LOG:-/dev/null}"
@@ -323,10 +322,10 @@ if grep -qE 'wait_for "hermes-agent".*300' "$REPO/install.sh"; then
 else
   bad "hermes-agent does not wait 300 s"
 fi
-if grep -qE 'wait_for "openhands".*warn' "$REPO/install.sh"; then
-  ok "Interactive installer keeps the OpenHands startup warning"
+if grep -qE 'wait_for "openhands"' "$REPO/install.sh"; then
+  bad "install.sh still waits for the retired OpenHands app (ADR-0012)"
 else
-  bad "OpenHands no longer only warns in the installer"
+  ok "install.sh no longer waits for the retired OpenHands app"
 fi
 
 # ---------------------------------------------------------------------------
@@ -436,40 +435,35 @@ else
   bad "doctor.sh does not name /etc/gitconfig or re-running install.sh"
 fi
 
-# Behavioural: the install path writes the config into the workspace.
+# Behavioural: the legacy workspace is retained data now (ADR-0012). The
+# install path no longer prepares or refreshes it: it writes no sandbox config,
+# changes nothing under the clone and pulls no agent-server image.
 : > "$WORK/gitcfg.log"
+: > "$WORK/docker-compose.argv"
+WS_BEFORE="$(cd "$WORK/ws" && find . -printf '%p %m\n' | LC_ALL=C sort)"
 rc=0
 run_install ok "$WORK/gitcfg.log" || rc=$?
-check "install.sh exits 0 for the sandbox-config run" "0" "$rc"
-WS_CFG="$WORK/ws/.sandbox-gitconfig"
-if [[ -f "$WS_CFG" ]]; then
-  ok "install.sh wrote .sandbox-gitconfig into the workspace"
+cp "$WORK/docker-compose.argv" "$WORK/gitcfg-docker.log" 2>/dev/null || : > "$WORK/gitcfg-docker.log"
+check "install.sh exits 0 with the retired workspace in place" "0" "$rc"
+if [[ -e "$WORK/ws/.sandbox-gitconfig" ]]; then
+  bad "install.sh still writes .sandbox-gitconfig into the retired workspace"
 else
-  bad "install.sh did not write .sandbox-gitconfig"
+  ok "install.sh writes no .sandbox-gitconfig into the retired workspace"
 fi
-if [[ "$(stat -c '%a' "$WS_CFG" 2>/dev/null)" == "644" ]]; then
-  ok ".sandbox-gitconfig has mode 0644"
+check "install.sh leaves the retired workspace tree unchanged" "$WS_BEFORE" \
+  "$(cd "$WORK/ws" && find . -printf '%p %m\n' | LC_ALL=C sort)"
+if [[ ! -s "$WORK/gitcfg-docker.log" ]]; then
+  bad "the docker argv log is empty, so the image check proves nothing"
+elif grep -qF 'openhands-agent-server' "$WORK/gitcfg-docker.log"; then
+  bad "install.sh still pulls or runs the retired agent-server image"
 else
-  bad ".sandbox-gitconfig does not have mode 0644 (got '$(stat -c '%a' "$WS_CFG" 2>/dev/null)')"
+  ok "install.sh no longer pulls or runs the retired agent-server image"
 fi
-if cmp -s "$GITCFG" "$WS_CFG"; then
-  ok ".sandbox-gitconfig matches the shipped config"
+if grep -qF -e '"${APP_DIR}/scripts/setup-agent-workspace.sh"' -e 'prepare_openhands_workspace' \
+     <(grep -v '^[[:space:]]*#' "$REPO/install.sh"); then
+  bad "install.sh still runs the retired workspace preparation"
 else
-  bad ".sandbox-gitconfig differs from the shipped config"
-fi
-if grep -qxF '.sandbox-gitconfig' "$WORK/ws/.git/info/exclude"; then
-  ok ".sandbox-gitconfig is excluded from the clone's git status"
-else
-  bad ".sandbox-gitconfig is not in the clone's .git/info/exclude"
-fi
-# install.sh runs as root on the host, so `install` creates the mount source
-# root-owned unless it is handed to the stack identity like project/ and
-# conversations/. A root-owned file fails doctor's workspace check and turns the
-# deploy red; chown is stubbed here, so assert the CODE, not the resulting owner.
-if grep -F 'chown -R' "$REPO/install.sh" | grep -F '.sandbox-gitconfig' >/dev/null; then
-  ok "install.sh hands .sandbox-gitconfig to the stack owner"
-else
-  bad "install.sh leaves .sandbox-gitconfig root-owned (doctor fails the workspace check)"
+  ok "install.sh no longer runs the retired workspace preparation"
 fi
 
 # ---------------------------------------------------------------------------
@@ -479,10 +473,9 @@ UNIT="haven-firewall.service"
 UNIT_SRC="$REPO/deploy/haven-firewall.service"
 UNIT_INSTALLED="$SYSD/$UNIT"
 
-# The firewall step must not shell out through sudo at all. install.sh does use
-# sudo legitimately elsewhere (prepare_openhands_workspace: setfacl, chown,
-# apt-get), so match only the argv that would belong to this step: the unit,
-# systemctl, or an install of the unit.
+# The firewall step must not shell out through sudo at all. Match only the argv
+# that would belong to this step: the unit, systemctl, or an install of the
+# unit.
 firewall_sudo() {
   grep -E "haven-firewall|systemctl|(^|[[:space:]])install([[:space:]].*/)?haven" \
     "$SUDO_ARGV" 2>/dev/null || true
@@ -998,6 +991,101 @@ if grep -q 'did not become healthy' "$WORK/tls-probe-308-b86.log"; then
   ok "B86: a 308 is still refused"
 else
   bad "B86: a 308 was accepted as ready"
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "== the legacy OpenHands runtime is retired on deploy (ADR-0012) =="
+# A root run on a host that still has the retired conversation prune timer
+# installed. Its own unit dir keeps the firewall assertions above independent.
+RET_SYSD="$WORK/systemd-retire"
+mkdir -p "$RET_SYSD"
+: > "$RET_SYSD/haven-prune.timer"
+: > "$RET_SYSD/haven-prune.service"
+: > "$SYSTEMCTL_ARGV"
+: > "$WORK/docker-compose.argv"
+rm -rf "${WORK:?}/sysstate"; mkdir -p "$WORK/sysstate"
+rc=0
+run_install ok "$WORK/retire.log" "$RET_SYSD" "$INSTALL_ARGV" "$ROOT_PATH" || rc=$?
+check "a root run on a host with the retired units exits 0" "0" "$rc"
+DOCKER_RET="$(cat "$WORK/docker-compose.argv")"
+if grep -F 'compose' <<< "$DOCKER_RET" | grep -qF 'docker-compose.openhands.yml'; then
+  bad "a compose call still passes the retired OpenHands overlay"
+elif grep -F 'compose' <<< "$DOCKER_RET" | grep -qF 'hermes/docker-compose.hermes.yml'; then
+  ok "compose runs with the Hermes overlay and without the retired OpenHands overlay"
+else
+  bad "no compose call with the Hermes overlay was recorded"
+fi
+if grep -F ' up ' <<< "$DOCKER_RET" | grep -qF -- '--remove-orphans'; then
+  ok "compose up removes orphans, so the retired haven-openhands is removed"
+else
+  bad "compose up no longer removes orphans"
+fi
+have_line() { if grep -qxF -- "$2" <<< "$DOCKER_RET"; then ok "$1"; else bad "$1 (no '$2')"; fi; }
+have_line "the retired sandboxes are looked up by name" "ps -q --filter name=oh-agent-server"
+if grep -qE '^stop ' <<< "$DOCKER_RET"; then
+  ok "running retired sandboxes are stopped"
+else
+  bad "running retired sandboxes are not stopped"
+fi
+if grep -qE '^(rm|container rm)( |$)' <<< "$DOCKER_RET"; then
+  bad "a container was removed; retired sandboxes must only be stopped"
+else
+  ok "no container is removed, only stopped"
+fi
+have_line "the retired haven-coder network is looked up" "network inspect haven-coder"
+have_line "the empty haven-coder network is removed" "network rm haven-coder"
+if grep -E '^network rm ' <<< "$DOCKER_RET" | grep -qvxF 'network rm haven-coder'; then
+  bad "a network other than haven-coder was removed"
+else
+  ok "no other network is removed"
+fi
+RM_LINE="$(grep -nxF 'network rm haven-coder' <<< "$DOCKER_RET" | head -1 | cut -d: -f1)"
+UP_LINE="$(grep -nF ' up ' <<< "$DOCKER_RET" | grep -F -- '--remove-orphans' | tail -1 | cut -d: -f1)"
+if [[ -n "$RM_LINE" && -n "$UP_LINE" ]] && (( RM_LINE > UP_LINE )); then
+  ok "haven-coder is removed only after compose up has detached Hermes from it"
+else
+  bad "haven-coder removal is not ordered after compose up (rm=${RM_LINE:-none} up=${UP_LINE:-none})"
+fi
+FW_RET="$(grep -nF 'sandbox-firewall.sh" apply || FIREWALL_RC=$?' "$REPO/install.sh" | head -1 | cut -d: -f1)"
+RETIRE_CALL="$(grep -n '^retire_legacy_openhands || true' "$REPO/install.sh" | cut -d: -f1)"
+if [[ -n "$FW_RET" && -n "$RETIRE_CALL" ]] && (( RETIRE_CALL < FW_RET )); then
+  ok "the retirement runs before the post-up firewall apply, which drops the removed bridge's rules"
+else
+  bad "the retirement does not run before the post-up firewall apply"
+fi
+if grep -qxF 'disable --now haven-prune.timer' "$SYSTEMCTL_ARGV"; then
+  ok "the installed haven-prune.timer is stopped and disabled"
+else
+  bad "the installed haven-prune.timer was not disabled"
+fi
+if grep -Eq '^(enable|start) (--now )?haven-prune\.(timer|service)$' "$SYSTEMCTL_ARGV"; then
+  bad "the retired conversation prune was enabled or started"
+else
+  ok "the retired conversation prune is never enabled or started"
+fi
+check "the retired prune unit files are left in place" "yes" \
+  "$([[ -e "$RET_SYSD/haven-prune.timer" && -e "$RET_SYSD/haven-prune.service" ]] && echo yes || echo no)"
+if grep -qF 'prune-conversations.sh' <(grep -v '^[[:space:]]*#' "$REPO/install.sh"); then
+  bad "install.sh still runs the conversation prune"
+else
+  ok "install.sh no longer runs the conversation prune"
+fi
+if grep -q 'EVENT .*event=prune_retired' "$INSTALL_LOG"; then
+  ok "prune_retired was logged"
+else
+  bad "prune_retired was not logged"
+fi
+
+# A host that never had the timer: nothing is disabled.
+: > "$SYSTEMCTL_ARGV"
+rc=0
+run_install ok "$WORK/retire-none.log" "$SYSD" "$INSTALL_ARGV" "$ROOT_PATH" || rc=$?
+check "a root run without the retired units exits 0" "0" "$rc"
+if grep -qF 'haven-prune.timer' "$SYSTEMCTL_ARGV"; then
+  bad "systemctl was asked about haven-prune.timer on a host without it"
+else
+  ok "nothing is disabled on a host without the retired timer"
 fi
 
 # ---------------------------------------------------------------------------

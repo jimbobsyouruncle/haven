@@ -90,14 +90,11 @@ Cold starts are the honest cost of this design. Subsequent messages in the same 
 
 All containers join one shared Docker network, `haven`, and reach each other by service name (for example, Open WebUI talks to Ollama at `http://ollama:11434`).
 
-This project adds a second, private network for the two code-aware services:
-
 | Network | Defined in | Members | Reachable from | Purpose |
 |---|---|---|---|---|
 | `haven` | `docker-compose.yml` (the compose default) | every service | the host and each other | normal service-to-service traffic |
-| `coder-net` | `docker-compose.yml`, `internal: true` | `openhands` and `hermes` only | each other only — no host, LAN, or internet route | Hermes reaches the OpenHands API at `http://openhands:3000` by service name |
 
-`coder-net` is `internal: true`, so Docker gives it no route off the host. It publishes no ports, and adding it does not create any host port binding. The OpenHands UI keeps its existing binds on `127.0.0.1` and `172.17.0.1` — see [openhands/README.md](openhands/README.md) and [SECURITY.md](SECURITY.md).
+The internal `coder-net` network, which existed only so Hermes could reach the legacy OpenHands API, was removed with that retired runtime ([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)).
 
 Host ports, and who can reach them:
 
@@ -107,17 +104,15 @@ Host ports, and who can reach them:
 | Hermes Agent UI | `${HERMES_PORT:-8501}` on all interfaces | your browser, on the LAN and tailnet |
 | Hermes Agent API | `${HERMES_API_PORT:-8642}` on all interfaces | your browser, on the LAN and tailnet |
 | Ollama | `127.0.0.1:11434` | the Pi only |
-| OpenHands | `127.0.0.1:${OPENHANDS_PORT:-3001}` | you, over an SSH tunnel |
-| OpenHands | `172.17.0.1:${OPENHANDS_PORT:-3001}` | Docker sandboxes only, for webhooks |
 | Caddy proxy | `80` on all interfaces | your browser, on the LAN and the tailnet |
 | Caddy proxy | `443` on all interfaces, only when `TLS_ENABLED=yes` | your browser, on the LAN and the tailnet |
 | Status page | none (behind Caddy) | the proxy |
 
 The Hermes binds on all interfaces are a pre-existing gap, recorded in [SECURITY.md](SECURITY.md) and [hermes/README.md](hermes/README.md); a later phase narrows them. This change adds no host binds.
 
-**Sandbox port containment.** OpenHands gives each sandbox agent server a random host port. Those ports used to answer on every interface. `scripts/sandbox-firewall.sh` closes them with a tagged rule set in Docker's `DOCKER-USER` chain: external traffic into `docker0` is dropped, traffic from `docker0` to the three RFC1918 supernets and the Tailscale/CGNAT range is dropped, and traffic from `docker0` to the other Docker networks is dropped, so a sandbox can pivot nowhere. Two paths are deliberately excepted: the app control path (each bridge's control ports into the sandbox, and sandbox to app on TCP 3000 for webhooks and secret fetches), and DNS — a sandbox to resolver ACCEPT on UDP/53 and TCP/53 that sits above the CIDR DROPs, because the resolver answer arrives from inside the dropped RFC1918 space. The DNS exception is port-scoped, not destination-scoped: a sandbox can still reach any resolver on port 53, which is the accepted residual. Nothing else is excepted. Loopback is untouched: the external-to-`docker0` DROP carries `! -i lo`, and the `docker0`-to-networks DROPs match `-i docker0`, so neither can match the loopback path. The SSH tunnel and Tailscale route to the OpenHands UI on `[IP_ADDRESS]:${OPENHANDS_PORT:-3001}` keep working.
+**Sandbox port containment.** The retired OpenHands app gave each sandbox agent server a random host port on `docker0`. Those ports used to answer on every interface. `scripts/sandbox-firewall.sh` closes them with a tagged rule set in Docker's `DOCKER-USER` chain: external traffic into `docker0` is dropped, traffic from `docker0` to the three RFC1918 supernets and the Tailscale/CGNAT range is dropped, and traffic from `docker0` to the other Docker networks is dropped, so a sandbox can pivot nowhere. One path is deliberately excepted: DNS — a sandbox to resolver ACCEPT on UDP/53 and TCP/53 that sits above the CIDR DROPs, because the resolver answer arrives from inside the dropped RFC1918 space. The DNS exception is port-scoped, not destination-scoped: a sandbox can still reach any resolver on port 53, which is the accepted residual. Nothing else is excepted. Loopback is untouched: the external-to-`docker0` DROP carries `! -i lo`, and the `docker0`-to-networks DROPs match `-i docker0`, so neither can match the loopback path. The app control-path ACCEPTs of the retired OpenHands runtime are deleted on deploy (ADR-0012).
 
-The rules are re-applied on every boot by `haven-firewall.service` and on every deploy by `install.sh` and `scripts/deploy-remote.sh`. `install.sh` also installs and enables that unit on every deploy, so boot persistence does not depend on an earlier `scripts/bootstrap.sh` run. The script is idempotent: it adds the missing rules when none are present, changes nothing when the full set is already there in order, and repairs a chain that holds only some of the owned rules — it deletes those owned rules and applies the whole set again, so the written order is restored instead of the missing rules landing at the head of the chain. It never deletes a rule outside its own `RULES` set, never flushes the chain and never removes a chain. `./doctor.sh` warns, never fails, when a rule is missing. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#sandbox-ports-reachable-from-the-lan).
+The rules are re-applied on every boot by `haven-firewall.service` and on every deploy by `install.sh` and `scripts/deploy-remote.sh`. `install.sh` also installs and enables that unit on every deploy, so boot persistence does not depend on an earlier `scripts/bootstrap.sh` run. The script is idempotent: it adds the missing rules when none are present, changes nothing when the full set is already there in order, and repairs a chain that holds only some of the owned rules — it deletes those owned rules and applies the whole set again, so the written order is restored instead of the missing rules landing at the head of the chain. Apart from the exact retired OpenHands rule shapes, it never deletes a rule outside its own `RULES` set, never flushes the chain and never removes a chain. `./doctor.sh` warns, never fails, when a rule is missing. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#sandbox-ports-reachable-from-the-lan).
 
 ---
 
@@ -185,15 +180,16 @@ During setup, `install.sh` configures a local domain (e.g., `yourhostname.com`).
 
 The project includes **Hermes Agent**, a persistent memory and skill orchestration engine. Hermes sits alongside Open WebUI, managing long-term user context, storing explicit memories in `hermes_data/`, and providing a framework for custom tool skills. It operates independently of the chat interface, ensuring that your AI assistant retains knowledge of your preferences, environment, and ongoing projects across distinct chat sessions.
 
-Hermes reads the OpenHands working clone at `/agent-repo` (mounted read-only) and reaches the OpenHands API at `http://openhands:3000` over the internal `coder-net` network. See [hermes/README.md](hermes/README.md).
+Hermes reads repository code from the reference tree at `/agent-repos` (mounted read-only). See [hermes/README.md](hermes/README.md).
 
-## OpenHands code-maintenance agent
+## OpenHands code-maintenance agent (retired)
 
-The project includes a separate OpenHands service for natural-language code maintenance. It works in a separate clone at `~/haven-agent` (on a bootstrapped host, `/var/lib/haven-agent`); the deployment directory is not visible to the agent, creates isolated agent-server containers, and supports an inspect, branch, edit, test, and commit workflow.
+**Retired ([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)).** The legacy OpenHands 1.10 service below is no longer deployed; Agent Canvas is the coding path. Its workspace clone, conversations and state directory stay on the host as retained data, the conversation prune no longer runs, and deleting that data is a separate owner-approved step. The rest of this section describes the retired service.
+
+The project included a separate OpenHands service for natural-language code maintenance. It works in a separate clone at `~/haven-agent` (on a bootstrapped host, `/var/lib/haven-agent`); the deployment directory is not visible to the agent, creates isolated agent-server containers, and supports an inspect, branch, edit, test, and commit workflow.
 
 The OpenHands controller uses the Docker socket to create sandboxes. Docker-socket access is effectively host-level control. Keep human review and branch protection enabled. See [openhands/README.md](openhands/README.md).
 
-The same clone is mounted read-only into Hermes at `/agent-repo`, and OpenHands joins the internal `coder-net` network so Hermes can call its API by service name. Neither change adds a host port.
 
 ### Conversation directories and the quarantine sweep
 

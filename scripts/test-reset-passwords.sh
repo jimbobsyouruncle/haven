@@ -619,10 +619,13 @@ check "compose recreates only auth" "yes" \
   "$(if [[ "$compose_line" == *"--no-deps --force-recreate auth"* ]]; then echo yes; else echo no; fi)"
 check "compose uses the stack env file" "yes" \
   "$(if [[ "$compose_line" == *"--env-file ${FX}/env/stack.env"* ]]; then echo yes; else echo no; fi)"
-for overlay in docker-compose.yml openhands/docker-compose.openhands.yml hermes/docker-compose.hermes.yml; do
+for overlay in docker-compose.yml hermes/docker-compose.hermes.yml; do
   check "compose passes -f ${overlay}" "yes" \
     "$(if [[ "$compose_line" == *"-f ${FX}/app/${overlay}"* ]]; then echo yes; else echo no; fi)"
 done
+# The retired OpenHands overlay (ADR-0012) is no longer part of the file set.
+check "compose does not pass the retired OpenHands overlay" "no" \
+  "$(if [[ "$compose_line" == *"openhands/docker-compose.openhands.yml"* ]]; then echo yes; else echo no; fi)"
 
 # --- Hermes: hash replaced, plaintext gone, everything else identical ------
 expected_hermes_hash="scrypt\$fixture\$$(printf '%s' "$PASSWORD" | sha256sum | cut -d' ' -f1)"

@@ -16,6 +16,13 @@
 #         warning carries no host path;
 #     (4) a row whose name holds anything but a plain repo name is not relayed.
 #
+#   And the Hermes / legacy OpenHands checks of the retirement (ADR-0012):
+#     (5) the baseline: /agent-repos read-only passes, no retirement warning;
+#     (6) a Hermes container still mounting /workspace or /agent-repo warns once;
+#     (7) a still-running haven-openhands warns once;
+#     (8) still-running oh-agent-server sandboxes warn once, with the count;
+#     (9) a read-write /agent-repos is a failure.
+#
 # USAGE:
 #   bash scripts/test-doctor-agent-repos.sh [path-to-doctor.sh]
 # ---------------------------------------------------------------------------
@@ -66,8 +73,16 @@ case "$me" in
       *"com.docker.compose.project=haven-persona-"*) printf '%b' "${PERSONA_RUNNING:-}"; exit 0 ;;
       *"top hermes-agent"*)  echo '7 hermes gateway run'; exit 0 ;;
       *"exec hermes-agent"*) exit 1 ;;
+      # hermes-agent exists, so the Hermes mount checks run.
+      "inspect hermes-agent") echo '[]'; exit 0 ;;
+      # The retired legacy runtime: absent unless a case says otherwise.
+      *"{{.State.Status}} haven-openhands") exit 1 ;;
+      *"name=^haven-openhands\$"*) printf '%s' "${LEGACY_OH:-}"; exit 0 ;;
+      *"ps --filter name=oh-agent-server"*) printf '%b' "${LEGACY_SB:-}"; exit 0 ;;
     esac
     case "$tmpl" in
+      *'"/agent-repos"'*) echo "${AGENT_REPOS_RW:-false}"; exit 0 ;;
+      *'"/workspace"'*)   printf '%s' "${LEGACY_HERMES_MOUNTS:-}"; exit 0 ;;
       *".Mounts"*)       echo 'false'; exit 0 ;;
       *".Config.User"*)  echo '10001'; exit 0 ;;
       *".State.Status"*) echo running; exit 0 ;;
@@ -270,6 +285,36 @@ elif grep -qF 'reference tree check reported a problem (exit 2)' "$OUT"; then
 else
   fail "(4) expected the exit-2 warning"
   grep -F 'reference tree' "$OUT" >&2 || true
+fi
+
+# (5) the baseline run (1): Hermes reads only the read-only reference tree and
+# nothing of the retired runtime is left.
+if grep -qF 'Hermes /agent-repos is mounted read-only' "$WORK/out.fresh" \
+   && ! grep -qiF 'retired' "$WORK/out.fresh"; then
+  pass "(5) baseline: /agent-repos read-only passes and no retirement warning"
+else
+  fail "(5) baseline: expected the /agent-repos pass and no retirement warning"
+fi
+inventory "$NOW" "haven|$(head_of haven)|updated" "shared-actions|$(head_of shared-actions)|up-to-date"
+
+# (6) a Hermes container created before the change still has the clone mounts.
+LEGACY_HERMES_MOUNTS='/workspace /agent-repo ' run_doctor legacy-mounts "$REPOS"
+expect "(6) legacy Hermes mounts" 1 "Hermes still mounts the retired OpenHands clone at /workspace /agent-repo"
+
+# (7) the retired app container is still running.
+LEGACY_OH='haven-openhands' run_doctor legacy-app "$REPOS"
+expect "(7) legacy app" 1 "Retired legacy OpenHands container haven-openhands is still running"
+
+# (8) two retired sandboxes are still running.
+LEGACY_SB='oh-agent-server-a\noh-agent-server-b\n' run_doctor legacy-sandboxes "$REPOS"
+expect "(8) legacy sandboxes" 1 "2 retired OpenHands sandbox container(s) still running"
+
+# (9) a writable reference tree is a failure, not a warning.
+AGENT_REPOS_RW=true run_doctor rw-repos "$REPOS"
+if [[ "$FAILED" == "$((BASE_FAILED + 1))" ]] && grep -qF 'Hermes /agent-repos is mounted READ-WRITE' "$OUT"; then
+  pass "(9) a read-write /agent-repos is one extra failure"
+else
+  fail "(9) expected one extra failure for a read-write /agent-repos (failures ${FAILED}/${BASE_FAILED})"
 fi
 
 echo "---"
