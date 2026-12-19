@@ -210,7 +210,13 @@ def make_validators(cfg):
             raise Refused("invalid_field", "Unknown job id.")
         return value
 
-    return {"persona": valid_persona, "apps": apps, "internet": internet, "id": job_id}
+    def confirm(value):
+        # The name the owner typed. parse_request also requires it to equal persona.
+        if not isinstance(value, str) or not PERSONA_NAME.fullmatch(value):
+            raise Refused("invalid_field", "Type the persona's name to confirm.")
+        return value
+
+    return {"persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm}
 
 
 # op -> (kind, allowed fields, required fields)
@@ -228,6 +234,10 @@ OPERATIONS = {
     "disable_persona": ("write", frozenset({"persona"}), frozenset({"persona"})),
     "enable_persona": ("write", frozenset({"persona", "apps"}), frozenset({"persona", "apps"})),
     "reapply_routes": ("write", frozenset({"persona"}), frozenset()),
+    # ADR-0009 "Archiving a persona": a disabled persona only, with the name
+    # the owner typed. Runs only persona-archive.sh PERSONA, which repeats
+    # every check and moves data without deleting it.
+    "archive_persona": ("write", frozenset({"persona", "confirm"}), frozenset({"persona", "confirm"})),
 }
 # Metadata any caller may add: the browser address Caddy forwarded.
 META_FIELDS = frozenset({"op", "client"})
@@ -270,6 +280,8 @@ def parse_request(cfg, raw):
             raise Refused("invalid_field", "client must be an IP address.")
     validators = make_validators(cfg)
     args = {name: validators[name](request[name]) for name in sorted(fields)}
+    if "confirm" in args and args["confirm"] != args["persona"]:
+        raise Refused("invalid_field", "The typed name does not match the persona.")
     return op, kind, args, client
 
 
@@ -607,6 +619,14 @@ class Agent:
                 raise Refused("not_found", "No declaration for that persona.")
             return {"steps": [("routes", routes, False)], "stage": None, "live": None}
         current = read_declaration(cfg, persona)
+        if op == "archive_persona":
+            if current is None:
+                raise Refused("not_found", "No declaration for that persona.")
+            if current[2]["apps"]:
+                raise Refused("conflict", "That persona is enabled. Disable it before archiving it.")
+            # Fixed argv: the script, then the validated name. No other input.
+            return {"steps": [("archive", [str(cfg.scripts / "persona-archive.sh"), persona], False)],
+                    "stage": None, "live": None}
         if op == "create_persona":
             if current is not None:
                 raise Refused("exists", "That persona already has a declaration.")
