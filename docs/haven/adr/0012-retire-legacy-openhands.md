@@ -1,0 +1,105 @@
+# ADR-0012 — Retire the legacy OpenHands 1.10 runtime
+
+**Status:** Owner decisions recorded on
+[issue #292](https://github.com/jimbobsyouruncle/haven/issues/292) on
+2026-12-19. This document records them, the rollback and data-retention
+disposition, and the plan for the change. **Nothing here is implemented,
+deployed or runtime-verified.** The legacy `haven-openhands` service is still
+defined in `openhands/docker-compose.openhands.yml` on `main`.
+**Related:** [HAVEN-OPS-016](../DECISIONS.md),
+[ADR-0006](0006-installation-root.md) (deployment and rollback policy),
+[ADR-0008](0008-persona-runtime-isolation.md),
+epic [#233](https://github.com/jimbobsyouruncle/haven/issues/233) and
+fleet acceptance [#238](https://github.com/jimbobsyouruncle/haven/issues/238).
+
+## Context
+
+Authenticated Agent Canvas (`haven-canvas.service`, image
+`ghcr.io/openhands/agent-canvas`) is the accepted coding path. The legacy
+OpenHands 1.10 UI and controller (`haven-openhands`, image
+`docker.openhands.dev/openhands/openhands:1.10`) still runs from the
+`openhands/docker-compose.openhands.yml` overlay. It mounts the host Docker
+socket, publishes a `172.17.0.1` webhook bind for its sandboxes and starts
+sandboxes from the derived image
+`ghcr.io/jimbobsyouruncle/openhands-agent-server-hybrid`. Canvas does not
+use that overlay, that image or that controller.
+
+## Owner decisions (2026-12-19)
+
+1. **Hermes.** No Hermes workflow needs OpenHands. Hermes moves to the
+   read-only reference tree at `/agent-repos` only. Its `/workspace` and
+   `/agent-repo` mounts of `${OPENHANDS_WORKSPACE}` are removed, and the
+   internal `coder-net` network is removed.
+2. **Data retention.** `OPENHANDS_STATE_DIR` (including `.keys`,
+   `openhands.db` and `settings.json`) and the conversations under
+   `${OPENHANDS_WORKSPACE}/conversations/` stay in place on the host.
+   Existing backup snapshots that contain them age out under the normal
+   backup retention policy. Deleting any of this data needs a later, separate
+   owner approval.
+3. **Firewall and checks.** Removing the OpenHands rules from
+   `scripts/sandbox-firewall.sh` and changing what `doctor.sh` expects of
+   `coder-net` is approved.
+4. **Sequencing.** The runtime retirement waits for lane A's active work
+   (#383) to merge, because most edits are in lane A files.
+
+## Rollback disposition
+
+ADR-0006 has no automatic rollback. The supported rollback for this
+retirement is: revert the retirement PR on `main` through the normal owner
+merge, and let the normal deployment bring the overlay back. This works
+because the data in decision 2 stays in place. It also needs the pinned 1.10
+and agent-server images to still be pullable (or cached on the host); the
+retirement does not delete them from the registry. The overlay file itself is removed only
+once the retirement has run cleanly, so a revert restores it intact.
+
+Consequences:
+
+- New backup snapshots stop capturing OpenHands state once the retirement
+  lands. Until the older snapshots age out, they are the off-host copy; after
+  that, the on-host directories are the only copy.
+- `scripts/prune-conversations.sh` (the `haven-prune` timer) moves stale
+  conversations to a quarantine root and deletes quarantine runs older than
+  `HAVEN_PRUNE_QUARANTINE_RETENTION_DAYS` (default 90). With OpenHands
+  retired, that deletion would remove retained conversations without a new
+  approval. The retirement change must therefore stop the sweep from moving or
+  deleting OpenHands conversations, for example by disabling the timer. Data
+  already in the quarantine root is left as it is.
+- Removing the service drops the host Docker socket mount and the
+  `172.17.0.1:${OPENHANDS_PORT}` bind. The status container keeps its own
+  socket mount; that is out of scope here.
+
+## Change plan
+
+Each step is a separate PR and needs its own implementation approval.
+
+1. **This record** (documentation only).
+2. **Runtime retirement** (after #383 merges): remove `haven-openhands` from
+   the deploy path, `install.sh`, `doctor.sh`, backup and restore,
+   `collect-diagnostics.sh`, the status service (`OPENHANDS_URL`), the Hermes
+   overlay and `coder-net`, `scripts/sandbox-firewall.sh`, the prune timer, and
+   the tests that cover them. Keep the data in decision 2. After the owner
+   merge and deployment, confirm on the host that `haven-openhands` is gone,
+   Canvas and Hermes are healthy, and `doctor.sh` has no false warnings.
+   Removing the container from a running host needs the owner on the host, as
+   Compose otherwise treats it as an orphan.
+3. **CI and image publication** (lane B): retire
+   `.github/workflows/sandbox-image.yml`, the Dependabot entry for
+   `/openhands/agent-server`, and the overlay's `docker compose config` steps
+   in `validate.yml`, then the overlay file, `openhands/agent-server/`,
+   `openhands/scripts/openhands-control.sh` and stale documentation. Canvas
+   files under `openhands/` stay.
+4. **Data deletion**: only with a later, separate owner approval.
+
+## Reference inventory (main at 47b49eb, 2026-12-19)
+
+| Area | Files |
+| --- | --- |
+| Service definition | `openhands/docker-compose.openhands.yml`, `openhands/agent-server/Dockerfile`, `openhands/sandbox-gitconfig`, `openhands/scripts/openhands-control.sh`, `openhands/prompts/` |
+| Compose and Hermes | `docker-compose.yml`, `docker-compose.yml.tmpl` (`coder-net`, `OPENHANDS_URL`), `hermes/docker-compose.hermes.yml` (`/workspace`, `/agent-repo`, `coder-net`) |
+| Deploy and host | `install.sh`, `scripts/bootstrap.sh`, `scripts/deploy-host.py`, `scripts/deploy-image-gate.sh`, `scripts/setup-agent-workspace.sh`, `scripts/lib/haven-env.sh`, `scripts/lib/installer-env-render.sh`, `.env.example` |
+| Firewall | `scripts/sandbox-firewall.sh` |
+| Health and diagnostics | `doctor.sh`, `collect-diagnostics.sh` |
+| Backup and restore | `backup/backup.sh`, `backup/restore.sh`, `backup/backup-containers.sh`, `backup/README.md`, `scripts/prune-conversations.sh`, `deploy/haven-prune.service` |
+| CI and publication | `.github/workflows/sandbox-image.yml`, `.github/workflows/validate.yml`, `.github/dependabot.yml`, `.github/CICD.md`, `scripts/ci-parity.sh`, `.ip-literal-allowlist` |
+| Tests | About 30 `scripts/test-*` files, including `test-backup.sh`, `test-doctor-*.sh` and `test-agent-image-*.sh` |
+| Documentation | `README.md`, `SECURITY.md`, `SECURITY_SUMMARY.md`, `openhands/README.md`, `hermes/README.md`, `docs/TROUBLESHOOTING.md` and the identity and rename inventories |

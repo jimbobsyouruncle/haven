@@ -126,6 +126,7 @@
 - docs/haven/adr/0009-web-admin-console.md - ADR-0009 — Owner-only web admin console and host agent
 - docs/haven/adr/0010-secret-guard-integrity.md - ADR-0010 — Secret-guard integrity against the Hermes runtime uid
 - docs/haven/adr/0011-persona-encryption-at-rest.md - ADR-0011 — Per-persona encryption at rest and crypto-erase
+- docs/haven/adr/0012-retire-legacy-openhands.md - ADR-0012 — Retire the legacy OpenHands 1.10 runtime
 ## docs/haven/identity
 
 - docs/haven/identity/CONFIGURATION.md - Canonical source and configuration handoff
