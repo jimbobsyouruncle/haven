@@ -1,5 +1,11 @@
 # ---------------------------------------------------------------------------
 # FILE: openhands/docker-compose.openhands.yml
+#
+# RETIRED (ADR-0012, #292): this overlay is no longer part of any deployed
+# Compose file set, and the coder-net network it joins no longer exists in
+# docker-compose.yml. It is kept only so a revert of the retirement restores
+# it intact; a later change removes it. Do not start it.
+#
 # PURPOSE (plain English):
 #   Runs OpenHands, the agent that maintains this project's code for you.
 #   It is an OVERLAY: it adds one service to the main docker-compose.yml rather

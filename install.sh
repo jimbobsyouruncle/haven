@@ -26,8 +26,9 @@
 #      true) in .env, or pass --wake-runpod for a single run. Off by default.
 #   8. Creates the data folders if they do not exist (never overwrites them).
 #   9. Writes the .env file with locked-down permissions.
-#  10. Starts the core stack, OpenHands, Hermes Agent, and status reverse proxy,
-#      then closes the sandbox port exposure with DOCKER-USER drops.
+#  10. Starts the core stack, Hermes Agent, and status reverse proxy, retires
+#      what is left of the legacy OpenHands runtime (ADR-0012), then closes the
+#      sandbox port exposure with DOCKER-USER drops.
 #  11. Verifies local DNS resolution for your subdomains and gives exact Pi-hole rules.
 #
 # HOW TO RUN IT:
@@ -1403,15 +1404,15 @@ fi
 # STEP 9. Launch
 # ---------------------------------------------------------------------------
 hr
-log "Preparing the OpenHands workspace..."
-if (( NON_INTERACTIVE )); then
-  "${APP_DIR}/scripts/setup-agent-workspace.sh" --non-interactive \
-    || warn "Agent workspace setup failed; OpenHands will not start until it exists."
-else
-  "${APP_DIR}/scripts/setup-agent-workspace.sh" \
-    || warn "Agent workspace setup failed; OpenHands will not start until it exists."
-fi
-
+# The legacy OpenHands workspace is no longer prepared or refreshed: the
+# runtime that used it is retired (ADR-0012) and Hermes no longer mounts it.
+# The clone, its conversations and OPENHANDS_STATE_DIR stay in place untouched;
+# deleting them is a separate, owner-approved step.
+#
+# grant_workspace_git_acl below has no caller since then. It is kept, with its
+# fixture test (scripts/test-workspace-git-acl.sh), until the workspace tooling
+# is removed with the rest of the legacy files.
+#
 # Keep the workspace .git writable by the account that runs workspace git.
 # setup-agent-workspace.sh runs that git as HAVEN_UID (through runuser when
 # root) or, with no HAVEN_UID, as the invoking account: STATUS_UID in both
@@ -1444,35 +1445,6 @@ grant_workspace_git_acl() { # <workspace> <runtime uid> [command prefix, e.g. su
   "$@" setfacl -R -P -d -m "u:${ruid}:rwx" "$git_dir" || return 1
 }
 
-prepare_openhands_workspace() {
-  # -n: fail instead of prompting for a password, so CI never hangs.
-  local SUDO=(sudo)
-  if (( NON_INTERACTIVE )); then SUDO=(sudo -n); fi
-  if ! command -v setfacl >/dev/null 2>&1; then
-    "${SUDO[@]}" apt-get install -y acl || return 1
-  fi
-  local img="${OPENHANDS_AGENT_IMAGE_REPOSITORY:-ghcr.io/jimbobsyouruncle/openhands-agent-server-hybrid}:${OPENHANDS_AGENT_IMAGE_TAG:-1.37.1-python-hybrid.3}"
-  docker pull -q "$img" >/dev/null || return 1
-  local uid
-  uid="$(docker run --rm --entrypoint id "$img" -u openhands)" || return 1
-  [[ -d "$OPENHANDS_WORKSPACE/.git" ]] || return 1
-  mkdir -p "$OPENHANDS_WORKSPACE/project" "$OPENHANDS_WORKSPACE/conversations"
-  # The overlay bind-mounts this file at /etc/gitconfig. The mount source must
-  # exist before docker starts the sandbox, or docker creates a DIRECTORY in its
-  # place. 0644 so the sandbox uid can read it; re-running rewrites it.
-  install -m 0644 "${APP_DIR}/openhands/sandbox-gitconfig" \
-    "$OPENHANDS_WORKSPACE/.sandbox-gitconfig" || return 1
-  "${SUDO[@]}" chown -R "${STATUS_UID}:${STACK_GID}" "$OPENHANDS_WORKSPACE/project" "$OPENHANDS_WORKSPACE/conversations" "$OPENHANDS_WORKSPACE/.sandbox-gitconfig" || return 1
-  "${SUDO[@]}" setfacl -R -m "u:${uid}:rwx" "$OPENHANDS_WORKSPACE" || return 1
-  "${SUDO[@]}" setfacl -R -d -m "u:${uid}:rwx" "$OPENHANDS_WORKSPACE" || return 1
-  grant_workspace_git_acl "$OPENHANDS_WORKSPACE" "$STATUS_UID" "${SUDO[@]}" \
-    || warn "Workspace .git ACL for runtime uid ${STATUS_UID} not applied; workspace refreshes may fail with 'insufficient permission'. Re-run ./install.sh with sudo, then check with ./doctor.sh"
-  # Keep agent runtime folders out of the clone's git status
-  local ex="$OPENHANDS_WORKSPACE/.git/info/exclude" d
-  for d in conversations/ project/ .sandbox-gitconfig; do grep -qxF "$d" "$ex" 2>/dev/null || echo "$d" >> "$ex"; done
-  ok "OpenHands workspace ready for sandbox uid ${uid}."
-}
-prepare_openhands_workspace || warn "OpenHands workspace ACLs not applied (needs sudo). Re-run ./install.sh interactively, then check with ./doctor.sh"
 
 # ---------------------------------------------------------------------------
 # STEP 9a. Install and enable the boot firewall unit
@@ -1707,13 +1679,17 @@ install_deploy_polkit_rule() {
 # ---------------------------------------------------------------------------
 # STEP 9a-2. Install and enable the prune units (conversations and Docker cache)
 # ---------------------------------------------------------------------------
-# Two timers, two independent daily jobs, installed together:
-#   * haven-prune.timer        (04:20) quarantines stale OpenHands
-#     conversations. It QUARANTINES and never deletes them. install.sh also runs
-#     the script once after the stack is up (run_prune_catch_up), catch-up only.
+# One daily job:
 #   * haven-docker-prune.timer (04:35) caps the Docker BUILD CACHE so
 #     repeated rebuilds of the multi-GB stack images cannot fill the disk. It is
 #     cache only: no images, containers, volumes or bind-mounted data.
+#
+# RETIRED (ADR-0012): haven-prune.timer (04:20) moved stale OpenHands
+# conversations to a quarantine root and deleted quarantine runs older than
+# its retention window. The OpenHands conversations are now retained data, so
+# the conversation prune is no longer installed or run, and an installed
+# timer is stopped and disabled (retire_conversation_prune). Its unit files
+# are left on disk; nothing in the quarantine root is touched.
 #
 # UNCONDITIONAL: this is not gateable and must never appear inside the backup
 # gate, because pruning is unrelated to whether backups are configured. It sits
@@ -1728,19 +1704,18 @@ install_deploy_polkit_rule() {
 install_prune_scheduler() {
   local unit timer
   local unit_dir="${HAVEN_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
-  local units=(haven-prune.service haven-prune.timer \
-               haven-docker-prune.service haven-docker-prune.timer)
-  local timers=(haven-prune.timer haven-docker-prune.timer)
+  local units=(haven-docker-prune.service haven-docker-prune.timer)
+  local timers=(haven-docker-prune.timer)
 
   if [[ "$(id -u)" != "0" ]]; then
     warn "The prune units need root to install into ${unit_dir}; not calling sudo."
-    warn "Re-run ./install.sh as root so the daily conversation prune is scheduled."
+    warn "Re-run ./install.sh as root so the daily Docker build-cache prune is scheduled."
     event "prune_schedule_failed" "reason=not_root"
     return 0
   fi
 
   if ! command -v systemctl >/dev/null 2>&1; then
-    warn "systemctl is unavailable; install and enable haven-prune.timer by hand."
+    warn "systemctl is unavailable; install and enable haven-docker-prune.timer by hand."
     event "prune_schedule_failed" "reason=systemctl_missing"
     return 0
   fi
@@ -1802,32 +1777,32 @@ install_prune_scheduler() {
     fi
   done
 
-  ok "Installed and enabled haven-prune.timer (daily conversation prune) and haven-docker-prune.timer (daily Docker build-cache cap)."
+  ok "Installed and enabled haven-docker-prune.timer (daily Docker build-cache cap)."
   event "prune_schedule_installed"
   return 0
 }
 
-# Catch-up prune: the timer above is the primary mechanism. This one-shot call
-# exists only for a host that was off or had not re-deployed for a while, so the
-# tree is swept once after the stack comes up. It never dies and never changes
-# this script's exit status.
-run_prune_catch_up() {
-  local script="${APP_DIR}/scripts/prune-conversations.sh"
-
-  if [[ ! -f "$script" ]]; then
-    warn "Catch-up prune skipped: ${script} is not installed."
-    event "prune_catch_up_skipped" "reason=script_missing"
+# Stop and disable the retired conversation prune timer (ADR-0012) where an
+# earlier deploy installed it, so it can no longer move or delete retained
+# OpenHands conversations. The unit files stay on disk. Like the scheduler
+# above it never calls sudo, never dies and never changes the exit status.
+retire_conversation_prune() {
+  local unit_dir="${HAVEN_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
+  local timer=haven-prune.timer
+  [[ -e "${unit_dir}/${timer}" ]] || return 0
+  if [[ "$(id -u)" != "0" ]] || ! command -v systemctl >/dev/null 2>&1; then
+    warn "${timer} is installed but could not be disabled (needs root and systemctl). Re-run ./install.sh as root."
+    event "prune_retire_failed" "reason=not_root_or_no_systemctl"
     return 0
   fi
-
-  if ! bash "$script"; then
-    warn "Catch-up prune failed; the daily timer will retry. Nothing was deleted."
-    event "prune_catch_up_failed"
+  # --now stops a running timer as part of the disable.
+  if ! systemctl disable --now "$timer" >/dev/null 2>&1; then
+    warn "Could not disable ${timer}; the retired conversation prune may still run."
+    event "prune_retire_failed" "reason=disable"
     return 0
   fi
-
-  ok "Catch-up conversation prune completed (quarantine only)."
-  event "prune_catch_up_completed"
+  ok "Stopped and disabled the retired ${timer}; OpenHands conversations are kept in place."
+  event "prune_retired"
   return 0
 }
 
@@ -2048,6 +2023,7 @@ install_firewall_unit || true
 install_deploy_unit || true
 install_deploy_polkit_rule || true
 install_prune_scheduler || true
+retire_conversation_prune || true
 install_admin_agent || true
 
 if (( NO_START )); then
@@ -2063,7 +2039,6 @@ COMPOSE=(
   --env-file "$ENV_FILE"
   --project-directory "$APP_DIR"
   -f "$APP_DIR/docker-compose.yml"
-  -f "$APP_DIR/openhands/docker-compose.openhands.yml"
   -f "$APP_DIR/hermes/docker-compose.hermes.yml"
 )
 # The haven-admin console overlay (ADR-0009, #378), only behind the Haven login:
@@ -2228,6 +2203,46 @@ fi
 PHASE_UP=$(( SECONDS - _phase_mark )); _phase_mark=$SECONDS
 event "stack_started"
 
+# ---------------------------------------------------------------------------
+# STEP 9a-5. Retire what is left of the legacy OpenHands runtime (ADR-0012)
+# ---------------------------------------------------------------------------
+# `compose up --remove-orphans` above already removed haven-openhands: its
+# overlay is no longer in the file set. Two leftovers remain on a host that
+# ran it:
+#   * sandboxes it started outside Compose (oh-agent-server*). They are only
+#     STOPPED, never removed, so nothing in them is lost. Canvas has no Docker
+#     socket and starts no containers, so the name cannot match its work.
+#   * the internal haven-coder network, now without members. `docker network
+#     rm` refuses a network that still has an attached container, so it is
+#     only ever removed empty. This runs before the firewall apply below, which
+#     then drops the rules of the removed bridge.
+# Best effort: a failure warns and never fails the deploy.
+retire_legacy_openhands() {
+  local sandboxes
+  sandboxes="$(docker ps -q --filter name=oh-agent-server 2>/dev/null)" || sandboxes=""
+  if [[ -n "$sandboxes" ]]; then
+    # shellcheck disable=SC2086 # one container id per word
+    if docker stop $sandboxes >/dev/null 2>&1; then
+      ok "Stopped the retired OpenHands sandbox container(s); they are kept, not removed."
+      event "legacy_sandboxes_stopped"
+    else
+      warn "Could not stop every retired OpenHands sandbox. Check: docker ps --filter name=oh-agent-server"
+      event "legacy_sandboxes_stop_failed"
+    fi
+  fi
+  if docker network inspect haven-coder >/dev/null 2>&1; then
+    if docker network rm haven-coder >/dev/null 2>&1; then
+      ok "Removed the retired haven-coder network."
+      event "legacy_network_removed"
+    else
+      warn "The retired haven-coder network still has a member and was kept. Check: docker network inspect haven-coder"
+      event "legacy_network_kept"
+    fi
+  fi
+  return 0
+}
+retire_legacy_openhands || true
+
 # STEP 9a-4: verify the image-layer guard now that hermes-agent runs. Legacy
 # per-profile copies from earlier revisions are left in place: they are inert
 # under the image layer and keep a rollback to the previous revision working.
@@ -2367,7 +2382,6 @@ wait_for "open-webui"   "http://127.0.0.1:3000/health"    600 || HEALTH_FAILED=1
 # exits non-zero instead of logging install_success. 300 s covers a cold first
 # start on the Pi (a first run builds and imports the agent tree).
 wait_for "hermes-agent" "http://127.0.0.1:${HERMES_PORT:-8501}" 300 || HEALTH_FAILED=1
-wait_for "openhands"    "http://127.0.0.1:${OPENHANDS_PORT:-3001}" 240 || warn "OpenHands initializing..."
 # With TLS on, port 80 is redirect-only (B77), so the readiness probe must hit
 # the certificate-bearing status name over HTTPS and refuse a 3xx. The one
 # exception is the apex-login redirect: forward_auth answers every vhost,
@@ -2966,12 +2980,10 @@ event "install_success" \
 hr
 ok "Control plane stack is up."
 
-if [[ "${HAVEN_DESIRED_DEPLOY:-0}" != 1 ]]; then run_prune_catch_up || true; fi
-
 # Section 7.4: ONE set of names, not two. With TLS on the certificate-bearing
 # names are printed and the old http://<LOCAL_DOMAIN> block is gone; with TLS
-# off this output is byte-identical to before. The OpenHands row below stays
-# loopback in both cases: it is reachable only through the SSH tunnel.
+# off this output is byte-identical to before, apart from the OpenHands row and
+# tunnel step, which went with the retired runtime (ADR-0012).
 if tls_is_on; then
   url_scheme="https"
   url_domain="${TLS_DOMAIN}"
@@ -2981,7 +2993,6 @@ else
 fi
 printf '\n    Service Hub  : %s://%s/hub\n' "${url_scheme}" "${url_domain}"
 printf '    Open WebUI   : %s://%s\n' "${url_scheme}" "${url_domain}"
-printf '    OpenHands    : SSH tunnel to http://127.0.0.1:%s\n' "${OPENHANDS_PORT:-3001}"
 printf '    Hermes Agent : %s://hermes.%s\n' "${url_scheme}" "${url_domain}"
 printf '    Status Page  : %s://status.%s\n' "${url_scheme}" "${url_domain}"
 printf '    Ollama API   : %s://%s/ollama/\n' "${url_scheme}" "${url_domain}"
@@ -3007,7 +3018,4 @@ fi
 printf '\n  Next steps:\n'
 printf '    1. Open %s://%s and log in / set up admin\n' "${url_scheme}" "${url_domain}"
 printf '    2. Open %s://hermes.%s to view persistent memories and skills\n' "${url_scheme}" "${url_domain}"
-printf '    3. From your client, run: ssh -N -L 127.0.0.1:%s:127.0.0.1:%s %s@%s\n' \
-  "${OPENHANDS_PORT:-3001}" "${OPENHANDS_PORT:-3001}" "${USER}" "${PI_HOST}"
-printf '       Then open http://127.0.0.1:%s for OpenHands\n' "${OPENHANDS_PORT:-3001}"
-printf '    4. Check stack health at %s://status.%s or run ./doctor.sh\n\n' "${url_scheme}" "${url_domain}"
+printf '    3. Check stack health at %s://status.%s or run ./doctor.sh\n\n' "${url_scheme}" "${url_domain}"

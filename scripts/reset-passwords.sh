@@ -69,7 +69,6 @@ ENV_FILE="$HAVEN_STACK_ENV_FILE"
 HERMES_CONFIG="${HAVEN_HERMES_DATA_DIR}/config.yaml"
 COMPOSE=(docker compose -p haven --env-file "$ENV_FILE" --project-directory "$APP_DIR"
          -f "$APP_DIR/docker-compose.yml"
-         -f "$APP_DIR/openhands/docker-compose.openhands.yml"
          -f "$APP_DIR/hermes/docker-compose.hermes.yml")
 
 AUTH_CONTAINER="haven-auth"

@@ -11,8 +11,8 @@ PURPOSE (plain English):
       (a) TLS on: the hub and the status page print https://<TLS_DOMAIN>,
           https://hermes.<TLS_DOMAIN> and https://status.<TLS_DOMAIN>, and no
           http:// URL for those hosts survives anywhere in either page;
-      (b) TLS on: the OpenHands row is still the loopback SSH-tunnel address,
-          byte-unchanged -- it never routes through the URL helper;
+      (b) the retired OpenHands loopback SSH-tunnel row (ADR-0012) is gone
+          from the hub, TLS on and off;
       (c) TLS on with an EMPTY TLS_DOMAIN: the domain falls back to
           LOCAL_DOMAIN, so no URL renders as "https://." or "https://hermes.";
       (d) TLS off: the URLs are exactly today's http://<LOCAL_DOMAIN>,
@@ -40,11 +40,12 @@ FAIL = 0
 
 LOCAL = "jarvis.lan"
 PUBLIC = "daemonhub.dev"
-# The OpenHands row must never move off loopback; only the SSH tunnel reaches it.
+# The retired OpenHands row (ADR-0012) must not come back.
 LOOPBACK = "127.0.0.1"
 TUNNEL_ROW = "<code>http://%s:3001 via SSH tunnel</code>" % LOOPBACK
-# Every http:// URL left in a TLS-on page must be that loopback tunnel address.
-LOOPBACK_URL_RE = re.compile(r"http://(?!127\.0\.0\.1:3001)")
+# No http:// URL may be left in a TLS-on page; the OpenHands loopback tunnel
+# that used to be the one exception is retired.
+LOOPBACK_URL_RE = re.compile(r"http://")
 # Any https:// host, so a truncated one ("hermes.") is caught by label count.
 HTTPS_HOST_RE = re.compile(r"https://([^\s\"'<>)/]+)")
 
@@ -166,10 +167,11 @@ check("TLS on: hub links the admin console",
       f'<a href="https://admin.{PUBLIC}/">Admin</a>' in hub, True)
 check("TLS on: status page has no admin link", "admin." in status, False)
 
-if TUNNEL_ROW in hub:
-    ok("TLS on: hub keeps the loopback OpenHands SSH-tunnel row, byte-unchanged")
+# The legacy OpenHands runtime is retired (ADR-0012): no tile, no tunnel row.
+if TUNNEL_ROW in hub or "OpenHands" in hub:
+    bad("TLS on: hub still lists the retired OpenHands SSH-tunnel row")
 else:
-    bad("TLS on: hub lost the loopback OpenHands SSH-tunnel row")
+    ok("TLS on: hub no longer lists the retired OpenHands row")
 
 bad_hosts = [h for h in HTTPS_HOST_RE.findall(hub) if h.count(".") < 1 or h.endswith(".")]
 if bad_hosts:
@@ -219,15 +221,13 @@ for suffix in ("/ollama/", "/health"):
     else:
         bad(f"TLS off: hub is missing today's {url}")
 
-# Every http:// URL in the TLS-off hub must be an apex/LOCAL_DOMAIN name; the
-# one exception is the loopback OpenHands tunnel.
+# Every http:// URL in the TLS-off hub must be an apex/LOCAL_DOMAIN name.
 off_http = re.findall(r"http://([^\s\"'<>)/]+)", hub_off)
-loopback_host = f"{LOOPBACK}:3001"
-stray = [h for h in off_http if not (h == LOCAL or h.endswith("." + LOCAL) or h == loopback_host)]
+stray = [h for h in off_http if not (h == LOCAL or h.endswith("." + LOCAL))]
 if stray:
     bad(f"TLS off: hub prints unexpected http:// host(s) {sorted(set(stray))}")
 else:
-    ok("TLS off: every http:// host in the hub is a LOCAL_DOMAIN name or the loopback tunnel")
+    ok("TLS off: every http:// host in the hub is a LOCAL_DOMAIN name")
 
 check("TLS off: hub has no admin console link", ">Admin</a>" in hub_off, False)
 
@@ -249,10 +249,11 @@ for page_name, page in off_pages.items():
     else:
         ok(f"TLS off: {page_name} emitted no https:// URL")
 
-if TUNNEL_ROW in hub_off:
-    ok("TLS off: hub keeps the loopback OpenHands SSH-tunnel row, byte-unchanged")
+# The legacy OpenHands runtime is retired (ADR-0012): no tile, no tunnel row.
+if TUNNEL_ROW in hub_off or "OpenHands" in hub_off:
+    bad("TLS off: hub still lists the retired OpenHands SSH-tunnel row")
 else:
-    bad("TLS off: hub lost the loopback OpenHands SSH-tunnel row")
+    ok("TLS off: hub no longer lists the retired OpenHands row")
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

@@ -308,8 +308,6 @@ rebuilds. The gate never records a cause for a mismatch; treat a mismatch as
 | *none (baked into the image)* | `/app` | **read-only to the runtime uid** | The pinned Hermes WebUI code (the container PID 1). Root-owned; byte-compiled at build. `.git` is removed, so it carries no checkout fingerprint. |
 | `${HAVEN_DATA_DIR}/hermes_data` | `/root/.hermes` | read-write | Persistent memory, SQLite state, FTS5 indexes and acquired skills. With the default layout this is `./hermes_data` under the deployment directory — see the gaps below. The image's own `/root/.hermes` is empty; the code is not stored here. |
 | `${HAVEN_DATA_DIR}/hermes_data/workspace` | `/root/workspace` | read-write | Persistent WebUI workspace; the same host folder the container also sees at `/root/.hermes/workspace`. |
-| `${OPENHANDS_WORKSPACE}` | `/workspace` | **read-only** | The OpenHands clone. Read-only so Hermes can read code without editing it. |
-| `${OPENHANDS_WORKSPACE}` | `/agent-repo` | **read-only** | The same clone again, under a name that makes its purpose explicit: the read-only view of the OpenHands working clone. Writes here fail inside the container. |
 | `${AGENT_REPOS_DIR}` | `/agent-repos` | **read-only** | The agent repo reference tree: one read-only clone of every non-fork repo you own, each on its own default branch, built by `scripts/sync-agent-repos.sh`. Defaults to `${HOME}/hybrid-ai-repos` when unset. |
 
 `${OPENHANDS_WORKSPACE}` is required. If it is unset, compose fails loudly with:
@@ -329,10 +327,10 @@ containers.
 
 ## The read-only agent repo reference tree (`/agent-repos`)
 
-The OpenHands clone at `/workspace` and `/agent-repo` is a single repository, left on whatever
-`ai/*` branch OpenHands last used. Hermes often needs a stable view of **all** your
-repositories, each on its default branch, so a second, separate tree is mounted read-only at
-`/agent-repos`.
+Hermes reads repository code only from this tree. It gives a stable view of **all** your
+repositories, each on its default branch, mounted read-only at `/agent-repos`. (The legacy
+OpenHands clone mounts at `/workspace` and `/agent-repo` were removed with that retired
+runtime, [ADR-0012](../docs/haven/adr/0012-retire-legacy-openhands.md).)
 
 `scripts/sync-agent-repos.sh` builds and maintains that tree under `AGENT_REPOS_DIR`
 (default `${HOME}/hybrid-ai-repos`):
@@ -429,12 +427,10 @@ user logged out, `sudo loginctl enable-linger "$USER"`. Or a crontab line:
 | Network | Defined in | Members | Why |
 |---|---|---|---|
 | `hybrid-ai` (the compose default) | `docker-compose.yml` | every service | Normal service-to-service traffic. |
-| `coder-net` (`internal: true`) | `docker-compose.yml` | `hermes` and `openhands` only | Hermes reaches the OpenHands API at `http://openhands:3000` by service name. |
 
-`coder-net` is `internal: true`: Docker gives it no route off the host. A container on it can
-reach the other members, and nothing else — no LAN, no internet, no published host ports. It
-adds no host port binds. `doctor.sh` checks that `coder-net` is internal and that it carries
-exactly `hermes-agent` and `hybrid-ai-openhands`.
+Hermes joins only the shared stack network. The internal `coder-net` network, which existed
+only so Hermes could reach the legacy OpenHands API, was removed with that retired runtime
+(ADR-0012).
 
 ---
 
@@ -641,7 +637,6 @@ Referenced by name only; values live in `.env`, which is gitignored.
 | Name | Read by | Purpose |
 |---|---|---|
 | `HAVEN_HERMES_HOME_DIR` | `backup/backup.sh`, `backup/restore.sh`, `scripts/lib/haven-env.sh` | The per-user Hermes home the system-mode backup captures. Default `$HOME/.hermes`; the host bootstrap sets it to `/var/lib/hybrid-ai/hermes-home`, created empty and owned by the `hybrid-ai` account. |
-| `OPENHANDS_WORKSPACE` | `docker-compose.hermes.yml` | Host path mounted at `/workspace` and `/agent-repo`. Required. |
 | `AGENT_REPOS_DIR` | `docker-compose.hermes.yml`, `scripts/sync-agent-repos.sh` | Host path of the agent repo reference tree, mounted at `/agent-repos` read-only. Defaults to `${HOME}/hybrid-ai-repos` when unset. |
 | `AGENT_REPOS_OWNER` | `scripts/sync-agent-repos.sh` | Account whose owned, non-fork repos are inventoried. Blank means: derive it from the owner in this clone's git origin URL. |
 | `AGENT_REPOS_MANIFEST` | `scripts/sync-agent-repos.sh` | Optional local manifest of private repos. Blank means `./agent-repos.local`. |
@@ -722,32 +717,10 @@ unless you confirm interactively or pass `--restart-hermes`.
 
 ---
 
-## Reaching OpenHands from Hermes
+## Reaching OpenHands from Hermes (retired)
 
-Over `coder-net`, from inside the `hermes-agent` container, the OpenHands API answers at:
-
-```
-http://openhands:3000
-```
-
-**Can a job be created and followed to completion with only that URL?**
-
-Yes. Creating a job and following it — status, event stream and per-file diff — are all served
-by the OpenHands app REST API at `http://openhands:3000` over `coder-net`:
-
-- **Creating a job** against the OpenHands API over `http://openhands:3000` works: it is a
-  REST call to the app server, which is the member of `coder-net`. The start-tasks route
-  creates the job.
-- **Following a job** uses the same app API: `GET /api/v1/app-conversations` lists the
-  conversations, the start-tasks route reports their status, and `events/search` streams the
-  events and per-file diff. The builder follows a whole run this way, reading it from inside
-  the `hermes-agent` container. The sandbox agent-server is not needed for this.
-
-The sandbox agent-server host port is published by the sandbox on the host and is **not**
-reachable from the Hermes container. It is not needed to follow a job.
-
-No route, bind, or network was added, and none is needed. Any change to narrow the sandbox
-ports belongs to a later phase.
+The legacy OpenHands runtime is retired (ADR-0012): Hermes no longer reaches an OpenHands API,
+and no Hermes workflow depends on one. Agent Canvas is the coding path.
 
 ---
 
@@ -761,7 +734,6 @@ something this change introduced. They are addressed in a later phase.
 | Hermes ports bind all interfaces | `8501` and `8642` are published on `0.0.0.0`, so anyone on the LAN or tailnet can reach them. | Narrowing the binds is out of scope; this change adds no binds and does not widen any. |
 | Hermes mounts the deployment directory read-write | `./hermes_data` is a subdirectory of the deployment directory, mounted read-write at `/root/.hermes`. | The memory store must be writable; relocating it is a later phase. |
 | Hermes runs as root | **Fixed in the image.** `hermes/Dockerfile` creates a dedicated `hermes` group/user and ends with `USER ${HAVEN_UID}:${HAVEN_GID}` (default `10001`); the compose overlay passes the ids through from `.env`, sets `user:`, and pins `no-new-privileges`. A host keeps the legacy uid 0 until the account migration sets `HAVEN_UID`. | Merging needs no admin action: unset keeps uid 0. |
-| OpenHands sandbox ports publish on all interfaces | Sandboxes created by OpenHands publish their agent-server port on the host. Adjacent to this service, not part of it. | Later phase. |
 
 ---
 
@@ -772,7 +744,8 @@ build sandbox and no `.env` exists there). The compose configuration was validat
 it, and `doctor.sh` was syntax-checked. The post-recreate checks — `docker network inspect
 coder-net` showing exactly two members, a write test against `/agent-repo` failing, a request
 from Hermes to `http://openhands:3000` succeeding, and `./doctor.sh` green — were **not**
-run here; run them on the Pi after `./install.sh`.
+run here. Those network and clone checks no longer apply: `coder-net`, the clone mounts and
+the OpenHands API were retired (ADR-0012).
 
 The CLI-tooling and PM install-state change is also a build-only edit; the image was not built
 here. Verify after merge on the Pi: a plain dispatch prints no install-out-of-sync banner,
@@ -784,8 +757,7 @@ children, `scripts/test-backup.sh` runs to completion, and
 
 ## Related documentation
 
-- [`../openhands/README.md`](../openhands/README.md) — the OpenHands service, its workspace
-  clone, and the shared `coder-net` network.
-- [`../SECURITY.md`](../SECURITY.md) — the `172.17.0.1` webhook exception and the read-only
-  mount.
+- [`../docs/haven/adr/0012-retire-legacy-openhands.md`](../docs/haven/adr/0012-retire-legacy-openhands.md)
+  — the retirement of the legacy OpenHands runtime, its network and its clone mounts.
+- [`../SECURITY.md`](../SECURITY.md) — container networking and the read-only mount.
 - [`../README.md`](../README.md) — architecture, networks and ports.
