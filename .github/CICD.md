@@ -233,26 +233,34 @@ No workflow regenerates or commits the maps after merge. The former post-merge c
 
 The `main` ruleset requires an up-to-date branch, so each merge leaves every
 other open PR behind. `workflows/pr-update-train.yml` updates only the next
-one. It runs on every push to `main` and on manual `workflow_dispatch` from
-`main`:
+one. It runs when **Deploy Control Plane** completes for a push to `main`, and
+on manual `workflow_dispatch` from `main`:
 
-1. List open, non-draft PRs into `main` from this repository that have
+1. **Deploy gate.** Read the Deploy Control Plane run for the current `main`
+   SHA (with the job's read-only `GITHUB_TOKEN`, `actions: read`). Continue
+   only if it succeeded or was skipped. If it is queued or running, or no run
+   exists yet, stop; its completion starts the train again. If it failed, was
+   cancelled or timed out, stop with a warning and a step summary: the train is
+   **paused**, so auto-merge cannot stack more changes on a half-updated host.
+   A successful **Re-run all jobs** of that deploy, or the deploy of a fix the
+   owner merges, resumes it.
+2. List open, non-draft PRs into `main` from this repository that have
    auto-merge enabled, oldest first.
-2. Skip a PR that is up to date with a failed, cancelled or otherwise
+3. Skip a PR that is up to date with a failed, cancelled or otherwise
    unsuccessful required check (`Check agent context maps`, `Security & SAST
    gate`), so it cannot stall the train.
-3. Stop if a PR is up to date and its required checks are pending, not yet
+4. Stop if a PR is up to date and its required checks are pending, not yet
    started or green. It is in flight, and auto-merge lands it.
-4. Otherwise call `PUT /pulls/{n}/update-branch` with `expected_head_sha` on
+5. Otherwise call `PUT /pulls/{n}/update-branch` with `expected_head_sha` on
    the first PR that is behind, then stop. Its checks run once. Its merge
-   pushes `main` and starts the next run.
-5. On a merge conflict, label the PR `needs-update`, comment once and try the
+   pushes `main`, deploys, and that deploy's completion starts the next run.
+6. On a merge conflict, label the PR `needs-update`, comment once and try the
    next PR. The label is removed once the PR updates cleanly or is up to date.
    If the head moved during the call, the run stops; the next merge or a
    manual run retries. Any other API error fails the run.
 
-The job has no checkout, runs no PR code and gives `GITHUB_TOKEN` no
-permissions. It has no `pull_request` or `pull_request_target` trigger, so a
+The job has no checkout, runs no PR code and gives `GITHUB_TOKEN` only
+`actions: read`, used for the deploy gate. It has no `pull_request` or `pull_request_target` trigger, so a
 branch cannot run its own copy of the workflow with the token. The token is
 released only by the `pr-update-train` environment, whose deployment branch
 policy allows `main` only. Without the secret the run logs a notice and
@@ -261,7 +269,8 @@ fake `gh` offline; `validate.yml` and `scripts/ci-parity.sh` run it.
 
 Limits: the token has no **Workflows** permission, so when `main` has changed
 a file under `.github/workflows/` since a PR's base, GitHub refuses that PR's
-update and the run fails. Click **Update branch** on that PR by hand; its merge
+update and the run fails. Because each merge waits for its deploy (about 10 to
+60 minutes on Jarvis), the train lands at most one PR per deploy. Click **Update branch** on that PR by hand; its merge
 restarts the train. Enabling auto-merge does not start the train. When no PR is in flight,
 click **Update branch** on the first PR once or run the workflow manually. An
 up-to-date green PR that auto-merge cannot merge, for example one blocked by
