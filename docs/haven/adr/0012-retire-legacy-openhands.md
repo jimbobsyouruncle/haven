@@ -3,9 +3,9 @@
 **Status:** Owner decisions recorded on
 [issue #292](https://github.com/jimbobsyouruncle/haven/issues/292) on
 2026-12-19. This document records them, the rollback and data-retention
-disposition, and the plan for the change. **Nothing here is implemented,
-deployed or runtime-verified.** The legacy `haven-openhands` service is still
-defined in `openhands/docker-compose.openhands.yml` on `main`.
+disposition, and the plan for the change. Step 2 of the change plan (runtime
+retirement) is implemented in source; see "Implementation status" below.
+**Nothing here is deployed or runtime-verified.**
 **Related:** [HAVEN-OPS-016](../DECISIONS.md),
 [ADR-0006](0006-installation-root.md) (deployment and rollback policy),
 [ADR-0008](0008-persona-runtime-isolation.md),
@@ -80,8 +80,9 @@ Each step is a separate PR and needs its own implementation approval.
    the tests that cover them. Keep the data in decision 2. After the owner
    merge and deployment, confirm on the host that `haven-openhands` is gone,
    Canvas and Hermes are healthy, and `doctor.sh` has no false warnings.
-   Removing the container from a running host needs the owner on the host, as
-   Compose otherwise treats it as an orphan.
+   The deploy already runs `compose up --remove-orphans`, so dropping the
+   overlay removes the container on the normal deploy; the owner checks the
+   result on the host.
 3. **CI and image publication** (lane B): retire
    `.github/workflows/sandbox-image.yml`, the Dependabot entry for
    `/openhands/agent-server`, and the overlay's `docker compose config` steps
@@ -89,6 +90,50 @@ Each step is a separate PR and needs its own implementation approval.
    `openhands/scripts/openhands-control.sh` and stale documentation. Canvas
    files under `openhands/` stay.
 4. **Data deletion**: only with a later, separate owner approval.
+
+## Implementation status (step 2)
+
+Implemented in source on the runtime-retirement PR (Refs #292); not deployed
+or runtime-verified:
+
+- The deploy, `doctor.sh`, backup, `collect-diagnostics.sh` and
+  `scripts/reset-passwords.sh` no longer pass the OpenHands overlay, so the
+  normal deploy removes `haven-openhands` as an orphan. `install.sh` then stops
+  (never removes) any `oh-agent-server*` sandbox container and removes the
+  `haven-coder` network if it is empty.
+- The status service drops `OPENHANDS_URL`, the OpenHands tile and probe.
+- Hermes joins only the `haven` network and mounts only `/agent-repos`
+  (read-only); `coder-net` is removed from `docker-compose.yml`.
+- `scripts/sandbox-firewall.sh` no longer installs the app control-path
+  ACCEPTs, and deletes the exact retired shapes it finds (and the DROP of a
+  bridge that no longer exists, only when every protected network resolved).
+- `install.sh` no longer installs or runs the conversation prune, and disables
+  an installed `haven-prune.timer` (unit files kept). Workspace preparation
+  is no longer run.
+- New backup snapshots no longer capture `OPENHANDS_STATE_DIR`;
+  `backup/restore.sh` still restores it from an older snapshot.
+- `doctor.sh` warns if `haven-openhands` or an `oh-agent-server*` sandbox is
+  still running, or if Hermes still carries a retired clone mount.
+
+Owner decision (2026-12-19, [issue #292](https://github.com/jimbobsyouruncle/haven/issues/292#issuecomment-7875078023)):
+the cross-lane edits (Hermes compose, `status/app.py`, and the firewall script
+including its `remove_retired_rules` helper) ship in this one lane A PR.
+`.github/workflows/validate.yml` changes only to drop the overlay from the
+`docker compose config` file set: the overlay still joins `coder-net`, which no
+longer exists in `docker-compose.yml`, so the old three-file parse would be
+refused. Tests prove the overlay file still exists and that a deploy leaves
+`OPENHANDS_STATE_DIR` and `${OPENHANDS_WORKSPACE}/conversations/` intact. The
+workspace git ACL grant needs no move: its only caller ran the workspace
+refresh that this step removes.
+
+Deferred to step 3 (no runtime effect once the service is gone): the
+`OPENHANDS_*` settings in `install.sh` env rendering and `.env.example`, the
+image-pin migrations, the dead OpenHands probes in `doctor.sh` (sandbox image,
+section 5 and the startup grace, which now report skips), the unused
+`grant_workspace_git_acl` helper, `scripts/setup-agent-workspace.sh`,
+`scripts/prune-conversations.sh` and its units, `bootstrap.sh`/`uninstall.sh`
+references, the overlay file and `openhands/` tooling, and the CI and image
+publication listed above.
 
 ## Reference inventory (main at 47b49eb, 2026-12-19)
 

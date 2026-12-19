@@ -290,12 +290,13 @@ container_env() {
 }
 
 # Every compose command must use the same project, env file and BOTH compose
-# files. Running with only the OpenHands file makes Compose try to recreate the
-# shared network and stops OpenHands -- so remedies always print the full form.
+# files (the base file and the Hermes overlay). Running without the overlay
+# makes `--remove-orphans` treat hermes-agent as an orphan -- so remedies always
+# print the full form. The legacy OpenHands overlay is retired (ADR-0012).
 # BOTH resolved env files are passed: the layout file holds the host paths and
 # identity settings, the stack file holds the runtime config and secrets. When
 # the two resolve to the same path, passing it twice is accepted.
-COMPOSE_CMD="docker compose -p haven --env-file ${HAVEN_ENV_FILE} --env-file ${ENV_FILE} --project-directory ${APP_DIR} -f ${APP_DIR}/docker-compose.yml -f ${APP_DIR}/openhands/docker-compose.openhands.yml -f ${APP_DIR}/hermes/docker-compose.hermes.yml"
+COMPOSE_CMD="docker compose -p haven --env-file ${HAVEN_ENV_FILE} --env-file ${ENV_FILE} --project-directory ${APP_DIR} -f ${APP_DIR}/docker-compose.yml -f ${APP_DIR}/hermes/docker-compose.hermes.yml"
 # The haven-admin console overlay (ADR-0009, #378) is part of the stack only
 # when install.sh deploys it: TLS and AUTH_ENABLED on and the haven-admin
 # identity in the env file. The same predicate as install.sh.
@@ -678,7 +679,7 @@ fi
 # ---------------------------------------------------------------------------
 section "Containers"
 
-for svc in ollama open-webui haven-status haven-proxy haven-openhands; do
+for svc in ollama open-webui haven-status haven-proxy; do
   STATE="$(docker inspect -f '{{.State.Status}}' "$svc" 2>/dev/null)"
   case "$STATE" in
     running)
@@ -703,13 +704,13 @@ for svc in ollama open-webui haven-status haven-proxy haven-openhands; do
       ;;
     "")
       # A failed 'compose up' can leave the container renamed with its old ID
-      # as a prefix (e.g. 5d0e433e7877_haven-openhands). It still runs, but
+      # as a prefix (e.g. 5d0e433e7877_haven-proxy). It still runs, but
       # nothing that looks for the real name will find it.
       RENAMED="$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "^[0-9a-f]{12}_${svc}$" | head -1)"
       if [[ -n "$RENAMED" ]]; then
         warn "${svc} exists only under a leftover name: ${RENAMED}" \
              "A Compose run failed part-way. Fix: docker rm -f ${RENAMED} && ${COMPOSE_CMD} up -d"
-      # The status page, proxy and OpenHands are optional conveniences; chat
+      # The status page and proxy are optional conveniences; chat
       # works perfectly without them, so their absence is not a failure.
       elif [[ "$svc" == haven-* ]]; then
         warn "${svc} does not exist" "Optional. Run ./install.sh to add it."
@@ -721,6 +722,23 @@ for svc in ollama open-webui haven-status haven-proxy haven-openhands; do
            "Start it with ./install.sh, or inspect: docker logs --tail 50 ${svc}" ;;
   esac
 done
+
+# --- Retired legacy OpenHands runtime (ADR-0012) ---------------------------
+# The deploy removes haven-openhands (Compose --remove-orphans) and stops any
+# OpenHands sandbox it left running. Either still running means the
+# retirement did not complete. Stopped containers are only reported in the
+# remedy text: removing them is a separate, owner-approved cleanup.
+LEGACY_OH="$(docker ps --filter 'name=^haven-openhands$' --format '{{.Names}}' 2>/dev/null | head -1)"
+LEGACY_SB="$(docker ps --filter name=oh-agent-server --format '{{.Names}}' 2>/dev/null | sed '/^$/d' | wc -l | tr -d ' ')"
+if [[ -n "$LEGACY_OH" ]]; then
+  warn "Retired legacy OpenHands container haven-openhands is still running" \
+       "It is no longer part of the stack (ADR-0012). Re-run the deploy, or stop it: docker stop haven-openhands. Its data stays in place."
+fi
+if [[ "${LEGACY_SB:-0}" != 0 ]]; then
+  warn "${LEGACY_SB} retired OpenHands sandbox container(s) still running" \
+       "They are no longer used (ADR-0012). Stop them: docker ps -q --filter name=oh-agent-server | xargs -r docker stop"
+fi
+unset LEGACY_OH LEGACY_SB
 
 if grep -Fq '  canvas:' "$APP_DIR/docker-compose.yml"; then
   CANVAS_UNIT_STATE="$(systemctl show -p ActiveState --value haven-canvas.service 2>/dev/null || true)"
@@ -824,24 +842,34 @@ doctor_webui_agent_guard() {
   fi
 }
 
-# --- Hermes :: read-only agent-repo mount and the internal haven-coder ---------
-# Two things this change introduced, both load-bearing:
-#   1. /agent-repo is the OpenHands clone mounted READ-ONLY. If it ever became
-#      writable, Hermes could edit the repository the sandbox is reviewing.
-#   2. haven-coder is the internal network shared only by hermes and openhands.
-#      Any other member is a misconfiguration worth surfacing.
+# --- Hermes :: read-only reference tree, no legacy OpenHands clone ----------
+#   1. /agent-repos is the reference tree of repository clones, mounted
+#      READ-ONLY. If it ever became writable, Hermes could edit those clones.
+#   2. The legacy OpenHands clone mounts (/workspace, /agent-repo) were
+#      removed with that runtime (ADR-0012). A container that still has one
+#      predates the change and needs recreating.
 if docker info >/dev/null 2>&1; then
   if docker inspect hermes-agent >/dev/null 2>&1; then
-    REPO_RW="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/agent-repo"}}{{.RW}}{{end}}{{end}}' hermes-agent 2>/dev/null)"
+    REPO_RW="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/agent-repos"}}{{.RW}}{{end}}{{end}}' hermes-agent 2>/dev/null)"
     if [[ "$REPO_RW" == "false" ]]; then
-      pass "Hermes /agent-repo is mounted read-only"
+      pass "Hermes /agent-repos is mounted read-only"
     elif [[ "$REPO_RW" == "true" ]]; then
-      fail "Hermes /agent-repo is mounted READ-WRITE" \
+      fail "Hermes /agent-repos is mounted READ-WRITE" \
            "It must be ':ro'. Fix hermes/docker-compose.hermes.yml, then: ${COMPOSE_CMD} up -d hermes"
     else
-      fail "Hermes has no /agent-repo mount" \
-           "Add '\${OPENHANDS_WORKSPACE:?...}:/agent-repo:ro' to hermes/docker-compose.hermes.yml, then: ${COMPOSE_CMD} up -d hermes"
+      warn "Hermes has no /agent-repos mount" \
+           "Hermes cannot read the repository reference tree. Check hermes/docker-compose.hermes.yml, then: ${COMPOSE_CMD} up -d hermes"
     fi
+    LEGACY_MOUNTS="$(docker inspect -f '{{range .Mounts}}{{if or (eq .Destination "/workspace") (eq .Destination "/agent-repo")}}{{.Destination}} {{end}}{{end}}' hermes-agent 2>/dev/null)"
+    LEGACY_FOUND=""
+    for LEGACY_DEST in /workspace /agent-repo; do
+      [[ " $LEGACY_MOUNTS " == *" $LEGACY_DEST "* ]] && LEGACY_FOUND="${LEGACY_FOUND:+$LEGACY_FOUND }$LEGACY_DEST"
+    done
+    if [[ -n "$LEGACY_FOUND" ]]; then
+      warn "Hermes still mounts the retired OpenHands clone at ${LEGACY_FOUND}" \
+           "Those mounts were removed (ADR-0012). Recreate the container: ${COMPOSE_CMD} up -d hermes"
+    fi
+    unset LEGACY_MOUNTS LEGACY_FOUND LEGACY_DEST
 
     doctor_webui_agent_guard
 
@@ -903,7 +931,7 @@ if docker info >/dev/null 2>&1; then
       fi
     fi
   else
-    warn "hermes-agent container not found" "Cannot verify the /agent-repo mount. Run ./install.sh."
+    warn "hermes-agent container not found" "Cannot verify the /agent-repos mount. Run ./install.sh."
   fi
 
   # --- Kanban Triage not stalled --------------------------------------------
@@ -973,38 +1001,6 @@ if docker info >/dev/null 2>&1; then
         warn "Kanban Triage stalled on board ${BOARD}: ${STALL_COUNT} task(s) older than ${DOCTOR_TRIAGE_STALL_MIN}m (ids: ${STALL_IDS}); ${CREATED_ONLY} have no event other than 'created'" \
              "The auto-decomposer is not picking up Triage cards. Check the auxiliary provider/credential: hermes -p default config get auxiliary ; confirm OPENROUTER_API_KEY is set in the default profile .env; then: ${COMPOSE_CMD} up -d --force-recreate hermes. See docs/TROUBLESHOOTING.md."
       done
-    fi
-  fi
-
-  # haven-coder must be internal and carry exactly hermes-agent + haven-openhands.
-  CNET_INTERNAL="$(docker network inspect haven-coder -f '{{.Internal}}' 2>/dev/null)"
-  if [[ -z "$CNET_INTERNAL" ]]; then
-    warn "haven-coder network not found" \
-         "Confirm the installed Compose project and whether the expected services are running."
-  else
-    if [[ "$CNET_INTERNAL" == "true" ]]; then
-      pass "haven-coder is internal (no route off the host)"
-    else
-      fail "haven-coder is NOT internal" \
-           "Compare the installed Compose configuration with the expected internal network and plan a controlled correction."
-    fi
-
-    CNET_MEMBERS="$(docker network inspect haven-coder -f '{{range .Containers}}{{.Name}} {{end}}' 2>/dev/null | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ *$//')"
-    CNET_UNEXPECTED=""
-    for m in $CNET_MEMBERS; do
-      case "$m" in
-        hermes-agent|haven-openhands) ;;
-        *) CNET_UNEXPECTED="${CNET_UNEXPECTED}${m} " ;;
-      esac
-    done
-    if [[ -n "$CNET_UNEXPECTED" ]]; then
-      fail "haven-coder has unexpected member(s): ${CNET_UNEXPECTED% }" \
-           "Inspect the unexpected attachment and its owning service before making a targeted correction."
-    elif [[ "$CNET_MEMBERS" == "haven-openhands hermes-agent" ]]; then
-      pass "haven-coder has exactly hermes and openhands attached"
-    else
-      warn "haven-coder members: ${CNET_MEMBERS:-none} (expected hermes-agent + haven-openhands)" \
-           "Check the expected containers and their network attachments before restarting any service."
     fi
   fi
 fi

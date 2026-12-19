@@ -83,13 +83,14 @@ else
 fi
 
 # Both compose files. Omitting the overlay makes `ps` and `logs` silently skip
-# OpenHands -- and a diagnostic bundle that omits a running service is worse
-# than one that says nothing about it, because it looks complete.
+# Hermes -- and a diagnostic bundle that omits a running service is worse
+# than one that says nothing about it, because it looks complete. The legacy
+# OpenHands overlay is retired (ADR-0012); a leftover haven-openhands container
+# still shows in the container detail below.
 COMPOSE=(docker compose -p haven
          --env-file "$ENV_FILE"
          --project-directory "$APP_DIR"
          -f "$APP_DIR/docker-compose.yml"
-         -f "$APP_DIR/openhands/docker-compose.openhands.yml"
          -f "$APP_DIR/hermes/docker-compose.hermes.yml")
 
 # ---------------------------------------------------------------------------
@@ -166,8 +167,8 @@ ABOUT THIS FILE
 ---------------
 This is a diagnostic bundle for a self-hosted AI stack: Open WebUI + Ollama
 running in Docker on a Raspberry Pi, which reaches an on-demand vLLM server
-on a rented RunPod GPU over a Tailscale private network. An optional OpenHands
-container provides natural-language code maintenance.
+on a rented RunPod GPU over a Tailscale private network. Agent Canvas provides
+coding; the legacy OpenHands container is retired.
 
 Secrets have been replaced with <REDACTED:...> markers. Where a value was a
 credential, only its NAME and LENGTH are reported.
@@ -188,7 +189,8 @@ context on how the pieces fit together:
   - webui_data/ holds ALL user state: chats, documents, vectors, and every
     UI-made setting (connections, functions/pipes and their valve values).
   - The Pi has no GPU. Local models run on CPU and are slow by nature.
-  - OpenHands is OPTIONAL and loopback-only. Its absence is not a fault.
+  - The legacy OpenHands runtime is retired (ADR-0012). haven-openhands being
+    absent is expected; it running is a leftover. Its state stays on disk.
   - ./doctor.sh is a health checker; its output is included below.
 EOF
 
@@ -366,7 +368,7 @@ sub "OpenHands credential store"
   fi
 } 2>&1 | redact >> "$OUTFILE"
 
-run "docker-compose.yml images in use" bash -c "grep -E '^\s+image:' docker-compose.yml openhands/docker-compose.openhands.yml 2>/dev/null || echo 'not found'"
+run "docker-compose.yml images in use" bash -c "grep -E '^\s+image:' docker-compose.yml hermes/docker-compose.hermes.yml 2>/dev/null || echo 'not found'"
 run "Git state" bash -c "git rev-parse --short HEAD 2>/dev/null && git status --porcelain 2>/dev/null | head -20 || echo 'not a git checkout'"
 
 # ---------------------------------------------------------------------------
@@ -409,7 +411,6 @@ run "open-webui (last ${LOG_LINES})" "${COMPOSE[@]}" logs --tail "$LOG_LINES" --
 run "ollama (last ${LOG_LINES})"     "${COMPOSE[@]}" logs --tail "$LOG_LINES" --no-color ollama
 run "status page (last 40)"          "${COMPOSE[@]}" logs --tail 40 --no-color status
 run "proxy (last 40)"                "${COMPOSE[@]}" logs --tail 40 --no-color proxy
-run "openhands (last 40)"            "${COMPOSE[@]}" logs --tail 40 --no-color openhands
 
 # The pipe's own structured records: one line per request outcome.
 sub "RunPod pipe events (structured)"
@@ -502,13 +503,11 @@ run "Local service probes" bash -c '
   printf "ollama     : "; curl -fsS --max-time 5 http://127.0.0.1:11434/api/tags >/dev/null 2>&1 && echo "responding" || echo "NOT RESPONDING"
   printf "open-webui : "; curl -fsS --max-time 5 http://127.0.0.1:3000/health >/dev/null 2>&1 && echo "responding" || echo "NOT RESPONDING"
   printf "status page: "; curl -fsS --max-time 5 http://127.0.0.1:80/status/healthz >/dev/null 2>&1 && echo "responding" || echo "NOT RESPONDING (optional)"
-  printf "openhands  : "; curl -fsS --max-time 5 http://127.0.0.1:3001 >/dev/null 2>&1 && echo "responding (loopback only, by design)" || echo "NOT RESPONDING (optional)"
   for p in /hub /status /app/ /openwebui /health /ollama/api/tags; do
     printf "route %-16s " "$p"
     curl -s -o /dev/null -w "HTTP %{http_code}\n" --max-time 6 "http://127.0.0.1:80${p}" 2>/dev/null || echo "unreachable"
   done
   printf "NOTE: /openwebui returns 302 by design; /health returns 503 when degraded.\n"
-  printf "NOTE: OpenHands is deliberately NOT routed through the proxy.\n"
   printf "internet   : "; curl -fsS --max-time 5 https://api.runpod.io >/dev/null 2>&1 && echo "reachable" || echo "NOT REACHABLE"
   printf "dns        : "; getent hosts api.runpod.io >/dev/null 2>&1 && echo "resolving" || echo "NOT RESOLVING"'
 

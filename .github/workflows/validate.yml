@@ -907,15 +907,13 @@ jobs:
           docker compose -f docker-compose.yml config --quiet
           # The overlays are deployed on every install but were never validated
           # here, so a broken overlay reached the Pi before anything caught it.
-          # The Hermes overlay references the shared `coder-net` defined in
-          # docker-compose.yml, so it must be validated with all three files.
+          # The retired OpenHands overlay is no longer deployed (ADR-0012).
           docker compose -f docker-compose.yml \
-                         -f openhands/docker-compose.openhands.yml \
                          -f hermes/docker-compose.hermes.yml \
                          config --quiet
 
           # --- Unset: compose fails closed ------------------------------------
-          # With HAVEN_DATA_DIR and HAVEN_LOG_DIR unset the three-file
+          # With HAVEN_DATA_DIR and HAVEN_LOG_DIR unset the two-file
           # parse must be refused (non-zero) and name ./install.sh, so nobody
           # starts the stack with silently-wrong bind sources. BACKUP_LOG is a
           # separate fail-closed bind (the status backup-log mount), so it is
@@ -924,7 +922,6 @@ jobs:
           FAILCLOSED_OUT="$(env -u HAVEN_DATA_DIR -u HAVEN_LOG_DIR -u BACKUP_LOG \
             -u BACKUP_GROUP_GID \
             docker compose -f docker-compose.yml \
-                           -f openhands/docker-compose.openhands.yml \
                            -f hermes/docker-compose.hermes.yml config 2>&1 >/dev/null)"
           FAILCLOSED_RC=$?
           set -e
@@ -939,7 +936,6 @@ jobs:
           set +e
           BACKUP_FAILCLOSED_OUT="$(env -u BACKUP_LOG \
             docker compose -f docker-compose.yml \
-                           -f openhands/docker-compose.openhands.yml \
                            -f hermes/docker-compose.hermes.yml config 2>&1 >/dev/null)"
           BACKUP_FAILCLOSED_RC=$?
           set -e
@@ -954,7 +950,6 @@ jobs:
           set +e
           GROUP_FAILCLOSED_OUT="$(env -u BACKUP_GROUP_GID \
             docker compose -f docker-compose.yml \
-                           -f openhands/docker-compose.openhands.yml \
                            -f hermes/docker-compose.hermes.yml config 2>&1 >/dev/null)"
           GROUP_FAILCLOSED_RC=$?
           set -e
@@ -969,7 +964,6 @@ jobs:
           export HAVEN_DATA_DIR="$TMPTREE/data" HAVEN_LOG_DIR="$TMPTREE/log"
           export BACKUP_LOG="$TMPTREE/log/backup.log"
           RENDER_SET="$(docker compose -f docker-compose.yml \
-                                       -f openhands/docker-compose.openhands.yml \
                                        -f hermes/docker-compose.hermes.yml config)"
           printf '%s\n' "$RENDER_SET" | grep -q "source: $TMPTREE/data/hermes_data" \
             || { echo "::error::HAVEN_DATA_DIR was not honoured"; exit 1; }
@@ -1000,7 +994,6 @@ jobs:
             || { echo "::error::system mode BACKUP_LOG is not the units' log: $SYS_BACKUP_LOG"; exit 1; }
           RENDER_SYS="$(env BACKUP_LOG="$SYS_BACKUP_LOG" HAVEN_BACKUP_MODE=system \
             docker compose -f docker-compose.yml \
-                           -f openhands/docker-compose.openhands.yml \
                            -f hermes/docker-compose.hermes.yml config)"
           printf '%s\n' "$RENDER_SYS" | grep -q "source: $SYS_BACKUP_LOG" \
             || { echo "::error::system mode status mount does not read $SYS_BACKUP_LOG"; exit 1; }

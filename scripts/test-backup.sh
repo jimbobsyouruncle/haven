@@ -41,8 +41,8 @@
 #   w1-w3) a real --stage-only capture stages nothing from a top-level or nested
 #      backups/ (file and database traversals), keeps similarly named
 #      directories and their content, and still captures ordinary state
-#   x1) the OpenHands capture excludes v1_conversations/ and still stages .keys,
-#      openhands.db and settings.json
+#   x1) the retired OpenHands state (ADR-0012) is no longer staged at all, and
+#      the state directory on the host is left exactly as it was
 #   y2) a staging tree far larger than 40 entries still reaches "Repository:"
 #      and exits 0 (no SIGPIPE abort under pipefail)
 #   z1-z3) a dry run never pauses the live stack; a real run issues exactly the
@@ -1034,13 +1034,19 @@ unset W_WORK W_STAGE W_DATA W_FILES W_DBS
 # Cases x1, y2, z1-z3: the b87 follow-up defects, asserted against the
 # current script only.
 # ---------------------------------------------------------------------------
-# Case x1: the OpenHands capture must drop the orphaned v1_conversations/ tree
-# while keeping .keys, openhands.db and settings.json. The real capture path is
-# driven with --stage-only, which keeps the staging tree for inspection.
+# Case x1: the legacy OpenHands runtime is retired (ADR-0012), so its state is
+# no longer captured: nothing from OPENHANDS_STATE_DIR -- not .keys,
+# openhands.db, settings.json nor v1_conversations/ -- reaches the staging
+# tree, and the directory itself stays untouched in place. The real capture
+# path is driven with --stage-only, which keeps the staging tree for
+# inspection.
 OH_STATE="$TMPROOT/oh-state"
 rm -rf "$OH_STATE"; mkdir -p "$OH_STATE/v1_conversations" "$OH_STATE/.keys"
 printf 'legacy conversation\n' > "$OH_STATE/v1_conversations/conv-1.jsonl"
-printf 'secret\n' > "$OH_STATE/.keys/key1"
+# Built at run time: host/ stages a copy of this very script, so a literal
+# marker here would be found in the staging tree.
+OH_KEY_MARKER="oh-retired-key-$$-$RANDOM-$(date +%s%N)"
+printf '%s\n' "$OH_KEY_MARKER" > "$OH_STATE/.keys/key1"
 printf 'SQLite format 3\0' > "$OH_STATE/openhands.db"
 printf '{}\n' > "$OH_STATE/settings.json"
 rm -rf "$REPO/hermes_data"; mkdir -p "$REPO/hermes_data"
@@ -1050,12 +1056,14 @@ OH_STAGE="$OH_WORK/.backup-staging"
 
 run_backup_env BACKUP_CONF_DIR="$EMPTYCONF" HAVEN_WORK_DIR="$OH_WORK" \
   OPENHANDS_STATE_DIR="$OH_STATE" BACKUP_NO_PAUSE=1 -- --non-interactive --stage-only
-check "case x1: OpenHands capture exits 0" 0 "$RUN_RC"
-assert "case x1: v1_conversations is NOT staged" \
-  bash -c "[[ ! -e '$OH_STAGE/openhands/v1_conversations' ]]"
-assert "case x1: .keys is staged"          test -f "$OH_STAGE/openhands/.keys/key1"
-assert "case x1: openhands.db is staged"   test -f "$OH_STAGE/openhands/openhands.db"
-assert "case x1: settings.json is staged"  test -f "$OH_STAGE/openhands/settings.json"
+check "case x1: a capture with OpenHands state present exits 0" 0 "$RUN_RC"
+assert "case x1: the capture did stage (hermes state.db is there)" \
+  bash -c "find '$OH_STAGE/databases' -name state.db | grep -q ."
+assert "case x1: no openhands/ tree is staged" bash -c "[[ ! -e '$OH_STAGE/openhands' ]]"
+assert "case x1: no OpenHands key material is staged anywhere" \
+  bash -c "! grep -rqF '$OH_KEY_MARKER' '$OH_STAGE' 2>/dev/null"
+assert "case x1: the state directory is left in place" \
+  bash -c "[[ -f '$OH_STATE/.keys/key1' && -f '$OH_STATE/openhands.db' && -f '$OH_STATE/settings.json' && -f '$OH_STATE/v1_conversations/conv-1.jsonl' ]]"
 
 # Case y2: a `find ... | head -40` render once failed under pipefail when head
 # closed early, aborting the dry run before the "Repository:" line. The entry
@@ -1063,10 +1071,14 @@ assert "case x1: settings.json is staged"  test -f "$OH_STAGE/openhands/settings
 # 198 characters, so the render is ~120 KB, several times past the 64 KiB
 # buffer, and such a pipeline reliably receives SIGPIPE on any runner. y2
 # requires the script to reach the report and exit 0.
+# The large tree is staged as the .hermes home (hermes/ in the staging tree,
+# inside the report's depth): the OpenHands state that used to carry it is no
+# longer captured (ADR-0012).
 BIG_STATE="$TMPROOT/oh-big"
-rm -rf "$BIG_STATE"; mkdir -p "$BIG_STATE"
+BIG_HOME="$TMPROOT/hermes-home-big"
+rm -rf "$BIG_STATE" "$BIG_HOME"; mkdir -p "$BIG_STATE" "$BIG_HOME"
 for _i in $(seq 1 600); do
-  : > "$BIG_STATE/entry-$(printf '%04d' "$_i")-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding.txt"
+  : > "$BIG_HOME/entry-$(printf '%04d' "$_i")-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding.txt"
 done
 unset _i
 BIG_WORK="$TMPROOT/big-work"; mkdir -p "$BIG_WORK"
@@ -1074,8 +1086,11 @@ rm -rf "$BIG_WORK/.backup-staging"
 
 rm -rf "$BIG_WORK/.backup-staging"
 run_backup_env BACKUP_CONF_DIR="$CONF" HAVEN_WORK_DIR="$BIG_WORK" \
+  HAVEN_HERMES_HOME_DIR="$BIG_HOME" \
   OPENHANDS_STATE_DIR="$BIG_STATE" BACKUP_NO_PAUSE=1 -- --non-interactive --dry-run
 check "case y2: large staging tree --dry-run exits 0" 0 "$RUN_RC"
+assert "case y2: the large tree really reached the staging report" \
+  bash -c "grep -qE '^    f hermes/entry-' '$TMPROOT/out'"
 assert "case y2: report reaches the Repository line" \
   bash -c "grep -qF 'Repository: s3:https://example.invalid/bucket' '$TMPROOT/out'"
 assert "case y2: report is capped at 40 entries" \

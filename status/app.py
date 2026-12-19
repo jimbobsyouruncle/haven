@@ -89,7 +89,6 @@ DOCKER_SOCK = os.getenv("DOCKER_SOCKET", "/var/run/docker.sock")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://ollama:11434")
 WEBUI_URL = os.getenv("WEBUI_URL", "http://open-webui:8080")
 HERMES_URL = os.getenv("HERMES_URL", "http://hermes-agent:8501")
-OPENHANDS_URL = os.getenv("OPENHANDS_URL", "http://openhands:3001")
 
 # The truthy set is scripts/lib/tls.sh's tls_is_on(), so the browser-facing
 # names agree with what the installer and Caddy treat as "TLS on".
@@ -147,7 +146,6 @@ WATCHED = [
     "ollama",
     "open-webui",
     "hermes-agent",
-    "haven-openhands",
     "haven-status",
     "haven-proxy",
 ]
@@ -734,9 +732,6 @@ def _collect_status_uncached() -> Dict[str, Any]:
             "hermes": pool.submit(_safe, lambda: probe_http(
                 "Hermes Agent", HERMES_URL,
                 "docker compose --env-file .env logs --tail 50 hermes-agent"), "Hermes Agent"),
-            "openhands": pool.submit(_safe, lambda: probe_http(
-                "OpenHands", OPENHANDS_URL,
-                "docker compose --env-file .env logs --tail 50 openhands"), "OpenHands"),
             "pod": pool.submit(_safe, probe_pod, "GPU pod"),
             "containers": pool.submit(_safe, probe_containers, "Containers"),
             "resources": pool.submit(_safe, probe_resources, "Resources"),
@@ -745,7 +740,7 @@ def _collect_status_uncached() -> Dict[str, Any]:
             "data": pool.submit(_safe, probe_data, "Data"),
             "jobs": pool.submit(_safe, probe_jobs, "Jobs"),
             "logs": pool.submit(lambda: {
-                name: container_logs(name, 40) for name in ("open-webui", "ollama", "hermes-agent", "openhands")}),
+                name: container_logs(name, 40) for name in ("open-webui", "ollama", "hermes-agent")}),
             "errors": pool.submit(_safe, recent_errors, "Errors"),
         }
 
@@ -755,7 +750,7 @@ def _collect_status_uncached() -> Dict[str, Any]:
             except Exception:
                 return default
 
-        services = [get("webui", {}), get("ollama", {}), get("hermes", {}), get("openhands", {}), get("pod", {})]
+        services = [get("webui", {}), get("ollama", {}), get("hermes", {}), get("pod", {})]
         containers = get("containers", [])
         resources = get("resources", [])
         checks = (containers if isinstance(containers, list) else [containers])
@@ -794,7 +789,7 @@ def recent_errors() -> List[Dict[str, str]]:
         r"failed|request_failed|request_degraded)\b", re.I)
     ignore = re.compile(r"(GET /health|/api/tags|0 failed|failures=0)", re.I)
     found: List[Dict[str, str]] = []
-    for name in ("open-webui", "ollama", "hermes-agent", "openhands"):
+    for name in ("open-webui", "ollama", "hermes-agent"):
         for line in container_logs(name, 120):
             if pattern.search(line) and not ignore.search(line):
                 found.append({"source": name, "line": line[:400]})
@@ -817,7 +812,7 @@ def build_diagnostic() -> str:
     add("")
     add("ABOUT THIS FILE")
     add("---------------")
-    add("Diagnostics for a self-hosted AI stack: Open WebUI, Hermes, OpenHands,")
+    add("Diagnostics for a self-hosted AI stack: Open WebUI, Hermes, Agent Canvas,")
     add("and Ollama in Docker on a Raspberry Pi, with cloud inference fallback.")
     add("")
     add("This bundle contains NO credentials. Log lines are additionally passed")
@@ -1061,8 +1056,6 @@ def render_hub(data: Dict[str, Any]) -> str:
     tiles = [
         (base_url(), "Open WebUI", "Chat, local RAG, and document workspace.",
          badge("Open WebUI")),
-        ("http://127.0.0.1:3001", "OpenHands", "Available through the authenticated SSH tunnel.",
-         badge("OpenHands")),
         (base_url("hermes"), "Hermes Agent", "System orchestrator & memory engine.",
          badge("Hermes Agent")),
         (base_url("status"), "Status Dashboard", "System diagnostics, health checks, and logs.",
@@ -1098,7 +1091,6 @@ def render_hub(data: Dict[str, Any]) -> str:
 <div class="tiles">{cards}</div>
 <div class="card" style="margin-top:18px"><h2>Addresses</h2>
   <div class="row"><span class="nm">Open WebUI</span><span class="dt"><code>{html.escape(base_url())}</code></span></div>
-  <div class="row"><span class="nm">OpenHands</span><span class="dt"><code>http://127.0.0.1:3001 via SSH tunnel</code></span></div>
   <div class="row"><span class="nm">Hermes Agent</span><span class="dt"><code>{html.escape(base_url('hermes'))}</code></span></div>
   <div class="row"><span class="nm">Status Page</span><span class="dt"><code>{html.escape(base_url('status'))}</code></span></div>
   <div class="row"><span class="nm">Ollama API</span><span class="dt"><code>{html.escape(base_url())}/ollama/</code></span></div>

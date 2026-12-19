@@ -119,75 +119,28 @@ Accepted, with rationale:
 
 ---
 
-## Container networking: the OpenHands 172.17.0.1 exception
+## Container networking: the retired OpenHands runtime (ADR-0012)
 
-OpenHands is a controller that creates a **sandbox** container per conversation. OpenHands V1
-starts those sandboxes on Docker's default bridge and hardcodes each sandbox's webhook to
-`http://host.docker.internal:<host_port>/api/v1/webhooks`, where `host.docker.internal`
-resolves to the bridge gateway `172.17.0.1`.
+The legacy OpenHands 1.10 app (`haven-openhands`) is retired and no longer deployed
+([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)). Three exceptions that existed
+only for it are gone with it:
 
-For a sandbox to deliver its webhook, the OpenHands app server must be reachable at that
-address. That is why the service publishes a second bind:
+- **The `172.17.0.1:${OPENHANDS_PORT:-3001}` bind.** Its sandboxes delivered webhooks to the
+  app through the Docker bridge gateway. No service publishes on that address any more.
+- **The internal `coder-net` (`haven-coder`) network.** It existed only so Hermes could reach
+  the OpenHands API at `http://openhands:3000`. Hermes now joins the shared `haven` network
+  only, and `install.sh` removes the empty network from a host.
+- **The read-only OpenHands clone mounts in Hermes** (`/workspace` and `/agent-repo`). Hermes
+  reads code only from the reference tree at `/agent-repos`, which is mounted `:ro` and built
+  by `scripts/sync-agent-repos.sh`. That script refuses a tree that is, is inside, or contains
+  the deployment directory or another protected tree, so the mount cannot expose the env file,
+  the log files or the backup credentials. `doctor.sh` checks that `/agent-repos` is
+  read-only and warns if a Hermes container still carries a retired clone mount.
 
-```
-- "172.17.0.1:${OPENHANDS_PORT:-3001}:3000"
-```
-
-**This is an accepted, pre-existing exception to the loopback-only rule** (added in commit
-`018bbb6`), not a weakening of it:
-
-- `172.17.0.1` is the host's own address on the Docker bridge. It is reachable from
-  containers on that bridge, and **not from the LAN or tailnet**.
-- The UI bind `127.0.0.1:${OPENHANDS_PORT:-3001}` is unchanged and remains loopback-only.
-- `doctor.sh` fails the run if the `172.17.0.1` binding is missing, because sandboxes then
-  cannot deliver webhooks.
-
-Do not widen this bind, and do not change the webhook path. It is required by the current
-OpenHands release; removing the need for it is a separate change.
-
-The sandbox ports themselves no longer answer on the LAN. `scripts/sandbox-firewall.sh`
-drops external traffic into `docker0`, traffic from `docker0` to the other Docker networks,
-and traffic from `docker0` to the LAN and tailnet destinations, while keeping the webhook
-path and the other paths the stack uses open. See
-[Sandbox port containment](#sandbox-port-containment).
-
-### The internal `coder-net` network
-
-A second network, `coder-net`, is defined in `docker-compose.yml` with `internal: true`. It
-has exactly two members — `openhands` and `hermes` — and no route off the host: no LAN, no
-internet, no published ports.
-
-Its purpose is to let Hermes reach the OpenHands API at `http://openhands:3000` by service
-name without a host port. It **adds no host bindings** and does not affect the loopback-only
-posture of the OpenHands UI. `doctor.sh` checks that `coder-net` is internal and that it
-carries no member other than those two containers.
-
-### The read-only agent-repo mount
-
-The OpenHands working clone (`${OPENHANDS_WORKSPACE}`) is mounted into the Hermes container
-**read-only** at `/agent-repo`, in addition to the pre-existing read-only `/workspace` mount.
-Hermes reads the code OpenHands is working on; it cannot modify it. Writes to `/agent-repo`
-fail inside the container.
-
-Two properties keep this safe:
-
-- **`:ro` is enforced by Docker.** The mount is not writable from inside the container.
-- **The clone is never a protected tree.** `scripts/setup-agent-workspace.sh` refuses a
-  workspace that is, is inside, or contains any of `HAVEN_APP_DIR`,
-  `HAVEN_DATA_DIR`, `HAVEN_LOG_DIR`, `HAVEN_WORK_DIR`, the directory the env file
-  lives in, or `BACKUP_CONF_DIR`. The read-only mount therefore cannot expose the env file,
-  the log files, or the backup credentials. `scripts/sync-agent-repos.sh` applies the same
-  guard to `AGENT_REPOS_DIR`, and `backup/backup.sh` / `backup/restore.sh` refuse a
-  `HAVEN_BACKUP_CRED_DIR` (the directory they read credentials from: `BACKUP_CONF_DIR`
-  in user mode, the root-owned credstore in system mode) inside `HAVEN_APP_DIR`,
-  `HAVEN_DATA_DIR` or `HAVEN_WORK_DIR`. `backup.sh` applies that check only on the
-  phases that read a credential file, so a `--stage-only` capture — which reads none — is
-  exempt; every other phase, and every `restore.sh` run, is still guarded.
-
-With the default layout every guarded path is the deployment directory, so the guard is the
-same boundary as before; a split layout widens it to each relocated tree.
-
-`doctor.sh` checks that the `/agent-repo` mount exists and is read-only.
+The app's host Docker socket mount went with the container. The workspace clone and
+`OPENHANDS_STATE_DIR` (which holds the LLM provider key entered in the old UI) stay on the
+host as retained data, `0700`; nothing mounts them, and new backups no longer capture the
+state directory. Deleting them is a separate, owner-approved step.
 
 ### Pre-existing gaps, flagged but not fixed here
 
@@ -199,27 +152,26 @@ later phase.
 | Hermes ports bind all interfaces | `HERMES_PORT` (default `8501`) and `HERMES_API_PORT` (default `8642`) are published on `0.0.0.0`. |
 | Hermes mounts the data directory read-write | `${HAVEN_DATA_DIR}/hermes_data` is writable at `/root/.hermes`. With the default layout that directory is inside the deployment directory. |
 | Hermes runs as root | **Fixed in the image**; active on a host once `HAVEN_UID` is set. `hermes/Dockerfile` now creates a dedicated `hermes` group/user and adds `USER ${HAVEN_UID}:${HAVEN_GID}` (default `10001`), and the compose overlay passes the ids through and pins `no-new-privileges`. A host keeps the legacy uid 0 until the account migration sets `HAVEN_UID` in `.env`. Verbatim proof: the `hermes-nonroot-smoke` CI job builds the image as `10001` and runs it there. That job runs on every pull request that can change the image (its `changes` job diffs the PR base for `hermes/` and the workflow), and unconditionally on the weekly schedule and manual dispatch. |
-| OpenHands sandbox ports publish on all interfaces | **Fixed** by `scripts/sandbox-firewall.sh`: a tagged rule set in `DOCKER-USER` closes the random sandbox ports to the LAN and keeps sandboxes off the other Docker networks, with two named ACCEPT exceptions — the app control path (per-bridge control ports and TCP 3000) and a port-scoped sandbox-to-resolver ACCEPT on UDP/TCP 53 that sits above the CIDR DROPs. See [Sandbox port containment](#sandbox-port-containment) below. |
+| OpenHands sandbox ports publish on all interfaces | **Fixed** by `scripts/sandbox-firewall.sh`: a tagged rule set in `DOCKER-USER` closes ports on `docker0` to the LAN and keeps anything on it off the stack's Docker networks, with one named ACCEPT exception: a port-scoped sandbox-to-resolver ACCEPT on UDP/TCP 53 that sits above the CIDR DROPs. The app control-path ACCEPTs went with the retired runtime (ADR-0012). See [Sandbox port containment](#sandbox-port-containment) below. |
 | Hermes has no Docker socket | Good — listed for contrast: the read-only mount gives Hermes code visibility, not control. |
 
 ---
 
 ## Sandbox port containment
 
-OpenHands publishes each sandbox agent server on a random host port. Docker's default
-forwarding answered those ports on every interface, so a client on the LAN or the tailnet
-could reach a running sandbox's agent server.
+The retired OpenHands app published each sandbox agent server on a random host port on
+`docker0`, and Docker's default forwarding answered those ports on every interface. The
+containment stays in place for anything on the default bridge.
 
-That exposure is now closed by default. `scripts/sandbox-firewall.sh apply` installs a
-tagged rule set in Docker's `DOCKER-USER` chain. Every rule carries the comment tag
-`hybrid-ai-sandbox-egress`. With both app bridges resolvable the set is 14 rules:
+`scripts/sandbox-firewall.sh apply` installs a tagged rule set in Docker's `DOCKER-USER`
+chain. Every rule carries the comment tag `haven-sandbox-egress`. With only the `haven`
+network on the host the set is 10 rules; a legacy network that still exists (`hybrid-ai`,
+`coder-net` or `haven-coder`) adds one stack DROP each:
 
 | Count | Rule | Effect |
 |---|---|---|
 | 1 | `-m conntrack --ctstate ESTABLISHED,RELATED … -j ACCEPT` | The stateful return path for every accepted flow. |
-| 2 | `-i <app bridge> -o docker0 -p tcp -m multiport --dports 8000,8001,8011,8012 … -j ACCEPT` | The app reaches each sandbox's control ports (agent-server, VSCode, workers), one rule per bridge. |
-| 2 | `-i docker0 -o <app bridge> -p tcp --dport 3000 … -j ACCEPT` | Sandboxes deliver webhooks and fetch secrets from the app, one rule per bridge. DOCKER-USER sees the app container's address and port 3000 after DNAT. |
-| 2 | `-i docker0 -o <app bridge> … -j DROP` | A sandbox cannot pivot from `docker0` onto either stack network. |
+| 1 per stack bridge | `-i docker0 -o <stack bridge> … -j DROP` | Nothing on `docker0` can pivot onto a stack network. |
 | 4 | `-i docker0 -d <blocked destination> … -j DROP` | The three RFC1918 supernets (10/8, 172.16/12, 192.168/16) and the Tailscale/CGNAT range (100.64/10). A sandbox reaches neither the LAN nor the tailnet. |
 | 2 | `-i docker0 -p udp --dport 53 … -j ACCEPT` and `-i docker0 -p tcp --dport 53 … -j ACCEPT` | Sandbox to resolver on both DNS protocols. Deliberate, and required: see below. |
 | 1 | `! -i lo -o docker0 … -j DROP` | Traffic from any non-loopback interface into `docker0` is dropped, so a LAN or tailnet client cannot reach a sandbox port. |
@@ -235,14 +187,16 @@ the tailnet.** Every other port to those destinations stays dropped. Nothing els
 excepted.
 
 Loopback is untouched — the external-to-`docker0` DROP carries `! -i lo` and the
-`docker0`-to-networks DROPs match `-i docker0` — so the loopback-only OpenHands UI stays
-reachable over an SSH tunnel or Tailscale.
+`docker0`-to-networks DROPs match `-i docker0`.
 
 The script is idempotent. It inserts nothing when a rule is already present. When the chain
 holds only some of the owned rules it repairs it: it deletes every owned rule and applies the
 full set again, so the written order is restored rather than the missing rules landing at the
-head of the chain. The only rule it ever deletes is one the current `RULES` set itself
-generates. It never flushes the chain and never removes a chain, so rules owned by Docker or
+head of the chain. It deletes only two kinds of rule: one the current `RULES` set itself
+generates (on that repair path), and the exact shapes the retired OpenHands policy generated
+(`remove_retired_rules`): the app control-port and TCP 3000 ACCEPTs on any bridge, and the
+DROP of a bridge that is no longer protected and whose interface is gone, the latter only
+when every protected network resolved. It never flushes the chain and never removes a chain, so rules owned by Docker or
 by an operator survive untouched. It is applied by `install.sh` and `scripts/deploy-remote.sh`
 after the stack is up, and re-applied on every boot by `hybrid-ai-firewall.service`.
 
