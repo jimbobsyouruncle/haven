@@ -62,6 +62,8 @@ FORMS = {
     # Archive also needs the persona name typed again ("typed"), sent to the
     # agent as its "confirm" field. Only a disabled persona offers it.
     "/archive": ("archive_persona", frozenset({"csrf", "persona", "confirm", "typed"})),
+    # A read: starts one doctor.sh run as a job. No persona, no field but the token.
+    "/doctor": ("doctor", frozenset({"csrf"})),
 }
 # Disable and archive actions are posted only from their confirmation page
 # (GET on the same path), which says what is kept. The POST needs confirm=yes.
@@ -71,6 +73,7 @@ STEP_LABELS = {
     "provision": "Provision identity and storage",
     "reconcile": "Start apps and apply the internet setting",
     "routes": "Write routes and reload Caddy",
+    "doctor": "Run doctor.sh",
     "archive": "Remove containers, route and network, then move the data into the archive",
 }
 # The owner-only restore and backup removal steps.
@@ -220,7 +223,9 @@ def build_request(path, fields, catalog, current=None):
         raise FormError("The form has an unexpected field.")
     if "confirm" in allowed and one(fields, "confirm") != "yes":
         raise FormError("Confirm the change on its confirmation page.")
-    request = {"op": op, "persona": valid_persona(one(fields, "persona"))}
+    request = {"op": op}
+    if "persona" in allowed:
+        request["persona"] = valid_persona(one(fields, "persona"))
     if "typed" in allowed:
         # Never echo what was typed.
         if one(fields, "typed") != request["persona"]:
@@ -541,7 +546,8 @@ def page(domain, title, body, refresh=False):
 <script src="/static/console.js" defer></script>
 </head>
 <body>
-<header><h1><a href="/">Haven admin</a></h1><span class="host">admin.{e(domain)}</span></header>
+<header><h1><a href="/">Haven admin</a></h1><span class="host">admin.{e(domain)}</span>
+<nav aria-label="Console"><a href="/system">System health</a></nav></header>
 <main>
 {body}
 </main>
@@ -595,6 +601,10 @@ def render_job(domain, job, entry=None, error=None):
         items.append(f'<li><strong>{e(STEP_LABELS.get(step.get("name"), step.get("name")))}</strong> '
                      f'{badge(step_state, step_tone)}{detail}</li>')
     parts.append(f'<ol class="steps">{"".join(items)}</ol>')
+    if job.get("op") == "doctor":
+        parts.append(render_doctor(job.get("result")))
+        parts.append('<p><a href="/system">Back to system health</a></p>')
+        return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running")
     archived = job.get("op") == "archive_persona"
     if state in ("succeeded", "failed") and job.get("op") in APPLY_OPS:
         parts.append('<p class="hint">The declaration is saved only after provision and reconcile succeed. '
@@ -621,6 +631,106 @@ def render_job(domain, job, entry=None, error=None):
     back = f"/?persona={urllib.parse.quote(persona)}" if persona and not (archived and state == "succeeded") else "/"
     parts.append(f'<p><a href="{e(back)}">Back to the console</a></p>')
     return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running")
+
+
+# The agent already masks secret-shaped values in doctor output. This is the
+# console's own second pass over every doctor and status string it displays.
+_SECRET_ASSIGN = re.compile(
+    r"(?i)\b([A-Z0-9_.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|private[_-]?key|"
+    r"credential|authorization|cookie|session)[A-Z0-9_.-]*)(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|\S+)")
+_BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}")
+_LONG_SECRETISH = re.compile(r"\b(?=[A-Za-z0-9+/_=-]*[0-9])(?=[A-Za-z0-9+/_=-]*[A-Za-z])[A-Za-z0-9+/_=-]{32,}\b")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+STATE_TONES = {"ok": "ok", "pass": "ok", "succeeded": "ok", "warn": "warn", "fail": "bad", "failed": "bad",
+               "error": "bad", "unknown": "muted"}
+MAX_SHOWN = 400
+
+
+def mask(value):
+    """A displayed string with secret-shaped values masked. Escape the result with e()."""
+    text = value if isinstance(value, str) else ""
+    text = _BEARER.sub(lambda m: m.group(1) + " <redacted>", text)
+    text = _SECRET_ASSIGN.sub(lambda m: m.group(1) + m.group(2) + "<redacted>", text)
+    return _LONG_SECRETISH.sub("<redacted>", text)
+
+
+def shown(value, limit=300):
+    return e(mask(value)[:limit])
+
+
+def count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 10**6 else 0
+
+
+def render_deploy(deploy):
+    if not isinstance(deploy, dict):
+        return '<p class="empty">Deploy status is not available.</p>'
+    state = deploy.get("state") if deploy.get("state") in ("succeeded", "failed") else "unknown"
+    if state == "unknown":
+        return f'<p>{badge("unknown", "muted")} No deployment result is recorded in the journal.</p>'
+    commit = deploy.get("commit") if isinstance(deploy.get("commit"), str) and COMMIT.fullmatch(deploy["commit"]) else None
+    return (f'<p>{badge(state, STATE_TONES[state])} commit <code>{e((commit or "unknown")[:12])}</code> '
+            f'at {shown(deploy.get("time"), 32)}</p>'
+            f'<p class="hint">The result of the last deployment unit. The deploy log stays on the host.</p>')
+
+
+def render_backup(backup):
+    if not isinstance(backup, dict):
+        return '<p class="empty">Backup status is not available.</p>'
+    state = backup.get("state") if backup.get("state") in ("ok", "warn", "fail") else "unknown"
+    if state == "unknown" and not backup.get("last_success"):
+        return f'<p>{badge("unknown", "muted")} No backup result is recorded yet.</p>'
+    age = backup.get("age_hours")
+    age_text = f" ({count(age)} h ago)" if isinstance(age, int) else ""
+    failures, incomplete = count(backup.get("failures_since_success")), count(backup.get("incomplete_since_success"))
+    notes = []
+    if failures:
+        notes.append(f"{failures} failed run(s) since the last success")
+    if incomplete:
+        notes.append(f"{incomplete} incomplete run(s) since the last success")
+    line = (f'<p>{badge(state, STATE_TONES[state])} last success {shown(backup.get("last_success") or "none", 32)}'
+            f'{e(age_text)}</p>')
+    if backup.get("last_event"):
+        line += (f'<p class="hint">Latest event: {shown(backup.get("last_event"), 32)} at '
+                 f'{shown(backup.get("last_event_time"), 32)}. {e("; ".join(notes))}</p>')
+    return line
+
+
+def render_doctor(result):
+    """Doctor's grouped result: fail, warn, then pass. Every string is masked and escaped."""
+    if not isinstance(result, dict) or not isinstance(result.get("groups"), dict):
+        return ""
+    overall = result.get("overall") if result.get("overall") in ("pass", "warn", "fail") else "error"
+    summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
+    parts = [f'<h3>Doctor {badge(overall, STATE_TONES[overall])}</h3>',
+             f'<p>{count(summary.get("pass"))} passed, {count(summary.get("warn"))} warning(s), '
+             f'{count(summary.get("fail"))} failure(s).</p>']
+    for level, title in (("fail", "Failures"), ("warn", "Warnings"), ("pass", "Passed")):
+        items = [i for i in result["groups"].get(level) or [] if isinstance(i, dict)][:MAX_SHOWN]
+        if not items:
+            continue
+        rows = "".join(f'<li><span class="host">{shown(i.get("section"), 80)}</span> {shown(i.get("text"))}</li>'
+                       for i in items)
+        parts.append(f'<details class="doctor-{level}"{"" if level == "pass" else " open"}>'
+                     f'<summary>{e(title)} ({len(items)})</summary><ul>{rows}</ul></details>')
+    remedies = [r for r in result.get("remedies") or [] if isinstance(r, dict)][:MAX_SHOWN]
+    if remedies:
+        rows = "".join(f'<li>{shown(r.get("text"))}</li>' for r in remedies)
+        parts.append(f'<details open><summary>What to do</summary><ul>{rows}</ul></details>')
+    if result.get("truncated"):
+        parts.append('<p class="hint">The list was cut short. Run doctor.sh on the host for the rest.</p>')
+    parts.append('<p class="hint">Doctor gives diagnostics, not security assurance. This run skipped the R2 checks.</p>')
+    return "".join(parts)
+
+
+def render_system(domain, deploy, backup, csrf, error=None):
+    banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
+    return page(domain, "Haven admin: system health", f"""{banner}
+<section aria-labelledby="deploy"><h2 id="deploy">Latest deploy</h2>{render_deploy(deploy)}</section>
+<section aria-labelledby="backup"><h2 id="backup">Latest backup</h2>{render_backup(backup)}</section>
+<section aria-labelledby="doctor"><h2 id="doctor">Doctor</h2>
+<form method="post" action="/doctor">{hidden("csrf", csrf)}<button type="submit">Run doctor</button></form>
+<p class="hint">Runs doctor.sh on the host, one run at a time. It can take a minute.</p></section>""")
 
 
 CSS = """\
@@ -857,6 +967,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.respond(200 if job else 404, render_job(self.server.domain, job, entry, error),
                             "text/html; charset=utf-8")
 
+    def system(self, error=None, status=200):
+        """Deploy status, backup status and the doctor button. Reads only."""
+        deploy = backup = None
+        for name in ("deploy_status", "backup_status"):
+            try:
+                result = self.agent({"op": name})
+                result = result if isinstance(result, dict) else None
+            except AgentError as failure:
+                error = error or str(failure)
+                result = None
+            if name == "deploy_status":
+                deploy = result
+            else:
+                backup = result
+        token, csrf_cookie = self.csrf()
+        return self.respond(status, render_system(self.server.domain, deploy, backup, token, error),
+                            "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
+
     def current_apps(self, persona):
         """The persona's app list from the agent, names checked again."""
         status = self.agent({"op": "status", "persona": persona})
@@ -897,6 +1025,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(200, JS, "text/javascript; charset=utf-8")
         if parsed.path == "/job":
             return self.job(parsed.query)
+        if parsed.path == "/system":
+            return self.system()
         if parsed.path in CONFIRM:
             return self.confirm(parsed.path, parsed.query)
         if parsed.path != "/":
@@ -963,14 +1093,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if "app" in allowed and set(fields) <= allowed:
                 current = self.current_apps(valid_persona(one(fields, "persona")))
             request = build_request(path, fields, catalog, current)
-            requested = request["persona"] if path != "/create" else None
+            requested = request.get("persona") if path != "/create" else None
             result = self.agent(request)
         except FormError as error:
             return self.home(error=str(error), status=400)
         except AgentError as failure:
+            if path == "/doctor":
+                return self.system(error=str(failure), status=failure.status)
             return self.home(requested, error=str(failure), status=failure.status)
         job_id = result.get("job") if isinstance(result, dict) else None
         if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
+            if path == "/doctor":
+                return self.system(error="The admin agent sent an invalid response.", status=502)
             return self.home(requested, error="The admin agent sent an invalid response.", status=502)
         return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
 

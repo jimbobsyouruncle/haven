@@ -50,6 +50,45 @@ FAKE_DOCKER = """#!/bin/sh
 printf 'hermes\\trunning\\n'
 """
 
+# Synthetic doctor output in doctor.sh's plain (non-TTY) format. The secret-shaped
+# values and markup are fixtures, not real credentials.
+FAKE_DOCTOR = """#!/bin/sh
+here="$(dirname "$0")"
+{ printf 'doctor.sh'; for a in "$@"; do printf ' %s' "$a"; done; printf '\\n'; } >> "$here/scripts/calls.log"
+[ -e "$here/slow-doctor" ] && sleep 2
+cat "$here/doctor.out"
+exit "$(cat "$here/doctor.rc" 2>/dev/null || echo 0)"
+"""
+
+DOCTOR_OUT = """
+Host
+  \u2713 Disk 40% full
+  - an info line is not a result
+  ! Memory pressure high API_TOKEN=supersecretvalue123
+
+Containers
+  \u2713 ollama running
+  \u2717 <script>alert(1)</script> is down
+  \u2713 Authorization: Bearer abcdefghijklmnop0123 accepted
+
+============================================================
+  2 passed   1 warning(s)   1 failure(s)
+============================================================
+
+  What to do
+
+  ! Free memory, then re-run. password=hunter2
+
+  \u2717 Check: docker logs --tail 50 ollama
+
+  More help: docs/TROUBLESHOOTING.md
+"""
+
+FAKE_JOURNALCTL = """#!/bin/sh
+{ for a in "$@"; do printf '%s ' "$a"; done; printf '\\n'; } >> "$(dirname "$0")/journalctl.log"
+cat "$(dirname "$0")/journal.out"
+"""
+
 
 class AgentTests(unittest.TestCase):
     def setUp(self):
@@ -74,6 +113,15 @@ class AgentTests(unittest.TestCase):
         docker = root / "docker"
         docker.write_text(FAKE_DOCKER)
         docker.chmod(0o755)
+        doctor = root / "app/doctor.sh"
+        doctor.write_text(FAKE_DOCTOR)
+        doctor.chmod(0o755)
+        (root / "app/doctor.out").write_text(DOCTOR_OUT)
+        (root / "app/doctor.rc").write_text("2")
+        journalctl = root / "journalctl"
+        journalctl.write_text(FAKE_JOURNALCTL)
+        journalctl.chmod(0o755)
+        (root / "journal.out").write_text("")
         self.decl = root / "personas"
         self.decl.mkdir(mode=0o755)
         sockdir = root / "data/admin-agent"
@@ -84,7 +132,7 @@ class AgentTests(unittest.TestCase):
             socket_path=sockdir / "agent.sock", audit_log=root / "data/admin-audit/audit.log",
             lock_path=root / "apply.lock", backup_log=root / "backup.log",
             admin_uid=os.getuid(), admin_gid=os.getgid(), owner_uid=os.getuid(),
-            docker=[str(docker)],
+            docker=[str(docker)], journalctl=[str(journalctl)], doctor_lock_path=root / "doctor.lock",
         )
         self.start_server()
 
@@ -482,6 +530,132 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(first["ok"])
         self.assertEqual(self.call(op="reapply_routes")["error"], "busy")
         self.assertEqual(self.wait_job(first["result"]["job"])["state"], "succeeded")
+
+    # doctor, deploy_status, backup_status ---------------------------------
+
+    def test_doctor_runs_fixed_argv_and_groups_results(self):
+        started = self.call(op="doctor")
+        self.assertTrue(started["ok"], started)
+        job = self.wait_job(started["result"]["job"])
+        self.assertEqual((job["op"], job["state"], job["message"]), ("doctor", "succeeded", "Doctor found failures."))
+        self.assertEqual(self.calls(), ["doctor.sh --no-cloud"])
+        result = job["result"]
+        self.assertEqual((result["exit"], result["overall"]), (2, "fail"))
+        self.assertEqual(result["summary"], {"pass": 2, "warn": 1, "fail": 1})
+        self.assertEqual([i["section"] for i in result["groups"]["pass"]], ["Host", "Containers", "Containers"])
+        self.assertEqual(len(result["groups"]["warn"]), 1)
+        self.assertEqual([i["section"] for i in result["groups"]["fail"]], ["Containers"])
+        self.assertEqual([r["level"] for r in result["remedies"]], ["warn", "fail"])
+        self.assertFalse(any("an info line" in i["text"] for g in result["groups"].values() for i in g))
+
+    def test_doctor_output_is_redacted_but_markup_is_kept_for_the_web_to_escape(self):
+        job = self.wait_job(self.call(op="doctor")["result"]["job"])
+        text = json.dumps(job)
+        for secret in ("supersecretvalue123", "abcdefghijklmnop0123", "hunter2"):
+            self.assertNotIn(secret, text)
+        self.assertIn("<script>alert(1)</script> is down", text)
+        self.assertEqual(job["steps"][0]["output"], [])
+
+    def test_doctor_output_never_reaches_the_audit_log(self):
+        job = self.wait_job(self.call(op="doctor")["result"]["job"])
+        audit = self.cfg.audit_log.read_text()
+        for fragment in ("Disk 40%", "script", "Memory pressure", "supersecret", "hunter2", "Containers"):
+            self.assertNotIn(fragment, audit)
+        records = [(l["op"], l["args"], l["result"]) for l in self.audit_lines()]
+        self.assertIn(("doctor", {}, f"accepted job={job['id']}"), records)
+        self.assertIn(("doctor", {}, f"succeeded job={job['id']} exit=2"), records)
+
+    def test_doctor_second_run_is_refused_while_one_runs(self):
+        (self.root / "app/slow-doctor").touch()
+        first = self.call(op="doctor")
+        self.assertTrue(first["ok"])
+        second = self.call(op="doctor")
+        self.assertEqual((second["ok"], second["error"]), (False, "busy"))
+        self.assertEqual(self.wait_job(first["result"]["job"])["state"], "succeeded")
+        self.assertEqual(self.calls(), ["doctor.sh --no-cloud"])
+        again = self.call(op="doctor")  # the lock is released
+        self.assertTrue(again["ok"])
+        self.wait_job(again["result"]["job"])
+        results = [l["result"] for l in self.audit_lines() if l["op"] == "doctor"]
+        self.assertIn("busy", results)
+
+    def test_doctor_does_not_take_the_apply_lock(self):
+        fd = os.open(self.cfg.lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            started = self.call(op="doctor")
+            self.assertTrue(started["ok"])
+            self.assertEqual(self.wait_job(started["result"]["job"])["state"], "succeeded")
+        finally:
+            os.close(fd)
+
+    def test_doctor_failure_to_run(self):
+        (self.root / "app/doctor.sh").unlink()
+        job = self.wait_job(self.call(op="doctor")["result"]["job"])
+        self.assertEqual((job["state"], job["message"]), ("failed", "Doctor could not run to the end."))
+        self.assertIsNone(job["result"])
+        again = self.call(op="doctor")
+        self.assertTrue(again["ok"])
+        self.wait_job(again["result"]["job"])
+
+    def test_doctor_rejects_extra_fields(self):
+        for request in ({"op": "doctor", "args": ["--cloud"]}, {"op": "doctor", "persona": "x"},
+                        {"op": "deploy_status", "sha": "a" * 40}, {"op": "backup_status", "run": True}):
+            with self.subTest(request=request):
+                self.assertEqual(self.call(**request)["error"], "bad_request")
+        self.assertEqual(self.calls(), [])
+
+    def test_deploy_status_reads_only_unit_job_results(self):
+        old, new = "a" * 40, "b" * 40
+        lines = [
+            {"UNIT": f"haven-deploy@{old}.service", "JOB_RESULT": "done", "JOB_TYPE": "start",
+             "__REALTIME_TIMESTAMP": "1700000000000000"},
+            {"UNIT": f"haven-deploy@{new}.service", "JOB_RESULT": "failed", "JOB_TYPE": "start",
+             "__REALTIME_TIMESTAMP": "1700003600000000"},
+            # Ignored: a log line, a bad unit name, a bad result, a stop job.
+            {"UNIT": f"haven-deploy@{new}.service", "__REALTIME_TIMESTAMP": "1700009999000000"},
+            {"UNIT": "haven-deploy@../../x.service", "JOB_RESULT": "done", "JOB_TYPE": "start",
+             "__REALTIME_TIMESTAMP": "1700009999000000"},
+            {"UNIT": f"haven-deploy@{old}.service", "JOB_RESULT": "<b>", "JOB_TYPE": "start",
+             "__REALTIME_TIMESTAMP": "1700009999000000"},
+            {"UNIT": f"haven-deploy@{old}.service", "JOB_RESULT": "done", "JOB_TYPE": "stop",
+             "__REALTIME_TIMESTAMP": "1700009999000000"},
+        ]
+        (self.root / "journal.out").write_text("\n".join(json.dumps(l) for l in lines) + "\nnot json\n")
+        response = self.call(op="deploy_status")
+        self.assertEqual(response["result"], {"state": "failed", "commit": new, "time": "2023-11-14T23:13:20Z",
+                                              "result": "failed"})
+        self.assertEqual(self.calls(self.root / "journalctl.log"), [
+            "--no-pager --output=json --output-fields=UNIT,JOB_RESULT,JOB_TYPE --lines=500 "
+            "--unit=haven-deploy@*.service "])
+        self.assertEqual(self.audit_lines()[-1]["result"], "ok")
+
+    def test_deploy_status_unknown_when_nothing_is_recorded(self):
+        self.assertEqual(self.call(op="deploy_status")["result"]["state"], "unknown")
+
+    def test_backup_status_from_the_backup_log(self):
+        now = time.time()
+        stamp = lambda ago: time.strftime(agent.UTCNOW, time.gmtime(now - ago * 3600))
+        log = self.cfg.backup_log
+        self.assertEqual(self.call(op="backup_status")["result"]["state"], "unknown")
+        log.write_text(f"EVENT ts={stamp(60)} event=backup_failed reason=x\n"
+                       f"EVENT ts={stamp(50)} event=backup_success snapshot=abc\n"
+                       f"EVENT ts={stamp(5)} event=backup_failed reason=y\n"
+                       f"EVENT ts={stamp(5)} event=backup_failed reason=y\n"
+                       f"EVENT ts={stamp(4)} event=backup_incomplete missing=z\n"
+                       "EVENT ts=<b>x</b> event=backup_success\n")
+        result = self.call(op="backup_status")["result"]
+        self.assertEqual((result["state"], result["age_hours"], result["last_event"]), ("warn", 50, "backup_incomplete"))
+        self.assertEqual((result["failures_since_success"], result["incomplete_since_success"]), (1, 1))
+        self.assertEqual(result["last_success"], stamp(50))
+        log.write_text(f"EVENT ts={stamp(2)} event=backup_success\n")
+        self.assertEqual(self.call(op="backup_status")["result"]["state"], "ok")
+        log.write_text(f"EVENT ts={stamp(300)} event=backup_success\n")
+        self.assertEqual(self.call(op="backup_status")["result"]["state"], "fail")
+        log.write_text(f"EVENT ts={stamp(1)} event=backup_failed secret=hunter2\n")
+        text = json.dumps(self.call(op="backup_status"))
+        self.assertNotIn("hunter2", text)
+        self.assertEqual(json.loads(text)["result"]["state"], "warn")
 
     def test_audit_entry_per_call(self):
         self.call(op="catalog")
