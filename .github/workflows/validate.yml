@@ -122,6 +122,7 @@ jobs:
             sudo -n apt-get install -y apache2-utils
           fi
           sudo -n bash scripts/test-provision-persona.sh
+          sudo -n bash scripts/test-persona-archive.sh
 
       - name: Persona encryption fixtures (fscrypt)
         if: steps.components.outputs.full == 'true'

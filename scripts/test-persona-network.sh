@@ -172,3 +172,30 @@ if docker exec "$proxy" wget -q -T 4 -O /dev/null "http://$webui_ip:9000"; then
   printf 'Caddy reached an undeclared persona port\n' >&2
   exit 1
 fi
+
+# Archive (#402): removal is refused while a container is attached and changes
+# nothing. Then it removes the network and every rule for its bridge, and the
+# other persona keeps its policy and traffic.
+bridge_of() { printf 'hp%s' "$(printf '%s' "$1" | sha256sum | cut -c1-12)"; }
+bridge_a="$(bridge_of "$alpha")" bridge_b="$(bridge_of "$beta")"
+rules() {
+  iptables -w 5 -t raw -S
+  for family in iptables ip6tables; do
+    for table in mangle filter; do "$family" -w 5 -t "$table" -S; done
+  done
+}
+if python3 -B "$script_dir/persona-firewall.py" --remove "$alpha" >/dev/null 2>&1; then
+  printf 'Removal succeeded with containers attached\n' >&2
+  exit 1
+fi
+docker network inspect "$alpha" >/dev/null
+grep -qw -- "$bridge_a" <<< "$(rules)"
+docker rm -f "$client" "$server" "$webui" >/dev/null
+[[ "$(python3 -B "$script_dir/persona-firewall.py" --remove "$alpha")" == 'removed: network, firewall rules' ]]
+if docker network inspect "$alpha" >/dev/null 2>&1 || grep -qw -- "$bridge_a" <<< "$(rules)"; then
+  printf 'Persona network or rules remain after removal\n' >&2
+  exit 1
+fi
+grep -qw -- "$bridge_b" <<< "$(rules)"
+docker run --rm --network "$beta" --entrypoint wget "$caddy_image" -q -T 4 -O /dev/null "http://$peer:8080"
+[[ "$(python3 -B "$script_dir/persona-firewall.py" --remove "$alpha")" == 'removed: nothing left' ]]

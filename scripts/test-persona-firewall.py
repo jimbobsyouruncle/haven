@@ -94,6 +94,86 @@ for label, args in (("a UID without routes", ["900"]), ("a shared slot", ["900",
     check(f"the command line refuses {label}",
           result.returncode != 0 and result.stderr.startswith("usage:"))
 
+
+
+def installed(bridge):
+    """Tables as prepare() leaves them for one bridge, with routes."""
+    tables = {}
+    for family in ("ip6tables", "iptables"):
+        ipv4 = family == "iptables"
+        hooks, chains = firewall.policy(bridge, "eth0" if ipv4 else None, (),
+                                        BACKENDS if ipv4 else ())
+        for table in ("mangle", "filter"):
+            tables[family, table] = {**{chain: list(rules) for chain, rules in hooks.items()},
+                                     **{chain: list(rules) for chain, rules in chains.items()}}
+    tables["iptables", "raw"] = {
+        "PREROUTING": [("-i", firewall.PROXY_BRIDGE, *firewall.TAG, "-j", bridge)],
+        bridge: [(*firewall.TAG, "-j", "RETURN")]}
+    return tables
+
+
+def merge(*states):
+    result = {}
+    for state in states:
+        for key, chains in state.items():
+            for chain, rules in chains.items():
+                result.setdefault(key, {}).setdefault(chain, []).extend(rules)
+    return result
+
+
+def remove(state, current=CURRENT):
+    """Run remove() against simulated tables; iptables-restore edits them."""
+    calls = []
+
+    def run(*args, data=None):
+        calls.append(args)
+        if args[0].endswith("-restore"):
+            family = args[0][:-len("-restore")]
+            table = data.splitlines()[0][1:]
+            for line in data.splitlines()[1:-1]:
+                action, chain, *rule = line.split(" ")
+                chains = state[family, table]
+                if action == "-D":
+                    chains[chain].remove(tuple(rule))
+                elif action == "-F":
+                    chains[chain] = []
+                elif action == "-X":
+                    del chains[chain]
+        return ""
+
+    with patch.object(firewall, "network", lambda *_: current), \
+            patch.object(firewall, "command", run), \
+            patch.object(firewall.firewall, "rules",
+                         lambda family, table: state.get((family, table), {})):
+        return firewall.remove("haven-persona-a"), calls, state
+
+
+ours, other = firewall.bridge_name("haven-persona-a"), firewall.bridge_name("haven-persona-b")
+removed, calls, state = remove(merge(installed(ours), installed(other)))
+check("removal takes the network down before any firewall change",
+      calls[0] == (*firewall.DOCKER, "network", "rm", "haven-persona-a")
+      and removed == ["network", "firewall rules"])
+check("removal leaves no rule or chain of the archived persona",
+      not any(ours in rule or chain.startswith(ours) for chains in state.values()
+              for chain, rules in chains.items() for rule in rules)
+      and not any(chain.startswith(ours) for chains in state.values() for chain in chains))
+check("removal keeps another persona's policy intact",
+      state == installed(other))
+removed, calls, _ = remove(state, current=None)
+check("a second removal changes nothing", removed == [] and calls == [])
+foreign = merge(installed(ours), {("iptables", "filter"): {f"{ours}-in": [("-j", "ACCEPT")]}})
+try:
+    remove(foreign)
+    check("a foreign rule in a persona chain is refused", False)
+except ValueError:
+    check("a foreign rule in a persona chain is refused", True)
+for label, args in (("a name with path characters", ["--remove", "haven-persona-../a"]),
+                    ("a name without the persona prefix", ["--remove", "haven-proxy"]),
+                    ("extra arguments", ["--remove", "haven-persona-a", "true"])):
+    result = subprocess.run([sys.executable, "-B", str(PATH), *args], capture_output=True, text=True)
+    check(f"removal refuses {label}",
+          result.returncode != 0 and result.stderr.startswith("usage:"))
+
 print("---")
 if failures:
     sys.exit(f"FAILURES: {failures}")

@@ -705,12 +705,28 @@
 - def check(config, apps, uid, gid, data, network)
 - def main(argv)
 
+## scripts/persona-archive.sh
+- die()
+- step()
+- exists()
+- metadata()
+- trusted()
+- require_unmounted()
+- rename()
+- check_archives()
+- check_state()
+- lookup()
+- remove_identity()
+
 ## scripts/persona-firewall.py
 - def network(name, bridge)
 - def policy(bridge, uplink, blocked, backends)
 - def verify(listing, bridge, hooks, chains)
 - def apply(family, table, bridge, hooks, chains)
 - def apply_proxy_prerouting(bridge, backends)
+- def bridge_name(name)
+- def strip(family, table, bridge, chains)
+- def remove(name)
 - def prepare(name, internet, uid, routes)
 - def parse_routes(values)
 
@@ -751,6 +767,7 @@
 - def status(persona, path)
 - def unlock(data_dir)
 - def discard(persona, path)
+- def archive(persona, name)
 - def main(argv)
 
 ## scripts/persona-reconcile.sh
@@ -1181,6 +1198,14 @@
 - def committed_definitions()
 - def main()
 
+## scripts/test-persona-archive.sh
+- finish()
+- archive()
+- provision()
+- reject()
+- declare_persona()
+- listing()
+
 ## scripts/test-persona-encryption.sh
 - finish()
 - set_device()
@@ -1195,6 +1220,9 @@
 ## scripts/test-persona-firewall.py
 - def check(label, condition)
 - def prepare(networks, routes)
+- def installed(bridge)
+- def merge(*states)
+- def remove(state, current)
 
 ## scripts/test-persona-hermes.sh
 - wait_for_webui()
@@ -1223,6 +1251,8 @@
 - request()
 - deny()
 - same_persona()
+- bridge_of()
+- rules()
 
 ## scripts/test-persona-routes.sh
 - calls()

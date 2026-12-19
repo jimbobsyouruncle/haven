@@ -221,4 +221,28 @@ if grep -aqF "$marker_name" "$scratch/fs.img"; then
   echo 'Encrypted file name is readable on disk.' >&2; exit 1
 fi
 
+# Archive (#402): the key file moves to the store's archived/ directory and the
+# encrypted directory is renamed into the archive, as persona-archive.sh does.
+# After a reboot the boot unlock skips it. The restore steps in
+# persona-apps/GUIDE.md bring the plaintext back with this Pi's key.
+printf '%s\n' "$marker_text" > "$data/gamma_data/persona/kept"
+stamp=gamma-20261219T120000Z
+mkdir -m 0700 "$data/persona-archive" "$data/persona-archive/$stamp"
+reject 'archive name' keys archive gamma beta-20261219T120000Z
+[[ "$(keys archive gamma "$stamp")" == key=archived ]]
+mv -T -- "$data/gamma_data" "$data/persona-archive/$stamp/gamma_data"
+[[ ! -e "$HAVEN_PERSONA_KEYS/gamma.key" ]]
+[[ "$(stat -c '%u:%g:%a' "$HAVEN_PERSONA_KEYS/archived")" == 0:0:700 ]]
+[[ "$(stat -c '%u:%g:%a:%h' "$HAVEN_PERSONA_KEYS/archived/$stamp.key")" == 0:0:600:1 ]]
+[[ "$(keys archive gamma "$stamp")" == key=archived ]]
+umount -- "$data"
+mount -o loop -- "$scratch/fs.img" "$data"
+keys unlock "$data" >/dev/null
+[[ ! -e "$data/persona-archive/$stamp/gamma_data/persona" ]]
+mv -T -- "$data/persona-archive/$stamp/gamma_data" "$data/gamma_data"
+mv -T -- "$HAVEN_PERSONA_KEYS/archived/$stamp.key" "$HAVEN_PERSONA_KEYS/gamma.key"
+[[ "$(keys unlock "$data")" == 'persona gamma: unlocked' ]]
+[[ "$(cat "$data/gamma_data/persona/kept")" == "$marker_text" ]]
+provision gamma --check >/dev/null
+
 printf 'Persona encryption fixtures passed.\n'
