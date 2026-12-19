@@ -504,6 +504,33 @@ rc=0; run_firewall_with "$SR5" "$HAVEN_ONLY_NETS" "$WORK/retired-normalised.log"
 check "(r5) apply exits 0" "0" "$rc"
 absent "(r5) the normalised retired ACCEPT is gone" "$(rules_of "$SR5")" "--dport 3000"
 
+# (r6) look-alikes are never deleted: the retired shapes WITHOUT the tag, and
+# tagged rules whose ports or direction differ from the retired shapes. One real
+# retired rule is seeded too, so the run proves it is selective, not inert.
+SR6="$(new_fixture retired-lookalike DOCKER-USER)"
+UNTAG_A="-i $BR_HYBRID -o docker0 -p tcp -m multiport --dports $PORTS -j ACCEPT"
+UNTAG_B="-i docker0 -o $BR_HYBRID -p tcp --dport 3000 -j ACCEPT"
+TAG_PORTS="-i $BR_HYBRID -o docker0 -p tcp -m multiport --dports 8000,9999 -m comment --comment $TAG -j ACCEPT"
+TAG_PORT="-i docker0 -o $BR_HYBRID -p tcp --dport 3001 -m comment --comment $TAG -j ACCEPT"
+{
+  printf '%s\n' "$CONNTRACK"
+  printf '%s\n' "$(accept_sandbox_to_app "$BR_HYBRID")"
+  printf '%s\n' "$UNTAG_A" "$UNTAG_B" "$TAG_PORTS" "$TAG_PORT" "$FOREIGN_1"
+} > "$SR6/rules"
+rc=0; run_firewall_with "$SR6" "$HAVEN_ONLY_NETS" "$WORK/retired-lookalike.log" apply || rc=$?
+check "(r6) apply exits 0" "0" "$rc"
+RR6="$(rules_of "$SR6")"
+absent "(r6) the real retired rule is deleted" "$RR6" "$(accept_sandbox_to_app "$BR_HYBRID")"
+for keep in "$UNTAG_A" "$UNTAG_B" "$TAG_PORTS" "$TAG_PORT" "$FOREIGN_1"; do
+  have "(r6) look-alike or foreign rule untouched: ${keep:0:60}" "$RR6" "$keep"
+done
+# The partial owned set is repaired too (the conntrack rule is re-written), so
+# count only deletions of look-alikes and the retired shape.
+check "(r6) no look-alike or foreign rule was ever deleted" "0" \
+  "$({ grep -E ' -D ' "$SR6/calls" | grep -E -- '--dports 8000,9999|--dport 3001|-j RETURN|-j ACCEPT$' | grep -vF -- '--comment' || true; grep -E ' -D ' "$SR6/calls" | grep -E -- '--dports 8000,9999|--dport 3001' || true; } | grep -c .)"
+check "(r6) the retired rule was the only non-owned rule deleted" "1" \
+  "$(grep -cE ' -D .*--dport 3000 ' "$SR6/calls" || true)"
+
 # ---------------------------------------------------------------------------
 echo
 echo "== a partially present owned set is repaired to the written order =="

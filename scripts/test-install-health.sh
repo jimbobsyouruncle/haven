@@ -1000,6 +1000,12 @@ echo "== the legacy OpenHands runtime is retired on deploy (ADR-0012) =="
 # installed. Its own unit dir keeps the firewall assertions above independent.
 RET_SYSD="$WORK/systemd-retire"
 mkdir -p "$RET_SYSD"
+# Retained data (ADR-0012 decision 2): sentinels in the state dir and in the
+# workspace conversations tree. Nothing in the deploy may delete or move them.
+mkdir -p "$WORK/ohstate" "$WORK/ws/conversations/c1"
+printf 'keep\n' > "$WORK/ohstate/openhands.db"
+printf 'keep\n' > "$WORK/ohstate/settings.json"
+printf 'keep\n' > "$WORK/ws/conversations/c1/events.json"
 : > "$RET_SYSD/haven-prune.timer"
 : > "$RET_SYSD/haven-prune.service"
 : > "$SYSTEMCTL_ARGV"
@@ -1087,6 +1093,32 @@ if grep -qF 'haven-prune.timer' "$SYSTEMCTL_ARGV"; then
 else
   ok "nothing is disabled on a host without the retired timer"
 fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "== retained OpenHands data and the revert overlay survive the retirement (ADR-0012) =="
+for f in "$WORK/ohstate/openhands.db" "$WORK/ohstate/settings.json" \
+         "$WORK/ws/conversations/c1/events.json"; do
+  check "retained data is intact after two deploys: ${f#"$WORK"/}" "keep" "$(cat "$f" 2>/dev/null || echo missing)"
+done
+check "the retained conversations directory is still in place" "yes" \
+  "$([[ -d "$WORK/ws/conversations" ]] && echo yes || echo no)"
+# Static: no non-comment line of install.sh deletes or moves the retained
+# trees, and the conversation prune script is never invoked from it.
+INSTALL_CODE="$(grep -vE '^[[:space:]]*#' "$REPO/install.sh")"
+if grep -E '(rm|rmdir|shred|mv|find)[^|;&]*(OPENHANDS_STATE_DIR|OPENHANDS_WORKSPACE|/conversations)' <<< "$INSTALL_CODE" \
+     | grep -vE 'mkdir|chmod|chown' | grep -q .; then
+  bad "install.sh has a delete or move that touches the retained OpenHands data"
+else
+  ok "install.sh never deletes or moves OPENHANDS_STATE_DIR or the conversations tree"
+fi
+if grep -qE 'prune-conversations|haven-prune\.(service|timer)' <<< "$(grep -vE 'timer=haven-prune.timer|haven-prune.timer"' <<< "$INSTALL_CODE")"; then
+  bad "install.sh still references the conversation prune beyond disabling the timer"
+else
+  ok "install.sh only references the conversation prune to disable its timer"
+fi
+check "the overlay file is kept in the tree so a revert restores it" "yes" \
+  "$([[ -f "$REPO/openhands/docker-compose.openhands.yml" ]] && echo yes || echo no)"
 
 # ---------------------------------------------------------------------------
 echo

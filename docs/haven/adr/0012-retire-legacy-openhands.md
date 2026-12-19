@@ -115,6 +115,17 @@ or runtime-verified:
 - `doctor.sh` warns if `haven-openhands` or an `oh-agent-server*` sandbox is
   still running, or if Hermes still carries a retired clone mount.
 
+Owner decision (2026-12-19, [issue #292](https://github.com/jimbobsyouruncle/haven/issues/292#issuecomment-7875078023)):
+the cross-lane edits (Hermes compose, `status/app.py`, and the firewall script
+including its `remove_retired_rules` helper) ship in this one lane A PR.
+`.github/workflows/validate.yml` changes only to drop the overlay from the
+`docker compose config` file set: the overlay still joins `coder-net`, which no
+longer exists in `docker-compose.yml`, so the old three-file parse would be
+refused. Tests prove the overlay file still exists and that a deploy leaves
+`OPENHANDS_STATE_DIR` and `${OPENHANDS_WORKSPACE}/conversations/` intact. The
+workspace git ACL grant needs no move: its only caller ran the workspace
+refresh that this step removes.
+
 Deferred to step 3 (no runtime effect once the service is gone): the
 `OPENHANDS_*` settings in `install.sh` env rendering and `.env.example`, the
 image-pin migrations, the dead OpenHands probes in `doctor.sh` (sandbox image,
