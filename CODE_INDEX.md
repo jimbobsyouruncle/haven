@@ -1452,6 +1452,7 @@
 - pass()
 - fail()
 - render()
+- admin_render()
 - check_named_matcher_placement()
 - expect()
 - reject()
