@@ -605,6 +605,9 @@
 - haven_env_dirs()
 - haven_env_load()
 
+## scripts/lib/hermes-data-ownership.sh
+- hermes_data_ownership_counts()
+
 ## scripts/lib/hybrid-ai-env.sh
 - (no symbols)
 
@@ -1155,8 +1158,11 @@
 
 ## scripts/test-hermes-nonroot-preflight.sh
 - run_check()
+- run_split()
 - pass()
 - fail()
+- root_case()
+- fn_body()
 
 ## scripts/test-install-auth-env-leak.sh
 - seed_stack()
