@@ -459,7 +459,7 @@ elif grep -qF 'openhands-agent-server' "$WORK/gitcfg-docker.log"; then
 else
   ok "install.sh no longer pulls or runs the retired agent-server image"
 fi
-if grep -qF -e '"${APP_DIR}/scripts/setup-agent-workspace.sh"' -e 'prepare_openhands_workspace' \
+if grep -qF -e "\"\${APP_DIR}/scripts/setup-agent-workspace.sh\"" -e 'prepare_openhands_workspace' \
      <(grep -v '^[[:space:]]*#' "$REPO/install.sh"); then
   bad "install.sh still runs the retired workspace preparation"
 else
