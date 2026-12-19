@@ -454,6 +454,9 @@ untouched. To restore one persona, follow
 
 After a host reboot, persona apps stay stopped until the next deployment. To
 start them sooner, run `persona-hermes.sh reconcile` for each declaration.
+With persona encryption enabled (the `/etc/haven/persona-encryption` marker,
+ADR-0011) the boot units unlock encrypted personas and start the declared apps
+after a reboot with no owner action.
 
 ## Limitations
 

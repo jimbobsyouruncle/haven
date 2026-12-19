@@ -14,7 +14,12 @@
 #     (5) a declaration newer than the last capture -> no false alarm;
 #     (6) a capture that omits the persona, or is incomplete -> one warning;
 #     (7) a declaration this account cannot read (root-owned 0600) -> its
-#         running containers are still reported, as information only.
+#         running containers are still reported, as information only;
+#     (8) persona encryption (ADR-0011) with a stub key tool and synthetic
+#         sentinel "key bytes": no marker -> unencrypted, information only;
+#         marker -> encrypted passes, and a locked persona, a key file and
+#         policy that disagree, an unprogrammed device key or a disabled boot
+#         unit each fail; no output ever carries tool output or the sentinel.
 #
 # USAGE:
 #   bash scripts/test-doctor-personas.sh [path-to-doctor.sh]
@@ -259,6 +264,99 @@ else
   expect "unreadable declaration, nothing running" 0 "Persona alpha apps running: none."
   chmod 600 "$DECL/alpha.env"
 fi
+
+# (8) Persona encryption. The key tool is a stub: its answer comes from files,
+# and it also writes a sentinel "key" to stdout and stderr so the test can prove
+# doctor never echoes tool output. Nothing here is a real key.
+SENTINEL="c0ffee$(printf 'ab%.0s' {1..29})"
+export PK_DIR="$WORK/pk" PK_SENTINEL="$SENTINEL"
+mkdir -p "$PK_DIR"
+cat > "$APPD/scripts/persona-keys.py" <<'PYSTUB'
+import os, sys
+sentinel = os.environ["PK_SENTINEL"]
+sys.stderr.write(sentinel + "\n")
+def answer(name):
+    try:
+        return open(os.path.join(os.environ["PK_DIR"], name)).read().strip()
+    except OSError:
+        return "1:" + sentinel
+cmd = sys.argv[1]
+state = answer("device" if cmd == "device" else sys.argv[2])
+code, _, text = state.partition(":")
+print(text)
+sys.exit(int(code))
+PYSTUB
+pk() { printf '%s\n' "$2" > "$PK_DIR/$1"; }
+MARKER="$WORK/marker"
+export HAVEN_PERSONA_ENCRYPTION_TEST=1
+# A systemctl stub whose answer for is-enabled is a file.
+cat > "$BIN/systemctl" <<'SYSTEMCTL'
+#!/usr/bin/env bash
+[[ "$1" == is-enabled && -e "${PK_DIR}/units-enabled" ]] && exit 0
+exit 1
+SYSTEMCTL
+chmod +x "$BIN/systemctl"
+mkdir -p "$APPD/alpha_data"
+declare_alpha hermes,notes '4 hours ago'
+capture "$TS_NEW" complete alpha
+pk alpha '0:unencrypted'
+PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-base "$DECL"
+# Baseline including the stub tool, with no marker: information only.
+ENC_BASE_FAILED=$FAILED; ENC_BASE_WARNED=$WARNED
+pk alpha '0:unencrypted'
+PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-none "$DECL"
+grep -q 'Persona alpha is unencrypted\.' "$OUT" && pass "no marker: persona reported unencrypted" ||
+  fail "no marker: persona not reported unencrypted"
+[[ "$FAILED" == "$ENC_BASE_FAILED" && "$WARNED" == "$ENC_BASE_WARNED" ]] &&
+  pass "no marker: no new warning or failure" || fail "no marker: counts changed"
+
+: > "$MARKER"
+touch "$PK_DIR/units-enabled"
+pk device '0:programmed'
+pk alpha '0:encrypted'
+PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-ok "$DECL"
+grep -q 'Persona alpha is encrypted and its key is present' "$OUT" && pass "marker: encrypted persona passes" ||
+  fail "marker: encrypted persona not reported"
+grep -q 'device key is programmed' "$OUT" && pass "marker: device key reported programmed" ||
+  fail "marker: device key not reported"
+[[ "$FAILED" == "$ENC_BASE_FAILED" ]] && pass "marker: no failure when healthy" || fail "marker: unexpected failure"
+# A marker that is a symlink is unsafe, as provisioning also refuses it.
+rm -f "$MARKER"; ln -s "$WORK" "$MARKER"
+PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-link "$DECL"
+grep -q 'marker is not a root-owned regular file' "$OUT" && [[ "$FAILED" -gt "$ENC_BASE_FAILED" ]] &&
+  pass "symlinked marker: reported as a failure" || fail "symlinked marker not reported"
+rm -f "$MARKER"; : > "$MARKER"
+
+expect_fail() { # <label> <pattern>
+  PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor "enc-$1" "$DECL"
+  if [[ "$FAILED" == "$((ENC_BASE_FAILED + 1))" ]] && grep -q -- "$2" "$OUT"; then
+    pass "$1: exactly one failure reporting '$2'"
+  else
+    fail "$1: failures ${FAILED}/${ENC_BASE_FAILED}, missing '$2'"
+  fi
+}
+pk alpha '3:locked'
+expect_fail "locked persona" 'Persona alpha is encrypted and locked'
+pk alpha '1:'
+expect_fail "key file and policy disagree" 'Persona alpha encryption state is inconsistent'
+rm -f "$PK_DIR/alpha"
+expect_fail "tool refuses" 'Persona alpha encryption state is inconsistent'
+pk alpha '0:encrypted'
+pk device '1:'
+expect_fail "device key not programmed" 'device key is missing or not programmed'
+pk device '0:programmed'
+rm -f "$PK_DIR/units-enabled"
+PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-units "$DECL"
+[[ "$FAILED" == "$((ENC_BASE_FAILED + 2))" ]] && grep -q 'haven-persona-keys.service is not enabled' "$OUT" &&
+  pass "boot units not enabled: one failure per unit" || fail "boot units not enabled: not reported as two failures"
+
+# No run printed the sentinel key bytes or any tool output.
+if grep -rqF -- "$SENTINEL" "$WORK"/out.enc-* ; then
+  fail "doctor output contains tool output (sentinel key bytes)"
+else
+  pass "doctor output never contains key bytes or tool output"
+fi
+rm -f "$MARKER"
 
 echo "---"
 if (( FAILURES != 0 )); then

@@ -10,6 +10,8 @@ Commands:
                        and the directory policy disagree.
   unlock DATA_DIR      Unwrap and add the key of every stored persona whose
                        DATA_DIR/<persona>_data uses it. Used at boot.
+  device               Print "programmed" if the Pi OTP device key is readable and
+                       not all zero, else fail. The key is never printed.
   discard PERSONA DIR  Remove PERSONA's key from the keyring and delete its key
                        file. Used to roll back a failed provisioning.
   archive PERSONA NAME Move PERSONA's key file to archived/NAME.key in the store,
@@ -430,6 +432,11 @@ def unlock(data_dir):
     return 0
 
 
+def device():
+    read_device_key()
+    print('programmed')
+
+
 def discard(persona, path):
     check_name(persona)
     record = read_key_file(persona)
@@ -486,10 +493,10 @@ def main(argv):
         fail('Run as root.')
     os.umask(0o077)
     commands = {'create': (create, 2), 'status': (status, 2),
-                'unlock': (unlock, 1), 'discard': (discard, 2), 'archive': (archive, 2)}
+                'unlock': (unlock, 1), 'device': (device, 0), 'discard': (discard, 2), 'archive': (archive, 2)}
     if len(argv) < 1 or argv[0] not in commands or len(argv) - 1 != commands[argv[0]][1]:
         fail('Usage: persona-keys.py {create|status|discard} PERSONA DIR | '
-             'archive PERSONA NAME | unlock DATA_DIR')
+             'archive PERSONA NAME | unlock DATA_DIR | device')
     function, _ = commands[argv[0]]
     return function(*argv[1:]) or 0
 
