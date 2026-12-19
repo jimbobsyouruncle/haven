@@ -4,9 +4,11 @@ Every test drives the real server over loopback. Nothing here touches a
 network beyond localhost, Docker, or a live domain.
 """
 
+import contextlib
 import hashlib
 import hmac
 import http.client
+import io
 import os
 from pathlib import Path
 import shlex
@@ -15,6 +17,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.parse
 from http.server import ThreadingHTTPServer
 
@@ -74,6 +77,7 @@ class ServerCase(unittest.TestCase):
                     self.config.rate_limit, self.config.rate_window
                 ),
                 "targets": app.TargetValidator(self.config.tls_domain),
+                "fresh": app.FreshSessions(self.config.reauth_window),
             },
         )
         self.server = ThreadingHTTPServer((LOOPBACK, 0), handler)
@@ -301,6 +305,215 @@ class RateLimitTests(ServerCase):
 
         self.server.RequestHandlerClass.limiter._state.clear()
         self.assertEqual(self.post(USER, PASSWORD)[0], 302)
+
+
+APEX = "https://" + DOMAIN
+ADMIN = "https://admin." + DOMAIN
+FRESH = "X-Haven-Reauth-Until"
+
+
+class ReauthTests(ServerCase):
+    """#411: POST /auth/reauth and the freshness header on /verify."""
+
+    overrides = {"HAVEN_AUTH_RATE_LIMIT": "3", "HAVEN_AUTH_RATE_WINDOW": "60"}
+
+    def cookie(self, exp=None):
+        return self.signed(exp or int(time.time()) + 3600)
+
+    def reauth(self, value, password=PASSWORD, origin=APEX, next_url=None):
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        if value is not None:
+            headers["Cookie"] = "haven_auth=%s" % value
+        if origin is not None:
+            headers["Origin"] = origin
+        return self.request(
+            "POST",
+            "/auth/reauth",
+            body=urllib.parse.urlencode(
+                {"password": password, "next": next_url or ADMIN + "/"}
+            ),
+            headers=headers,
+        )
+
+    def test_not_fresh_by_default(self):
+        status, headers, _ = self.verify(self.cookie())
+        self.assertEqual(status, 200)
+        self.assertNotIn(FRESH, headers)
+
+    def test_correct_password_sets_freshness(self):
+        value = self.cookie()
+        before = int(time.time())
+        status, headers, _ = self.reauth(value)
+        self.assertEqual((status, headers["Location"]), (302, ADMIN + "/"))
+        self.assertNotIn("Set-Cookie", headers)
+        status, headers, _ = self.verify(value)
+        self.assertEqual(status, 200)
+        until = int(headers[FRESH])
+        self.assertGreaterEqual(until, before + 300)
+        self.assertLessEqual(until, int(time.time()) + 300)
+
+    def test_admin_origin_accepted(self):
+        self.assertEqual(self.reauth(self.cookie(), origin=ADMIN)[0], 302)
+
+    def test_window_never_outlives_session(self):
+        value = self.cookie(int(time.time()) + 60)
+        self.assertEqual(self.reauth(value)[0], 302)
+        until = int(self.verify(value)[1][FRESH])
+        self.assertLessEqual(until, int(time.time()) + 60)
+
+    def test_wrong_password(self):
+        value = self.cookie()
+        for password in ("wrong-password", "", PASSWORD + "x"):
+            with self.subTest(password=password):
+                status, headers, body = self.reauth(value, password=password)
+                self.assertEqual(status, 401)
+                self.assertNotIn("Location", headers)
+                self.assertNotIn("Set-Cookie", headers)
+                self.assertIn(SEEN, body)
+        self.assertNotIn(FRESH, self.verify(value)[1])
+
+    def test_expired_window(self):
+        value = self.cookie()
+        self.assertEqual(self.reauth(value)[0], 302)
+        real = time.time
+        with mock.patch.object(app.time, "time", lambda: real() + 299):
+            self.assertIn(FRESH, self.verify(value)[1])
+        with mock.patch.object(app.time, "time", lambda: real() + 301):
+            self.assertNotIn(FRESH, self.verify(value)[1])
+
+    def test_not_replayable_across_sessions(self):
+        mine = self.cookie(int(time.time()) + 3600)
+        other = self.cookie(int(time.time()) + 3601)
+        self.assertEqual(self.reauth(mine)[0], 302)
+        self.assertIn(FRESH, self.verify(mine)[1])
+        # A different valid session never inherits the window.
+        self.assertNotIn(FRESH, self.verify(other)[1])
+        # A forged cookie (bad signature) neither verifies nor sees it.
+        forged = str(int(time.time()) + 3600) + "." + "0" * 64
+        status, headers, _ = self.verify(forged)
+        self.assertEqual(status, 302)
+        self.assertNotIn(FRESH, headers)
+
+    def test_server_state_keeps_no_cookie_or_password(self):
+        value = self.cookie()
+        self.reauth(value)
+        store = self.server.RequestHandlerClass.fresh
+        self.assertNotIn(value, store._until)
+        self.assertNotIn(PASSWORD, repr(store._until))
+
+    def test_restart_forgets_freshness(self):
+        value = self.cookie()
+        self.reauth(value)
+        self.server.RequestHandlerClass.fresh._until.clear()
+        self.assertNotIn(FRESH, self.verify(value)[1])
+
+    def test_origin_required_and_exact(self):
+        value = self.cookie()
+        bad = (
+            None,
+            "null",
+            "http://" + DOMAIN,
+            "https://evil.example",
+            "https://" + DOMAIN + ".evil.example",
+            "https://alice-files." + DOMAIN,
+            "https://hermes." + DOMAIN,
+            APEX + ":8443",
+        )
+        for origin in bad:
+            with self.subTest(origin=origin):
+                status, headers, _ = self.reauth(value, origin=origin)
+                self.assertEqual(status, 403)
+                self.assertNotIn("Location", headers)
+        self.assertNotIn(FRESH, self.verify(value)[1])
+
+    def test_forged_origin_does_not_burn_rate_limit(self):
+        value = self.cookie()
+        for _ in range(6):
+            self.assertEqual(self.reauth(value, origin="https://evil.example")[0], 403)
+        self.assertEqual(self.reauth(value)[0], 302)
+
+    def test_session_required(self):
+        for value in (None, "garbage", self.signed(int(time.time()) - 5),
+                      str(int(time.time()) + 60) + "." + "0" * 64):
+            with self.subTest(value=value):
+                status, headers, _ = self.reauth(value)
+                self.assertEqual(status, 401)
+                self.assertNotIn("Location", headers)
+        # Unauthenticated posts do not spend the attempt budget either.
+        self.assertEqual(self.reauth(self.cookie())[0], 302)
+
+    def test_client_freshness_header_is_ignored(self):
+        value = self.cookie()
+        status, headers, _ = self.verify(value, headers={FRESH: str(int(time.time()) + 999)})
+        self.assertEqual(status, 200)
+        self.assertNotIn(FRESH, headers)
+
+    def test_rate_limit_shared_with_login(self):
+        value = self.cookie()
+        for _ in range(3):
+            self.assertEqual(self.reauth(value, password="nope")[0], 401)
+        status, headers, _ = self.reauth(value)
+        self.assertEqual(status, 429)
+        self.assertNotIn("Location", headers)
+        self.assertNotIn(FRESH, self.verify(value)[1])
+        # The login limiter is the same one: it is exhausted too.
+        self.assertEqual(self.post(USER, PASSWORD)[0], 429)
+
+    def test_next_is_validated(self):
+        status, headers, _ = self.reauth(self.cookie(), next_url="https://evil.example/")
+        self.assertEqual((status, headers["Location"]), (302, ROOT))
+
+    def test_form_page(self):
+        value = self.cookie()
+        status, _, body = self.request(
+            "GET",
+            "/auth/reauth?next=" + urllib.parse.quote(ADMIN + "/", safe=""),
+            headers={"Cookie": "haven_auth=" + value},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(b'action="/auth/reauth"', body)
+        self.assertIn(('value="%s/"' % ADMIN).encode(), body)
+        status, headers, _ = self.request("GET", "/auth/reauth")
+        self.assertEqual(status, 302)
+        self.assertIn("auth/login", headers["Location"])
+
+    def test_no_secret_in_logs_or_responses(self):
+        value = self.cookie()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            outcomes = [
+                self.reauth(value, password="wrong-secret-attempt"),
+                self.reauth(value),
+                self.reauth(value, origin="https://evil.example"),
+            ]
+            self.verify(value)
+        logged = err.getvalue()
+        self.assertIn("/auth/reauth", logged)
+        for secret in (PASSWORD, "wrong-secret-attempt", value, value.split(".")[1],
+                       SECRET, HASH):
+            self.assertNotIn(secret, logged)
+        for _, headers, body in outcomes:
+            self.assertNotIn(PASSWORD.encode(), body)
+            self.assertNotIn("Set-Cookie", headers)
+
+
+class FreshSessionsTests(unittest.TestCase):
+    def test_bounded_and_pruned(self):
+        store = app.FreshSessions(60)
+        exp = int(time.time()) + 3600
+        for index in range(app.MAX_FRESH_ENTRIES + 50):
+            store.mark("cookie-%d" % index, exp)
+        self.assertLessEqual(len(store._until), app.MAX_FRESH_ENTRIES)
+        self.assertIsNotNone(store.until("cookie-%d" % (app.MAX_FRESH_ENTRIES + 49)))
+
+    def test_window_setting(self):
+        self.assertEqual(app.Config(base_env()).reauth_window, 300)
+        self.assertEqual(
+            app.Config(base_env(HAVEN_AUTH_REAUTH_WINDOW="120")).reauth_window, 120
+        )
+        self.assertEqual(
+            app.Config(base_env(HAVEN_AUTH_REAUTH_WINDOW="0")).reauth_window, 300
+        )
 
 
 class StartupTests(unittest.TestCase):

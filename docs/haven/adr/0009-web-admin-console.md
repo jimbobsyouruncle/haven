@@ -120,9 +120,28 @@ not reach the host, Caddy or the admin network.
 **Re-authentication.** The first release requires no password re-entry. No
 operation deletes data. `disable_persona` is reversible, and `archive_persona`
 moves data without deleting it. It needs an
-explicit confirmation step in the UI. The auth service has no re-authentication
-endpoint today. A later operation that deletes data or exposes secrets would
-need re-authentication and its own ADR amendment.
+explicit confirmation step in the UI. A later operation that deletes data or
+exposes secrets needs re-authentication and its own ADR amendment. The auth
+service provides the mechanism since #411; see
+[Password re-entry](#password-re-entry).
+
+### Password re-entry
+
+Amendment of 2026-12-19 (owner decisions on #362 and #414, built in #411). This
+adds the mechanism only. No operation uses it yet: #410, #352 and #425 do.
+
+| Control | Setting |
+| --- | --- |
+| Endpoint | `GET`/`POST /auth/reauth` on the auth service, reached through the existing `/auth*` route on the apex host |
+| Proof | Server-side: the session's freshness is held in the auth service's memory, keyed by a hash of the session cookie. The browser gets no new cookie |
+| Window | `HAVEN_AUTH_REAUTH_WINDOW` seconds, default 300, and never past the session cookie's own expiry |
+| Checks | A valid `haven_auth` session, an `Origin` of exactly the apex or `admin.` host (a missing or other origin is refused with 403), then the login rate limiter and the same bcrypt check as login |
+| Failures | 401 for a wrong password, 429 when rate limited. The access log records method, path and status only, as for login |
+| Header | `/verify` adds `X-Haven-Reauth-Until` (epoch seconds) while the window is open. Caddy drops any client copy, then copies the header from the auth service onto requests to `admin.` only |
+| Restart | A restart of the auth service ends every window (the owner re-enters the password) |
+
+A consumer must treat only a numeric header value later than the current time as
+fresh, and must still require its own CSRF and Origin checks.
 
 ### Archiving a persona
 
