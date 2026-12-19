@@ -1015,14 +1015,16 @@ rc=0
 run_install ok "$WORK/retire.log" "$RET_SYSD" "$INSTALL_ARGV" "$ROOT_PATH" || rc=$?
 check "a root run on a host with the retired units exits 0" "0" "$rc"
 DOCKER_RET="$(cat "$WORK/docker-compose.argv")"
-if grep -F 'compose' <<< "$DOCKER_RET" | grep -qF 'docker-compose.openhands.yml'; then
+COMPOSE_RET="$(grep -F 'compose' <<< "$DOCKER_RET" || true)"
+if grep -qF 'docker-compose.openhands.yml' <<< "$COMPOSE_RET"; then
   bad "a compose call still passes the retired OpenHands overlay"
-elif grep -F 'compose' <<< "$DOCKER_RET" | grep -qF 'hermes/docker-compose.hermes.yml'; then
+elif grep -qF 'hermes/docker-compose.hermes.yml' <<< "$COMPOSE_RET"; then
   ok "compose runs with the Hermes overlay and without the retired OpenHands overlay"
 else
   bad "no compose call with the Hermes overlay was recorded"
 fi
-if grep -F ' up ' <<< "$DOCKER_RET" | grep -qF -- '--remove-orphans'; then
+UP_RET="$(grep -F ' up ' <<< "$DOCKER_RET" || true)"
+if grep -qF -- '--remove-orphans' <<< "$UP_RET"; then
   ok "compose up removes orphans, so the retired haven-openhands is removed"
 else
   bad "compose up no longer removes orphans"
@@ -1041,7 +1043,8 @@ else
 fi
 have_line "the retired haven-coder network is looked up" "network inspect haven-coder"
 have_line "the empty haven-coder network is removed" "network rm haven-coder"
-if grep -E '^network rm ' <<< "$DOCKER_RET" | grep -qvxF 'network rm haven-coder'; then
+NETRM_RET="$(grep -E '^network rm ' <<< "$DOCKER_RET" || true)"
+if grep -qvxF 'network rm haven-coder' <<< "$NETRM_RET"; then
   bad "a network other than haven-coder was removed"
 else
   ok "no other network is removed"
@@ -1106,8 +1109,9 @@ check "the retained conversations directory is still in place" "yes" \
 # Static: no non-comment line of install.sh deletes or moves the retained
 # trees, and the conversation prune script is never invoked from it.
 INSTALL_CODE="$(grep -vE '^[[:space:]]*#' "$REPO/install.sh")"
-if grep -E '(rm|rmdir|shred|mv|find)[^|;&]*(OPENHANDS_STATE_DIR|OPENHANDS_WORKSPACE|/conversations)' <<< "$INSTALL_CODE" \
-     | grep -vE 'mkdir|chmod|chown' | grep -q .; then
+DESTRUCTIVE_HITS="$(grep -E '(rm|rmdir|shred|mv|find)[^|;&]*(OPENHANDS_STATE_DIR|OPENHANDS_WORKSPACE|/conversations)' <<< "$INSTALL_CODE" \
+  | grep -vE 'mkdir|chmod|chown' || true)"
+if [[ -n "$DESTRUCTIVE_HITS" ]]; then
   bad "install.sh has a delete or move that touches the retained OpenHands data"
 else
   ok "install.sh never deletes or moves OPENHANDS_STATE_DIR or the conversations tree"
