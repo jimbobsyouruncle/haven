@@ -4,8 +4,10 @@
 The workflow's single run: script is extracted from the YAML and executed with
 bash against a fake `gh` that serves fixture API state and records each call.
 No network, no token, no GitHub. Static checks pin the security shape: no
-pull_request or pull_request_target trigger, no checkout, empty GITHUB_TOKEN
-permissions, and the PAT only through the main-only environment.
+pull_request or pull_request_target trigger (it runs after "Deploy Control
+Plane" completes), no checkout, a GITHUB_TOKEN limited to actions: read, and
+the PAT only through the main-only environment. Behaviour checks cover the
+deploy gate: the train advances only after the deploy of main succeeded.
 
 Usage: python3 scripts/test-pr-update-train.py   (exit 0 pass, 1 failure)
 """
@@ -46,7 +48,8 @@ while i < len(args):
         assert path is None, args
         path = a; i += 1
 with open(os.environ['FAKE_GH_LOG'], 'a') as log:
-    log.write(json.dumps({'method': method, 'path': path, 'fields': fields}) + '\n')
+    log.write(json.dumps({'method': method, 'path': path, 'fields': fields,
+                          'token': os.environ.get('GH_TOKEN', '')}) + '\n')
 repo = 'repos/' + state['repo'] + '/'
 assert path.startswith(repo), path
 rest = path[len(repo):]
@@ -57,7 +60,11 @@ def fail(message, code):
     print('gh: %s (HTTP %d)' % (message, code), file=sys.stderr)
     sys.exit(1)
 
-if method == 'GET' and rest == 'git/ref/heads/main':
+if method == 'GET' and rest == 'actions/workflows/deploy.yml/runs':
+    assert fields.get('head_sha') == state['main'] and fields.get('event') == 'push' \
+        and fields.get('branch') == 'main', fields
+    out = {'workflow_runs': state['deploy']}
+elif method == 'GET' and rest == 'git/ref/heads/main':
     out = {'object': {'sha': state['main']}}
 elif method == 'GET' and rest.startswith('pulls?'):
     assert paginate and 'base=main' in rest and 'direction=asc' in rest, rest
@@ -140,6 +147,11 @@ def checks(conclusion='success', status='completed', app=ACTIONS_APP, names=CHEC
 SHA = {n: format(n, 'x') * 40 for n in range(1, 10)}
 
 
+def deploy_run(conclusion='success', status='completed', run_id=77):
+    return [{'id': run_id, 'status': status,
+             'conclusion': conclusion if status == 'completed' else None}]
+
+
 class Harness:
     def __init__(self):
         self.tmp = tempfile.mkdtemp()
@@ -154,17 +166,20 @@ class Harness:
         self.fake = fake
         self.env_values = job_env()
 
-    def run(self, pulls, behind=None, check_map=None, update=None, token='fixture-token'):
+    def run(self, pulls, behind=None, check_map=None, update=None, token='fixture-token',
+            deploy=None):
         state_path = os.path.join(self.tmp, 'state.json')
         log_path = os.path.join(self.tmp, 'calls.log')
         if os.path.exists(log_path):
             os.remove(log_path)
         with open(state_path, 'w', encoding='utf-8') as f:
             json.dump({'repo': REPO, 'main': MAIN, 'pulls': pulls, 'behind': behind or {},
-                       'checks': check_map or {}, 'update': update or {}}, f)
+                       'checks': check_map or {}, 'update': update or {},
+                       'deploy': deploy_run() if deploy is None else deploy}, f)
         env = {
             'PATH': os.environ.get('PATH', ''),
             'HOME': self.tmp, 'REPO': REPO, 'GH_TOKEN': token,
+            'DEPLOY_READ_TOKEN': 'read-token', 'GITHUB_STEP_SUMMARY': os.devnull,
             'FAKE_GH_PYTHON': sys.executable, 'FAKE_GH': self.fake,
             'FAKE_GH_STATE': state_path, 'FAKE_GH_LOG': log_path,
         }
@@ -218,20 +233,30 @@ def case(name, condition, proc=None):
 def static_checks():
     text = open(WORKFLOW, encoding='utf-8').read()
     trigger = text.split('\npermissions:', 1)[0].split('\non:', 1)[1]
-    case('static: triggers are push to main and workflow_dispatch only',
-         re.findall(r'^  (\w+):', trigger, re.M) == ['push', 'workflow_dispatch']
-         and 'branches: [ "main" ]' in trigger)
+    case('static: triggers are Deploy Control Plane completion on main and workflow_dispatch only',
+         re.findall(r'^  (\w+):', trigger, re.M) == ['workflow_run', 'workflow_dispatch']
+         and 'workflows: [ "Deploy Control Plane" ]' in trigger
+         and 'types: [ completed ]' in trigger and 'branches: [ "main" ]' in trigger)
+    case('static: deploy workflow name matches deploy.yml',
+         re.search(r'^name: Deploy Control Plane$',
+                   open(os.path.join(ROOT, '.github', 'workflows', 'deploy.yml'),
+                        encoding='utf-8').read(), re.M) is not None
+         and job_env().get('DEPLOY_WORKFLOW') == 'deploy.yml')
+    case('static: only push-triggered deploy runs start the train',
+         "github.event.workflow_run.event == 'push'" in text)
     case('static: no pull_request_target anywhere outside comments',
          all('pull_request_target' not in line.split('#', 1)[0] for line in text.splitlines()))
-    case('static: GITHUB_TOKEN gets no permissions', re.search(r'^permissions: \{\}$', text, re.M)
-         and text.count('permissions:') == 1)
+    case('static: GITHUB_TOKEN gets only actions: read, at job level',
+         re.search(r'^permissions: \{\}$', text, re.M) and text.count('permissions:') == 2
+         and re.search(r'^    permissions:\n      actions: read\n    runs-on:', text, re.M)
+         and 'DEPLOY_READ_TOKEN: ${{ github.token }}' in text)
     case('static: no checkout or third-party action', 'uses:' not in text)
     case('static: PAT only via the pr-update-train environment',
          text.count('secrets.') == 1 and 'GH_TOKEN: ${{ secrets.PR_UPDATE_TOKEN }}' in text
          and re.search(r'^    environment: pr-update-train$', text, re.M))
     case('static: never merges or enables auto-merge',
          not re.search(r'/merge\b|enablePullRequestAutoMerge|graphql', run_script()))
-    case('static: job only runs on main', "if: github.ref == 'refs/heads/main'" in text)
+    case('static: job only runs on main', "github.ref == 'refs/heads/main' &&" in text)
     case('static: no expression is interpolated into the run script',
          '${{' not in run_script())
     provenance = open(os.path.join(ROOT, 'scripts', 'deploy-provenance.py'), encoding='utf-8').read()
@@ -316,6 +341,39 @@ def behaviour_checks(h):
     case('unexpected API error fails the run without touching other PRs',
          proc.returncode != 0 and writes(calls) == [put(1, SHA[1])]
          and '::error::' in proc.stdout and 'click Update branch on #1' in proc.stdout, proc)
+
+    # Deploy gate.
+    for status in ('queued', 'in_progress'):
+        proc, calls = h.run([pr(1, SHA[1])], behind={SHA[1]: 3},
+                            deploy=deploy_run(status=status))
+        case(f'deploy of main {status}: wait, no PR read or write',
+             proc.returncode == 0 and writes(calls) == []
+             and not [c for c in calls if 'pulls' in c['path']], proc)
+
+    for conclusion in ('failure', 'cancelled', 'timed_out'):
+        proc, calls = h.run([pr(1, SHA[1])], behind={SHA[1]: 3},
+                            deploy=deploy_run(conclusion))
+        case(f'deploy of main {conclusion}: train paused with a warning, no write',
+             proc.returncode == 0 and writes(calls) == []
+             and '::warning::' in proc.stdout and 'paused' in proc.stdout, proc)
+
+    proc, calls = h.run([pr(1, SHA[1])], behind={SHA[1]: 3}, deploy=[])
+    case('no deploy run for main yet: wait, no write',
+         proc.returncode == 0 and writes(calls) == [], proc)
+
+    proc, calls = h.run([pr(1, SHA[1])], behind={SHA[1]: 3}, deploy=deploy_run('skipped'))
+    case('deploy of main skipped (automatic deployment off): train advances',
+         proc.returncode == 0 and writes(calls) == [put(1, SHA[1])], proc)
+
+    proc, calls = h.run([pr(1, SHA[1])], behind={SHA[1]: 3})
+    deploy_calls = [c for c in calls if 'actions/workflows' in c['path']]
+    case('deploy run is read with the read-only token, PRs with the PAT',
+         len(deploy_calls) == 1 and deploy_calls[0]['token'] == 'read-token'
+         and all(c['token'] == 'fixture-token' for c in calls if c not in deploy_calls), proc)
+
+    proc, calls = h.run([pr(1, SHA[1])], behind={SHA[1]: 3}, deploy=deploy_run(run_id='x;y'))
+    case('malformed deploy run id fails closed before any write',
+         proc.returncode != 0 and writes(calls) == [], proc)
 
     bad = pr(1, SHA[1])
     bad['head']['sha'] = '../../evil'
