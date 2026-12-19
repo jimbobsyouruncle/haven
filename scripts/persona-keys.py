@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Manage per-persona fscrypt keys as root (ADR-0011).
+
+Commands:
+  create PERSONA DIR   Generate, wrap and store a new key for PERSONA, add it to
+                       the filesystem keyring and set a v2 policy on the empty,
+                       root-owned DIR. Undone completely if any step fails.
+  status PERSONA DIR   Print "unencrypted" or "encrypted". Exit 3 if DIR is
+                       encrypted and its key is not present, 1 if the key file
+                       and the directory policy disagree.
+  unlock DATA_DIR      Unwrap and add the key of every stored persona whose
+                       DATA_DIR/<persona>_data uses it. Used at boot.
+  discard PERSONA DIR  Remove PERSONA's key from the keyring and delete its key
+                       file. Used to roll back a failed provisioning.
+
+Unwrapped keys exist only in this process's memory and reach the kernel
+directly through FS_IOC_ADD_ENCRYPTION_KEY. They are never written to a file,
+an argument, the environment, a pipe or a log, and the ioctl buffer that held
+one is zeroed after use. No fscrypt userspace tool is needed.
+"""
+import errno
+import fcntl
+import os
+import re
+import stat
+import struct
+import subprocess
+import sys
+
+# Test fixtures may relocate host paths only with the test-only flag set.
+# Production callers cannot redirect the key store through the environment.
+TEST_FLAG = 'HAVEN_PERSONA_ENCRYPTION_TEST'
+
+
+def host_path(variable, default, environ=os.environ):
+    if environ.get(TEST_FLAG) == '1' and environ.get(variable):
+        return environ[variable]
+    return default
+
+
+STORE = host_path('HAVEN_PERSONA_KEYS', '/etc/haven/persona-keys')
+FORMAT = 'haven-persona-key v1'
+WRAP_INFO = b'haven persona key wrap v1'
+NAME = re.compile(r'[a-z][a-z0-9-]{0,25}')
+IDENTIFIER = re.compile(r'[0-9a-f]{32}')
+RESERVED = {'backup', 'deploy', 'hermes', 'ollama', 'webui'}
+MASTER_KEY_BYTES = 64
+NONCE_BYTES = 12
+
+# <linux/fscrypt.h> ioctls on any file of the filesystem. The numbers encode
+# the argument struct sizes and are checked against the header in the tests.
+SET_POLICY = 0x800C6613            # _IOR('f', 19, struct fscrypt_policy_v1)
+GET_POLICY_EX = 0xC0096616         # _IOWR('f', 22, __u8[9])
+ADD_KEY = 0xC0506617               # _IOWR('f', 23, struct fscrypt_add_key_arg), 80
+REMOVE_KEY_ALL_USERS = 0xC0406619  # _IOWR('f', 25, struct fscrypt_remove_key_arg), 64
+GET_KEY_STATUS = 0xC080661A        # _IOWR('f', 26, struct fscrypt_get_key_status_arg), 128
+KEY_SPEC_TYPE_IDENTIFIER = 2
+KEY_STATUS_ABSENT = 1
+KEY_STATUS_PRESENT = 2
+REMOVAL_FILES_BUSY = 0x1
+POLICY_V2 = 2
+MODE_AES_256_XTS = 1
+MODE_AES_256_CTS = 4
+FLAGS_PAD_32 = 0x03
+
+
+class KeyError_(Exception):
+    """An expected refusal, reported without a traceback or key material."""
+
+
+def fail(message):
+    raise KeyError_(message)
+
+
+def check_name(persona):
+    if not NAME.fullmatch(persona) or persona in RESERVED:
+        fail('Use a non-reserved lowercase persona name.')
+
+
+# --- Device key and wrapping ------------------------------------------------
+
+def parse_device_key(output):
+    """Return the 32-byte OTP key, refusing a missing or all-zero key."""
+    text = ''.join(output.split()).lower()
+    if not re.fullmatch(r'[0-9a-f]{64}', text):
+        fail('The device key could not be read.')
+    key = bytes.fromhex(text)
+    if not any(key):
+        fail('The device key is not programmed.')
+    return key
+
+
+def read_device_key():
+    try:
+        result = subprocess.run(
+            ['rpi-otp-private-key'], stdin=subprocess.DEVNULL,
+            capture_output=True, check=False, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        fail('The device key could not be read.')
+    if result.returncode != 0:
+        fail('The device key could not be read.')
+    return parse_device_key(result.stdout.decode('ascii', 'replace'))
+
+
+def wrapping_key(device_key):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=WRAP_INFO).derive(device_key)
+
+
+def associated_data(persona, identifier):
+    return f'{FORMAT}\0{persona}\0{identifier}'.encode('ascii')
+
+
+def wrap(kek, persona, identifier, key):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    nonce = os.urandom(NONCE_BYTES)
+    sealed = AESGCM(kek).encrypt(nonce, key, associated_data(persona, identifier))
+    return f'{FORMAT} {identifier} {nonce.hex()} {sealed.hex()}\n'.encode('ascii')
+
+
+def parse_record(data):
+    try:
+        text = data.decode('ascii')
+    except UnicodeDecodeError:
+        fail('Invalid persona key file.')
+    match = re.fullmatch(
+        re.escape(FORMAT) + r' ([0-9a-f]{32}) ([0-9a-f]{24}) ([0-9a-f]{160})\n', text)
+    if not match:
+        fail('Invalid persona key file.')
+    return match.group(1), bytes.fromhex(match.group(2)), bytes.fromhex(match.group(3))
+
+
+def unwrap(kek, persona, data):
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    identifier, nonce, sealed = parse_record(data)
+    try:
+        key = AESGCM(kek).decrypt(nonce, sealed, associated_data(persona, identifier))
+    except InvalidTag:
+        fail('The persona key could not be unwrapped with this device key.')
+    if len(key) != MASTER_KEY_BYTES:
+        fail('Invalid persona key file.')
+    return identifier, key
+
+
+# --- Key store --------------------------------------------------------------
+
+def check_store(create=False):
+    """Return True when the store exists. It must be root:root 0700."""
+    try:
+        info = os.lstat(STORE)
+    except FileNotFoundError:
+        if not create:
+            return False
+        parent = os.path.dirname(STORE)
+        pinfo = os.lstat(parent)
+        if not stat.S_ISDIR(pinfo.st_mode) or pinfo.st_uid != 0 or pinfo.st_mode & 0o022:
+            fail('The persona key store parent must be controlled by root.')
+        os.mkdir(STORE, 0o700)
+        os.chown(STORE, 0, 0)
+        info = os.lstat(STORE)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        fail('The persona key store must be a root:root 0700 directory.')
+    return True
+
+
+def key_path(persona):
+    return os.path.join(STORE, f'{persona}.key')
+
+
+def read_key_file(persona):
+    """Return the stored record, or None. Refuse anything but a 0600 root file."""
+    if not check_store():
+        return None
+    try:
+        fd = os.open(key_path(persona), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        fail('Unsafe persona key file.')
+    with os.fdopen(fd, 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+            fail('Unsafe persona key file.')
+        return handle.read(4096)
+
+
+def sync_store():
+    fd = os.open(STORE, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_key_file(persona, record):
+    check_store(create=True)
+    final = key_path(persona)
+    if os.path.lexists(final):
+        fail('A key file already exists for this persona. Review it before provisioning.')
+    stage = os.path.join(STORE, f'.{persona}.key.new')
+    if os.path.lexists(stage):
+        os.unlink(stage)
+    fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, record)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    # Do not replace a key file that appeared meanwhile.
+    os.link(stage, final)
+    os.unlink(stage)
+    sync_store()
+
+
+def delete_key_file(persona):
+    try:
+        os.unlink(key_path(persona))
+    except FileNotFoundError:
+        return
+    sync_store()
+
+
+# --- Filesystem -------------------------------------------------------------
+
+def mount_root(path):
+    """The mount point holding path, found without following symlinks."""
+    path = os.path.abspath(path)
+    device = os.lstat(path).st_dev
+    while path != '/':
+        parent = os.path.dirname(path)
+        if os.lstat(parent).st_dev != device:
+            break
+        path = parent
+    return path
+
+
+def open_directory(path):
+    try:
+        return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        fail('The persona data directory could not be opened.')
+
+
+def get_policy(path):
+    """Return the v2 key identifier of path, or None if it is not encrypted."""
+    fd = open_directory(path)
+    try:
+        buffer = bytearray(struct.pack('=Q', 24) + bytes(24))
+        try:
+            fcntl.ioctl(fd, GET_POLICY_EX, buffer)
+        except OSError as error:
+            if error.errno in (errno.ENODATA, errno.ENOTTY, errno.EOPNOTSUPP, errno.EINVAL):
+                return None
+            fail('The encryption policy could not be read.')
+    finally:
+        os.close(fd)
+    version, contents, filenames, flags, data_unit = buffer[8:13]
+    if (version != POLICY_V2 or contents != MODE_AES_256_XTS
+            or filenames != MODE_AES_256_CTS or flags != FLAGS_PAD_32 or data_unit != 0):
+        fail('The persona data directory has an unexpected encryption policy.')
+    return bytes(buffer[16:32]).hex()
+
+
+def policy_v2(identifier):
+    """struct fscrypt_policy_v2 for Haven's fixed modes, 24 bytes."""
+    return struct.pack('=5B3x', POLICY_V2, MODE_AES_256_XTS, MODE_AES_256_CTS,
+                       FLAGS_PAD_32, 0) + bytes.fromhex(identifier)
+
+
+def key_specifier(identifier=None):
+    """struct fscrypt_key_specifier by v2 identifier, 40 bytes."""
+    spec = bytes.fromhex(identifier) if identifier else bytes(16)
+    return struct.pack('=II', KEY_SPEC_TYPE_IDENTIFIER, 0) + spec + bytes(16)
+
+
+def filesystem_ioctl(path, request, buffer, action):
+    fd = open_directory(path)
+    try:
+        fcntl.ioctl(fd, request, buffer)
+    except OSError as error:
+        fail(f'The kernel refused to {action} ({errno.errorcode.get(error.errno, error.errno)}).')
+    finally:
+        os.close(fd)
+
+
+def add_key(mount, key):
+    """Add a raw key to the filesystem keyring and return its identifier."""
+    if len(key) != MASTER_KEY_BYTES:
+        fail('Invalid persona key length.')
+    # struct fscrypt_add_key_arg (80 bytes) followed by raw[raw_size].
+    buffer = bytearray(key_specifier() + struct.pack('=II', len(key), 0) + bytes(32))
+    buffer += key
+    try:
+        filesystem_ioctl(mount, ADD_KEY, buffer, 'add the persona key')
+        identifier = bytes(buffer[8:24]).hex()
+    finally:
+        buffer[:] = bytes(len(buffer))
+    if not IDENTIFIER.fullmatch(identifier) or not any(bytes.fromhex(identifier)):
+        fail('The kernel returned an unexpected key identifier.')
+    return identifier
+
+
+def key_status(identifier, mount):
+    buffer = bytearray(key_specifier(identifier) + bytes(128 - 40))
+    filesystem_ioctl(mount, GET_KEY_STATUS, buffer, 'report the key status')
+    return struct.unpack_from('=I', buffer, 64)[0]
+
+
+def key_present(identifier, mount):
+    return key_status(identifier, mount) == KEY_STATUS_PRESENT
+
+
+def remove_key(identifier, mount):
+    """Remove the key for every user. Refuse if files still hold it open."""
+    buffer = bytearray(key_specifier(identifier) + bytes(64 - 40))
+    filesystem_ioctl(mount, REMOVE_KEY_ALL_USERS, buffer, 'remove the persona key')
+    if struct.unpack_from('=I', buffer, 40)[0] & REMOVAL_FILES_BUSY:
+        fail('The persona key is still in use. Stop its users and retry.')
+
+
+def set_policy(path, identifier):
+    filesystem_ioctl(path, SET_POLICY, bytearray(policy_v2(identifier)),
+                     'set the encryption policy')
+
+
+# --- Commands ---------------------------------------------------------------
+
+def require_root_directory(path, empty=False):
+    info = os.lstat(path)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        fail('The persona data directory must be a root:root 0700 directory.')
+    if empty and os.listdir(path):
+        fail('A new encrypted persona directory must be empty.')
+
+
+def create(persona, path):
+    check_name(persona)
+    require_root_directory(path, empty=True)
+    if get_policy(path) is not None:
+        fail('The directory is already encrypted.')
+    if read_key_file(persona) is not None:
+        fail('A key file already exists for this persona. Review it before provisioning.')
+    kek = wrapping_key(read_device_key())
+    mount = mount_root(path)
+    key = os.urandom(MASTER_KEY_BYTES)
+    identifier = add_key(mount, key)
+    stored = False
+    try:
+        write_key_file(persona, wrap(kek, persona, identifier, key))
+        stored = True
+        del key
+        set_policy(path, identifier)
+        if get_policy(path) != identifier:
+            fail('The encryption policy could not be verified.')
+        if not key_present(identifier, mount):
+            fail('The new persona key is not present.')
+    except BaseException:
+        if stored:
+            delete_key_file(persona)
+        try:
+            remove_key(identifier, mount)
+        except KeyError_:
+            pass
+        raise
+    print(f'persona={persona} encrypted key={identifier}')
+
+
+def status(persona, path):
+    check_name(persona)
+    identifier = get_policy(path)
+    record = read_key_file(persona)
+    if identifier is None and record is None:
+        print('unencrypted')
+        return 0
+    if identifier is None or record is None or parse_record(record)[0] != identifier:
+        fail('The persona key file and its data directory policy disagree.')
+    if not key_present(identifier, mount_root(path)):
+        print('locked')
+        return 3
+    print('encrypted')
+    return 0
+
+
+def unlock(data_dir):
+    if not check_store():
+        print('No persona keys.')
+        return 0
+    kek = None
+    failed = []
+    for entry in sorted(os.listdir(STORE)):
+        if entry.startswith('.') or not entry.endswith('.key'):
+            continue
+        persona = entry[:-4]
+        try:
+            check_name(persona)
+            path = os.path.join(data_dir, f'{persona}_data')
+            record = read_key_file(persona)
+            if record is None:
+                continue
+            identifier = parse_record(record)[0]
+            if get_policy(path) != identifier:
+                fail('The key file does not match the persona data directory.')
+            mount = mount_root(path)
+            if not key_present(identifier, mount):
+                if kek is None:
+                    kek = wrapping_key(read_device_key())
+                identifier, key = unwrap(kek, persona, record)
+                if add_key(mount, key) != identifier:
+                    fail('The kernel reported a different key identifier.')
+                del key
+                if not key_present(identifier, mount):
+                    fail('The persona key is not present after unlock.')
+            print(f'persona {persona}: unlocked')
+        except (KeyError_, OSError) as error:
+            message = error if isinstance(error, KeyError_) else 'storage error'
+            print(f'persona {persona}: stays locked: {message}', file=sys.stderr)
+            failed.append(persona)
+    if failed:
+        print(f'persona-keys: could not unlock {" ".join(failed)}', file=sys.stderr)
+        return 1
+    return 0
+
+
+def discard(persona, path):
+    check_name(persona)
+    record = read_key_file(persona)
+    if record is None:
+        return 0
+    identifier = parse_record(record)[0]
+    mount = mount_root(path)
+    if key_status(identifier, mount) != KEY_STATUS_ABSENT:
+        remove_key(identifier, mount)
+        if key_status(identifier, mount) != KEY_STATUS_ABSENT:
+            fail('The persona key is still in use. Stop its users and retry.')
+    delete_key_file(persona)
+    return 0
+
+
+def main(argv):
+    if os.geteuid() != 0:
+        fail('Run as root.')
+    os.umask(0o077)
+    commands = {'create': (create, 2), 'status': (status, 2),
+                'unlock': (unlock, 1), 'discard': (discard, 2)}
+    if len(argv) < 1 or argv[0] not in commands or len(argv) - 1 != commands[argv[0]][1]:
+        fail('Usage: persona-keys.py {create|status|discard} PERSONA DIR | unlock DATA_DIR')
+    function, _ = commands[argv[0]]
+    return function(*argv[1:]) or 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyError_ as error:
+        print(f'persona-keys: {error}', file=sys.stderr)
+        sys.exit(1)
+    except OSError as error:
+        print(f'persona-keys: storage error: {error.strerror}', file=sys.stderr)
+        sys.exit(1)
