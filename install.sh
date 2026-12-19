@@ -1412,6 +1412,38 @@ else
     || warn "Agent workspace setup failed; OpenHands will not start until it exists."
 fi
 
+# Keep the workspace .git writable by the account that runs workspace git.
+# setup-agent-workspace.sh runs that git as HAVEN_UID (through runuser when
+# root) or, with no HAVEN_UID, as the invoking account: STATUS_UID in both
+# cases. Object directories made by the sandbox uid or by root are otherwise
+# not writable by it, and its fetch fails with "insufficient permission".
+#
+# Trust boundary: root changes ACLs in a tree the sandbox can write. The grant
+# is limited to .git and gives the sandbox nothing new. -P (physical walk)
+# makes setfacl skip a symlink argument and every symlink below it, so a .git
+# swapped for a symlink after the check below is still not followed.
+# Rollback: setfacl -R -P -x u:<uid> <ws>/.git; setfacl -R -P -d -x u:<uid> <ws>/.git
+grant_workspace_git_acl() { # <workspace> <runtime uid> [command prefix, e.g. sudo -n]
+  local ws="$1" ruid="$2"
+  shift 2
+  local git_dir="${ws}/.git"
+  if [[ ! "$ruid" =~ ^[0-9]+$ ]]; then
+    warn "Workspace runtime uid '${ruid}' is not numeric; not granting it access to ${git_dir}."
+    return 1
+  fi
+  ruid=$((10#$ruid))
+  if (( ruid == 0 )); then
+    log "Workspace git runs as root; no .git ACL needed."
+    return 0
+  fi
+  if [[ -L "$git_dir" || ! -d "$git_dir" ]]; then
+    warn "${git_dir} is not a real directory (missing or a symlink); not changing its ACLs."
+    return 1
+  fi
+  "$@" setfacl -R -P -m "u:${ruid}:rwx" "$git_dir" || return 1
+  "$@" setfacl -R -P -d -m "u:${ruid}:rwx" "$git_dir" || return 1
+}
+
 prepare_openhands_workspace() {
   # -n: fail instead of prompting for a password, so CI never hangs.
   local SUDO=(sudo)
@@ -1433,6 +1465,8 @@ prepare_openhands_workspace() {
   "${SUDO[@]}" chown -R "${STATUS_UID}:${STACK_GID}" "$OPENHANDS_WORKSPACE/project" "$OPENHANDS_WORKSPACE/conversations" "$OPENHANDS_WORKSPACE/.sandbox-gitconfig" || return 1
   "${SUDO[@]}" setfacl -R -m "u:${uid}:rwx" "$OPENHANDS_WORKSPACE" || return 1
   "${SUDO[@]}" setfacl -R -d -m "u:${uid}:rwx" "$OPENHANDS_WORKSPACE" || return 1
+  grant_workspace_git_acl "$OPENHANDS_WORKSPACE" "$STATUS_UID" "${SUDO[@]}" \
+    || warn "Workspace .git ACL for runtime uid ${STATUS_UID} not applied; workspace refreshes may fail with 'insufficient permission'. Re-run ./install.sh with sudo, then check with ./doctor.sh"
   # Keep agent runtime folders out of the clone's git status
   local ex="$OPENHANDS_WORKSPACE/.git/info/exclude" d
   for d in conversations/ project/ .sandbox-gitconfig; do grep -qxF "$d" "$ex" 2>/dev/null || echo "$d" >> "$ex"; done

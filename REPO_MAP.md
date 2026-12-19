@@ -288,6 +288,7 @@
 - scripts/test-deploy-provenance.sh - Offline API/event fixtures for the existing deployment workflow.
 - scripts/test-deploy-trigger.sh
 - scripts/test-deploy-wiring-install.sh - FILE: scripts/test-deploy-wiring-install.sh
+- scripts/test-doctor-agent-repos.sh - FILE: scripts/test-doctor-agent-repos.sh
 - scripts/test-doctor-b87-tooling.sh - FILE: scripts/test-doctor-b87-tooling.sh
 - scripts/test-doctor-backup-counts.sh - FILE: scripts/test-doctor-backup-counts.sh
 - scripts/test-doctor-backup-probe.sh - Offline regression guard for doctor.sh's backup-repository probe.
@@ -332,6 +333,7 @@
 - scripts/test-tls-dry-run-renewal.sh - FILE: scripts/test-tls-dry-run-renewal.sh
 - scripts/test-tls-installer-render.sh - FILE: scripts/test-tls-installer-render.sh
 - scripts/test-uninstall.sh - FILE: scripts/test-uninstall.sh
+- scripts/test-workspace-git-acl.sh - FILE: scripts/test-workspace-git-acl.sh
 - scripts/tls-alert.sh - FILE: scripts/tls-alert.sh
 - scripts/tls-audit.sh - FILE: scripts/tls-audit.sh
 - scripts/tls-check.sh - FILE: scripts/tls-check.sh

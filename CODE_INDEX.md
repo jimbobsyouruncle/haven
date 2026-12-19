@@ -300,6 +300,7 @@
 - canvas_hold_for_deploy()
 - canvas_before_render()
 - canvas_stop_for_start()
+- grant_workspace_git_acl()
 - prepare_openhands_workspace()
 - install_firewall_unit()
 - install_deploy_unit()
@@ -1053,6 +1054,15 @@
 - expect_no_identity()
 - refuse_case()
 
+## scripts/test-doctor-agent-repos.sh
+- pass()
+- fail()
+- head_of()
+- inventory()
+- summary_count()
+- run_doctor()
+- expect()
+
 ## scripts/test-doctor-b87-tooling.sh
 - pass()
 - fail()
@@ -1401,6 +1411,13 @@
 - write_full_install()
 - write_data_dirs()
 - write_siblings()
+
+## scripts/test-workspace-git-acl.sh
+- pass()
+- fail()
+- has_entry()
+- new_ws()
+- as_uid()
 
 ## scripts/tls-alert.sh
 - usage()
