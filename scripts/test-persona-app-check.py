@@ -111,8 +111,87 @@ def committed_definitions():
     return failures
 
 
+def secret_config_checks():
+    """The rendered FileBrowser config (#428) is mounted only when it is a
+    read-only, regular, persona-owned 0400 file in a root-owned 0700 directory.
+    The scratch files belong to this user, so lstat reports the owners the
+    provisioner sets (root for the directory, the persona for the file)."""
+    import importlib.util
+    import os
+    from unittest import mock
+
+    spec = importlib.util.spec_from_file_location("persona_app_check", REPO / "scripts/persona-app-check.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    failures = 0
+    me = os.getuid()
+    with tempfile.TemporaryDirectory() as scratch:
+        data = Path(scratch) / "alpha_data"
+        secrets = data / ".secrets"
+        secrets.mkdir(parents=True, mode=0o700)
+        secrets.chmod(0o700)
+        config = secrets / "files-config.yaml"
+        config.write_text("synthetic: config\n")
+        config.chmod(0o400)
+        real = Path.lstat
+
+        owners = {"file": me, "dir": 0}
+
+        def fake(self, **_):
+            result = real(self)
+            owner = owners["dir"] if self == secrets else owners["file"]
+            return os.stat_result((result.st_mode, result.st_ino, result.st_dev, result.st_nlink,
+                                   owner, result.st_gid, result.st_size, result.st_atime,
+                                   result.st_mtime, result.st_ctime))
+
+        def attempt(app="files", read_only=True, source=config):
+            try:
+                with mock.patch.object(Path, "lstat", fake):
+                    module.check_volume(app, bind(source, "/etc/haven-filebrowser.yaml",
+                                                  read_only=read_only), data, str(me), str(me))
+                return None
+            except module.Rejected as error:
+                return str(error)
+
+        def expect(label, ok, got):
+            nonlocal failures
+            leaked = str(data) in (got or "") or "synthetic" in (got or "")
+            good = (got is None) == ok and not leaked
+            print(f"{'PASS' if good else 'FAIL'}: {label}" + ("" if good else f": {got}"))
+            failures += not good
+
+        expect("the rendered FileBrowser config is accepted read-only", True, attempt())
+        expect("the rendered config must be read-only", False, attempt(read_only=False))
+        expect("another app cannot mount the FileBrowser config", False, attempt(app="notes"))
+        record = secrets / "files-admin-password"
+        record.write_text("synthetic\n")
+        record.chmod(0o600)
+        expect("the root-only password record is never mountable", False, attempt(source=record))
+        for mode in (0o440, 0o404, 0o600):
+            config.chmod(mode)
+            expect(f"a {mode:o} config is refused", False, attempt())
+        config.chmod(0o400)
+        link = secrets / "link.yaml"
+        link.symlink_to(config)
+        expect("a symlinked config path is refused", False, attempt(source=link))
+        config.rename(secrets / "real.yaml")
+        config.symlink_to(secrets / "real.yaml")
+        expect("a symlinked config is refused", False, attempt())
+        config.unlink()
+        expect("a missing config is refused", False, attempt())
+        (secrets / "real.yaml").rename(config)
+        secrets.chmod(0o750)
+        expect("a group-readable secrets directory is refused", False, attempt())
+        secrets.chmod(0o700)
+        owners["file"] = me + 1
+        expect("a config owned by another user is refused", False, attempt())
+        owners["file"], owners["dir"] = me, me
+        expect("a secrets directory not owned by root is refused", False, attempt())
+    return failures
+
+
 def main():
-    failures = committed_definitions()
+    failures = committed_definitions() + secret_config_checks()
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         (root / "scripts").mkdir()

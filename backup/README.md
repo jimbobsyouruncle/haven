@@ -730,6 +730,8 @@ afterwards. The manifest's `persona_capture` line and the
 whether the copy was `paused` or `online`. Unexpected names, symlinks or
 ownership mark the run incomplete. The copy omits `node_modules/`,
 `__pycache__/` and `.cache/` directories. Snapshot files do not record owners.
+The root-only `.secrets` directory (for example FileBrowser's generated admin
+password) is not captured; reset that password after a restore.
 `env/persona-identities` supplies the UID/GID for a restore. Secrets an app
 keeps in its own directory, such as Hermes's `.env`, are inside the encrypted
 snapshot, so restore them only into the same persona.

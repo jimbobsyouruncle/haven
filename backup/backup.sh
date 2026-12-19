@@ -1261,6 +1261,8 @@ elif [[ "$identity_capture" == complete ]]; then
       continue
     fi
     while IFS= read -r -d '' persona_child; do
+      # Root-only app secrets are not copied: the loop below assumes persona-owned trees.
+      [[ "$persona_child" != .secrets ]] || continue
       # The provisioner admits only app-shaped, persona-owned private directories.
       if [[ ! "$persona_child" =~ ^[a-z][a-z0-9-]{0,15}$ || -L "$persona_root/$persona_child" ||
             ! -d "$persona_root/$persona_child" ||
