@@ -12,7 +12,9 @@
 #     (3) enabled apps running and covered by a newer complete capture -> passes;
 #     (4) an enabled app that is not running -> exactly one extra warning;
 #     (5) a declaration newer than the last capture -> no false alarm;
-#     (6) a capture that omits the persona, or is incomplete -> one warning.
+#     (6) a capture that omits the persona, or is incomplete -> one warning;
+#     (7) a declaration this account cannot read (root-owned 0600) -> its
+#         running containers are still reported, as information only.
 #
 # USAGE:
 #   bash scripts/test-doctor-personas.sh [path-to-doctor.sh]
@@ -242,6 +244,21 @@ capture "$TS_OLD" complete alpha
 declare_alpha hermes,notes '2 hours ago'
 PERSONA_RUNNING='hermes\nnotes\n' run_doctor stale "$DECL"
 expect "declaration after capture" 0 "not yet in a backup capture"
+
+# (7) A root-owned 0600 declaration, as doctor sees it when run without root:
+# mode 000 makes it unreadable to this account too. Container state is still
+# reported from the file name, as information only.
+if (( EUID == 0 )); then
+  echo "SKIPPED: (7) unreadable declaration: root reads any file."
+else
+  declare_alpha hermes,notes '4 hours ago'
+  chmod 000 "$DECL/alpha.env"
+  PERSONA_RUNNING='notes\nhermes\n' run_doctor unreadable "$DECL"
+  expect "unreadable declaration" 0 "Persona alpha apps running: hermes,notes. Declaration not readable by this account; run doctor as root"
+  PERSONA_RUNNING='' run_doctor unreadable-stopped "$DECL"
+  expect "unreadable declaration, nothing running" 0 "Persona alpha apps running: none."
+  chmod 600 "$DECL/alpha.env"
+fi
 
 echo "---"
 if (( FAILURES != 0 )); then

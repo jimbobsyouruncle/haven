@@ -1692,13 +1692,42 @@ elif [[ ! -x "$SYNC_CHECK" ]]; then
        "Restore scripts/sync-agent-repos.sh from the repository."
 else
   SYNC_RC=0
-  "$SYNC_CHECK" --check >/dev/null 2>&1 || SYNC_RC=$?
+  SYNC_OUT="$("$SYNC_CHECK" --check 2>&1)" || SYNC_RC=$?
   if (( SYNC_RC == 0 )); then
     pass "Agent repo reference tree inventory is fresh and matches"
   else
-    warn "Agent repo reference tree check reported a problem (exit ${SYNC_RC})" \
+    # Name the repos. Only the per-repo "check:" lines are relayed, reduced to
+    # a repo name and a fixed status word, both matched against a strict
+    # pattern: never a path, URL or free text. Grouped as "status: a, b".
+    SYNC_GROUPS=()
+    declare -A SYNC_NAMES=()
+    while IFS= read -r SYNC_LINE; do
+      [[ "$SYNC_LINE" == *"check: "* ]] || continue
+      SYNC_LINE="$(tr -cd '[:print:]' <<< "${SYNC_LINE#*check: }")"
+      if [[ "$SYNC_LINE" =~ ^([A-Za-z0-9._-]+):\ (skipped:[A-Za-z0-9._-]+|stale|error|no\ recorded\ HEAD)$ ]]; then
+        SYNC_KEY="${BASH_REMATCH[2]}"; SYNC_REPO="${BASH_REMATCH[1]}"
+      elif [[ "$SYNC_LINE" =~ ^HEAD\ mismatch\ for\ ([A-Za-z0-9._-]+): ]]; then
+        SYNC_KEY="HEAD mismatch"; SYNC_REPO="${BASH_REMATCH[1]}"
+      elif [[ "$SYNC_LINE" =~ ^missing\ directory\ for\ ([A-Za-z0-9._-]+): ]]; then
+        SYNC_KEY="missing"; SYNC_REPO="${BASH_REMATCH[1]}"
+      elif [[ "$SYNC_LINE" =~ ^inventory\ is\ stale:\ generated\ ([0-9]+)h\ ago ]]; then
+        SYNC_KEY="inventory age"; SYNC_REPO="${BASH_REMATCH[1]}h"
+      else
+        continue
+      fi
+      [[ -v "SYNC_NAMES[$SYNC_KEY]" ]] || SYNC_GROUPS+=("$SYNC_KEY")
+      SYNC_NAMES[$SYNC_KEY]+="${SYNC_NAMES[$SYNC_KEY]:+, }${SYNC_REPO}"
+    done <<< "$SYNC_OUT"
+    SYNC_DETAIL=""
+    for SYNC_KEY in "${SYNC_GROUPS[@]}"; do
+      SYNC_DETAIL+="${SYNC_DETAIL:+; }${SYNC_KEY}: ${SYNC_NAMES[$SYNC_KEY]}"
+    done
+    (( ${#SYNC_DETAIL} <= 300 )) || SYNC_DETAIL="${SYNC_DETAIL:0:297}..."
+    warn "Agent repo reference tree check reported a problem (exit ${SYNC_RC})${SYNC_DETAIL:+ (${SYNC_DETAIL})}" \
          "Run scripts/sync-agent-repos.sh --check locally to inspect inventory age, skipped or stale rows, missing or mismatched HEADs and errors. Review ownership and working trees before authorizing a sync."
+    unset SYNC_GROUPS SYNC_NAMES SYNC_LINE SYNC_KEY SYNC_REPO SYNC_DETAIL
   fi
+  unset SYNC_OUT
 fi
 
 # ---------------------------------------------------------------------------
@@ -1956,7 +1985,16 @@ if (( ${#PERSONA_FILES[@]} )); then
   for PF in "${PERSONA_FILES[@]}"; do
     PN="$(basename "$PF" .env)"
     if [[ ! -r "$PF" ]]; then
-      info "Persona ${PN}: declaration not readable by this account; run doctor as root."
+      # A root-owned 0600 declaration (ADR-0009). Its app list is unknown here,
+      # so report the running containers from the file name alone: information
+      # only, never a warning or failure.
+      if PRUNNING="$(docker ps --filter "label=com.docker.compose.project=haven-persona-${PN}" \
+           --filter status=running --format '{{.Label "com.docker.compose.service"}}' 2>/dev/null)"; then
+        PRUNNING="$(sort -u <<< "$PRUNNING" | grep -E '^[A-Za-z0-9._-]+$' | paste -sd, - || true)"
+        info "Persona ${PN} apps running: ${PRUNNING:-none}. Declaration not readable by this account; run doctor as root to compare with the declared apps and check identity, storage and backup coverage."
+      else
+        info "Persona ${PN}: declaration and Docker are not readable by this account; run doctor as root."
+      fi
       continue
     fi
     PAPPS="$(sed -n '2s/^PERSONA_APPS=//p' "$PF")"

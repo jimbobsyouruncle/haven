@@ -171,6 +171,13 @@ jobs:
           bash scripts/test-sync-agent-repos.sh
           bash scripts/test-git-reason.sh
 
+      - name: Workspace .git ACL fixtures
+        if: steps.components.outputs.full == 'true'
+        # Offline. install.sh's runtime uid grant on the workspace .git: bad
+        # uids and a symlinked .git are refused; as root, two synthetic uids
+        # prove sandbox- and root-owned object dirs become writable.
+        run: sudo -n bash scripts/test-workspace-git-acl.sh
+
       - name: Readability probe tests
         if: steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true' || steps.components.outputs.status == 'true'
         # Offline. Proves the open(2)-based readability probe used in system
@@ -309,6 +316,13 @@ jobs:
         # without declarations and declarations newer than the last capture
         # raise no alarm.
         run: bash scripts/test-doctor-personas.sh
+
+      - name: Doctor agent repo reference-tree tests
+        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        # Offline. RUNS doctor.sh, which runs the real sync-agent-repos.sh
+        # --check on fixture inventories: the WARN names each repo by status,
+        # never a path, and the exit-0 path still passes.
+        run: bash scripts/test-doctor-agent-repos.sh
 
       - name: Doctor proxy and admin console tests
         if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
