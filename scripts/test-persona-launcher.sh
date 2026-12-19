@@ -36,7 +36,7 @@ id="$(sed -n '1s/^PERSONA_ID=//p' <<< "$input")"
 apps="$(sed -n '2s/^PERSONA_APPS=//p' <<< "$input")"
 printf 'provision %s\n' "$*" >> "$(dirname "$0")/calls.log"
 if [[ -z "$apps" ]]; then printf 'persona=%s disabled\n' "$id"; exit; fi
-printf 'persona=%s uid=995 gid=995 apps=%s data_dir=/srv/haven\n' "$id" "$apps"
+printf 'persona=%s uid=995 gid=995 apps=%s data_dir=%s\n' "$id" "$apps" "${STUB_DATA:-/srv/haven}"
 EOF
 
 cat > "$root/scripts/persona-firewall.py" <<'EOF'
@@ -90,7 +90,8 @@ for path in files:
         services[app] = dict(base, image="x@sha256:" + "b" * 64,
                              networks={"persona": {"ipv4_address": os.environ["PERSONA_FILES_IP"]}},
                              volumes=[bind(data + "/files", "/d"),
-                                      bind(apps_dir + "/files/filebrowser.yaml", "/c", read_only=True)])
+                                      bind(os.environ.get("PERSONA_FILES_CONFIG", apps_dir + "/files/filebrowser.yaml"),
+                                           "/c", read_only=True)])
     else:
         text = open(path).read()
         image = re.search(r"image: (\S+)", text).group(1)
@@ -142,6 +143,31 @@ check "the disabled app is removed as an orphan" grep -q -- 'up --build --detach
 
 check "FileBrowser keeps its reserved route" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,files\n'
 check "the firewall reserves the address from the persona UID" grep -qx 'firewall haven-persona-alpha true 995 2:8080 4:8501' "$log"
+# FileBrowser admin password (#428): the launcher mounts the rendered config only
+# when provisioning created it as a regular file, and the checker verifies its
+# owner and mode. A namespace root cannot create a 995-owned file, so the owner
+# check is the negative here; the positive case is in test-persona-app-check.py.
+export STUB_DATA="$scratch/data"
+mkdir -p "$STUB_DATA/alpha_data/.secrets"
+chmod 700 "$STUB_DATA/alpha_data/.secrets"
+files='PERSONA_ID=alpha\nPERSONA_APPS=hermes,files\n'
+check "a persona without a rendered config keeps the reviewed file" launch reconcile "$files"
+printf 'synthetic: config\n' > "$STUB_DATA/alpha_data/.secrets/files-config.yaml"
+chmod 400 "$STUB_DATA/alpha_data/.secrets/files-config.yaml"
+if launch reconcile "$files"; then check "a config with the wrong owner is refused" false; fi
+check "a config with the wrong owner is refused" grep -q 'secret config has unsafe ownership or mode' "$scratch/out"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+check "the refusal prints no secret path or content" \
+  bash -c '! grep -Eq "synthetic|\.secrets" "$1"' _ "$scratch/out"
+check "a refused config starts nothing" test "$(calls ' up ')" = 0
+mv "$STUB_DATA/alpha_data/.secrets/files-config.yaml" "$scratch/real-config"
+ln -s "$scratch/real-config" "$STUB_DATA/alpha_data/.secrets/files-config.yaml"
+if launch reconcile "$files"; then check "a symlinked config is refused" false; fi
+check "a symlinked config is refused" grep -q 'not a regular file' "$scratch/out"
+check "a symlinked config touches no container" test "$(calls 'docker')" = 0
+rm "$STUB_DATA/alpha_data/.secrets/files-config.yaml"
+unset STUB_DATA
+check "FileBrowser launches again once the rendered config is gone" launch reconcile "$files"
 # UID 995 owns the /28 at offset 995*16 in the persona route range.
 route_ip() { printf '10.231.%s.%s' "$(( 64 + (995 * 16 + $1) / 256 ))" "$(( (995 * 16 + $1) % 256 ))"; }
 files_ip="$(route_ip 2)" sample_ip="$(route_ip 3)" hermes_ip="$(route_ip 4)"

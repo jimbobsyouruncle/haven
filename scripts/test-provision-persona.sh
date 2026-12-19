@@ -208,6 +208,106 @@ before="$(stat -c '%i:%z' "$data/.persona-identities" "$data/alpha_data/persona"
 # Every other app owns a private directory named after it; Hermes owns persona.
 [[ "$(declare_persona beta files)" == "${beta/ apps=hermes / apps=files }" ]]
 [[ "$(stat -c '%u:%g:%a' -- "$data/beta_data/files")" == "$beta_uid:$beta_gid:700" ]]
+# FileBrowser admin password (#428): created once for a files app that has never run.
+secrets="$data/alpha_data/.secrets"
+password="$secrets/files-admin-password" config="$secrets/files-config.yaml"
+[[ "$(stat -c '%u:%g:%a' -- "$secrets")" == 0:0:700 ]]
+[[ "$(stat -c '%u:%g:%a:%h' -- "$password")" == 0:0:600:1 ]]
+[[ "$(stat -c '%u:%g:%a:%h' -- "$config")" == "$alpha_uid:$alpha_gid:400:1" ]]
+[[ "$(find "$secrets" -mindepth 1 -printf '%f\n' | sort | tr '\n' ' ')" == 'files-admin-password files-config.yaml ' ]]
+[[ "$(wc -l < "$password")" == 1 ]]
+grep -Eqx '[A-Za-z0-9_-]{24,}' "$password"
+# The config is the reviewed file plus only the auth block, and the reviewed file has none.
+if grep -q '^auth:' "$scripts/../persona-apps/files/filebrowser.yaml"; then exit 1; fi
+head -n -4 "$config" | cmp -s - "$scripts/../persona-apps/files/filebrowser.yaml"
+[[ "$(tail -n 1 "$config")" == "      adminPassword: \"$(cat "$password")\"" ]]
+[[ "$(tail -n 4 "$config" | head -n 3 | tr -d ' \n')" == 'auth:methods:password:' ]]
+# Re-provisioning leaves the password and the rendered config untouched.
+cp -p -- "$password" "$scratch/password-before"
+before="$(stat -c '%i:%z' "$password" "$config")"
+leak="$(cat "$password")"
+for _ in 1 2; do
+  declare_persona alpha hermes,files > "$scratch/out" 2>&1
+  declare_persona alpha hermes,files --check >> "$scratch/out" 2>&1
+done
+cmp -s -- "$password" "$scratch/password-before"
+[[ "$(stat -c '%i:%z' "$password" "$config")" == "$before" ]]
+if grep -Fq -- "$leak" "$scratch/out"; then exit 1; fi
+# A deleted rendered config is restored from the record, not from a new password.
+rm -- "$config"
+declare_persona alpha hermes,files > "$scratch/out" 2>&1
+cmp -s -- "$password" "$scratch/password-before"
+[[ "$(stat -c '%u:%g:%a:%h' -- "$config")" == "$alpha_uid:$alpha_gid:400:1" ]]
+if grep -Fq -- "$leak" "$scratch/out"; then exit 1; fi
+# A hermes-only persona has no secrets directory and a disabled files app keeps its record.
+[[ ! -e "$data/beta_data/.secrets" || -d "$data/beta_data/files" ]]
+[[ "$(declare_persona alpha hermes)" == "$alpha" ]]
+[[ -f "$password" ]]
+# Unsafe secret storage is refused in both modes and left unchanged.
+mv -- "$secrets" "$scratch/secrets-real"
+ln -s -- "$scratch/secrets-real" "$secrets"
+reject 'Unsafe persona secrets directory' alpha --check
+rm -- "$secrets"
+mv -- "$scratch/secrets-real" "$secrets"
+for mode in 640 604 660; do
+  chmod "$mode" -- "$password"
+  if declare_persona alpha hermes,files --check > "$scratch/out" 2>&1; then
+    echo 'Unexpected success with a readable password record.' >&2
+    exit 1
+  fi
+  grep -Fq 'Unsafe persona secret file' "$scratch/out"
+  if grep -Fq -- "$leak" "$scratch/out"; then exit 1; fi
+  chmod 600 -- "$password"
+done
+chmod 440 -- "$config"
+if declare_persona alpha hermes,files --check > "$scratch/out" 2>&1; then
+  echo 'Unexpected success with a group-readable config.' >&2
+  exit 1
+fi
+chmod 400 -- "$config"
+mv -- "$password" "$scratch/password-real"
+ln -s -- "$scratch/password-real" "$password"
+if declare_persona alpha hermes,files > "$scratch/out" 2>&1; then
+  echo 'Unexpected success with a symlinked password record.' >&2
+  exit 1
+fi
+grep -Fq 'Unsafe persona secret file' "$scratch/out"
+[[ -L "$password" ]]
+rm -- "$password"
+mv -- "$scratch/password-real" "$password"
+chown 999:998 -- "$config"
+if declare_persona alpha hermes,files --check > "$scratch/out" 2>&1; then
+  echo 'Unexpected success with a foreign-owned config.' >&2
+  exit 1
+fi
+chown "$alpha_uid:$alpha_gid" -- "$config"
+printf 'short\n' > "$password.new" && chmod 600 -- "$password.new"
+mv -T -- "$password" "$scratch/password-real"
+mv -T -- "$password.new" "$password"
+if declare_persona alpha hermes,files > "$scratch/out" 2>&1; then
+  echo 'Unexpected success with a weak password record.' >&2
+  exit 1
+fi
+grep -Fq 'Invalid FileBrowser password record' "$scratch/out"
+mv -T -- "$scratch/password-real" "$password"
+printf 'x\n' > "$secrets/extra"
+if declare_persona alpha hermes,files --check > "$scratch/out" 2>&1; then
+  echo 'Unexpected success with an unexpected secret entry.' >&2
+  exit 1
+fi
+rm -- "$secrets/extra"
+[[ "$(declare_persona alpha hermes,files --check)" == "$alpha_files" ]]
+# An existing persona (its FileBrowser already ran) keeps its database and gets no password.
+declare_persona legacy hermes >/dev/null
+IFS=: read -r _ legacy_uid legacy_gid < <(awk -F: '$1 == "legacy"' "$data/.persona-identities")
+mkdir -m 0700 "$data/legacy_data/files"
+chown "$legacy_uid:$legacy_gid" "$data/legacy_data/files"
+printf 'existing database\n' > "$data/legacy_data/files/database.sqlite"
+chown "$legacy_uid:$legacy_gid" "$data/legacy_data/files/database.sqlite"
+for _ in 1 2; do declare_persona legacy hermes,files >/dev/null; done
+[[ ! -e "$data/legacy_data/.secrets" ]]
+[[ "$(cat "$data/legacy_data/files/database.sqlite")" == 'existing database' ]]
+declare_persona legacy hermes,files --check >/dev/null
 # Unexpected names and foreign ownership in persona storage are still refused.
 mkdir -m 0700 "$data/beta_data/Unexpected"
 if declare_persona beta hermes --check; then

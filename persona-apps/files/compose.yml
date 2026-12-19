@@ -28,7 +28,9 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: ./files/filebrowser.yaml
+        # The launcher substitutes the persona's root-provisioned config, which adds
+        # the admin password (a persona without one keeps the reviewed file).
+        source: ${PERSONA_FILES_CONFIG:-./files/filebrowser.yaml}
         target: /etc/haven-filebrowser.yaml
         read_only: true
         bind:

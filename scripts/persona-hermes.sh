@@ -63,11 +63,24 @@ while read -r app host slot address port; do
 done <<< "$route_list"
 (( ${#route_args[@]} == 0 )) || route_args=("$uid" "${route_args[@]}")
 
+# A persona provisioned with a FileBrowser admin password (#428) mounts its
+# rendered config. Others keep the reviewed file. A link or other non-regular
+# entry stops the launch instead of falling back.
+files_config=()
+secret_config="$data_dir/.secrets/files-config.yaml"
+if [[ -e "$secret_config" || -L "$secret_config" ]]; then
+  [[ -f "$secret_config" && ! -L "$secret_config" ]] || {
+    printf 'The persona FileBrowser config is not a regular file.\n' >&2
+    exit 1
+  }
+  files_config=(PERSONA_FILES_CONFIG="$secret_config")
+fi
+
 exec {lock}>/run/haven-persona-network.lock
 flock -x "$lock"
 compose=(
   PERSONA_UID="$uid" PERSONA_GID="$gid" PERSONA_DATA_DIR="$data_dir" PERSONA_NETWORK="$network"
-  "${route_env[@]}"
+  "${route_env[@]}" "${files_config[@]}"
   # Interpolate only verified persona values. The legacy stack env holds credentials.
   COMPOSE_DISABLE_ENV_FILE=1
   "${docker_cli[@]}" compose
