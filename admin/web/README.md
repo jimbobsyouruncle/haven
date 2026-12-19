@@ -82,6 +82,11 @@ or verified on a host yet.
 - **Create a persona.** Name, apps from the reviewed catalog and internet on
   or off. The browser checks the name as you type (format, reserved and
   existing names). The server checks it again.
+  **Start with Hermes** (`/?with=hermes`) preselects Hermes with internet on;
+  ticking Hermes in the browser does the same. Hermes with internet off is
+  allowed, but the console warns on the form, the result page and the
+  persona page's internet button, because it then cannot reach any model
+  provider or the host's Ollama (#386).
 - **Change a persona.** For the selected enabled persona: tick its apps and
   apply, or turn internet off or on.
 - **Disable and re-enable (#350).** For the selected enabled persona, each

@@ -661,6 +661,78 @@ class ConsoleTests(unittest.TestCase):
         _, _, body = self.get("/?persona=assistant")
         self.assertNotIn(">assistant<", body)
 
+    # Hermes and internet (#386) -----------------------------------------------
+
+    WARNING = ("Hermes needs internet to reach any model provider. "
+               "With internet off it can&#x27;t use cloud models or the host&#x27;s Ollama.")
+
+    def create_section(self, body):
+        return body.split('action="/create"')[1].split("</form>")[0]
+
+    def test_hermes_preselected_defaults_internet_on_with_warning(self):
+        self.personas(persona("assistant"))
+        _, _, body = self.get("/?with=hermes")
+        form = self.create_section(body)
+        self.assertIn('name="apps" value="hermes" checked', form)
+        self.assertIn('name="internet" value="on" checked', form)
+        self.assertNotIn('name="internet" value="off" checked', form)
+        self.assertIn(f'data-hermes-warning>{self.WARNING}</p>', form)
+        self.assertNotIn("<p hidden", form)
+        self.assertEqual(self.writes(), [])
+
+    def test_other_creates_keep_internet_off(self):
+        self.personas(persona("assistant"))
+        for path in ("/", "/?with=files", "/?with=nope", f"/?with={urllib.parse.quote(HOSTILE)}"):
+            _, _, body = self.get(path)
+            form = self.create_section(body)
+            self.assertIn('name="internet" value="off" checked', form, path)
+            self.assertNotIn('name="internet" value="on" checked', form, path)
+            self.assertNotIn('value="hermes" checked', form, path)
+            self.assertIn("<p hidden", form, path)  # warning present for JavaScript, but hidden
+            self.assertNotIn("<script>alert", body)
+        _, _, body = self.get("/?with=files")
+        self.assertIn('name="apps" value="files" checked', self.create_section(body))
+        # The no-JavaScript fallback names the warning for a ticked Hermes.
+        self.assertIn(f"<noscript><p class=\"hint warn\">If you pick Hermes: {self.WARNING}", self.create_section(body))
+        self.assertIn('href="/?with=hermes#create"', body)
+
+    def test_hermes_with_internet_off_is_accepted_and_warned_on_result(self):
+        self.personas(persona("assistant"))
+        self.agent.replies["create_persona"] = {"ok": True, "result": {"job": JOB}}
+        status, headers, _ = self.post("/create", [("persona", "research"), ("apps", "hermes"),
+                                                   ("internet", "off")])
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        # The request to the agent is the unchanged schema.
+        self.assertEqual(self.writes(), [{"op": "create_persona", "persona": "research", "apps": ["hermes"],
+                                          "internet": False, "client": "192.0.2.7"}])
+        self.job("succeeded", [("provision", "succeeded", []), ("reconcile", "succeeded", []),
+                               ("routes", "succeeded", [])], message="Completed.")
+        self.agent.replies["status"] = {"ok": True, "result": persona("research", apps=("hermes",))}
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn(self.WARNING, body)
+        # Internet on, or no Hermes: no warning on the result page.
+        self.agent.replies["status"] = {"ok": True, "result": persona("research", apps=("hermes",), internet=True)}
+        self.assertNotIn(self.WARNING, self.get(f"/job?id={JOB}")[2])
+        self.agent.replies["status"] = {"ok": True, "result": persona("research", apps=("files",))}
+        self.assertNotIn(self.WARNING, self.get(f"/job?id={JOB}")[2])
+
+    def test_persona_page_warns_beside_internet_button_only_with_hermes(self):
+        self.personas(persona("assistant", internet=True))
+        _, _, body = self.get("/?persona=assistant")
+        form = body.split('action="/internet"')[1].split("</form>")[0]
+        self.assertIn(self.WARNING, form)
+        self.assertIn("Turn internet off", form)
+        self.assertIn('name="internet" value="off"', form)
+        self.personas(persona("assistant", apps=("files",), internet=True))
+        _, _, body = self.get("/?persona=assistant")
+        self.assertNotIn(self.WARNING, body.split('action="/internet"')[1].split("</form>")[0])
+        # Turning internet off for Hermes is still allowed: the agent gets the unchanged request.
+        self.agent.replies["set_internet"] = {"ok": True, "result": {"job": JOB}}
+        status, _, _ = self.post("/internet", [("persona", "assistant"), ("internet", "off")])
+        self.assertEqual(status, 303)
+        self.assertEqual(self.writes(), [{"op": "set_internet", "persona": "assistant", "internet": False,
+                                          "client": "192.0.2.7"}])
+
     # job view -------------------------------------------------------------
 
     def job(self, state, steps, message=None, op="create_persona", name="research"):
