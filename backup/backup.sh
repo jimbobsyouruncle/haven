@@ -4,8 +4,8 @@
 # PURPOSE (plain English):
 #   Backs up everything you would be upset to lose -- your chat history, your
 #   uploaded documents, the vector database that makes document search
-#   work, Hermes Agent memories, and OpenHands configuration -- to Cloudflare
-#   R2, encrypted before it ever leaves the Pi.
+#   work and Hermes Agent memories -- to Cloudflare R2, encrypted before it
+#   ever leaves the Pi.
 #
 #   It runs automatically every night via a systemd timer. You can also run it
 #   by hand at any time.
@@ -116,12 +116,15 @@
 #                  HERMES_EXCLUDES array). Captured by exclusion, not by an
 #                  allow-list, so new durable state is never silently missed.
 #   - hermes/      Durable ~/.hermes state (caches/runtimes excluded)
-#   - openhands/   ~/.openhands state (cache/tmp/logs excluded)
 #   - host/        Compose files, scripts, Caddyfile, model list, metadata
 #   - env/         Your .env configuration
 #
 # WHAT DOES NOT:
 #   - ollama_data/ -- model weights, tens of GB, freely re-downloadable.
+#   - OPENHANDS_STATE_DIR -- the retired legacy OpenHands runtime's state
+#     (ADR-0012). It stays in place on the host; snapshots taken before the
+#     retirement keep their openhands/ copy until they age out, and
+#     restore.sh still restores it from those.
 #
 # USAGE:
 #   ./backup.sh                    run a backup now
@@ -176,7 +179,6 @@ CONTROL_RUN_DIR="${BACKUP_CONTROL_RUN_DIR:-/run/haven-backup-control}"
 COMPOSE=(docker compose -p haven --env-file "$HAVEN_STACK_ENV_FILE"
          --project-directory "$HAVEN_APP_DIR"
          -f "$HAVEN_APP_DIR/docker-compose.yml"
-         -f "$HAVEN_APP_DIR/openhands/docker-compose.openhands.yml"
          -f "$HAVEN_APP_DIR/hermes/docker-compose.hermes.yml")
 
 # Container names (not compose service names) that write durable state.
@@ -871,7 +873,7 @@ unset _tree_var _tree _tree_label _owner _unreadable
 [[ "$MODE" == "dryrun" ]] || log "Capturing application state..."
 rm -rf "$STAGING_DIR"
 mkdir -p "${STAGING_DIR}/databases" "${STAGING_DIR}/files" "${STAGING_DIR}/env" \
-         "${STAGING_DIR}/host" "${STAGING_DIR}/hermes" "${STAGING_DIR}/openhands"
+         "${STAGING_DIR}/host" "${STAGING_DIR}/hermes"
 chmod 700 "$STAGING_DIR"
 
 # A dry run measures; it never stops the fleet. Guard the pause call site so no
@@ -1160,15 +1162,8 @@ if [[ -d "${HAVEN_HERMES_HOME_DIR}" ]]; then
   rsync_classify "$rc" "the .hermes durable state" "dot_hermes"
 fi
 
-if [[ -d "${OPENHANDS_STATE_DIR}" ]]; then
-  rc=0
-  # v1_conversations/ is an orphaned legacy tree (~6.2 GiB) that nothing reads;
-  # .keys, openhands.db and settings.json are live state and stay staged.
-  rsync -a --exclude='cache/' --exclude='tmp/' --exclude='logs/' \
-    --exclude='v1_conversations/' \
-    "${OPENHANDS_STATE_DIR}/" "${STAGING_DIR}/openhands/" 2>/dev/null || rc=$?
-  rsync_classify "$rc" "OpenHands state" "openhands"
-fi
+# OPENHANDS_STATE_DIR is no longer captured: the legacy OpenHands runtime is
+# retired (ADR-0012) and its state stays in place on the host.
 
 local identity_record="$HAVEN_DATA_DIR/.persona-identities"
 local identity_capture=absent identity_copy="$STAGING_DIR/env/persona-identities"
@@ -1242,7 +1237,7 @@ fi
 # private root, named by the reservation record. Ownership is not stored; the
 # record restores it. The root helper pauses running persona containers.
 local persona_capture=absent persona_list="" persona_consistency=online
-local persona_name persona_uid persona_gid persona_root persona_child
+local persona_name persona_uid persona_gid persona_root persona_child persona_owner
 if [[ "$identity_capture" == incomplete ]]; then
   persona_capture=incomplete
 elif [[ "$identity_capture" == complete ]]; then
@@ -1261,10 +1256,13 @@ elif [[ "$identity_capture" == complete ]]; then
       continue
     fi
     while IFS= read -r -d '' persona_child; do
+      # The root-owned secrets directory (#428) is captured too; other children are persona-owned.
+      persona_owner="$persona_uid:$persona_gid"
+      [[ "$persona_child" != .secrets ]] || persona_owner=0:0
       # The provisioner admits only app-shaped, persona-owned private directories.
-      if [[ ! "$persona_child" =~ ^[a-z][a-z0-9-]{0,15}$ || -L "$persona_root/$persona_child" ||
+      if [[ ! "$persona_child" =~ ^[a-z][a-z0-9-]{0,15}$ && "$persona_child" != .secrets || -L "$persona_root/$persona_child" ||
             ! -d "$persona_root/$persona_child" ||
-            "$(stat -c '%u:%g:%a' -- "$persona_root/$persona_child" 2>/dev/null)" != "$persona_uid:$persona_gid:700" ]] ||
+            "$(stat -c '%u:%g:%a' -- "$persona_root/$persona_child" 2>/dev/null)" != "$persona_owner:700" ]] ||
          ! mkdir -p -- "$STAGING_DIR/files/personas/$persona_name/$persona_child" ||
          ! rsync -ax --safe-links --no-devices --no-specials --no-owner --no-group \
             --exclude='node_modules/' --exclude='__pycache__/' --exclude='.cache/' \
@@ -1542,7 +1540,6 @@ files/       Uploads, vector data, and the whole durable hermes_data tree
              personas/<persona>/<dir> copies each declared persona app tree;
              ownership comes from persona-identities on restore.
 hermes/      Durable ~/.hermes state; runtime/cache content excluded.
-openhands/   ~/.openhands state; cache, temp, and logs excluded.
 host/        Compose files, scripts, Caddyfile, model list, host metadata.
 env/         Active .env configuration.
              canvas-state-key accompanies a complete Canvas cold copy.

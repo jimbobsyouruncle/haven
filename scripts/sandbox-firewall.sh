@@ -7,50 +7,47 @@ set -Eeuo pipefail
 #   Keeps the agent sandbox ports closed to the LAN and the tailnet while
 #   leaving every control path the stack actually uses open.
 #
-#   THE TOPOLOGY. The OpenHands app is a container (haven-openhands) joined
-#   to two Docker networks, `haven` and `coder-net` (see
-#   openhands/docker-compose.openhands.yml). Each network shows up on the host
-#   as a bridge interface `br-<first 12 hex of the network id>`. Agent sandboxes
-#   run on `docker0`. DOCKER-USER sees forwarded packets AFTER DNAT, so a
-#   sandbox call to the app arrives with the app container's address and the
-#   container port 3000 -- never the docker0 gateway and never the published
-#   host port 3001.
+#   THE TOPOLOGY. The stack runs on the Docker network `haven`, which shows up
+#   on the host as a bridge interface `br-<first 12 hex of the network id>`.
+#   Anything started on the default bridge `docker0` -- the legacy OpenHands
+#   sandboxes ran there -- is treated as an untrusted sandbox.
+#
+#   RETIRED (ADR-0012, #292). The legacy OpenHands app (haven-openhands) and
+#   its internal `haven-coder` network are retired. The two ACCEPT families
+#   that served it -- app -> sandbox control ports and sandbox -> app TCP 3000
+#   -- are no longer part of the policy, and `apply` deletes them, along with
+#   the DROP of a stack bridge whose interface no longer exists (see
+#   remove_retired_rules). Nothing else is ever deleted that way.
 #
 #   THE PATHS THAT MUST WORK:
-#     1. app -> sandbox: the control ports in SANDBOX_CONTROL_PORTS, from each
-#        app bridge into docker0 (agent-server, VSCode and the workers).
-#     2. sandbox -> app: TCP 3000 from docker0 to each app bridge, for webhooks
-#        and for the secret fetch (/api/v1/webhooks/secrets) that conversation
-#        creation performs.
-#     3. sandbox -> resolver: UDP/53 and TCP/53 from docker0. This ACCEPT must
+#     1. sandbox -> resolver: UDP/53 and TCP/53 from docker0. This ACCEPT must
 #        sit ABOVE the CIDR DROPs: the resolver's answer arrives from an address
 #        inside the dropped RFC1918 space, so a later DROP would swallow it and
 #        the sandbox would lose DNS.
-#     4. sandbox -> internet: the model endpoint, git and package mirrors. This
+#     2. sandbox -> internet: the model endpoint, git and package mirrors. This
 #        egress is DELIBERATELY PERMITTED. It is required, not an oversight:
 #        without it a sandbox boots, reaches READY, then records
 #        `prompt_tokens: 0` with no actions.
-#     5. the stateful return path for all of the above.
+#     3. the stateful return path for all of the above.
 #
 #   THE PATHS THAT MUST NOT WORK:
 #     * LAN and tailnet clients reaching a sandbox port (the inbound drop into
 #       docker0, unchanged).
-#     * a sandbox pivoting onto the stack networks that host the app.
+#     * a sandbox pivoting onto the stack networks.
 #     * a sandbox reaching the LAN or the tailnet, closed explicitly by
 #       destination rather than as a side effect of the stack drops.
 #
 #   LOOPBACK IS UNTOUCHED. No owned rule matches `-o lo`, and the only rule
-#   without a positive `-i` match carries `! -i lo`. The SSH-tunnel and Tailscale
-#   path to the loopback-only OpenHands UI keeps working, and its return traffic
-#   is covered by the stateful ACCEPT.
+#   without a positive `-i` match carries `! -i lo`.
 #
 #   IDEMPOTENT, AND IT NEVER TOUCHES A FOREIGN RULE. Each rule this script owns
 #   carries the comment tag below. Before inserting, the script checks for the
 #   exact rule with `-C`; if it is already there, nothing is added. A rule
 #   inserted by Docker, by another tool, or by hand is left byte-untouched: the
-#   only rule the script ever deletes is one the current RULES set itself
-#   generates, and it deletes those only on the repair path below. There is no
-#   flush and no chain removal anywhere.
+#   only rules the script ever deletes are ones the current RULES set itself
+#   generates (only on the repair path below) and the exact shapes the retired
+#   OpenHands policy generated (remove_retired_rules). There is no flush and no
+#   chain removal anywhere.
 #
 #   PARTIAL STATE IS REPAIRED, NOT PATCHED OVER. A chain may hold some, but not
 #   all, of the owned rules: an interrupted apply, a hand-edit, or a release
@@ -103,27 +100,32 @@ if [[ $# == 1 && ${1:-} =~ ^canvas-(apply|check)$ ]]; then
   exec python3 "$(dirname -- "${BASH_SOURCE[0]}")/canvas-firewall.py" "${BASH_REMATCH[1]}"
 fi
 
-# The Docker networks the app container is attached to. Each resolves to a host
-# bridge interface: `br-` + the first 12 hex characters of its network id.
-APP_NETWORKS=(haven haven-coder)
-# Protect both generations during handoff. Legacy bridge accepts must precede
-# canonical global drops too; retain old policy and foreign rules unchanged.
-for legacy_net in hybrid-ai coder-net; do
+# The stack networks a sandbox must never reach. Each resolves to a host bridge
+# interface: `br-` + the first 12 hex characters of its network id.
+APP_NETWORKS=(haven)
+# Older networks stay protected for as long as they exist on the host:
+# hybrid-ai and coder-net from before the rename, and haven-coder, the internal
+# network of the retired OpenHands runtime (ADR-0012), until install.sh removes
+# it.
+for legacy_net in hybrid-ai coder-net haven-coder; do
   if docker network inspect -f '{{.Id}}' "$legacy_net" >/dev/null 2>&1; then
     APP_NETWORKS+=("$legacy_net")
   fi
 done
 readonly APP_NETWORKS
 
-# Sandbox ports the app must reach: 8000 is the agent-server (doctor.sh:854),
-# 8001 is VSCode, and 8011 / 8012 are the workers (live observation on the host).
-readonly SANDBOX_CONTROL_PORTS="8000,8001,8011,8012"
+# The retired OpenHands policy (ADR-0012) accepted these ports from each app
+# bridge into docker0, and the app's HTTP port from docker0 into each bridge.
+# They are kept ONLY to recognise and delete those rules; no rule is built
+# from them any more.
+readonly RETIRED_SANDBOX_CONTROL_PORTS="8000,8001,8011,8012"
+readonly RETIRED_APP_WEB_PORT="3000"
 
-# The app container's own HTTP port, as DOCKER-USER sees it after DNAT.
-readonly APP_WEB_PORT="3000"
+# Where bridge interfaces are listed. Overridable only by the offline harness.
+readonly SYSFS_NET="${SANDBOX_FIREWALL_SYSFS_NET:-/sys/class/net}"
 
 # Destinations a sandbox may never reach. The three RFC1918 supernets cover
-# docker0, both app bridges, the LAN and any operator subnet; 100.64.0.0/10 is
+# docker0, the stack bridges, the LAN and any operator subnet; 100.64.0.0/10 is
 # the Tailscale/CGNAT range, i.e. the tailnet. Everything else -- the model
 # endpoint, GitHub, package mirrors -- is deliberately allowed.
 readonly SANDBOX_BLOCKED_DESTS=("10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "100.64.0.0/10")
@@ -191,12 +193,6 @@ done
 # The stateful ACCEPT is first: it is the return path for every accepted flow.
 RULES=("-m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment $TAG -j ACCEPT")
 
-# App -> sandbox control ports, and sandbox -> app webhooks and secret fetches.
-for br in "${BRIDGES[@]}"; do
-  RULES+=("-i $br -o docker0 -p tcp -m multiport --dports $SANDBOX_CONTROL_PORTS -m comment --comment $TAG -j ACCEPT")
-  RULES+=("-i docker0 -o $br -p tcp --dport $APP_WEB_PORT -m comment --comment $TAG -j ACCEPT")
-done
-
 # Sandbox -> resolver, port 53, both protocols. This must sit ABOVE the CIDR
 # DROPs below: the resolver's answer arrives from an address inside the dropped
 # RFC1918 space, so a later DROP would swallow it. The exception is deliberately
@@ -205,7 +201,7 @@ done
 RULES+=("-i docker0 -p udp --dport 53 -m comment --comment $TAG -j ACCEPT")
 RULES+=("-i docker0 -p tcp --dport 53 -m comment --comment $TAG -j ACCEPT")
 
-# Stack containment: one drop per app bridge. A blanket `! -o docker0` would
+# Stack containment: one drop per stack bridge. A blanket `! -o docker0` would
 # also cut the sandbox off from the internet, which agents require.
 for br in "${BRIDGES[@]}"; do
   RULES+=("-i docker0 -o $br -m comment --comment $TAG -j DROP")
@@ -325,7 +321,7 @@ is_owned() { # rule-line with the "-A CHAIN " prefix already stripped
 # -I or -D. Unknown/foreign rules before the policy ends could short-circuit
 # first-match evaluation, so report them conservatively rather than infer safety.
 if [[ "$MODE" == "check" ]]; then
-  (( DISCOVERY_INCOMPLETE == 0 )) || unavailable "cannot resolve all app bridges; policy not verified" 4
+  (( DISCOVERY_INCOMPLETE == 0 )) || unavailable "cannot resolve all stack bridges; policy not verified" 4
   seen=()
   for own in "${OWNED[@]}"; do seen+=(0); done
   drift=0
@@ -398,6 +394,48 @@ apply_rule() {
 # same normalisation the identity test uses.
 listing="$("${IPT[@]}" -S "$CHAIN" 2>/dev/null || true)"
 line_prefix="-A $CHAIN "
+
+# -- Retired OpenHands rules (ADR-0012) -------------------------------------
+# Delete exactly the rule shapes the retired policy generated, and nothing else:
+#   * the app -> sandbox control-port ACCEPT and the sandbox -> app TCP 3000
+#     ACCEPT, on any bridge. Removing an ACCEPT only narrows what is allowed.
+#   * the per-bridge DROP of a bridge that is no longer protected, only when
+#     every protected network resolved AND that bridge interface no longer
+#     exists on the host, so a protected or still-present bridge never loses
+#     its DROP.
+# A rule the current policy owns is never deleted here. Foreign rules, and
+# tagged rules of any other shape, stay untouched and are reported as before.
+remove_retired_rules() {
+  local br known retired=() rule_text
+  local -a rule
+  local removed=0
+  for br in $(printf '%s\n' "$listing" | grep -F -- "$TAG" | grep -oE 'br-[0-9a-f]{12}' | LC_ALL=C sort -u); do
+    retired+=("-i $br -o docker0 -p tcp -m multiport --dports $RETIRED_SANDBOX_CONTROL_PORTS -m comment --comment $TAG -j ACCEPT")
+    retired+=("-i docker0 -o $br -p tcp --dport $RETIRED_APP_WEB_PORT -m comment --comment $TAG -j ACCEPT")
+    (( DISCOVERY_INCOMPLETE == 0 )) || continue
+    for known in "${BRIDGES[@]}"; do
+      [[ "$known" == "$br" ]] && continue 2
+    done
+    [[ -e "$SYSFS_NET/$br" ]] && continue
+    retired+=("-i docker0 -o $br -m comment --comment $TAG -j DROP")
+  done
+  for rule_text in "${retired[@]}"; do
+    is_owned "$rule_text" && continue
+    read -r -a rule <<< "$rule_text"
+    while "${IPT[@]}" -C "$CHAIN" "${rule[@]}" >/dev/null 2>&1; do
+      if ! "${IPT[@]}" -D "$CHAIN" "${rule[@]}" >/dev/null; then
+        printf 'sandbox-firewall: iptables refused to delete a retired rule from %s.\n' "$CHAIN" >&2
+        exit 5
+      fi
+      removed=$(( removed + 1 ))
+    done
+  done
+  if (( removed > 0 )); then
+    printf 'sandbox-firewall: removed %d retired OpenHands rule(s) (ADR-0012).\n' "$removed"
+    listing="$("${IPT[@]}" -S "$CHAIN" 2>/dev/null || true)"
+  fi
+}
+remove_retired_rules
 
 owned_present=0
 while IFS= read -r line; do

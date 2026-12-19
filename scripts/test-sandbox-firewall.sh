@@ -8,12 +8,18 @@ set -Eeuo pipefail
 #   and NO live iptables. A stub `iptables` on PATH keeps a fake DOCKER-USER
 #   chain in a plain file, understands only `-S`, `-C`, `-I` and `-A` (anything
 #   else is rejected loudly), and logs every invocation. A stub `docker` answers
-#   `network inspect` for the two app networks.
+#   `network inspect` for the stack network `haven` and, in most fixtures, the
+#   legacy `haven-coder` network, which stays protected while it exists.
 #
 # CASES:
 #   * fresh install: an empty DOCKER-USER chain ends up with exactly the owned
 #     rules, the stateful conntrack ACCEPT first, every owned ACCEPT above every
-#     owned DROP, and the bridge-scoped accepts for both networks
+#     owned DROP, and no bridge-scoped ACCEPT (the OpenHands app <-> sandbox
+#     accepts are retired, ADR-0012)
+#   * retired OpenHands rules: apply deletes exactly the retired control-port
+#     and TCP 3000 ACCEPTs, and the DROP of a bridge that is no longer protected
+#     and whose interface is gone; a protected bridge, a bridge whose interface
+#     still exists, an incomplete discovery and foreign rules keep theirs
 #   * the dead pre-DNAT webhook rule (`-d <gateway> --dport 3001`) is not emitted
 #   * the blanket `! -o docker0` DROP that killed internet egress is not emitted
 #   * per-bridge DROPs and the LAN/tailnet CIDR DROPs are present
@@ -242,6 +248,9 @@ STUB
 chmod +x "$STUBS/docker"
 
 NETWORKS_FILE="$WORK/networks"
+# The bridge interfaces that exist on the fake host: none unless a case adds one.
+SYSFS="$WORK/sysfs-net"
+mkdir -p "$SYSFS"
 printf '%s\n' "haven aaaaaaaaaaaa000011112222" "haven-coder bbbbbbbbbbbb333344445555" > "$NETWORKS_FILE"
 
 new_fixture() { # name chains-line...
@@ -259,18 +268,18 @@ run_firewall() { # state-dir logfile [extra PATH-dir-to-prepend]
   local path="$STUBS:$PATH"
   [[ -n "$extra" ]] && path="$STUBS:$extra:$PATH"
   env PATH="$path" STUB_STATE="$state" STUB_NETWORKS="$NETWORKS_FILE" \
-    bash "$FIREWALL" apply > "$log" 2>&1 || rc=$?
+    SANDBOX_FIREWALL_SYSFS_NET="$SYSFS" bash "$FIREWALL" apply > "$log" 2>&1 || rc=$?
   return "$rc"
 }
 
 rules_of() { cat "$1/rules"; }
 
-# rule line for app -> sandbox, per bridge
+# RETIRED (ADR-0012) rule line for app -> sandbox, per bridge
 accept_app_to_sandbox() {
   printf -- '-i %s -o docker0 -p tcp -m multiport --dports %s -m comment --comment %s -j ACCEPT' \
     "$1" "$PORTS" "$TAG"
 }
-# rule line for sandbox -> app, per bridge
+# RETIRED (ADR-0012) rule line for sandbox -> app, per bridge
 accept_sandbox_to_app() {
   printf -- '-i docker0 -o %s -p tcp --dport 3000 -m comment --comment %s -j ACCEPT' "$1" "$TAG"
 }
@@ -298,9 +307,8 @@ CIDRS=("$CIDR_8" "$CIDR_12" "$CIDR_16" "$CIDR_10")
 CONNTRACK="-m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment $TAG -j ACCEPT"
 INBOUND="! -i lo -o docker0 -m comment --comment $TAG -j DROP"
 
-# 1 conntrack + 4 per-bridge ACCEPTs + 2 per-bridge DROPs + 4 CIDR + 2 DNS
-# + 1 inbound
-TOTAL=$(( 1 + 4 + 2 + 4 + 2 + 1 ))
+# 1 conntrack + 2 per-bridge DROPs + 4 CIDR + 2 DNS + 1 inbound
+TOTAL=$(( 1 + 2 + 4 + 2 + 1 ))
 
 echo "== Running sandbox-firewall.sh tests =="
 
@@ -318,8 +326,8 @@ check "the stateful ACCEPT is line 1" "$CONNTRACK" "$(sed -n '1p' "$S1/rules")"
 have "the inbound drop is present" "$RULES1" "$INBOUND"
 
 for br in "$BR_HYBRID" "$BR_CODER"; do
-  have "app->sandbox control ports are accepted on $br" "$RULES1" "$(accept_app_to_sandbox "$br")"
-  have "sandbox->app TCP 3000 is accepted on $br" "$RULES1" "$(accept_sandbox_to_app "$br")"
+  absent "the retired app->sandbox accept is not emitted on $br" "$RULES1" "$(accept_app_to_sandbox "$br")"
+  absent "the retired sandbox->app TCP 3000 accept is not emitted on $br" "$RULES1" "$(accept_sandbox_to_app "$br")"
   have "the stack drop for $br is present" "$RULES1" "$(drop_stack "$br")"
 done
 
@@ -346,17 +354,10 @@ check "every owned ACCEPT is above every owned DROP" "0" \
 echo
 echo "== the accepted paths are exact =="
 check "exactly one conntrack ACCEPT exists" "1" "$(grep -c -- '--ctstate ESTABLISHED,RELATED' "$S1/rules")"
-check "each bridge gets exactly one multiport ACCEPT" "2" \
-  "$(grep -c -- "-m multiport --dports $PORTS" "$S1/rules")"
-check "the multiport list is exactly the documented constant" "2" \
-  "$(grep -c -- "--dports 8000,8001,8011,8012 -m comment --comment $TAG -j ACCEPT" "$S1/rules")"
-check "each bridge gets exactly one sandbox->app TCP 3000 ACCEPT" "2" \
-  "$(grep -c -- '-o br-[0-9a-f]* -p tcp --dport 3000 ' "$S1/rules")"
-if grep -qE -- '-j ACCEPT.*-m multiport.*:[0-9]+' "$S1/rules"; then
-  bad "a multiport ACCEPT was widened into a port range"
-else
-  ok "no ACCEPT was widened into a port range"
-fi
+check "the owned ACCEPTs are exactly conntrack and the two DNS rules" "3" \
+  "$(grep -c -- '-j ACCEPT' "$S1/rules")"
+check "no multiport ACCEPT is emitted" "0" "$(grep -c -- '-m multiport' "$S1/rules" || true)"
+check "no ACCEPT names a bridge" "0" "$(grep -E -- '-j ACCEPT' "$S1/rules" | grep -c 'br-' || true)"
 
 # ---------------------------------------------------------------------------
 echo
@@ -387,6 +388,149 @@ check "owned rules are prepended above the foreign RETURN" "$CONNTRACK" "$(sed -
 check "the foreign rules keep their relative order at the bottom" \
   "$FOREIGN_1|$FOREIGN_2|$FOREIGN_TAGGED" "$(tail -3 "$S2/rules" | paste -sd'|' -)"
 
+# RETIRED (ADR-0012) sandbox -> app accept, as iptables -S prints it
+norm_retired_sandbox_to_app() {
+  printf -- '-i docker0 -o %s -p tcp -m tcp --dport 3000 -m comment --comment %s -j ACCEPT' "$1" "$TAG"
+}
+
+# ---------------------------------------------------------------------------
+echo
+echo "== retired OpenHands rules are removed exactly (ADR-0012) =="
+# A host deployed before the retirement holds the old policy: an app->sandbox
+# control-port ACCEPT and a sandbox->app TCP 3000 ACCEPT per bridge, and a
+# stack DROP for both haven and haven-coder. Seeded in the order the old
+# script wrote it, with foreign rules below it.
+seed_retired_policy() { # state-dir
+  {
+    printf '%s\n' "$CONNTRACK"
+    for br in "$BR_HYBRID" "$BR_CODER"; do
+      printf '%s\n' "$(accept_app_to_sandbox "$br")"
+      printf '%s\n' "$(accept_sandbox_to_app "$br")"
+    done
+    printf '%s\n' "$(accept_sandbox_dns udp)"
+    printf '%s\n' "$(accept_sandbox_dns tcp)"
+    for br in "$BR_HYBRID" "$BR_CODER"; do
+      printf '%s\n' "$(drop_stack "$br")"
+    done
+    for cidr in "${CIDRS[@]}"; do
+      printf '%s\n' "$(drop_dest "$cidr")"
+    done
+    printf '%s\n' "$INBOUND"
+    printf '%s\n' "$FOREIGN_1" "$FOREIGN_TAGGED"
+  } > "$1/rules"
+}
+run_firewall_with() { # state-dir networks-file logfile mode
+  local rc=0
+  env PATH="$STUBS:$PATH" STUB_STATE="$1" STUB_NETWORKS="$2" \
+    SANDBOX_FIREWALL_SYSFS_NET="$SYSFS" bash "$FIREWALL" "$4" > "$3" 2>&1 || rc=$?
+  return "$rc"
+}
+HAVEN_ONLY_NETS="$WORK/networks-haven-only"
+printf '%s\n' "haven aaaaaaaaaaaa000011112222" > "$HAVEN_ONLY_NETS"
+
+# (r1) haven-coder removed and its bridge gone: every retired ACCEPT and the
+# haven-coder DROP are deleted; everything else stays.
+SR1="$(new_fixture retired-gone DOCKER-USER)"
+seed_retired_policy "$SR1"
+rc=0; run_firewall_with "$SR1" "$HAVEN_ONLY_NETS" "$WORK/retired-check.log" check || rc=$?
+check "(r1) check reports the retired rules as drift before apply" "1" "$rc"
+have "(r1) check names a retired rule as out of policy" "$(cat "$WORK/retired-check.log")" \
+  "out-of-policy tagged rule: $(accept_sandbox_to_app "$BR_HYBRID")"
+rc=0; run_firewall_with "$SR1" "$HAVEN_ONLY_NETS" "$WORK/retired-gone.log" apply || rc=$?
+check "(r1) apply exits 0" "0" "$rc"
+have "(r1) apply reports the retired rules it removed" "$(cat "$WORK/retired-gone.log")" \
+  "removed 5 retired OpenHands rule(s)"
+RR1="$(rules_of "$SR1")"
+for br in "$BR_HYBRID" "$BR_CODER"; do
+  absent "(r1) the app->sandbox accept on $br is gone" "$RR1" "$(accept_app_to_sandbox "$br")"
+  absent "(r1) the sandbox->app accept on $br is gone" "$RR1" "$(accept_sandbox_to_app "$br")"
+done
+absent "(r1) the DROP of the removed haven-coder bridge is gone" "$RR1" "$(drop_stack "$BR_CODER")"
+have "(r1) the haven stack DROP stays" "$RR1" "$(drop_stack "$BR_HYBRID")"
+have "(r1) the inbound DROP stays" "$RR1" "$INBOUND"
+check "(r1) the foreign rules survive byte-untouched, in order, at the bottom" \
+  "$FOREIGN_1|$FOREIGN_TAGGED" "$(tail -2 "$SR1/rules" | paste -sd'|' -)"
+check "(r1) exactly the retired rules were deleted" "5" "$(grep -cE ' -D ' "$SR1/calls" || true)"
+check "(r1) the chain is the current policy plus the two foreign rules" "$(( TOTAL - 1 + 2 ))" \
+  "$(grep -c . "$SR1/rules")"
+absent "(r1) the ordering self-check did not fail" "$(cat "$WORK/retired-gone.log")" "ordering self-check FAILED"
+check "(r1) only the foreign tagged rule is reported" "1" \
+  "$(grep -c 'sandbox-firewall: note:' "$WORK/retired-gone.log" || true)"
+: > "$SR1/calls"
+rc=0; run_firewall_with "$SR1" "$HAVEN_ONLY_NETS" "$WORK/retired-gone-2.log" apply || rc=$?
+check "(r1) a second apply exits 0" "0" "$rc"
+check "(r1) a second apply deletes nothing" "0" "$(grep -cE ' -D ' "$SR1/calls" || true)"
+check "(r1) a second apply inserts nothing" "0" "$(grep -cE '^-I |^-A ' "$SR1/calls" || true)"
+
+# (r2) haven-coder still exists: it stays protected, so only the ACCEPTs go.
+SR2="$(new_fixture retired-present DOCKER-USER)"
+seed_retired_policy "$SR2"
+rc=0; run_firewall_with "$SR2" "$NETWORKS_FILE" "$WORK/retired-present.log" apply || rc=$?
+check "(r2) apply exits 0" "0" "$rc"
+check "(r2) only the four retired ACCEPTs were deleted" "4" "$(grep -cE ' -D ' "$SR2/calls" || true)"
+have "(r2) the existing haven-coder bridge keeps its DROP" "$(rules_of "$SR2")" "$(drop_stack "$BR_CODER")"
+
+# (r3) haven-coder no longer resolves but its bridge interface still exists:
+# the DROP is kept.
+SR3="$(new_fixture retired-link DOCKER-USER)"
+seed_retired_policy "$SR3"
+mkdir -p "$SYSFS/$BR_CODER"
+rc=0; run_firewall_with "$SR3" "$HAVEN_ONLY_NETS" "$WORK/retired-link.log" apply || rc=$?
+rmdir "$SYSFS/$BR_CODER"
+check "(r3) apply exits 0" "0" "$rc"
+have "(r3) a bridge whose interface still exists keeps its DROP" "$(rules_of "$SR3")" "$(drop_stack "$BR_CODER")"
+check "(r3) only the four retired ACCEPTs were deleted" "4" "$(grep -cE ' -D ' "$SR3/calls" || true)"
+
+# (r4) discovery incomplete (haven does not resolve): no DROP is deleted, even
+# for a bridge that is not protected and whose interface is gone.
+SR4="$(new_fixture retired-incomplete DOCKER-USER)"
+seed_retired_policy "$SR4"
+EMPTY_NETS="$WORK/networks-empty"
+: > "$EMPTY_NETS"
+rc=0; run_firewall_with "$SR4" "$EMPTY_NETS" "$WORK/retired-incomplete.log" apply || rc=$?
+check "(r4) apply exits 0" "0" "$rc"
+RR4="$(rules_of "$SR4")"
+have "(r4) the haven DROP is kept" "$RR4" "$(drop_stack "$BR_HYBRID")"
+have "(r4) the haven-coder DROP is kept" "$RR4" "$(drop_stack "$BR_CODER")"
+check "(r4) only the four retired ACCEPTs were deleted" "4" "$(grep -cE ' -D ' "$SR4/calls" || true)"
+
+# (r5) the -S normalised form of a retired ACCEPT is recognised and deleted.
+SR5="$(new_fixture retired-normalised DOCKER-USER)"
+{
+  printf '%s\n' "$CONNTRACK"
+  printf '%s\n' "$(norm_retired_sandbox_to_app "$BR_HYBRID")"
+} > "$SR5/rules"
+rc=0; run_firewall_with "$SR5" "$HAVEN_ONLY_NETS" "$WORK/retired-normalised.log" apply || rc=$?
+check "(r5) apply exits 0" "0" "$rc"
+absent "(r5) the normalised retired ACCEPT is gone" "$(rules_of "$SR5")" "--dport 3000"
+
+# (r6) look-alikes are never deleted: the retired shapes WITHOUT the tag, and
+# tagged rules whose ports or direction differ from the retired shapes. One real
+# retired rule is seeded too, so the run proves it is selective, not inert.
+SR6="$(new_fixture retired-lookalike DOCKER-USER)"
+UNTAG_A="-i $BR_HYBRID -o docker0 -p tcp -m multiport --dports $PORTS -j ACCEPT"
+UNTAG_B="-i docker0 -o $BR_HYBRID -p tcp --dport 3000 -j ACCEPT"
+TAG_PORTS="-i $BR_HYBRID -o docker0 -p tcp -m multiport --dports 8000,9999 -m comment --comment $TAG -j ACCEPT"
+TAG_PORT="-i docker0 -o $BR_HYBRID -p tcp --dport 3001 -m comment --comment $TAG -j ACCEPT"
+{
+  printf '%s\n' "$CONNTRACK"
+  printf '%s\n' "$(accept_sandbox_to_app "$BR_HYBRID")"
+  printf '%s\n' "$UNTAG_A" "$UNTAG_B" "$TAG_PORTS" "$TAG_PORT" "$FOREIGN_1"
+} > "$SR6/rules"
+rc=0; run_firewall_with "$SR6" "$HAVEN_ONLY_NETS" "$WORK/retired-lookalike.log" apply || rc=$?
+check "(r6) apply exits 0" "0" "$rc"
+RR6="$(rules_of "$SR6")"
+absent "(r6) the real retired rule is deleted" "$RR6" "$(accept_sandbox_to_app "$BR_HYBRID")"
+for keep in "$UNTAG_A" "$UNTAG_B" "$TAG_PORTS" "$TAG_PORT" "$FOREIGN_1"; do
+  have "(r6) look-alike or foreign rule untouched: ${keep:0:60}" "$RR6" "$keep"
+done
+# The partial owned set is repaired too (the conntrack rule is re-written), so
+# count only deletions of look-alikes and the retired shape.
+check "(r6) no look-alike or foreign rule was ever deleted" "0" \
+  "$({ grep -E ' -D ' "$SR6/calls" | grep -E -- '--dports 8000,9999|--dport 3001|-j RETURN|-j ACCEPT$' | grep -vF -- '--comment' || true; grep -E ' -D ' "$SR6/calls" | grep -E -- '--dports 8000,9999|--dport 3001' || true; } | grep -c .)"
+check "(r6) the retired rule was the only non-owned rule deleted" "1" \
+  "$(grep -cE ' -D .*--dport 3000 ' "$SR6/calls" || true)"
+
 # ---------------------------------------------------------------------------
 echo
 echo "== a partially present owned set is repaired to the written order =="
@@ -400,10 +544,6 @@ echo "== a partially present owned set is repaired to the written order =="
 # so neither the count nor the order is a hardcoded host number.
 written_rules() { # the fixture's own RULES set, in the order the script writes it
   printf '%s\n' "$CONNTRACK"
-  for br in "$BR_HYBRID" "$BR_CODER"; do
-    printf '%s\n' "$(accept_app_to_sandbox "$br")"
-    printf '%s\n' "$(accept_sandbox_to_app "$br")"
-  done
   printf '%s\n' "$(accept_sandbox_dns udp)"
   printf '%s\n' "$(accept_sandbox_dns tcp)"
   for br in "$BR_HYBRID" "$BR_CODER"; do
@@ -419,7 +559,6 @@ seed_partial() { # state-dir -- a strict, scrambled subset of the owned set
     printf '%s\n' "$(drop_stack "$BR_CODER")"
     printf '%s\n' "$(drop_dest "$CIDR_16")"
     printf '%s\n' "$(accept_sandbox_dns tcp)"
-    printf '%s\n' "$(accept_sandbox_to_app "$BR_HYBRID")"
     printf '%s\n' "$INBOUND"
   } > "$1/rules"
 }
@@ -483,11 +622,7 @@ echo "== a chain stored in -S normalised form is recognised as owned =="
 # `iptables -S` does not echo the text that built a rule: it adds the implied
 # module (-m tcp, -m udp), puts -d before -i, and sorts --ctstate. These
 # fixtures are what a correct chain really looks like on the host.
-norm_accept_app_to_sandbox() {
-  printf -- '-i %s -o docker0 -p tcp -m multiport --dports %s -m comment --comment %s -j ACCEPT' \
-    "$1" "$PORTS" "$TAG"
-}
-norm_accept_sandbox_to_app() {
+norm_accept_sandbox_to_app() { # RETIRED (ADR-0012), as -S prints it
   printf -- '-i docker0 -o %s -p tcp -m tcp --dport 3000 -m comment --comment %s -j ACCEPT' "$1" "$TAG"
 }
 norm_accept_sandbox_dns() {
@@ -501,10 +636,6 @@ NORM_CONNTRACK="-m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment 
 write_normalised_chain() { # state-dir
   {
     printf '%s\n' "$NORM_CONNTRACK"
-    for br in "$BR_HYBRID" "$BR_CODER"; do
-      printf '%s\n' "$(norm_accept_app_to_sandbox "$br")"
-      printf '%s\n' "$(norm_accept_sandbox_to_app "$br")"
-    done
     printf '%s\n' "$(norm_accept_sandbox_dns udp)"
     printf '%s\n' "$(norm_accept_sandbox_dns tcp)"
     for br in "$BR_HYBRID" "$BR_CODER"; do
@@ -547,7 +678,7 @@ absent "case (b) the note never tells anyone to delete by hand" \
 check "case (b) the foreign rule survives byte-untouched" "1" \
   "$(grep -cxF -- "$NORM_FOREIGN" "$S8/rules")"
 check "case (b) no rule was inserted" "0" "$(grep -cE '^-I |^-A ' "$S8/calls" || true)"
-check "case (b) the chain still holds all 15 rules" "$(( TOTAL + 1 ))" "$(grep -c . "$S8/rules")"
+check "case (b) the chain still holds every rule" "$(( TOTAL + 1 ))" "$(grep -c . "$S8/rules")"
 
 # ---------------------------------------------------------------------------
 echo
@@ -570,20 +701,33 @@ check "and it added nothing" "0" "$(grep -cE '^-I |^-A ' "$S1/calls" || true)"
 # ---------------------------------------------------------------------------
 echo
 echo "== degraded paths =="
-# haven-coder unresolvable: only that bridge's rules are skipped.
+# haven-coder absent: it is a legacy network, protected only while it exists,
+# so its absence is silent and only the haven bridge gets a stack drop.
 PARTIAL_NETS="$WORK/networks-partial"
 printf '%s\n' "haven aaaaaaaaaaaa000011112222" > "$PARTIAL_NETS"
 S4="$(new_fixture partial DOCKER-USER)"
 rc=0
 env PATH="$STUBS:$PATH" STUB_STATE="$S4" STUB_NETWORKS="$PARTIAL_NETS" \
-  bash "$FIREWALL" apply > "$WORK/partial.log" 2>&1 || rc=$?
-check "an unresolvable network still exits 0" "0" "$rc"
-have "the warning names haven-coder" "$(cat "$WORK/partial.log")" "network haven-coder"
+  SANDBOX_FIREWALL_SYSFS_NET="$SYSFS" bash "$FIREWALL" apply > "$WORK/partial.log" 2>&1 || rc=$?
+check "an absent legacy network still exits 0" "0" "$rc"
+absent "an absent legacy network is not warned about" "$(cat "$WORK/partial.log")" "network haven-coder"
 RULES4="$(rules_of "$S4")"
-have "the resolvable bridge still gets its app->sandbox accept" "$RULES4" "$(accept_app_to_sandbox "$BR_HYBRID")"
-have "the resolvable bridge still gets its sandbox->app accept" "$RULES4" "$(accept_sandbox_to_app "$BR_HYBRID")"
-absent "the unresolved bridge gets no rule" "$RULES4" "$BR_CODER"
+have "the haven bridge still gets its stack drop" "$RULES4" "$(drop_stack "$BR_HYBRID")"
+absent "the absent legacy bridge gets no rule" "$RULES4" "$BR_CODER"
 have "the CIDR drops are installed anyway" "$RULES4" "$(drop_dest 100.64.0.0/10)"
+
+# haven unresolvable: the required stack network is warned about by name and
+# skipped, and the rest of the policy is still installed.
+CODER_ONLY_NETS="$WORK/networks-coder-only"
+printf '%s\n' "haven-coder bbbbbbbbbbbb333344445555" > "$CODER_ONLY_NETS"
+S4B="$(new_fixture unresolved-haven DOCKER-USER)"
+rc=0
+env PATH="$STUBS:$PATH" STUB_STATE="$S4B" STUB_NETWORKS="$CODER_ONLY_NETS" \
+  SANDBOX_FIREWALL_SYSFS_NET="$SYSFS" bash "$FIREWALL" apply > "$WORK/unresolved-haven.log" 2>&1 || rc=$?
+check "an unresolvable haven network still exits 0" "0" "$rc"
+have "the warning names haven" "$(cat "$WORK/unresolved-haven.log")" "could not resolve network haven;"
+absent "the unresolved haven bridge gets no rule" "$(rules_of "$S4B")" "$BR_HYBRID"
+have "the existing legacy bridge keeps its stack drop" "$(rules_of "$S4B")" "$(drop_stack "$BR_CODER")"
 
 # docker missing entirely: both networks warned about, nothing bridge-scoped.
 # The PATH is built by hand so it really has no docker: a system PATH would
@@ -604,7 +748,6 @@ if [[ "$rc" == "9" ]]; then
 else
   check "a host without docker still exits 0" "0" "$rc"
   have "the warning names haven" "$(cat "$WORK/nodocker.log")" "network haven"
-  have "the warning names haven-coder" "$(cat "$WORK/nodocker.log")" "network haven-coder"
   absent "no bridge-scoped rule was installed" "$(rules_of "$S5")" "br-"
 fi
 
@@ -620,10 +763,6 @@ S6="$(new_fixture misordered DOCKER-USER)"
 {
   printf '%s\n' "$(drop_stack "$BR_HYBRID")"
   printf '%s\n' "$CONNTRACK"
-  for br in "$BR_HYBRID" "$BR_CODER"; do
-    printf '%s\n' "$(accept_app_to_sandbox "$br")"
-    printf '%s\n' "$(accept_sandbox_to_app "$br")"
-  done
   printf '%s\n' "$(accept_sandbox_dns udp)"
   printf '%s\n' "$(accept_sandbox_dns tcp)"
   printf '%s\n' "$(drop_stack "$BR_CODER")"
@@ -955,27 +1094,38 @@ if grep -qE 'iptables[^|]*-F|iptables[^|]*-X|--flush|--delete-chain' "$FIREWALL"
 else
   ok "the script never flushes or removes a chain"
 fi
-# The repair path does delete rules, so "never deletes" is the wrong claim to
-# assert. What must hold is that every deletion is confined to the owned-repair
-# block (between the partial-state guard and the re-apply comment), so no delete
-# can ever touch a rule the current RULES set does not generate.
+# The script does delete rules, so "never deletes" is the wrong claim to
+# assert. What must hold is that every deletion is confined to one of two
+# blocks: the owned-repair block (between the partial-state guard and the
+# re-apply comment), which only deletes rules the current RULES set generates,
+# and remove_retired_rules, which only deletes the exact shapes the retired
+# OpenHands policy generated (ADR-0012). No other delete may exist.
 GUARD_LINE="$(grep -nE '^if \(\( owned_missing && owned_present > 0 \)\)' "$FIREWALL" | cut -d: -f1)"
 REAPPLY_LINE="$(grep -n '^# Insert bottom-up' "$FIREWALL" | cut -d: -f1)"
-if [[ -z "$GUARD_LINE" || -z "$REAPPLY_LINE" ]]; then
-  bad "could not locate the repair block in the script"
+RETIRED_START="$(grep -nE '^remove_retired_rules\(\) \{' "$FIREWALL" | cut -d: -f1)"
+RETIRED_END=""
+if [[ -n "$RETIRED_START" ]]; then
+  RETIRED_END="$(awk -v s="$RETIRED_START" 'NR > s && /^}$/ { print NR; exit }' "$FIREWALL")"
+fi
+if [[ -z "$GUARD_LINE" || -z "$REAPPLY_LINE" || -z "$RETIRED_START" || -z "$RETIRED_END" ]]; then
+  bad "could not locate the repair block or remove_retired_rules in the script"
 else
   DEL_LINES="$(grep -nE '"[$]\{IPT\[@\]\}" -D' "$FIREWALL" | cut -d: -f1)"
   DEL_COUNT="$(grep -cE '"[$]\{IPT\[@\]\}" -D' "$FIREWALL" || true)"
-  stray=0
+  in_repair=0; in_retired=0; stray=0
   for n in $DEL_LINES; do
-    if (( n <= GUARD_LINE || n >= REAPPLY_LINE )); then
+    if (( n > GUARD_LINE && n < REAPPLY_LINE )); then
+      in_repair=$(( in_repair + 1 ))
+    elif (( n > RETIRED_START && n < RETIRED_END )); then
+      in_retired=$(( in_retired + 1 ))
+    else
       stray=1
     fi
   done
-  if (( DEL_COUNT == 1 && stray == 0 )); then
-    ok "the only rule deletion sits inside the owned-repair block"
+  if (( DEL_COUNT == 2 && in_repair == 1 && in_retired == 1 && stray == 0 )); then
+    ok "rule deletions sit only in the owned-repair block and remove_retired_rules"
   else
-    bad "a rule deletion sits outside the owned-repair block (deletes=$DEL_COUNT stray=$stray)"
+    bad "a rule deletion sits outside the two allowed blocks (deletes=$DEL_COUNT repair=$in_repair retired=$in_retired stray=$stray)"
   fi
 fi
 check "every iptables call goes through the lock wait" "0" \

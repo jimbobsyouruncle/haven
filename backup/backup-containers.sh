@@ -66,7 +66,6 @@ APP_CONTAINERS=(open-webui hermes-agent)
 COMPOSE=(docker compose -p haven --env-file "$HAVEN_STACK_ENV_FILE"
          --project-directory "$HAVEN_APP_DIR"
          -f "$HAVEN_APP_DIR/docker-compose.yml"
-         -f "$HAVEN_APP_DIR/openhands/docker-compose.openhands.yml"
          -f "$HAVEN_APP_DIR/hermes/docker-compose.hermes.yml")
 
 log() { printf '[ * ] %s\n' "$*"; }

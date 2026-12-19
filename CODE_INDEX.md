@@ -301,14 +301,14 @@
 - canvas_before_render()
 - canvas_stop_for_start()
 - grant_workspace_git_acl()
-- prepare_openhands_workspace()
 - install_firewall_unit()
 - install_deploy_unit()
 - install_deploy_polkit_rule()
 - install_prune_scheduler()
-- run_prune_catch_up()
+- retire_conversation_prune()
 - verify_secret_guard_integrity()
 - install_admin_agent()
+- retire_legacy_openhands()
 - print_phase_summary()
 - wait_for()
 - wait_for_https()
@@ -703,7 +703,7 @@
 - def check_names(apps)
 - def routes(apps, uid)
 - def within(path, root)
-- def check_volume(app, volume, data)
+- def check_volume(app, volume, data, uid, gid)
 - def environment_names(environment)
 - def check_service(app, service, uid, gid, data, route)
 - def check(config, apps, uid, gid, data, network)
@@ -859,6 +859,7 @@
 - normalise_rule()
 - is_owned()
 - apply_rule()
+- remove_retired_rules()
 
 ## scripts/setup-agent-workspace.sh
 - log()
@@ -1199,6 +1200,7 @@
 - run_install()
 - firewall_sudo()
 - set_stack_tls()
+- have_line()
 
 ## scripts/test-install-tailscale-migration.sh
 - run_install()
@@ -1212,6 +1214,7 @@
 - def configs(root, data)
 - def document(services)
 - def committed_definitions()
+- def rendered_config_checks()
 - def main()
 
 ## scripts/test-persona-archive.sh
@@ -1354,9 +1357,11 @@
 - drop_stack()
 - drop_dest()
 - accept_sandbox_dns()
+- norm_retired_sandbox_to_app()
+- seed_retired_policy()
+- run_firewall_with()
 - written_rules()
 - seed_partial()
-- norm_accept_app_to_sandbox()
 - norm_accept_sandbox_to_app()
 - norm_accept_sandbox_dns()
 - norm_drop_dest()

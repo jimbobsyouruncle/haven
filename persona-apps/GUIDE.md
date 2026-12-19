@@ -34,8 +34,10 @@ the same provision, reconcile and route scripts as the command-line steps.
 
 **Who can use it.** Anyone with a valid Haven login session on the LAN or
 tailnet can open the console and run every operation it offers. There is no
-separate admin password and no confirmation step, so treat the Haven login as
-the key to every persona. The console cannot delete persona data, run
+separate admin password, so treat the Haven login as the key to every
+persona. Disabling a persona or app and archiving a persona each show a
+confirmation page first, but that guards against a slip, not against another
+signed-in user. The console cannot delete persona data, run
 arbitrary commands or start apps outside the reviewed catalog. ADR-0009
 records this trust model and the accepted risk.
 
@@ -109,28 +111,82 @@ name:
   that is no longer in the reviewed catalog is named and dropped on apply.
 - **Internet:** the form shows whether internet is on or off. Select
   **Turn internet off** or **Turn internet on**. Same-persona traffic and the
-  browser routes keep working when it is off.
+  browser routes keep working when it is off. For a persona with Hermes, a
+  warning says that Hermes needs internet to reach any model provider: with
+  it off, Hermes cannot use cloud models or the host's Ollama. The create form
+  shows the same warning when you tick Hermes.
 
 Each change opens the job view.
 
+### Disable and re-enable a persona or an app
+
+Choose an enabled persona in the switcher. Nothing here deletes persona data.
+
+- **Disable one app:** under **Apps one at a time**, select the app's
+  **Disable** button, for example **Disable files**. A confirmation page says the app's container and browser route are
+  removed and that its data directory and `projects` are kept. Select
+  the same button again to confirm. The last remaining app cannot be
+  disabled alone: disable the persona instead.
+- **Enable one app:** select its **Enable** button, for example **Enable files**, next to an app that is off. It
+  reuses its kept directory.
+- **Disable the persona:** under the persona's **Disable** panel, select **Disable
+  persona**, then confirm with **Disable persona** on the next page. All its
+  apps stop and their containers are removed. Its data, `projects`, identity
+  and network stay.
+- **Re-enable the persona:** a disabled persona offers only **Re-enable
+  persona**, plus **Archive persona**. Tick the apps to start (at least one)
+  and select **Re-enable persona**.
+
+Each of these opens the job view. The command-line equivalent is
+[step 5](#5-change-update-or-disable-apps).
+
+### Archive a persona
+
+Archiving needs the persona to be disabled first.
+
+1. Disable the persona as above and wait for the job to succeed.
+2. Choose the disabled persona and select **Archive persona**.
+3. Read the confirmation page. It says what is removed (stopped containers,
+   route, network, firewall rules, and the Unix user and group when
+   provisioning created exactly those) and that the data directory and
+   declaration move into a new root-only `persona-archive/` directory. It also
+   says that backups keep the persona's data until retention expires, about
+   six months.
+4. Type the persona's name, then select the **Archive** button that carries the name, for example
+   **Archive research**. The job view
+   shows the result, and the persona disappears from the console. If the job
+   fails, fix the cause and archive again: it resumes where it stopped.
+
+The console runs only `persona-archive.sh`. It has no restore button and no
+way to remove the persona from backups. Both stay owner steps on the host, in
+[step 8](#8-archive-or-restore-a-persona).
+
+### Check system health
+
+Select **System health** in the console header, or open
+`https://admin.<TLS_DOMAIN>/system`. It shows the latest deployment result
+(commit and time) and the latest backup result, and has a **Run doctor**
+button. Doctor runs as a job, one at a time, and its result is grouped as
+failures, warnings and passes, with **What to do**. The console's run skips
+the R2 checks, and doctor gives diagnostics, not security assurance. For the
+R2 checks run `sudo ./doctor.sh` on the host.
+
 ### What still needs the command line
 
-The console does not do these yet:
+The console does not do these:
 
-- **Disable, re-enable or restart** a persona or an app
-  ([#350](https://github.com/jimbobsyouruncle/haven/issues/350)). Use
-  [step 5](#5-change-update-or-disable-apps) to disable or re-enable, and
-  `persona-hermes.sh up` from [step 3](#3-configure-and-use-each-app) to
-  restart. The console lists a disabled persona but offers no changes for it.
-- **Archive a persona** ([#388](https://github.com/jimbobsyouruncle/haven/issues/388)).
-  See [step 8](#8-archive-or-restore-a-persona).
+- **Restart an app** or read its logs. Use `persona-hermes.sh up` from
+  [step 3](#3-configure-and-use-each-app).
+- **Restore an archived persona** and **remove an archived persona from
+  backups.** Both are owner steps in
+  [step 8](#8-archive-or-restore-a-persona).
 - **App first-run setup**, such as FileBrowser's own account
   ([#352](https://github.com/jimbobsyouruncle/haven/issues/352)). See
-  [step 3](#3-configure-and-use-each-app).
-- **Doctor, deployment and backup status**
-  ([#353](https://github.com/jimbobsyouruncle/haven/issues/353)). Run
-  `sudo ./doctor.sh`. The console's **Backup** column shows only whether the
-  latest capture covered each persona.
+  [step 3](#3-configure-and-use-each-app) and
+  [FileBrowser admin password](#filebrowser-admin-password).
+- **The R2 checks of doctor and starting a backup.** Run `sudo ./doctor.sh`
+  on the host. The **Backup** column and the System health page show only
+  results, not a way to start a backup.
 
 ## Command-line steps
 
@@ -204,6 +260,37 @@ app's configuration does not affect another's.
   deployment refuses them.
 - **Shared files:** Hermes sees `projects` as `/root/workspace` and FileBrowser
   as `/folder`. Files saved there survive container updates and recreation.
+
+### FileBrowser admin password
+
+Pinned FileBrowser Quantum 2.1.0 creates `admin` with a random password that it
+prints once in the container log when none is configured. For a persona
+whose `files` app has never run, provisioning now generates that password
+(32 URL-safe characters from the system CSPRNG) and keeps it where only root can
+read it:
+
+- `$HAVEN_DATA_DIR/<persona>_data/.secrets/files-admin-password`, owned by
+  root, mode `0600`, inside a root-owned `0700` directory. It is never mounted
+  into a container, never printed, and never regenerated by a later reconcile.
+- `.secrets/files-config.yaml`, rendered from the reviewed
+  `persona-apps/files/filebrowser.yaml` plus `auth.methods.password.adminPassword`.
+  FileBrowser reads it from a read-only mount. It is owned by the persona's
+  UID/GID, mode `0400`, because the container drops every capability and cannot
+  read a root-owned file. Compose receives only its path, so `docker inspect`
+  shows no password.
+
+Read it as the owner until the console reveal ships:
+`sudo cat $HAVEN_DATA_DIR/research_data/.secrets/files-admin-password`.
+FileBrowser resets `admin` to a configured password at every start, so a
+password changed in its UI returns to this one on the next restart.
+
+Existing personas keep their database and password. A persona whose files
+directory already holds data gets no `.secrets` directory. Backups include
+`.secrets`, so a restore brings the password back and needs no reset: restore the
+record as root-owned (see
+[declared persona app data](../backup/README.md#declared-persona-app-data)),
+then run the provisioner, which re-renders the config with the right owner and
+mode.
 
 ### 4. Turn internet access off or on
 

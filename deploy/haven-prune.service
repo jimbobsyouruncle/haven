@@ -1,5 +1,11 @@
 # ---------------------------------------------------------------------------
 # FILE: deploy/haven-prune.service
+#
+# RETIRED (ADR-0012): install.sh no longer installs this unit or its timer and
+# disables a haven-prune.timer an earlier deploy enabled, because the legacy
+# OpenHands conversations are now retained data. The file is kept only so a
+# revert of the retirement restores it.
+#
 # PURPOSE (plain English):
 #   Runs the conversation prune once, on demand, as root. The script sweeps the
 #   OpenHands conversations tree and moves stale conversations into a quarantine

@@ -1,5 +1,9 @@
 # openhands/ — natural-language code maintenance
 
+> **Retired ([ADR-0012](../docs/haven/adr/0012-retire-legacy-openhands.md)).** The legacy
+> OpenHands service is no longer deployed. This directory is kept for a revert and is removed
+> in a later step; its data stays on the host until a separately approved deletion.
+
 A separate OpenHands service that maintains this project's code. Open WebUI stays the chat
 and RAG interface; OpenHands gets a writable repository workspace and an isolated Docker
 sandbox for editing and running commands.
