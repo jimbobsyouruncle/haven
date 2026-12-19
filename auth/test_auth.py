@@ -320,7 +320,9 @@ class ReauthTests(ServerCase):
     def cookie(self, exp=None):
         return self.signed(exp or int(time.time()) + 3600)
 
-    def reauth(self, value, password=PASSWORD, origin=APEX, next_url=None):
+    def reauth(self, value, password=None, origin=APEX, next_url=None):
+        if password is None:
+            password = PASSWORD
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
         if value is not None:
             headers["Cookie"] = "haven_auth=%s" % value
