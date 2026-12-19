@@ -91,6 +91,9 @@ mkdir -p "$APP/scripts/lib" "$APP/deploy" "$BIN" "$BIN_ROOT" "$SYSD" "$POLKITD" 
          "$WORK/sysstate"
 cp "$REPO/install.sh" "$APP/install.sh"
 cp "$REPO/scripts/lib/haven-env.sh" "$APP/scripts/lib/"
+# The console source install.sh hashes into HAVEN_ADMIN_CODE_SHA (#431).
+mkdir -p "$APP/admin/web"
+cp "$REPO/admin/web/haven-admin-web" "$APP/admin/web/"
 if [[ -f "$REPO/scripts/lib/build-gate.sh" ]]; then
   cp "$REPO/scripts/lib/build-gate.sh" "$APP/scripts/lib/"
 fi
@@ -784,6 +787,8 @@ check "(j) the account has no home, no login and its own group only" \
   "$(grep '^useradd' "$NSS_ARGV")"
 check "(j) HAVEN_ADMIN_UID is in the stack env" "996" "$(stack_get HAVEN_ADMIN_UID)"
 check "(j) HAVEN_ADMIN_GID is in the stack env" "996" "$(stack_get HAVEN_ADMIN_GID)"
+check "(j) HAVEN_ADMIN_CODE_SHA is the sha256 of the console source (#431)" \
+  "$(sha256sum "$APP/admin/web/haven-admin-web" | cut -d' ' -f1)" "$(stack_get HAVEN_ADMIN_CODE_SHA)"
 check "(j) allocation holds the persona provisioning lock" "1" "$(grep -cE '^-x -w 60 [0-9]+$' "$FLOCK_ARGV")"
 if grep -qxF -- "-d -o root -g 996 -m 0750 $AGENT_DIR" "$INSTALL_ARGV"; then
   ok "(j) the socket directory is made root:996 0750"
@@ -815,6 +820,8 @@ else
   ok "(j) the rerun creates nothing"
 fi
 check "(j) the rerun keeps the same UID" "996" "$(stack_get HAVEN_ADMIN_UID)"
+check "(j) the rerun keeps the same console hash when the source is unchanged" \
+  "$(sha256sum "$APP/admin/web/haven-admin-web" | cut -d' ' -f1)" "$(stack_get HAVEN_ADMIN_CODE_SHA)"
 check "(j) the stack env holds one HAVEN_ADMIN_UID and one HAVEN_ADMIN_GID" "2" \
   "$(grep -cE '^HAVEN_ADMIN_(UID|GID)=' "$STACK")"
 if cmp -s "$WORK/admin-env-first" "$ADMIN_ENV"; then
