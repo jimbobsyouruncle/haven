@@ -194,14 +194,26 @@ MCFG="$REPO/hermes/managed/config.yaml"
 MENV="$REPO/hermes/managed/managed.env"
 rc=0
 python3 - "$MCFG" "$SECRET_GUARD_MANAGED_HOOKS" "$SECRET_GUARD_IMAGE_PATH" <<'PY' || rc=$?
-import json, shlex, sys, yaml
-cfg = yaml.safe_load(open(sys.argv[1]))
+import json, shlex, sys
+# No YAML parser on the CI runner: compare every non-comment line exactly
+# against the lib's constant rendered in the one layout the file uses, so an
+# extra key, entry or changed value fails. The image build parses the same
+# file with Hermes' own loader and checks the effective value per profile.
 want = json.loads(sys.argv[2])
-assert set(cfg) == {"hooks", "hooks_auto_accept"}, sorted(cfg)
-assert set(cfg["hooks"]) == {"pre_tool_call"}, sorted(cfg["hooks"])
-assert cfg["hooks"]["pre_tool_call"] == want, "managed list differs from the integrity lib"
-assert cfg["hooks_auto_accept"] is True
 (entry,) = want
+assert set(entry) == {"command", "matcher", "timeout", "fail_closed"}, sorted(entry)
+expected = [
+    "hooks:",
+    "  pre_tool_call:",
+    f"    - command: {entry['command']}",
+    f"      matcher: {json.dumps(entry['matcher'])}",
+    f"      timeout: {entry['timeout']}",
+    f"      fail_closed: {json.dumps(entry['fail_closed'])}",
+    "hooks_auto_accept: true",
+]
+lines = [l.rstrip("\n") for l in open(sys.argv[1], encoding="utf-8")]
+body = [l for l in lines if l.strip() and not l.lstrip().startswith("#")]
+assert body == expected, body
 argv = shlex.split(entry["command"])
 assert argv == ["/usr/local/bin/python3", "-I", sys.argv[3]], argv
 assert entry["matcher"] == ".*" and entry["fail_closed"] is True and entry["timeout"] == 10
@@ -424,11 +436,13 @@ check "(D5) WARN, never PASS, when the layer cannot be read" "WARN Secret guard 
 echo
 echo "== deploy: verify; legacy copies are left in place =="
 {
-  printf 'set -Eeuo pipefail\n'
-  printf 'trap '"'"'echo TRAPPED'"'"' ERR\n'
-  printf 'warn()  { printf "[ ! ] %%s\\n" "$*"; }\n'
-  printf 'ok()    { printf "[ OK ] %%s\\n" "$*"; }\n'
-  printf 'event() { local name="$1"; shift; printf "EVENT event=%%s %%s\\n" "$name" "$*" >> "$INSTALL_LOG"; }\n'
+  cat <<'SHIM'
+set -Eeuo pipefail
+trap 'echo TRAPPED' ERR
+warn()  { printf "[ ! ] %s\n" "$*"; }
+ok()    { printf "[ OK ] %s\n" "$*"; }
+event() { local name="$1"; shift; printf "EVENT event=%s %s\n" "$name" "$*" >> "$INSTALL_LOG"; }
+SHIM
   printf 'source %q\n' "$LIB"
   printf 'APP_DIR=%q\nHAVEN_HERMES_DATA_DIR=%q\n' "$APP" "$DATA"
   extract_function "$REPO/install.sh" verify_secret_guard_integrity
@@ -439,7 +453,6 @@ deploy_run() {
   : > "$INSTALL_LOG"
   PATH="$BIN:$PATH" bash -c "source '$WORK/deploy-shim.sh'
     verify_secret_guard_integrity '$ME' || true
-    echo \"STATUS=\$SECRET_GUARD_INTEGRITY\"
     echo DONE" > "$WORK/deploy.out" 2>&1
 }
 legacy() {
@@ -452,7 +465,6 @@ legacy() {
 }
 reset_ctr; legacy alpha
 deploy_run
-check "(V1) a clean layer verifies" "STATUS=ok" "$(grep STATUS "$WORK/deploy.out")"
 if grep -q 'EVENT event=secret_guard_integrity_ok ok=2' "$INSTALL_LOG"; then ok "(V1) secret_guard_integrity_ok recorded"
 else bad "(V1) no secret_guard_integrity_ok event: $(cat "$INSTALL_LOG")"; fi
 if [[ -f "$DATA/profiles/alpha/agent-hooks/secret-guard.py" ]] && ! grep -q legacy "$INSTALL_LOG"; then
@@ -469,7 +481,6 @@ reset_ctr; legacy alpha
 chmod u+w "$CTR/opt/haven/agent-hooks/secret-guard.py"; printf '#\n' >> "$CTR/opt/haven/agent-hooks/secret-guard.py"
 chmod 0555 "$CTR/opt/haven/agent-hooks/secret-guard.py"
 deploy_run
-check "(V4) drift fails the check" "STATUS=failed" "$(grep STATUS "$WORK/deploy.out")"
 if grep -q 'EVENT event=secret_guard_integrity_failed drift=1 unverified=0 ok=2' "$INSTALL_LOG" &&
    grep -q 'Secret guard DRIFT: - guard_hash' "$WORK/deploy.out"; then ok "(V4) drift is recorded and named"
 else bad "(V4) drift not recorded: $(cat "$INSTALL_LOG" "$WORK/deploy.out")"; fi
@@ -478,7 +489,6 @@ else ok "(V4) drift never aborts the deploy"; fi
 
 reset_ctr; legacy alpha; DOCKER_RUNNING=false
 deploy_run
-check "(V5) no transport is unverified" "STATUS=unverified" "$(grep STATUS "$WORK/deploy.out")"
 if grep -q 'secret_guard_integrity_unverified unverified=1 ok=0' "$INSTALL_LOG"; then
   ok "(V5) unverified is recorded"
 else bad "(V5) unverified run: $(cat "$INSTALL_LOG")"; fi

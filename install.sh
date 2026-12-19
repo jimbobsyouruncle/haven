@@ -1822,10 +1822,9 @@ run_prune_catch_up() {
 # drift. It never repairs and never aborts the deploy here, so the later
 # steps (the sandbox firewall above all) still run; the deploy FAILS on drift
 # because scripts/deploy-remote.sh runs doctor.sh, which fails on the same
-# check. Sets SECRET_GUARD_INTEGRITY to ok, failed or unverified.
+# check. Its outcome is the recorded event.
 verify_secret_guard_integrity() {
   local owner="${1:-0}" line status rest drift=0 unverified=0 ok_n=0
-  SECRET_GUARD_INTEGRITY="unverified"
   [[ -d "$HAVEN_HERMES_DATA_DIR" ]] || return 0
   while IFS= read -r line; do
     status="${line%% *}"; rest="${line#* }"
@@ -1842,13 +1841,11 @@ verify_secret_guard_integrity() {
     esac
   done < <(secret_guard_integrity "$HAVEN_HERMES_DATA_DIR" "$APP_DIR" "$owner")
   if (( drift > 0 )); then
-    SECRET_GUARD_INTEGRITY="failed"
     warn "The secret guard may not be in force. Investigate privately; see docs/TROUBLESHOOTING.md (secret-guard integrity drift)."
     event "secret_guard_integrity_failed" "drift=${drift}" "unverified=${unverified}" "ok=${ok_n}"
   elif (( unverified > 0 )); then
     event "secret_guard_integrity_unverified" "unverified=${unverified}" "ok=${ok_n}"
   else
-    SECRET_GUARD_INTEGRITY="ok"
     ok "Secret guard in force from the image layer in ${ok_n} profile(s)."
     event "secret_guard_integrity_ok" "ok=${ok_n}"
   fi

@@ -1332,6 +1332,7 @@
 - pass()
 - fail()
 - doc()
+- event()
 - deploy_run()
 - legacy()
 
