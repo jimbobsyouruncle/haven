@@ -46,6 +46,7 @@ print("files files 2 192.0.2.2 8080")
 """
 
 FAKE_DOCKER = """#!/bin/sh
+{ for a in "$@"; do printf '%s ' "$a"; done; printf '\\n'; } >> "$(dirname "$0")/docker.log"
 printf 'hermes\\trunning\\n'
 """
 
@@ -57,7 +58,7 @@ class AgentTests(unittest.TestCase):
         self.root = root
         self.scripts = root / "app/scripts"
         self.scripts.mkdir(parents=True)
-        for name in ("provision-persona.sh", "persona-hermes.sh", "persona-routes.sh"):
+        for name in ("provision-persona.sh", "persona-hermes.sh", "persona-routes.sh", "persona-archive.sh"):
             path = self.scripts / name
             path.write_text(FAKE_SCRIPT)
             path.chmod(0o755)
@@ -355,6 +356,105 @@ class AgentTests(unittest.TestCase):
                          {"op": "disable_persona", "persona": "assistant"})
         self.assertEqual(module.request_for(parse(["enable", "assistant", "hermes,files"])),
                          {"op": "enable_persona", "persona": "assistant", "apps": ["hermes", "files"]})
+
+    # archive (#388) ---------------------------------------------------------
+
+    def docker_calls(self):
+        return self.calls(self.root / "docker.log")
+
+    def test_archive_runs_only_the_archive_script(self):
+        live = self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\nPERSONA_INTERNET=false\n", mode=0o600)
+        response = self.call(op="archive_persona", persona="test", confirm="test", client="192.0.2.9")
+        self.assertTrue(response["ok"], response)
+        job = self.wait_job(response["result"]["job"])
+        self.assertEqual((job["state"], job["op"], job["persona"]), ("succeeded", "archive_persona", "test"))
+        self.assertEqual([(s["name"], s["state"]) for s in job["steps"]], [("archive", "succeeded")])
+        # Exactly one fixed argv: the script and the validated name, no stdin.
+        self.assertEqual(self.calls(), ["persona-archive.sh test"])
+        self.assertEqual((self.scripts / "persona-archive.sh.stdin").read_text(), "")
+        # The agent itself changes nothing: no Docker call, no declaration edit,
+        # no staged file. Moving data is the script's job.
+        self.assertEqual(self.docker_calls(), [])
+        self.assertEqual(sorted(p.name for p in self.decl.iterdir()), ["test.env"])
+        self.assertEqual(live.read_text(), "PERSONA_ID=test\nPERSONA_APPS=\nPERSONA_INTERNET=false\n")
+        self.assertNotIn("supersecretvalue123", "\n".join(job["steps"][0]["output"]))
+        audit = [l for l in self.audit_lines() if l["op"] == "archive_persona"]
+        self.assertEqual([l["result"] for l in audit], [f"accepted job={job['id']}", f"succeeded job={job['id']}"])
+        for line in audit:
+            self.assertEqual((line["args"], line["client"], line["interface"]),
+                             ({"confirm": "test", "persona": "test"}, "192.0.2.9", "web"))
+        self.assertNotIn("supersecretvalue123", self.cfg.audit_log.read_text())
+        # The fake docker does record calls: a read makes its one ps query.
+        self.call(op="status", persona="test")
+        self.assertEqual(len(self.docker_calls()), 1)
+        self.assertTrue(self.docker_calls()[0].startswith("ps --all --filter label=com.docker.compose.project="))
+
+    def test_archive_refusals_run_nothing(self):
+        self.declare("live", "PERSONA_ID=live\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        cases = [
+            ({"persona": "live", "confirm": "live"}, "conflict"),      # enabled persona
+            ({"persona": "ghost", "confirm": "ghost"}, "not_found"),
+            ({"persona": "test", "confirm": "tset"}, "invalid_field"),  # mistyped
+            ({"persona": "test", "confirm": "Test"}, "invalid_field"),
+            ({"persona": "test", "confirm": "test "}, "invalid_field"),
+            ({"persona": "test", "confirm": ""}, "invalid_field"),
+            ({"persona": "test", "confirm": "live"}, "invalid_field"),
+            ({"persona": "test", "confirm": True}, "invalid_field"),
+            ({"persona": "test", "confirm": ["test"]}, "invalid_field"),
+            ({"persona": "../test", "confirm": "../test"}, "invalid_field"),
+            ({"persona": "x/../test", "confirm": "x/../test"}, "invalid_field"),
+            ({"persona": "test/", "confirm": "test/"}, "invalid_field"),
+            ({"persona": "test\n", "confirm": "test\n"}, "invalid_field"),
+            ({"persona": "-rf", "confirm": "-rf"}, "invalid_field"),
+            ({"persona": "hermes", "confirm": "hermes"}, "invalid_field"),
+            ({"persona": "canvas", "confirm": "canvas"}, "invalid_field"),
+            ({"persona": "test"}, "bad_request"),                       # no confirmation
+            ({"confirm": "test"}, "bad_request"),
+            ({"persona": "test", "confirm": "test", "apps": []}, "bad_request"),
+            ({"persona": "test", "confirm": "test", "path": "/srv"}, "bad_request"),
+            ({"persona": "test", "confirm": "test", "secure": True}, "bad_request"),
+        ]
+        for fields, code in cases:
+            with self.subTest(fields=fields):
+                response = self.call(op="archive_persona", **fields)
+                self.assertEqual((response["ok"], response["error"]), (False, code))
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.docker_calls(), [])
+        self.assertNotIn("../test", self.cfg.audit_log.read_text())
+        # Deletion is not an operation (#410).
+        for op in ("delete_persona", "secure_delete_persona", "purge_persona"):
+            self.assertEqual(self.call(op=op, persona="test", confirm="test")["error"], "unknown_op")
+
+    def test_archive_failure_and_lock(self):
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        (self.scripts / "fail-persona-archive.sh").touch()
+        job = self.wait_job(self.call(op="archive_persona", persona="test", confirm="test")["result"]["job"])
+        self.assertEqual((job["state"], job["message"]), ("failed", "A step failed."))
+        self.assertEqual(job["steps"][0]["state"], "failed")
+        self.assertIn(("archive_persona", f"failed job={job['id']}"),
+                      [(l["op"], l["result"]) for l in self.audit_lines()])
+        fd = os.open(self.cfg.lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.assertEqual(self.call(op="archive_persona", persona="test", confirm="test")["error"], "busy")
+        finally:
+            os.close(fd)
+        self.assertEqual(self.calls(), ["persona-archive.sh test"])
+
+    def test_cli_archive_request(self):
+        loader = importlib.machinery.SourceFileLoader("haven_admin_cli", str(HERE / "haven-admin"))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        parse = module.build_parser().parse_args
+        self.assertEqual(module.request_for(parse(["archive", "test", "--confirm", "test"])),
+                         {"op": "archive_persona", "persona": "test", "confirm": "test"})
+        with self.assertRaises(SystemExit), open(os.devnull, "w") as quiet:
+            stderr, sys.stderr = sys.stderr, quiet
+            try:
+                parse(["archive", "test"])
+            finally:
+                sys.stderr = stderr
 
     def test_missing_persona_for_change(self):
         self.assertEqual(self.call(op="set_apps", persona="ghost", apps=["hermes"])["error"], "not_found")

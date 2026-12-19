@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for the haven-admin web console (issues #348, #349 and #350).
+"""Offline tests for the haven-admin web console (issues #348, #349, #350 and #388).
 
 A real HTTP server on loopback talks to a fake agent on a real Unix socket in
 a temporary directory. No root, Docker, Caddy or network beyond loopback.
@@ -32,7 +32,8 @@ TOKEN = "t" * 43
 CATALOG = {"apps": [{"app": "files", "browser_route": True}, {"app": "hermes", "browser_route": True},
                     {"app": "sample-web", "browser_route": False}]}
 JOB = "0123456789abcdef0123456789abcdef"
-WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disable_persona", "enable_persona"}
+WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disable_persona", "enable_persona",
+          "archive_persona"}
 
 
 def persona(name, apps=("hermes", "files"), routes=("files",), internet=False, **more):
@@ -397,7 +398,7 @@ class ConsoleTests(unittest.TestCase):
         entry = persona("assistant", apps=apps)
         self.personas(entry)
         self.agent.replies["status"] = {"ok": True, "result": entry}
-        for op in ("set_apps", "disable_persona", "enable_persona"):
+        for op in ("set_apps", "disable_persona", "enable_persona", "archive_persona"):
             self.agent.replies[op] = {"ok": True, "result": {"job": JOB}}
 
     def test_lifecycle_controls_render(self):
@@ -543,6 +544,122 @@ class ConsoleTests(unittest.TestCase):
         _, _, body = self.get(f"/job?id={JOB}")
         self.assertIn("assistant is disabled. Its data is kept.", body)
         self.assertIn("The declaration is saved only after provision and reconcile succeed", body)
+
+    # archive (#388) ---------------------------------------------------------
+
+    ARCHIVE = [("persona", "assistant"), ("confirm", "yes"), ("typed", "assistant")]
+
+    def test_archive_offered_only_for_a_disabled_persona(self):
+        self.lifecycle_agent()
+        _, _, body = self.get("/?persona=assistant")
+        self.assertNotIn("/archive", body)
+        self.lifecycle_agent(apps=())
+        _, _, body = self.get("/?persona=assistant")
+        self.assertIn('href="/archive?persona=assistant"', body)
+        # The page links to the confirmation; it never posts an archive itself.
+        self.assertNotIn('action="/archive"', body)
+        self.assertEqual(self.writes(), [])
+
+    def test_archive_confirmation_asks_for_the_name_and_warns_about_backups(self):
+        self.lifecycle_agent(apps=())
+        status, _, body = self.get("/archive?persona=assistant", headers={"Cookie": f"__Host-haven_admin_csrf={TOKEN}"})
+        self.assertEqual(status, 200)
+        self.assertIn("Archive assistant?", body)
+        self.assertIn('action="/archive"', body)
+        self.assertIn('name="confirm" value="yes"', body)
+        self.assertIn('name="typed" required', body)
+        self.assertIn('pattern="assistant"', body)
+        self.assertNotIn('name="typed" value', body)
+        self.assertIn("No persona data is deleted.", body)
+        self.assertIn("Backups still hold this persona's data</strong> until their retention expires, about six "
+                      "months", body)
+        self.assertIn(f'href="{web.ARCHIVE_GUIDE}"', body)
+        self.assertIn("persona-apps/GUIDE.md#8-archive-or-restore-a-persona", web.ARCHIVE_GUIDE)
+        # No backup-removal option.
+        self.assertNotIn("checkbox", body)
+        self.assertEqual(self.token_from(body), TOKEN)
+        # An enabled persona or a bad name gets an error, not a confirmation.
+        for path in ("/archive?persona=Bad", "/archive?persona=hermes", "/archive?persona=..%2Fx", "/archive"):
+            status, _, body = self.get(path)
+            self.assertEqual(status, 400, path)
+            self.assertNotIn('name="typed"', body, path)
+        self.lifecycle_agent()
+        status, _, body = self.get("/archive?persona=assistant")
+        self.assertEqual(status, 400)
+        self.assertIn("Disable the persona before archiving it.", body)
+        self.assertEqual(self.writes(), [])
+
+    def test_archive_csrf_and_origin_refused_before_the_agent(self):
+        self.lifecycle_agent(apps=())
+        for kwargs in (dict(origin=None), dict(origin="https://assistant-files.example.test"), dict(origin="null"),
+                       dict(token="u" * 43), dict(token=None), dict(cookie=""),
+                       dict(extra={"Sec-Fetch-Site": "same-site"})):
+            self.assertEqual(self.post("/archive", self.ARCHIVE, **kwargs)[0], 403, kwargs)
+        self.assertEqual(self.agent.requests, [])
+
+    def test_archive_needs_confirm_and_the_typed_name(self):
+        self.lifecycle_agent(apps=())
+        for fields in (
+                [("persona", "assistant"), ("typed", "assistant")],
+                [("persona", "assistant"), ("confirm", "no"), ("typed", "assistant")],
+                [("persona", "assistant"), ("confirm", "yes")],
+                [("persona", "assistant"), ("confirm", "yes"), ("typed", "")],
+                [("persona", "assistant"), ("confirm", "yes"), ("typed", "Assistant")],
+                [("persona", "assistant"), ("confirm", "yes"), ("typed", "assistant ")],
+                [("persona", "assistant"), ("confirm", "yes"), ("typed", "assistan")],
+                [("persona", "assistant"), ("confirm", "yes"), ("typed", "assistant"), ("typed", "assistant")],
+                [("persona", "assistant"), ("confirm", "yes"), ("typed", HOSTILE)],
+                [("persona", "../x"), ("confirm", "yes"), ("typed", "../x")],
+                [("persona", "hermes"), ("confirm", "yes"), ("typed", "hermes")],
+                self.ARCHIVE + [("apps", "files")],
+                self.ARCHIVE + [("secure", "yes")]):
+            status, _, body = self.post("/archive", fields)
+            self.assertEqual(status, 400, fields)
+            self.assertIn('role="alert"', body)
+            self.assertNotIn("<script>alert", body)
+        self.assertEqual(self.writes(), [])
+
+    def test_archive_sends_the_validated_request(self):
+        self.lifecycle_agent(apps=())
+        status, headers, _ = self.post("/archive", self.ARCHIVE)
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        self.assertEqual(self.writes(), [{"op": "archive_persona", "persona": "assistant", "confirm": "assistant",
+                                          "client": "192.0.2.7"}])
+        # An agent refusal (enabled meanwhile) is shown, not followed.
+        self.agent.replies["archive_persona"] = {"ok": False, "error": "conflict",
+                                                 "message": "That persona is enabled. Disable it before archiving it."}
+        status, headers, body = self.post("/archive", self.ARCHIVE)
+        self.assertEqual(status, 409)
+        self.assertNotIn("Location", headers)
+        self.assertIn("Disable it before archiving it.", body)
+
+    def test_archive_job_view(self):
+        self.job("running", [("archive", "running", [])], op="archive_persona", name="assistant")
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn("Remove containers, route and network, then move the data into the archive", body)
+        self.assertIn('http-equiv="refresh"', body)
+        self.job("succeeded", [("archive", "succeeded", ["persona assistant: archived"])], message="Completed.",
+                 op="archive_persona", name="assistant")
+        status, _, body = self.get(f"/job?id={JOB}")
+        self.assertEqual(status, 200)
+        self.assertIn("assistant is archived.", body)
+        self.assertIn("about six months", body)
+        self.assertIn(f'href="{web.ARCHIVE_GUIDE}"', body)
+        self.assertNotIn("The declaration is saved only after", body)
+        self.assertIn('<a href="/">Back to the console</a>', body)
+        # The archived persona has no status to fetch.
+        self.assertNotIn("status", [r.get("op") for r in self.agent.requests])
+        self.job("failed", [("archive", "failed", ["could not"])], message="A step failed.",
+                 op="archive_persona", name="assistant")
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn("Failed at step: Remove containers", body)
+        self.assertIn("the archive resumes where it stopped", body)
+
+    def test_archived_persona_leaves_the_dashboard(self):
+        # After the job the agent no longer lists it; the old link falls back.
+        self.personas(persona("other"))
+        _, _, body = self.get("/?persona=assistant")
+        self.assertNotIn(">assistant<", body)
 
     # job view -------------------------------------------------------------
 

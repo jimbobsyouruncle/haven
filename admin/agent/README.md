@@ -44,13 +44,17 @@ here is deployed or verified on a host yet.
 | `set_internet` | write | `persona`, `internet` | Apply sequence with the new setting |
 | `disable_persona` | write | `persona` | Apply sequence with `PERSONA_APPS=`, as the CLI guide disables a persona. Its containers stop; storage, identity, network and the internet setting stay. Refused (`conflict`) if already disabled |
 | `enable_persona` | write | `persona`, `apps` | Apply sequence with the given apps for a disabled persona. Refused (`conflict`) if it is enabled |
+| `archive_persona` | write | `persona`, `confirm` | `persona-archive.sh <persona>` only (ADR-0009 "Archiving a persona"). `confirm` is the name the owner typed and must equal `persona` (`invalid_field` otherwise). Refused (`conflict`) unless the declaration has an empty `PERSONA_APPS`. The script repeats every check, removes the persona's stopped containers, route, network and firewall rules, and moves its data and declaration into `${HAVEN_DATA_DIR}/persona-archive/<persona>-<UTC time>/`. It deletes no persona data |
 | `reapply_routes` | write | optional `persona` | `persona-routes.sh [persona]` |
 
 Any request may also carry `client`, the browser address Caddy forwarded. It
 must be an IP address and is recorded only in the audit log.
 
 Disabling or re-enabling one app is `set_apps` with the new list (ADR-0009).
-No operation deletes persona data. Restarting an app and app logs need the
+No operation deletes persona data. Archiving moves it; backups still hold it
+until retention expires, and removing it from backups is an owner CLI step in
+[`persona-apps/GUIDE.md`](../../persona-apps/GUIDE.md#8-archive-or-restore-a-persona).
+The agent itself never runs Docker writes, Compose, Caddy or firewall commands. Restarting an app and app logs need the
 narrow persona launcher subcommands ADR-0009 names, and doctor, deploy and
 backup status belong to their own child issues of epic #345.
 
@@ -97,6 +101,7 @@ sudo admin/agent/haven-admin set-internet research off
 sudo admin/agent/haven-admin create research --apps hermes,files --internet on
 sudo admin/agent/haven-admin disable research
 sudo admin/agent/haven-admin enable research hermes,files
+sudo admin/agent/haven-admin archive research --confirm research
 ```
 
 Write commands wait for the job and print its result. `--no-wait` returns the

@@ -1,8 +1,16 @@
 name: PR update train
 
-# After each merge to main, bring ONE auto-merge pull request up to date, so
-# its required checks run once and auto-merge lands it. That merge pushes main
-# again and starts the next update. See .github/CICD.md ("PR update train").
+# After each merge to main has deployed, bring ONE auto-merge pull request up
+# to date, so its required checks run once and auto-merge lands it. That merge
+# pushes main, deploys, and starts the next update. See .github/CICD.md
+# ("PR update train").
+#
+# Deploy gate: the train runs when "Deploy Control Plane" finishes for a push
+# to main, not on the push itself, and it advances only when the deploy of the
+# current main succeeded (or was skipped). After a failed or cancelled deploy it
+# pauses, so auto-merge cannot stack more changes on a half-updated host. A
+# successful re-run of that deploy ("Re-run all jobs"), or the deploy of a fix
+# merged by the owner, resumes it.
 #
 # Security shape:
 # - No checkout and no pull request code runs. The job only calls the GitHub
@@ -11,14 +19,17 @@ name: PR update train
 #   own copy of this file with the token. workflow_dispatch from another ref is
 #   refused by the environment's main-only deployment branch policy, which is
 #   what releases PR_UPDATE_TOKEN.
-# - The built-in GITHUB_TOKEN gets no permissions. A branch updated with it
+# - The built-in GITHUB_TOKEN gets only actions: read, used solely to read the
+#   deploy run of main. A branch updated with it
 #   would not start the pull_request checks, so the update uses the owner's
 #   fine-grained PAT from the pr-update-train environment (Contents and Pull
 #   requests write, no Workflows; ADR-0004 amendment). It only updates
 #   branches and never merges or enables auto-merge.
 # - Without PR_UPDATE_TOKEN the run logs a notice and succeeds.
 on:
-  push:
+  workflow_run:
+    workflows: [ "Deploy Control Plane" ]
+    types: [ completed ]
     branches: [ "main" ]
   workflow_dispatch:
 
@@ -32,18 +43,24 @@ concurrency:
 jobs:
   update-next:
     name: Update the next auto-merge PR
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push')
+    permissions:
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: pr-update-train
     env:
       GH_TOKEN: ${{ secrets.PR_UPDATE_TOKEN }}
+      DEPLOY_READ_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       # Must match the required checks of the main ruleset and
       # REQUIRED_CHECKS in scripts/deploy-provenance.py.
       REQUIRED_CHECKS: "Check agent context maps|Security & SAST gate"
       GITHUB_ACTIONS_APP: "15368"
       CONFLICT_LABEL: needs-update
+      DEPLOY_WORKFLOW: deploy.yml
     steps:
       - name: Update the next behind PR
         run: |
@@ -86,6 +103,31 @@ jobs:
 
           main_sha="$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)"
           [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad main SHA"; exit 1; }
+
+          # Deploy gate: advance only after the deploy of this exact main
+          # succeeded. Read with the job's read-only GITHUB_TOKEN.
+          deploy="$(GH_TOKEN="$DEPLOY_READ_TOKEN" gh api -X GET \
+            "repos/$REPO/actions/workflows/$DEPLOY_WORKFLOW/runs" \
+            -f head_sha="$main_sha" -f event=push -f branch=main -F per_page=1 |
+            jq -r '.workflow_runs[0] // empty | "\(.status) \(.conclusion) \(.id)"')"
+          read -r d_status d_conclusion d_id <<< "${deploy:-none none 0}"
+          if [ "$d_status" = "none" ]; then
+            echo "::notice::No deploy run for main ${main_sha:0:8} yet; the train waits for it."
+            exit 0
+          fi
+          [[ "$d_id" =~ ^[0-9]+$ ]] || { echo "::error::bad deploy run record"; exit 1; }
+          if [ "$d_status" != "completed" ]; then
+            echo "Deploy of main ${main_sha:0:8} is $d_status (run $d_id); the train continues when it completes."
+            exit 0
+          fi
+          case "$d_conclusion" in
+            success|skipped) echo "Deploy of main ${main_sha:0:8}: $d_conclusion." ;;
+            *)
+              echo "::warning::Deploy of main ${main_sha:0:8} concluded $d_conclusion (run $d_id). The PR update train is paused: no PR is updated until a deploy of main succeeds. Fix the cause, then use Re-run all jobs on that run or merge a fix."
+              echo "### PR update train paused: deploy of \`${main_sha:0:8}\` concluded $d_conclusion (run $d_id)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+              exit 0
+              ;;
+          esac
 
           # Open, non-draft, same-repository PRs into main with auto-merge on,
           # oldest first: "number head_sha has_conflict_label".

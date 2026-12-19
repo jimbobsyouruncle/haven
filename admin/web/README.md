@@ -3,11 +3,13 @@
 The owner's browser console from
 [ADR-0009](../../docs/haven/adr/0009-web-admin-console.md), issue
 [#348](https://github.com/jimbobsyouruncle/haven/issues/348),
-[#349](https://github.com/jimbobsyouruncle/haven/issues/349) and
-[#350](https://github.com/jimbobsyouruncle/haven/issues/350): a persona
+[#349](https://github.com/jimbobsyouruncle/haven/issues/349),
+[#350](https://github.com/jimbobsyouruncle/haven/issues/350) and
+[#388](https://github.com/jimbobsyouruncle/haven/issues/388): a persona
 dashboard and switcher, forms to create a persona, change its apps or
-internet setting, disable and re-enable it or one of its apps, and a job view.
-The #350 changes are not deployed or verified on a host yet.
+internet setting, disable and re-enable it or one of its apps, archive a
+disabled persona, and a job view. The #350 and #388 changes are not deployed
+or verified on a host yet.
 
 | File | Purpose |
 | --- | --- |
@@ -31,10 +33,12 @@ The #350 changes are not deployed or verified on a host yet.
 - Its only backend is the agent socket (`/run/haven-admin/agent.sock`, the
   read-only bind of `${HAVEN_DATA_DIR}/admin-agent`). It sends the reads
   `list`, `catalog`, `status` and `job`, and the writes `create_persona`,
-  `set_apps`, `set_internet`, `disable_persona` and `enable_persona`, each
+  `set_apps`, `set_internet`, `disable_persona`, `enable_persona` and
+  `archive_persona`, each
   with the browser address Caddy forwarded as `client` for the audit log.
 - `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps`,
-  `/internet`, `/enable`, `/disable`, `/app-enable` and `/app-disable`. Every
+  `/internet`, `/enable`, `/disable`, `/app-enable`, `/app-disable` and
+  `/archive`. Every
   other method gets `405`. Before anything reaches the agent, a `POST` must
   have:
   - an `Origin` that equals `https://admin.<TLS_DOMAIN>` exactly, and no
@@ -48,8 +52,10 @@ The #350 changes are not deployed or verified on a host yet.
     (`persona_valid_name`), apps from the agent's reviewed `catalog`, each
     once, and `internet` exactly `on` or `off`. Unknown or repeated fields
     are refused. The agent validates everything again;
-  - for `/disable` and `/app-disable`, `confirm=yes`, which only their
-    confirmation page sends.
+  - for `/disable`, `/app-disable` and `/archive`, `confirm=yes`, which only
+    their confirmation page sends;
+  - for `/archive`, a `typed` field exactly equal to the persona name. It is
+    sent to the agent as `confirm`, and the agent checks the match again.
 - Caddy's `secure_headers` sends `Referrer-Policy: no-referrer`, which makes
   browsers send `Origin: null` on form posts. The console's pages therefore
   carry `<meta name="referrer" content="same-origin">`, so the console's own
@@ -89,6 +95,17 @@ The #350 changes are not deployed or verified on a host yet.
   shows only **Re-enable**, with the apps to start (`enable_persona`).
   Nothing in the console deletes data. Restarting an app and app logs are
   not in the console yet.
+- **Archive (#388).** A disabled persona also shows **Archive persona**. Its
+  confirmation page (a `GET` that changes nothing) says what is removed and
+  moved, that no persona data is deleted, and that backups still hold the
+  data for up to about six months, with a link to the owner-only restore and
+  backup removal steps in
+  [`persona-apps/GUIDE.md`](../../persona-apps/GUIDE.md#8-archive-or-restore-a-persona).
+  The owner types the persona name to confirm. The agent runs only
+  `persona-archive.sh <persona>`. When the job succeeds the persona is gone
+  from the dashboard. There is no backup removal and no restore button in the
+  console. Delete and secure delete are
+  [#410](https://github.com/jimbobsyouruncle/haven/issues/410).
 - **Job view.** Each change becomes one agent job (provision, reconcile, then
   routes and Caddy reload) at `/job?id=<id>`. The page refreshes while the
   job runs, shows each step's state and redacted output, names the step that
