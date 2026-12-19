@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""haven-admin: the owner's web console (ADR-0009, issues #348, #349 and #350).
+"""haven-admin: the owner's web console (ADR-0009, issues #348, #349, #350 and #388).
 
 An unprivileged, stateless HTTP service behind Caddy at admin.<TLS_DOMAIN>.
 Caddy enforces the LAN/tailnet allowlist and the Haven login before any
@@ -8,7 +8,7 @@ secrets, no Docker socket and no persona storage. Its only backend is the
 haven-admin-agent Unix socket.
 
 Pages: the persona dashboard and switcher, the create and change forms, the
-disable confirmation and a job view. Every displayed value is HTML-escaped.
+disable and archive confirmations and a job view. Every displayed value is HTML-escaped.
 The only state-changing requests are the form POSTs in FORMS. Each needs the
 exact console Origin and a CSRF
 token matching the console's __Host- cookie, and every field is checked
@@ -59,16 +59,22 @@ FORMS = {
     # persona's current one and sends set_apps.
     "/app-enable": ("set_apps", frozenset({"csrf", "persona", "app"})),
     "/app-disable": ("set_apps", frozenset({"csrf", "persona", "app", "confirm"})),
+    # Archive also needs the persona name typed again ("typed"), sent to the
+    # agent as its "confirm" field. Only a disabled persona offers it.
+    "/archive": ("archive_persona", frozenset({"csrf", "persona", "confirm", "typed"})),
 }
-# Disable actions are posted only from their confirmation page (GET on the
-# same path), which says that data is kept. The POST needs confirm=yes.
-CONFIRM = ("/disable", "/app-disable")
+# Disable and archive actions are posted only from their confirmation page
+# (GET on the same path), which says what is kept. The POST needs confirm=yes.
+CONFIRM = ("/disable", "/app-disable", "/archive")
 APPLY_OPS = ("create_persona", "set_apps", "set_internet", "disable_persona", "enable_persona")
 STEP_LABELS = {
     "provision": "Provision identity and storage",
     "reconcile": "Start apps and apply the internet setting",
     "routes": "Write routes and reload Caddy",
+    "archive": "Remove containers, route and network, then move the data into the archive",
 }
+# The owner-only restore and backup removal steps.
+ARCHIVE_GUIDE = "https://github.com/jimbobsyouruncle/haven/blob/main/persona-apps/GUIDE.md#8-archive-or-restore-a-persona"
 
 # Shared Haven services, each on its existing route.
 SHARED = (
@@ -210,6 +216,11 @@ def build_request(path, fields, catalog, current=None):
     if "confirm" in allowed and one(fields, "confirm") != "yes":
         raise FormError("Confirm the change on its confirmation page.")
     request = {"op": op, "persona": valid_persona(one(fields, "persona"))}
+    if "typed" in allowed:
+        # Never echo what was typed.
+        if one(fields, "typed") != request["persona"]:
+            raise FormError("The name you typed does not match. Type the persona's name exactly to archive it.")
+        request["confirm"] = request["persona"]
     if "app" in allowed:
         request["apps"] = changed_apps(path, one(fields, "app"), catalog, current or [])
     if "apps" in allowed:
@@ -394,7 +405,10 @@ def enable_form(name, catalog, csrf):
             f'{hidden("persona", name)}<fieldset><legend>Apps to start</legend>{app_choices(catalog, ())}</fieldset>'
             '<p class="hint">This persona is disabled. Its data, <code>projects</code> files, identity and '
             'network were kept, and its apps reuse them.</p>'
-            '<button type="submit">Re-enable persona</button></form>')
+            '<button type="submit">Re-enable persona</button></form>'
+            f'<div class="panel"><p><strong>Archive {e(name)}</strong>: take it out of service and move its data '
+            'into the archive directory. No persona data is deleted.</p>'
+            f'<a class="button" href="{e(query_link("/archive", persona=name))}">Archive persona</a></div>')
 
 
 def edit_forms(entry, catalog, csrf):
@@ -426,7 +440,27 @@ def edit_forms(entry, catalog, csrf):
 
 
 def render_confirm(domain, path, persona, app, csrf):
-    """The confirmation step for a disable action, worded to say data is kept."""
+    """The confirmation step for a disable or archive action, worded to say data is kept."""
+    if path == "/archive":
+        fields = hidden("csrf", csrf) + hidden("persona", persona) + hidden("confirm", "yes")
+        back = f"/?persona={urllib.parse.quote(persona)}"
+        return page(domain, "Haven admin: confirm", (
+            f'<h2>{e(f"Archive {persona}?")}</h2>'
+            "<p>The persona's stopped containers, browser route, network and firewall rules are removed, and "
+            "its Unix user and group too when they are exactly what provisioning created. Its data directory "
+            "and declaration move into a new root-only directory, <code>persona-archive/"
+            f"{e(persona)}-&lt;UTC time&gt;/</code> in the Haven data directory. The persona disappears from "
+            "this console.</p>"
+            "<p><strong>No persona data is deleted.</strong> Restoring it is an owner step on the host.</p>"
+            "<p><strong>Backups still hold this persona's data</strong> until their retention expires, about "
+            "six months. Removing it from backups is also an owner step on the host. See "
+            f'<a href="{e(ARCHIVE_GUIDE)}" target="_blank" rel="noopener noreferrer">Archive or restore a '
+            "persona</a> in the persona guide.</p>"
+            f'<form method="post" action="/archive" class="panel">{fields}'
+            '<label for="typed">Type the persona name to confirm</label>'
+            '<input id="typed" name="typed" required maxlength="26" autocomplete="off" autocapitalize="none" '
+            f'spellcheck="false" pattern="{e(persona)}">'
+            f'<p><button type="submit">Archive {e(persona)}</button> <a href="{e(back)}">Cancel</a></p></form>'))
     if path == "/disable":
         title = f"Disable {persona}?"
         text = ("All of this persona's apps stop and their containers are removed. Its data, including the "
@@ -545,10 +579,20 @@ def render_job(domain, job, entry=None, error=None):
         items.append(f'<li><strong>{e(STEP_LABELS.get(step.get("name"), step.get("name")))}</strong> '
                      f'{badge(step_state, step_tone)}{detail}</li>')
     parts.append(f'<ol class="steps">{"".join(items)}</ol>')
+    archived = job.get("op") == "archive_persona"
     if state in ("succeeded", "failed") and job.get("op") in APPLY_OPS:
         parts.append('<p class="hint">The declaration is saved only after provision and reconcile succeed. '
                      'A failure before that leaves the previous working state in place.</p>')
-    if state == "succeeded" and job.get("op") == "disable_persona":
+    if archived and state in ("succeeded", "failed"):
+        if state == "succeeded":
+            parts.append(f'<p>{e(persona)} is archived. Its data is in <code>persona-archive/{e(persona)}-&lt;UTC '
+                         'time&gt;/</code> in the Haven data directory. No persona data was deleted.</p>')
+        else:
+            parts.append('<p>Fix the cause and archive the persona again: the archive resumes where it stopped.</p>')
+        parts.append('<p class="hint">Backups still hold its data until their retention expires, about six '
+                     f'months. <a href="{e(ARCHIVE_GUIDE)}" target="_blank" rel="noopener noreferrer">Restore '
+                     'it or remove it from backups</a> as an owner step on the host.</p>')
+    elif state == "succeeded" and job.get("op") == "disable_persona":
         parts.append(f'<p>{e(persona)} is disabled. Its data is kept. Re-enable it from the console.</p>')
     elif state == "succeeded" and isinstance(entry, dict):
         tiles, _ = app_tiles(entry, domain)
@@ -556,7 +600,7 @@ def render_job(domain, job, entry=None, error=None):
                      '<p class="empty">This persona has no browser routes.</p>'))
     elif error:
         parts.append(f'<p class="banner" role="alert">{e(error)}</p>')
-    back = f"/?persona={urllib.parse.quote(persona)}" if persona else "/"
+    back = f"/?persona={urllib.parse.quote(persona)}" if persona and not (archived and state == "succeeded") else "/"
     parts.append(f'<p><a href="{e(back)}">Back to the console</a></p>')
     return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running")
 
@@ -768,8 +812,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except AgentError as failure:
             error = str(failure)
         persona = job.get("persona") if job else None
+        # An archived persona has no status and no app links.
         if job and job.get("state") == "succeeded" and isinstance(persona, str) and PERSONA_NAME.fullmatch(persona) \
-                and persona not in RESERVED_PERSONAS:
+                and persona not in RESERVED_PERSONAS and job.get("op") != "archive_persona":
             try:
                 entry = self.agent({"op": "status", "persona": persona})
                 entry = entry if isinstance(entry, dict) else None
@@ -787,7 +832,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return [app for app in apps if isinstance(app, str) and APP_NAME.fullmatch(app)]
 
     def confirm(self, path, query):
-        """GET on a disable path: the confirmation page, nothing changes."""
+        """GET on a disable or archive path: the confirmation page, nothing changes."""
         params = urllib.parse.parse_qs(query, max_num_fields=4)
         persona = (params.get("persona") or [""])[0]
         app = (params.get("app") or [""])[0] if path == "/app-disable" else None
@@ -796,6 +841,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             current = self.current_apps(persona)
             if path == "/disable" and not current:
                 raise FormError("That persona is already disabled.")
+            if path == "/archive" and current:
+                raise FormError("Disable the persona before archiving it.")
             if path == "/app-disable":
                 changed_apps(path, app, catalog_apps(self.agent({"op": "catalog"})), current)
         except FormError as error:
