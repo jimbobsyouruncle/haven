@@ -4,7 +4,10 @@
 [epic #345](https://github.com/jimbobsyouruncle/haven/issues/345). The owner
 explicitly approved the socket mount, no password re-entry, and the existing
 Haven login for the admin route (see [Accepted risk](#accepted-risk)). Nothing
-here is implemented, deployed or verified.
+here is implemented, deployed or verified. Amended on 2026-12-18 to add
+`archive_persona` ([#402](https://github.com/jimbobsyouruncle/haven/issues/402),
+[#388](https://github.com/jimbobsyouruncle/haven/issues/388)); see
+[Archiving a persona](#archiving-a-persona).
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0006](0006-installation-root.md),
 [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294) and the
@@ -61,6 +64,7 @@ scripts.
 | `restart_app` | write | A narrow restart subcommand added to the persona launcher in its child issue |
 | `disable_persona` | write | Sets `PERSONA_APPS=` as the CLI guide does. Storage, identity and network stay |
 | `enable_persona` | write | `set_apps` with an app list the owner confirms |
+| `archive_persona` | write | `persona-archive.sh PERSONA` for a disabled persona whose name the owner typed; see [Archiving a persona](#archiving-a-persona) |
 | `reapply_routes` | write | `persona-routes.sh [PERSONA]` |
 | `doctor` | read | `doctor.sh` |
 | `deploy_status`, `backup_status` | read | The last deployment unit result and the backup state that `doctor.sh` already reads |
@@ -114,10 +118,54 @@ The console sends no CORS headers. As ADR-0008 requires, persona bridges must
 not reach the host, Caddy or the admin network.
 
 **Re-authentication.** The first release requires no password re-entry. No
-operation deletes data, and `disable_persona` is reversible. It needs an
+operation deletes data. `disable_persona` is reversible, and `archive_persona`
+moves data without deleting it. It needs an
 explicit confirmation step in the UI. The auth service has no re-authentication
 endpoint today. A later operation that deletes data or exposes secrets would
 need re-authentication and its own ADR amendment.
+
+### Archiving a persona
+
+Amendment of 2026-12-18 (owner decisions on #388, recorded in #402).
+
+`archive_persona` takes a disabled persona out of service without deleting its
+data. The request carries the persona name and the name the owner typed to
+confirm it. The agent refuses the request unless both are equal and the
+persona's declaration has an empty `PERSONA_APPS`. It then runs only
+`persona-archive.sh PERSONA`, which repeats every check itself:
+
+- It refuses an enabled persona, any running or paused container in the
+  persona's Compose project, an invalid or reserved name, Canvas, a symlink or
+  mount point in place of the data directory, a declaration that is not a
+  root-controlled regular file, and an archive directory that already exists.
+- It removes the project's stopped containers, the persona's route file
+  (through `persona-routes.sh`), its network and the firewall rules
+  `persona-firewall.py` installed for it.
+- It moves `${HAVEN_DATA_DIR}/<persona>_data` and the declaration into a new
+  root-owned `0700` directory,
+  `${HAVEN_DATA_DIR}/persona-archive/<persona>-<UTC timestamp>/`. The data
+  directory moves with one `rename` on the same filesystem; the move never
+  falls back to copying. An encrypted persona's key file moves to
+  `persona-keys/archived/<persona>-<UTC timestamp>.key` in the key store, as
+  [ADR-0011](0011-persona-encryption-at-rest.md#delete-388) requires.
+- It removes the `haven-<persona>` user and group only when they match what
+  provisioning created and no process runs as them. Otherwise it leaves them
+  and says so. The UID/GID reservation is always kept, so the IDs are never
+  reused and a restore gets the same owner.
+- It deletes no persona data. A rerun after a partial failure resumes the same
+  archive and reports each step.
+
+Restoring an archive is a documented owner CLI procedure in the
+[persona guide](../../../persona-apps/GUIDE.md).
+
+Deleting data stays out of scope. Delete, secure delete and crypto-erase on
+delete need re-authentication
+([#362](https://github.com/jimbobsyouruncle/haven/issues/362)) and a further
+amendment. Removing a persona from backups is an owner-run CLI step
+(`restic rewrite` and `prune`, documented in the persona guide). The agent
+never holds the restic password or R2 credentials, and the console offers no
+backup removal. The console says that backups still hold an archived persona's
+data until retention expires.
 
 ### Accepted risk
 
@@ -153,11 +201,13 @@ authorize it.
 
 The console must not do any of the following:
 
-- delete persona data, storage, identities or backups;
+- delete persona data, storage or backups;
+- remove a persona identity other than through `archive_persona`;
 - run arbitrary images, commands, mounts, ports or unreviewed apps;
 - create human accounts, RBAC or OIDC;
 - read or edit host secrets, `.env` files or credentials;
-- change firewall rules other than through `PERSONA_INTERNET`;
+- change firewall rules other than through `PERSONA_INTERNET` and
+  `archive_persona`;
 - change Haven core services or deployments.
 
 A universal frontend is still out. The console links to the existing
@@ -173,7 +223,9 @@ issue proves its own part before merge, with offline tests at least:
   other than UID 0 and the admin UID;
 - state changes are refused without the exact `Origin` or a valid CSRF token;
 - a held lock returns `busy`;
-- audit lines contain no secret-shaped values.
+- audit lines contain no secret-shaped values;
+- `archive_persona` refuses an enabled persona, a mistyped confirmation and a
+  name with path characters, and runs only `persona-archive.sh PERSONA`.
 
 Runtime verification after deployment must show the following:
 `haven-admin` runs without the Docker socket, secrets or capabilities; a
