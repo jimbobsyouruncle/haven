@@ -63,7 +63,7 @@ log "testing grant_workspace_git_acl from $INSTALL"
 source "$FN"
 
 has_entry() { # <path> <pattern>
-  getfacl -p --omit-header -- "$1" 2>/dev/null | grep -qx -- "$2"
+  grep -qx -- "$2" < <(getfacl -p --omit-header -- "$1" 2>/dev/null)
 }
 new_ws() { # <name> -> path of a fresh workspace with .git/objects
   local ws="$WORK/$1"
@@ -77,7 +77,7 @@ echo "== workspace .git ACL tests =="
 WS="$(new_ws nonnum)"
 if out="$(grant_workspace_git_acl "$WS" "haven" 2>&1)"; then
   fail "(1) a non-numeric uid was accepted"
-elif [[ "$out" == *"not numeric"* ]] && ! getfacl -p --omit-header -R "$WS" | grep -q '^user:[0-9]'; then
+elif [[ "$out" == *"not numeric"* ]] && ! grep -q '^user:[0-9]' < <(getfacl -p --omit-header -R "$WS"); then
   pass "(1) a non-numeric uid is refused and nothing changes"
 else
   fail "(1) unexpected result: $out"
@@ -92,7 +92,7 @@ fi
 WS="$(new_ws root)"
 rc=0; grant_workspace_git_acl "$WS" 0 >/dev/null 2>&1 || rc=$?
 rc2=0; grant_workspace_git_acl "$WS" 00 >/dev/null 2>&1 || rc2=$?
-if (( rc == 0 && rc2 == 0 )) && ! getfacl -p --omit-header -R "$WS" | grep -q '^user:[0-9]'; then
+if (( rc == 0 && rc2 == 0 )) && ! grep -q '^user:[0-9]' < <(getfacl -p --omit-header -R "$WS"); then
   pass "(2) uid 0 (and 00) is skipped and nothing changes"
 else
   fail "(2) uid 0: rc=${rc}/${rc2} or an ACL entry was added"
@@ -104,7 +104,7 @@ mkdir -p "$WS" "$WORK/elsewhere/objects"
 ln -s "$WORK/elsewhere" "$WS/.git"
 if grant_workspace_git_acl "$WS" "$RUNTIME_UID" >/dev/null 2>&1; then
   fail "(3) a symlinked .git was accepted"
-elif getfacl -p --omit-header -R "$WORK/elsewhere" | grep -q "user:${RUNTIME_UID}"; then
+elif grep -q "user:${RUNTIME_UID}" < <(getfacl -p --omit-header -R "$WORK/elsewhere"); then
   fail "(3) the symlink target received an ACL entry"
 else
   pass "(3) a symlinked .git is refused and its target is untouched"
@@ -132,7 +132,7 @@ if grant_workspace_git_acl "$WS" "$RUNTIME_UID" >/dev/null 2>&1 \
 else
   fail "(5) runtime uid entries missing under .git"
 fi
-if getfacl -p --omit-header "$WS" "$WS/project" | grep -q "user:${RUNTIME_UID}"; then
+if grep -q "user:${RUNTIME_UID}" < <(getfacl -p --omit-header "$WS" "$WS/project"); then
   fail "(5b) the grant reached outside .git"
 else
   pass "(5b) nothing outside .git is granted"

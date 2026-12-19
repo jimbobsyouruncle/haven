@@ -254,7 +254,7 @@ inventory "$OLD" "haven|$(head_of haven)|updated" "gone-repo|abc1234|updated" \
   "shared-actions|$(head_of shared-actions)|skipped:private"
 run_doctor missing "$REPOS"
 expect "(3) missing" 1 "reported a problem (exit 2) (missing: gone-repo; skipped:private: shared-actions; inventory age: 100h)"
-if grep 'reference tree check reported' "$OUT" | grep -qF "$WORK"; then
+if grep -qF "$WORK" < <(grep 'reference tree check reported' "$OUT"); then
   fail "(3) the warning carries a host path"
 else
   pass "(3) the warning carries no host path"
@@ -263,7 +263,7 @@ fi
 # (4) a row name that is not a plain repo name is never relayed.
 inventory "$NOW" "haven|$(head_of haven)|updated" "x;\$(id)|-|error"
 run_doctor odd "$REPOS"
-if grep 'reference tree check reported' "$OUT" | grep -qF -e 'x;' -e "\$(id)"; then
+if grep -qF -e 'x;' -e "\$(id)" < <(grep 'reference tree check reported' "$OUT"); then
   fail "(4) an odd row name was relayed"
 elif grep -qF 'reference tree check reported a problem (exit 2)' "$OUT"; then
   pass "(4) an odd row name is dropped and the warning remains"
