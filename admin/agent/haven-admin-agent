@@ -38,6 +38,12 @@ MAX_JOBS = 64
 MAX_CONNECTIONS = 16
 MAX_OUTPUT_BYTES = 64 * 1024
 MAX_OUTPUT_LINES = 200
+# doctor.sh prints one line per check, so its parsed report gets a larger bound.
+DOCTOR_MAX_BYTES = 256 * 1024
+DOCTOR_MAX_LINES = 3000
+DOCTOR_MAX_ITEMS = 300
+DOCTOR_MAX_TEXT = 300
+DOCTOR_TIMEOUT = 900
 STEP_TIMEOUT = 900
 READ_TIMEOUT = 60
 CLEAN_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -77,12 +83,12 @@ class Refused(Exception):
     """A request refused with a fixed (code, message). Never echoes input."""
 
 
-def redact(raw):
+def redact(raw, max_bytes=MAX_OUTPUT_BYTES, max_lines=MAX_OUTPUT_LINES):
     """Mask secret-shaped values in bounded script output; return its last lines."""
-    text = _CONTROL.sub("", raw[-MAX_OUTPUT_BYTES:].decode("utf-8", errors="replace"))
+    text = _CONTROL.sub("", raw[-max_bytes:].decode("utf-8", errors="replace"))
     text = _BEARER.sub(lambda m: m.group(1) + " <redacted>", text)
     text = _SECRET_ASSIGN.sub(lambda m: m.group(1) + m.group(2) + "<redacted>", text)
-    return _LONG_SECRETISH.sub("<redacted>", text).splitlines()[-MAX_OUTPUT_LINES:]
+    return _LONG_SECRETISH.sub("<redacted>", text).splitlines()[-max_lines:]
 
 
 UTCNOW = "%Y-%m-%dT%H:%M:%SZ"
@@ -106,6 +112,11 @@ class Config:
         # Files that decide storage and apps must belong to this UID (root).
         self.owner_uid = more.pop("owner_uid", 0)
         self.docker = list(more.pop("docker", None) or ["docker", "--host", "unix:///var/run/docker.sock"])
+        # Read-only query of the deploy unit's job results (deploy_status).
+        self.journalctl = list(more.pop("journalctl", None) or ["journalctl"])
+        # One doctor run at a time, on its own lock so it never blocks persona changes.
+        doctor_lock = more.pop("doctor_lock_path", None)
+        self.doctor_lock_path = Path(doctor_lock) if doctor_lock else self.lock_path.with_name("haven-admin-doctor.lock")
         if more:
             raise TypeError("unknown Config option")
         # UID 0 is the CLI; the admin UID, when configured, is the web console.
@@ -233,6 +244,10 @@ OPERATIONS = {
     # storage, identity and network stay. Enable restores an app list.
     "disable_persona": ("write", frozenset({"persona"}), frozenset({"persona"})),
     "enable_persona": ("write", frozenset({"persona", "apps"}), frozenset({"persona", "apps"})),
+    # ADR-0009 reads. doctor runs doctor.sh --no-cloud as a job, one at a time.
+    "doctor": ("doctor", frozenset(), frozenset()),
+    "deploy_status": ("read", frozenset(), frozenset()),
+    "backup_status": ("read", frozenset(), frozenset()),
     "reapply_routes": ("write", frozenset({"persona"}), frozenset()),
     # ADR-0009 "Archiving a persona": a disabled persona only, with the name
     # the owner typed. Runs only persona-archive.sh PERSONA, which repeats
@@ -455,6 +470,129 @@ def list_personas(cfg):
     return personas
 
 
+# Backup state: the same event lines doctor.sh reads from BACKUP_LOG, with
+# doctor.sh's age thresholds (36 hours ok, one week warn, then fail).
+BACKUP_TAIL = 4 * 1024 * 1024
+BACKUP_EVENTS = ("backup_success", "backup_failed", "check_failed", "backup_incomplete")
+EVENT_FIELD = re.compile(r"(?:^|\s)(ts|event)=(\S+)")
+
+
+def backup_status(cfg, now=None):
+    """The latest backup result and time, read from the backup log. No log text is returned."""
+    status = {"state": "unknown", "last_success": None, "age_hours": None, "last_event": None,
+              "last_event_time": None, "failures_since_success": 0, "incomplete_since_success": 0}
+    if cfg.backup_log is None:
+        return status
+    try:
+        with open(cfg.backup_log, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - BACKUP_TAIL))
+            tail = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return status
+    failed_runs, incomplete = set(), 0
+    for number, line in enumerate(tail.splitlines()):
+        fields = dict(EVENT_FIELD.findall(line))
+        event, stamp = fields.get("event"), fields.get("ts", "")
+        if event not in BACKUP_EVENTS or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z", stamp):
+            continue
+        status["last_event"], status["last_event_time"] = event, stamp
+        if event == "backup_success":
+            status["last_success"] = stamp
+            failed_runs, incomplete = set(), 0
+        elif event == "backup_incomplete":
+            incomplete += 1
+        else:
+            failed_runs.add(stamp)
+    status["failures_since_success"] = len(failed_runs)
+    status["incomplete_since_success"] = incomplete
+    if status["last_success"] is None:
+        status["state"] = "warn" if status["last_event"] else "unknown"
+        return status
+    try:
+        then = datetime.datetime.strptime(status["last_success"], UTCNOW).replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return status
+    now = now if now is not None else time.time()
+    age = max(0, int((now - then.timestamp()) // 3600))
+    status["age_hours"] = age
+    status["state"] = "ok" if age <= 36 else "warn" if age <= 168 else "fail"
+    if status["state"] == "ok" and (failed_runs or incomplete):
+        status["state"] = "warn"
+    return status
+
+
+DEPLOY_UNIT = re.compile(r"haven-deploy@([0-9a-f]{40})\.service")
+JOB_RESULT = re.compile(r"[a-z][a-z-]{0,23}")
+
+
+def deploy_status(cfg):
+    """The last deployment unit result: commit, time and systemd's job result.
+
+    Reads only the fixed unit-job fields from the journal, never log lines.
+    """
+    status = {"state": "unknown", "commit": None, "time": None, "result": None}
+    rc, out = run(cfg, cfg.journalctl + [
+        "--no-pager", "--output=json", "--output-fields=UNIT,JOB_RESULT,JOB_TYPE", "--lines=500",
+        "--unit=haven-deploy@*.service"], timeout=READ_TIMEOUT)
+    if rc != 0:
+        return status
+    for line in out.decode("utf-8", errors="replace").splitlines():
+        try:
+            entry = json.loads(line)
+            unit, result = entry.get("UNIT"), entry.get("JOB_RESULT")
+            micros = int(entry["__REALTIME_TIMESTAMP"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        match = DEPLOY_UNIT.fullmatch(unit) if isinstance(unit, str) else None
+        if not match or entry.get("JOB_TYPE") != "start" or not isinstance(result, str) \
+                or not JOB_RESULT.fullmatch(result):
+            continue
+        when = time.strftime(UTCNOW, time.gmtime(micros // 1000000))
+        if status["time"] is None or when >= status["time"]:
+            status.update(state="succeeded" if result == "done" else "failed",
+                          commit=match.group(1), time=when, result=result)
+    return status
+
+
+DOCTOR_ITEM = re.compile(r"  ([✓!✗]) (\S.*)")
+DOCTOR_COUNTS = re.compile(r"\s+(\d+) passed\s+(\d+) warning\(s\)\s+(\d+) failure\(s\)")
+DOCTOR_LEVEL = {"✓": "pass", "!": "warn", "✗": "fail"}
+DOCTOR_OVERALL = {0: "pass", 1: "warn", 2: "fail"}
+
+
+def parse_doctor(raw, rc):
+    """Group doctor.sh output by pass, warn and fail. Text is redacted, bounded and unescaped.
+
+    The caller (the web console) must HTML-escape every string. Nothing here
+    reaches the audit log.
+    """
+    groups = {"pass": [], "warn": [], "fail": []}
+    remedies, counts, section, bars, truncated = [], None, "", 0, False
+    for line in redact(raw, DOCTOR_MAX_BYTES, DOCTOR_MAX_LINES):
+        if line.startswith("====="):
+            bars += 1
+            continue
+        item = DOCTOR_ITEM.fullmatch(line)
+        if bars == 1:
+            found = DOCTOR_COUNTS.fullmatch(line)
+            counts = counts or (found and [int(n) for n in found.groups()])
+        elif item and bars >= 2:
+            if len(remedies) < DOCTOR_MAX_ITEMS:
+                remedies.append({"level": DOCTOR_LEVEL[item.group(1)], "text": item.group(2)[:DOCTOR_MAX_TEXT]})
+        elif item and bars == 0:
+            bucket = groups[DOCTOR_LEVEL[item.group(1)]]
+            if len(bucket) < DOCTOR_MAX_ITEMS:
+                bucket.append({"section": section, "text": item.group(2)[:DOCTOR_MAX_TEXT]})
+            else:
+                truncated = True
+        elif line and not line[0].isspace() and bars == 0:
+            section = line[:80]
+    summary = dict(zip(("pass", "warn", "fail"), counts)) if counts else {k: len(v) for k, v in groups.items()}
+    return {"exit": rc, "overall": DOCTOR_OVERALL.get(rc, "error"), "summary": summary,
+            "groups": groups, "remedies": remedies, "truncated": truncated}
+
+
 # --------------------------------------------------------------------------
 # Jobs and the apply lock
 # --------------------------------------------------------------------------
@@ -553,6 +691,9 @@ class Agent:
                 record.update(op=op, args=args, client=client)
                 if kind == "read":
                     response = {"ok": True, "result": self.read(op, args)}
+                elif kind == "doctor":
+                    # start_doctor audits the accepted request before the job starts.
+                    return self.start_doctor(op, args, record)
                 else:
                     # start_write audits the accepted request before the job starts.
                     return self.start_write(op, args, record)
@@ -582,6 +723,10 @@ class Agent:
             return dict(persona_summary(self.cfg, args["persona"]), last_apply=self.jobs.latest(args["persona"]))
         if op == "catalog":
             return {"apps": list(reviewed_apps(self.cfg).values())}
+        if op == "deploy_status":
+            return deploy_status(self.cfg)
+        if op == "backup_status":
+            return backup_status(self.cfg)
         if op == "job":
             job = self.jobs.get(args["id"])
             if job is None:
@@ -608,6 +753,48 @@ class Agent:
         done = dict(record)
         threading.Thread(target=self.run_job, args=(job, plan, lock, done), daemon=True).start()
         return {"ok": True, "result": {"job": job["id"]}}
+
+    def start_doctor(self, op, args, record):
+        """Run doctor.sh as a job, one at a time on its own lock; refuse a second run."""
+        lock = try_lock(self.cfg.doctor_lock_path)
+        if lock is None:
+            raise Refused("busy", "Doctor is already running. Try again when it finishes.")
+        try:
+            job = self.jobs.create(op, args, ["doctor"])
+            record["result"] = f"accepted job={job['id']}"
+            self.audit(record)
+        except BaseException:
+            os.close(lock)
+            raise
+        threading.Thread(target=self.run_doctor, args=(job, lock, dict(record)), daemon=True).start()
+        return {"ok": True, "result": {"job": job["id"]}}
+
+    def run_doctor(self, job, lock, record):
+        # Fixed argv. --no-cloud skips the R2 checks, so the agent never needs
+        # backup credentials. The deploy gate runs the same form.
+        argv = [str(self.cfg.app_dir / "doctor.sh"), "--no-cloud"]
+        rc = 1
+        try:
+            self.jobs.set(job["steps"][0], state="running")
+            rc, out = run(self.cfg, argv, timeout=DOCTOR_TIMEOUT)
+            ran = rc in DOCTOR_OVERALL
+            result = parse_doctor(out, rc) if ran else None
+            self.jobs.set(job["steps"][0], state="succeeded" if ran else "failed")
+            self.jobs.set(job, result=result)
+            message = {0: "Doctor found no problems.", 1: "Doctor found warnings.",
+                       2: "Doctor found failures."}.get(rc, "Doctor could not run to the end.")
+            state = "succeeded" if ran else "failed"
+        except Exception:
+            state, message = "failed", "Doctor could not run to the end."
+        finally:
+            os.close(lock)
+        self.jobs.set(job, state=state, finished=time.strftime(UTCNOW, time.gmtime()), message=message)
+        # The audit line records the exit status only, never doctor output.
+        record.update(time=time.strftime(UTCNOW, time.gmtime()), result=f"{state} job={job['id']} exit={rc}")
+        try:
+            self.audit(record)
+        except Exception:
+            print("haven-admin-agent: could not write a job result to the audit log", file=sys.stderr, flush=True)
 
     def plan(self, op, args):
         """Check preconditions under the lock and stage any new declaration."""

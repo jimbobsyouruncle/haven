@@ -32,13 +32,14 @@ or verified on a host yet.
   internal `haven-admin` network, which only Caddy also joins.
 - Its only backend is the agent socket (`/run/haven-admin/agent.sock`, the
   read-only bind of `${HAVEN_DATA_DIR}/admin-agent`). It sends the reads
-  `list`, `catalog`, `status` and `job`, and the writes `create_persona`,
+  `list`, `catalog`, `status`, `job`, `deploy_status` and `backup_status`, the
+  `doctor` read job, and the writes `create_persona`,
   `set_apps`, `set_internet`, `disable_persona`, `enable_persona` and
   `archive_persona`, each
   with the browser address Caddy forwarded as `client` for the audit log.
 - `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps`,
   `/internet`, `/enable`, `/disable`, `/app-enable`, `/app-disable` and
-  `/archive`. Every
+  `/archive`, and `/doctor` (a read job, with only the CSRF field). Every
   other method gets `405`. Before anything reaches the agent, a `POST` must
   have:
   - an `Origin` that equals `https://admin.<TLS_DOMAIN>` exactly, and no
@@ -117,6 +118,15 @@ or verified on a host yet.
   failed, and links the persona's apps once the job succeeds. If provision or
   reconcile fails, the agent leaves the previous declaration in place. Jobs
   live in the agent's memory, so a job is gone after an agent restart.
+- **System health** at `/system`. It shows the latest deploy (commit, time and
+  result of the last deployment unit) and the latest backup result and time,
+  and a **Run doctor** button. There is no backup start button and no deploy
+  log. Doctor runs as an agent job, one at a time: a second request while one
+  runs is refused with the agent's `busy` message. The job page groups doctor's
+  lines as failures, warnings and passes, then "What to do". The agent masks
+  secret-shaped values, the console masks them again, and every string is
+  HTML-escaped. Doctor output never reaches the audit log. The run uses
+  `--no-cloud`, so it skips the R2 checks.
 
 ## Tests
 

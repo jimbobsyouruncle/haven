@@ -45,6 +45,9 @@ here is deployed or verified on a host yet.
 | `disable_persona` | write | `persona` | Apply sequence with `PERSONA_APPS=`, as the CLI guide disables a persona. Its containers stop; storage, identity, network and the internet setting stay. Refused (`conflict`) if already disabled |
 | `enable_persona` | write | `persona`, `apps` | Apply sequence with the given apps for a disabled persona. Refused (`conflict`) if it is enabled |
 | `archive_persona` | write | `persona`, `confirm` | `persona-archive.sh <persona>` only (ADR-0009 "Archiving a persona"). `confirm` is the name the owner typed and must equal `persona` (`invalid_field` otherwise). Refused (`conflict`) unless the declaration has an empty `PERSONA_APPS`. The script repeats every check, removes the persona's stopped containers, route, network and firewall rules, and moves its data and declaration into `${HAVEN_DATA_DIR}/persona-archive/<persona>-<UTC time>/`. It deletes no persona data |
+| `doctor` | read (job) | none | `doctor.sh --no-cloud` as a job, one at a time on its own lock (`busy` if one runs). `--no-cloud` skips the R2 checks, so the agent never needs backup credentials. The job's `result` groups doctor's lines by pass, warn and fail (redacted, bounded). Audit lines record the exit status only, never doctor output |
+| `deploy_status` | read | none | `journalctl --output-fields=UNIT,JOB_RESULT,JOB_TYPE` for `haven-deploy@*.service`: the newest start job's commit, time and result. No log lines |
+| `backup_status` | read | none | The `event=backup_*` lines `doctor.sh` reads from `BACKUP_LOG`: latest result, last success, age and failures since, with doctor's 36 h / 7 day thresholds. No log text |
 | `reapply_routes` | write | optional `persona` | `persona-routes.sh [persona]` |
 
 Any request may also carry `client`, the browser address Caddy forwarded. It
@@ -55,8 +58,8 @@ No operation deletes persona data. Archiving moves it; backups still hold it
 until retention expires, and removing it from backups is an owner CLI step in
 [`persona-apps/GUIDE.md`](../../persona-apps/GUIDE.md#8-archive-or-restore-a-persona).
 The agent itself never runs Docker writes, Compose, Caddy or firewall commands. Restarting an app and app logs need the
-narrow persona launcher subcommands ADR-0009 names, and doctor, deploy and
-backup status belong to their own child issues of epic #345.
+narrow persona launcher subcommands ADR-0009 names. `doctor`, `deploy_status` and
+`backup_status` are the issue #353 reads.
 
 ### Apply sequence
 
