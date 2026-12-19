@@ -1169,9 +1169,12 @@ mkwal "$PERSONA_FIXTURE_ROOT/persona/state.db" 3
 printf 'shared\n' > "$PERSONA_FIXTURE_ROOT/projects/shared.txt"
 printf 'companion\n' > "$PERSONA_FIXTURE_ROOT/notes/app.txt"
 ln -s "$CONF/repo-password" "$PERSONA_FIXTURE_ROOT/projects/outside-link"
-# Root-only app secrets (#428) are neither captured nor a reason to mark the run incomplete.
+# Root-only app secrets (#428) are captured and do not mark the run incomplete.
 mkdir -m 0700 "$PERSONA_FIXTURE_ROOT/.secrets"
 printf 'synthetic-secret-value\n' > "$PERSONA_FIXTURE_ROOT/.secrets/files-admin-password"
+chmod 600 "$PERSONA_FIXTURE_ROOT/.secrets/files-admin-password"
+printf 'synthetic: config\n' > "$PERSONA_FIXTURE_ROOT/.secrets/files-config.yaml"
+chmod 400 "$PERSONA_FIXTURE_ROOT/.secrets/files-config.yaml"
 touch "$CONTROL_DRY/persona-paused"
 chmod 600 "$PERSONA_FIXTURE_RECORD"
 cat > "$STUB/stat" <<'EOF'
@@ -1181,7 +1184,7 @@ case "${*: -1}" in
   "$CANVAS_FIXTURE_ROOT") [[ "$2" == '%u:%a' ]] && { echo 0:700; exit; } ;;
   "$CANVAS_FIXTURE_ROOT/persona"|"$CANVAS_FIXTURE_ROOT/projects")
     [[ "$2" == '%u:%g:%a' ]] && { echo 23456:23456:700; exit; } ;;
-  "$PERSONA_FIXTURE_ROOT") [[ "$2" == '%u:%g:%a' ]] && { echo 0:0:700; exit; } ;;
+  "$PERSONA_FIXTURE_ROOT"|"$PERSONA_FIXTURE_ROOT/.secrets") [[ "$2" == '%u:%g:%a' ]] && { echo 0:0:700; exit; } ;;
   "$PERSONA_FIXTURE_ROOT/persona"|"$PERSONA_FIXTURE_ROOT/projects"|"$PERSONA_FIXTURE_ROOT/notes")
     [[ "$2" == '%u:%g:%a' ]] && { echo 995:995:700; exit; } ;;
 esac
@@ -1222,8 +1225,11 @@ assert "Declared persona companion app state is staged" cmp -s \
   "$PERSONA_FIXTURE_ROOT/notes/app.txt" "$STAGE/files/personas/alpha/notes/app.txt"
 assert "Persona symlinks cannot capture backup credentials" test ! -L "$STAGE/files/personas/alpha/projects/outside-link"
 assert "Staged persona trees are private" test "$(stat -c %a "$STAGE/files/personas/alpha/notes/app.txt")" = 600
-assert "Persona root-only secrets are not staged" test ! -e "$STAGE/files/personas/alpha/.secrets"
-assert "Persona secrets stay out of the backup output" bash -c '! grep -rFq synthetic-secret-value "$1/files" "$1/env"' _ "$STAGE"
+assert "Persona root-only secrets are staged" cmp -s \
+  "$PERSONA_FIXTURE_ROOT/.secrets/files-admin-password" "$STAGE/files/personas/alpha/.secrets/files-admin-password"
+assert "Staged persona secrets are private" test "$(stat -c %a "$STAGE/files/personas/alpha/.secrets" "$STAGE/files/personas/alpha/.secrets/files-admin-password" | tr '\n' ' ')" = '700 600 '
+assert "Persona secrets capture does not mark the run incomplete" grep -Eq '^persona_capture +: complete' "$STAGE/MANIFEST.txt"
+assert "Persona secrets stay out of the run output" bash -c '! grep -Fq synthetic-secret-value "$1"' _ "$TMPROOT/out"
 assert "Retired personas without storage are skipped" test ! -e "$STAGE/files/personas/retired"
 # shellcheck disable=SC2016 # Arguments are passed to the child shell.
 assert "Canvas key is omitted from output" bash -c '! grep -Fq -- "$1" "$2"' _ "$fixture_key" "$TMPROOT/out"

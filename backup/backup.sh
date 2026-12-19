@@ -1242,7 +1242,7 @@ fi
 # private root, named by the reservation record. Ownership is not stored; the
 # record restores it. The root helper pauses running persona containers.
 local persona_capture=absent persona_list="" persona_consistency=online
-local persona_name persona_uid persona_gid persona_root persona_child
+local persona_name persona_uid persona_gid persona_root persona_child persona_owner
 if [[ "$identity_capture" == incomplete ]]; then
   persona_capture=incomplete
 elif [[ "$identity_capture" == complete ]]; then
@@ -1261,12 +1261,13 @@ elif [[ "$identity_capture" == complete ]]; then
       continue
     fi
     while IFS= read -r -d '' persona_child; do
-      # Root-only app secrets are not copied: the loop below assumes persona-owned trees.
-      [[ "$persona_child" != .secrets ]] || continue
+      # The root-owned secrets directory (#428) is captured too; other children are persona-owned.
+      persona_owner="$persona_uid:$persona_gid"
+      [[ "$persona_child" != .secrets ]] || persona_owner=0:0
       # The provisioner admits only app-shaped, persona-owned private directories.
-      if [[ ! "$persona_child" =~ ^[a-z][a-z0-9-]{0,15}$ || -L "$persona_root/$persona_child" ||
+      if [[ ! "$persona_child" =~ ^[a-z][a-z0-9-]{0,15}$ && "$persona_child" != .secrets || -L "$persona_root/$persona_child" ||
             ! -d "$persona_root/$persona_child" ||
-            "$(stat -c '%u:%g:%a' -- "$persona_root/$persona_child" 2>/dev/null)" != "$persona_uid:$persona_gid:700" ]] ||
+            "$(stat -c '%u:%g:%a' -- "$persona_root/$persona_child" 2>/dev/null)" != "$persona_owner:700" ]] ||
          ! mkdir -p -- "$STAGING_DIR/files/personas/$persona_name/$persona_child" ||
          ! rsync -ax --safe-links --no-devices --no-specials --no-owner --no-group \
             --exclude='node_modules/' --exclude='__pycache__/' --exclude='.cache/' \

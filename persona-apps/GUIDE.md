@@ -229,8 +229,12 @@ FileBrowser resets `admin` to a configured password at every start, so a
 password changed in its UI returns to this one on the next restart.
 
 Existing personas keep their database and password. A persona whose files
-directory already holds data gets no `.secrets` directory. Backups skip
-`.secrets`.
+directory already holds data gets no `.secrets` directory. Backups include
+`.secrets`, so a restore brings the password back and needs no reset: restore the
+record as root-owned (see
+[declared persona app data](../backup/README.md#declared-persona-app-data)),
+then run the provisioner, which re-renders the config with the right owner and
+mode.
 
 ### 4. Turn internet access off or on
 
