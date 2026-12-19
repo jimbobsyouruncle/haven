@@ -701,8 +701,8 @@ fi
 # guard itself ships in the Hermes image (#365) and is not in any backup. A
 # backup from an earlier revision can still hold its legacy per-profile copy in
 # profiles/<p>/agent-hooks/; that is put back to root:root 0755, the state
-# install.sh expects, and install.sh removes it once the image-layer check
-# passes (and a rollback to that revision keeps working until then). Without
+# install.sh expects; it is inert under the image layer and keeps a rollback to
+# that revision working. Without
 # a configured uid (the legacy root runtime) the invoking user is kept, as
 # before. Symlinks are never followed, and a guard path that is a symlink or of
 # the wrong type is left alone (doctor.sh then reports it).

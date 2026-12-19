@@ -307,8 +307,6 @@
 - install_prune_scheduler()
 - run_prune_catch_up()
 - verify_secret_guard_integrity()
-- _legacy_guard_find()
-- remove_legacy_secret_guard_copies()
 - install_admin_agent()
 - print_phase_summary()
 - wait_for()

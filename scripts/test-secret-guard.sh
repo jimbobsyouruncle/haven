@@ -37,13 +37,9 @@
 #                    container's own user
 #   Doctor           doctor_secret_guard_integrity: one PASS; one FAIL naming
 #                    the layer and profile reasons; WARN when it cannot decide
-#   Deploy           verify_secret_guard_integrity and
-#                    remove_legacy_secret_guard_copies under install.sh's
+#   Deploy           verify_secret_guard_integrity under install.sh's
 #                    set -Eeuo pipefail + ERR trap: events recorded, never
-#                    aborts; legacy per-profile copies are removed only after
-#                    an ok check, only the exact owned file and empty
-#                    directory, never through a symlink, never a dot profile,
-#                    never another owner's; drift or unverified keeps them
+#                    aborts; legacy per-profile copies are never touched
 #                    (rollback); consent is warned about only when missing
 #
 # The container-level evidence (a real image, the runtime uid, gateway and
@@ -426,7 +422,7 @@ reset_ctr; : > "$WORK/layer.fail"
 check "(D5) WARN, never PASS, when the layer cannot be read" "WARN Secret guard check incomplete: layer_unreadable" "$(doc)"
 
 echo
-echo "== deploy: verify, then remove legacy copies =="
+echo "== deploy: verify; legacy copies are left in place =="
 {
   printf 'set -Eeuo pipefail\n'
   printf 'trap '"'"'echo TRAPPED'"'"' ERR\n'
@@ -436,8 +432,6 @@ echo "== deploy: verify, then remove legacy copies =="
   printf 'source %q\n' "$LIB"
   printf 'APP_DIR=%q\nHAVEN_HERMES_DATA_DIR=%q\n' "$APP" "$DATA"
   extract_function "$REPO/install.sh" verify_secret_guard_integrity
-  extract_function "$REPO/install.sh" _legacy_guard_find
-  extract_function "$REPO/install.sh" remove_legacy_secret_guard_copies
 } > "$WORK/deploy-shim.sh"
 INSTALL_LOG="$WORK/install.log"
 export INSTALL_LOG
@@ -446,7 +440,6 @@ deploy_run() {
   PATH="$BIN:$PATH" bash -c "source '$WORK/deploy-shim.sh'
     verify_secret_guard_integrity '$ME' || true
     echo \"STATUS=\$SECRET_GUARD_INTEGRITY\"
-    remove_legacy_secret_guard_copies '${1:-$ME}' || true
     echo DONE" > "$WORK/deploy.out" 2>&1
 }
 legacy() {
@@ -457,83 +450,48 @@ legacy() {
     chmod 0755 "$DATA/profiles/$p/agent-hooks" "$DATA/profiles/$p/agent-hooks/secret-guard.py"
   done
 }
-reset_ctr
-legacy alpha .hidden
-mkdir -p "$DATA/profiles/beta/agent-hooks"; cp "$GUARD" "$DATA/profiles/beta/agent-hooks/secret-guard.py"
-printf 'keep\n' > "$DATA/profiles/beta/agent-hooks/notes.txt"
-rm -rf "${WORK:?}/outside"
-mkdir -p "$WORK/outside/agent-hooks"; cp "$GUARD" "$WORK/outside/agent-hooks/secret-guard.py"
-ln -s "$WORK/outside" "$DATA/profiles/linked"
-mkdir -p "$DATA/profiles/gamma"; ln -s "$WORK/outside/agent-hooks" "$DATA/profiles/gamma/agent-hooks"
-mkdir -p "$DATA/profiles/delta/agent-hooks/secret-guard.py"
-for p in beta linked gamma delta; do
-  printf '%s\n' "$SECRET_GUARD_MANAGED_HOOKS" > "$CFG/$p.hooks"; printf 'true\n' > "$CFG/$p.accept"
-done
+reset_ctr; legacy alpha
 deploy_run
 check "(V1) a clean layer verifies" "STATUS=ok" "$(grep STATUS "$WORK/deploy.out")"
-if grep -q 'EVENT event=secret_guard_integrity_ok ok=6' "$INSTALL_LOG"; then ok "(V1) secret_guard_integrity_ok recorded"
+if grep -q 'EVENT event=secret_guard_integrity_ok ok=2' "$INSTALL_LOG"; then ok "(V1) secret_guard_integrity_ok recorded"
 else bad "(V1) no secret_guard_integrity_ok event: $(cat "$INSTALL_LOG")"; fi
-if [[ ! -e "$DATA/profiles/alpha/agent-hooks" ]]; then ok "(V2) the legacy copy and its empty directory are removed"
-else bad "(V2) the legacy copy was not removed"; fi
-if [[ -f "$DATA/profiles/.hidden/agent-hooks/secret-guard.py" ]]; then ok "(V2) a dot profile is left alone"
-else bad "(V2) a dot profile was touched"; fi
-if [[ ! -e "$DATA/profiles/beta/agent-hooks/secret-guard.py" && -f "$DATA/profiles/beta/agent-hooks/notes.txt" ]]; then
-  ok "(V2) a directory holding other files keeps them and stays"
-else bad "(V2) beta's agent-hooks/ was mishandled"; fi
-if [[ -f "$WORK/outside/agent-hooks/secret-guard.py" && -L "$DATA/profiles/linked" && -L "$DATA/profiles/gamma/agent-hooks" ]]; then
-  ok "(V3) nothing is removed through a symlinked profile or agent-hooks/"
-else bad "(V3) a removal followed a symlink"; fi
-if [[ -d "$DATA/profiles/delta/agent-hooks/secret-guard.py" ]]; then ok "(V3) a directory named like the guard is left alone"
-else bad "(V3) a non-file guard path was removed"; fi
-if grep -q 'EVENT event=secret_guard_legacy_remove_failed removed=3 left=2' "$INSTALL_LOG"; then
-  ok "(V4) the leftover directories are reported, not forced"
-else bad "(V4) unexpected removal event: $(grep legacy "$INSTALL_LOG")"; fi
+if [[ -f "$DATA/profiles/alpha/agent-hooks/secret-guard.py" ]] && ! grep -q legacy "$INSTALL_LOG"; then
+  ok "(V2) an ok check leaves the legacy copies in place (rollback kept)"
+else bad "(V2) legacy copies were touched: $(cat "$INSTALL_LOG")"; fi
+if grep -qE 'remove_legacy|_legacy_guard_find|secret_guard_legacy' "$REPO/install.sh"; then
+  bad "(V2) install.sh still carries a legacy-copy removal"
+else ok "(V2) install.sh carries no legacy-copy removal"; fi
 if grep -q TRAPPED "$WORK/deploy.out" || ! grep -q '^DONE$' "$WORK/deploy.out"; then
-  bad "(V4) the deploy aborted or the ERR trap fired: $(cat "$WORK/deploy.out")"
-else ok "(V4) the ERR trap did not fire and the deploy continued"; fi
-rm -f "$DATA/profiles/beta/agent-hooks/notes.txt"; rm -rf "${DATA:?}/profiles/delta"
-deploy_run
-if grep -q 'EVENT event=secret_guard_legacy_removed removed=1' "$INSTALL_LOG" && [[ ! -e "$DATA/profiles/beta/agent-hooks" ]]; then
-  ok "(V5) a later deploy removes what is now removable"
-else bad "(V5) second deploy: $(grep legacy "$INSTALL_LOG")"; fi
-deploy_run
-if grep -q legacy "$INSTALL_LOG"; then bad "(V5) a deploy with nothing left recorded a removal"
-else ok "(V5) a deploy with nothing left is a no-op"; fi
+  bad "(V3) the deploy aborted or the ERR trap fired: $(cat "$WORK/deploy.out")"
+else ok "(V3) the ERR trap did not fire and the deploy continued"; fi
 
 reset_ctr; legacy alpha
 chmod u+w "$CTR/opt/haven/agent-hooks/secret-guard.py"; printf '#\n' >> "$CTR/opt/haven/agent-hooks/secret-guard.py"
 chmod 0555 "$CTR/opt/haven/agent-hooks/secret-guard.py"
 deploy_run
-check "(V6) drift fails the check" "STATUS=failed" "$(grep STATUS "$WORK/deploy.out")"
-if [[ -f "$DATA/profiles/alpha/agent-hooks/secret-guard.py" ]]; then ok "(V6) legacy copies stay while the layer is drifted (rollback kept)"
-else bad "(V6) legacy copies were removed despite drift"; fi
+check "(V4) drift fails the check" "STATUS=failed" "$(grep STATUS "$WORK/deploy.out")"
 if grep -q 'EVENT event=secret_guard_integrity_failed drift=1 unverified=0 ok=2' "$INSTALL_LOG" &&
-   grep -q 'Secret guard DRIFT: - guard_hash' "$WORK/deploy.out"; then ok "(V6) drift is recorded and named"
-else bad "(V6) drift not recorded: $(cat "$INSTALL_LOG" "$WORK/deploy.out")"; fi
-if grep -q TRAPPED "$WORK/deploy.out" || ! grep -q '^DONE$' "$WORK/deploy.out"; then bad "(V6) drift aborted the deploy"
-else ok "(V6) drift never aborts the deploy"; fi
+   grep -q 'Secret guard DRIFT: - guard_hash' "$WORK/deploy.out"; then ok "(V4) drift is recorded and named"
+else bad "(V4) drift not recorded: $(cat "$INSTALL_LOG" "$WORK/deploy.out")"; fi
+if grep -q TRAPPED "$WORK/deploy.out" || ! grep -q '^DONE$' "$WORK/deploy.out"; then bad "(V4) drift aborted the deploy"
+else ok "(V4) drift never aborts the deploy"; fi
 
 reset_ctr; legacy alpha; DOCKER_RUNNING=false
 deploy_run
-check "(V7) no transport is unverified" "STATUS=unverified" "$(grep STATUS "$WORK/deploy.out")"
-if [[ -f "$DATA/profiles/alpha/agent-hooks/secret-guard.py" ]] && grep -q 'secret_guard_integrity_unverified unverified=1 ok=0' "$INSTALL_LOG"; then
-  ok "(V7) legacy copies stay while unverified"
-else bad "(V7) unverified run: $(cat "$INSTALL_LOG")"; fi
+check "(V5) no transport is unverified" "STATUS=unverified" "$(grep STATUS "$WORK/deploy.out")"
+if grep -q 'secret_guard_integrity_unverified unverified=1 ok=0' "$INSTALL_LOG"; then
+  ok "(V5) unverified is recorded"
+else bad "(V5) unverified run: $(cat "$INSTALL_LOG")"; fi
 
-reset_ctr; legacy alpha; printf 'false\n' > "$CFG/alpha.accept"
+reset_ctr; printf 'false\n' > "$CFG/alpha.accept"
 deploy_run
-if grep -q 'Hook consent is not in force for that profile' "$WORK/deploy.out"; then ok "(V8) missing consent gets its own warning"
-else bad "(V8) no consent warning"; fi
-reset_ctr; legacy alpha
+if grep -q 'Hook consent is not in force for that profile' "$WORK/deploy.out"; then ok "(V6) missing consent gets its own warning"
+else bad "(V6) no consent warning"; fi
+reset_ctr
 deploy_run
-if grep -qi 'consent' "$WORK/deploy.out"; then bad "(V8) a clean deploy still talks about consent"
-else ok "(V8) a clean deploy prints no consent warning"; fi
+if grep -qi 'consent' "$WORK/deploy.out"; then bad "(V6) a clean deploy still talks about consent"
+else ok "(V6) a clean deploy prints no consent warning"; fi
 
-reset_ctr; legacy alpha
-: > "$INSTALL_LOG"
-PATH="$BIN:$PATH" bash -c "source '$WORK/deploy-shim.sh'; SECRET_GUARD_INTEGRITY=ok; remove_legacy_secret_guard_copies 0" > "$WORK/deploy.out" 2>&1
-if [[ -f "$DATA/profiles/alpha/agent-hooks/secret-guard.py" ]]; then ok "(V9) copies not owned by the expected uid are never removed"
-else bad "(V9) a copy with another owner was removed"; fi
 if [[ -d "$CTR" ]]; then chmod -R u+w "${CTR:?}"; fi
 
 # ---------------------------------------------------------------------------

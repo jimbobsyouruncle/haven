@@ -726,7 +726,7 @@ EOF
 
 `./doctor.sh` should then report
 `✓ hermes_data is owned by HAVEN_UID=<uid> (N legacy root-owned secret-guard entries not counted; ...)`,
-where N is two per profile until `install.sh` removes the legacy copies (#365), then 0. The guard entries are not counted, and any
+where N is two per profile that still holds the legacy copies (#365), 0 once removed. The guard entries are not counted, and any
 other entry not owned by the uid is. This line reports ownership only. It does
 not prove the guard is intact or still declared.
 
@@ -2459,8 +2459,8 @@ revision with `./install.sh`. Never edit the image or container by hand.
 A WARN means the check could not decide: `hermes-agent` is not running
 (`no_transport`), the layer or a profile config could not be read, or a tracked
 file is missing. Legacy per-profile copies under `profiles/<p>/agent-hooks/` are
-inert; STEP 9a-5 removes them once the check passes, and leaves a directory that
-holds other files for the owner to inspect.
+inert and left in place, which keeps a rollback to the previous revision
+working. The owner may delete them by hand once no rollback is needed.
 `unreadable`: doctor was not run as root. A WARN is never a pass.
 
 ### The guard blocks a call you expected to pass

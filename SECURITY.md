@@ -335,7 +335,8 @@ The runtime uid cannot change any of it; changing the guard means rebuilding the
 [hermes/README.md](hermes/README.md) and [ADR-0010](docs/haven/adr/0010-secret-guard-integrity.md).
 The consent trade-off (it also auto-accepts hooks the runtime adds to its own config, which run as
 the runtime uid) was accepted by the owner in ADR-0010. `install.sh` no longer places or declares a
-guard per profile; it removes the legacy per-profile copies only after the check below passes.
+guard per profile, and leaves the legacy per-profile copies in place: they are inert under the
+image layer and keep a rollback to the previous revision working.
 
 **Integrity (detection).** `doctor.sh` and `install.sh` STEP 9a-4 share one read-only check
 (`scripts/lib/secret-guard-integrity.sh`): the layer's ownership, modes and tracked hashes, and the

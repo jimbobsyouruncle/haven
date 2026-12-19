@@ -54,9 +54,10 @@ The owner approved option B in
    `hermes config get hooks.pre_tool_call` returns the managed entry for every
    profile, `default` included. Drift still fails and is never auto-repaired.
 7. Migration and rollback: `install.sh` stops placing and declaring the
-   per-profile guard. The old `profiles/<p>/agent-hooks/` copies are removed
-   only after the new check passes, so redeploying the previous image remains
-   a rollback until then. Changing the guard means rebuilding the image.
+   per-profile guard. The old `profiles/<p>/agent-hooks/` copies are left in
+   place (the owner chose not to delete them automatically as root): they are
+   inert under the layer, and redeploying the previous image remains a
+   rollback. Changing the guard means rebuilding the image.
 8. The layer applies to every persona runtime built from the same image
    (ADR-0008).
 

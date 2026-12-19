@@ -1856,55 +1856,6 @@ verify_secret_guard_integrity() {
 }
 
 # ---------------------------------------------------------------------------
-# STEP 9a-5. Remove the legacy per-profile guard copies (#365 migration)
-# ---------------------------------------------------------------------------
-# Only after STEP 9a-4 reported ok. Removes exactly what earlier revisions
-# created: a root-owned regular file profiles/<p>/agent-hooks/secret-guard.py
-# and then the root-owned agent-hooks/ directory if it is empty. Profiles
-# whose name starts with a dot are skipped, as before. The runtime uid owns
-# hermes_data and profiles/<p>/, so it could swap a path for a symlink; GNU
-# find -P never follows one and deletes relative to the directory it has
-# opened, so nothing outside these paths is touched. Anything else found
-# there (a runtime-owned file, another name) is left alone. Fail-safe: warns
-# and records an event, never aborts. OWNER_UID (default 0) is for the
-# offline tests only.
-#
-# _legacy_guard_find ROOT PATTERN_ROOT OWNER ACTION... -- the two exact
-# predicates. Depth pins each match to profiles/<p>/agent-hooks[/secret-guard.py].
-_legacy_guard_find() {
-  local root="$1" pat="$2" owner="$3"; shift 3
-  find -P "$root" -mindepth 3 -maxdepth 3 -type f -uid "$owner" \
-    -path "${pat}/[!.]*/agent-hooks/secret-guard.py" "$@" 2>/dev/null || true
-  find -P "$root" -mindepth 2 -maxdepth 2 -type d -uid "$owner" \
-    -path "${pat}/[!.]*/agent-hooks" "$@" 2>/dev/null || true
-}
-
-remove_legacy_secret_guard_copies() {
-  local owner="${1:-0}" root="${HAVEN_HERMES_DATA_DIR}/profiles" pat before after removed
-  [[ "${SECRET_GUARD_INTEGRITY:-}" == "ok" ]] || return 0
-  [[ -d "$root" && ! -L "$root" ]] || return 0
-  # Escape glob characters in the data path for -path.
-  pat="$(printf '%s' "$root" | sed 's/[][*?\\]/\\&/g')"
-  before="$(_legacy_guard_find "$root" "$pat" "$owner" -print | wc -l)"
-  (( before > 0 )) || return 0
-  # Files first, then the directories that are now empty.
-  find -P "$root" -mindepth 3 -maxdepth 3 -type f -uid "$owner" \
-    -path "${pat}/[!.]*/agent-hooks/secret-guard.py" -delete 2>/dev/null || true
-  find -P "$root" -mindepth 2 -maxdepth 2 -type d -uid "$owner" -empty \
-    -path "${pat}/[!.]*/agent-hooks" -delete 2>/dev/null || true
-  after="$(_legacy_guard_find "$root" "$pat" "$owner" -print | wc -l)"
-  removed=$(( before - after ))
-  if (( after > 0 )); then
-    warn "Left ${after} legacy per-profile secret-guard entr(ies) in place (install.sh not run as root, or agent-hooks/ holds other files). They are inert under the image layer; see docs/TROUBLESHOOTING.md (secret-guard integrity drift)."
-    event "secret_guard_legacy_remove_failed" "removed=${removed}" "left=${after}"
-  else
-    ok "Removed ${removed} legacy per-profile secret-guard entr(ies); the image layer is in force."
-    event "secret_guard_legacy_removed" "removed=${removed}"
-  fi
-  return 0
-}
-
-# ---------------------------------------------------------------------------
 # STEP 9a-3. Install the host admin agent (ADR-0009, #370)
 # ---------------------------------------------------------------------------
 # admin/agent/haven-admin-agent.service is rendered with @HAVEN_APP_DIR@ set to
@@ -2246,10 +2197,10 @@ fi
 PHASE_UP=$(( SECONDS - _phase_mark )); _phase_mark=$SECONDS
 event "stack_started"
 
-# STEP 9a-4 and 9a-5: verify the image-layer guard now that hermes-agent runs,
-# then, only when that passed, remove the legacy per-profile copies.
+# STEP 9a-4: verify the image-layer guard now that hermes-agent runs. Legacy
+# per-profile copies from earlier revisions are left in place: they are inert
+# under the image layer and keep a rollback to the previous revision working.
 verify_secret_guard_integrity || true
-remove_legacy_secret_guard_copies || true
 
 
 # ---------------------------------------------------------------------------

@@ -111,8 +111,8 @@ env_key_state() {
 # <foreign> counts entries under DIR (DIR included) not owned by UID. Earlier
 # revisions of install.sh placed each profile's agent-hooks/ directory and
 # agent-hooks/secret-guard.py root-owned 0755. The guard now ships in the image
-# (#365), and install.sh removes these legacy copies once the image-layer check
-# passes; until then (or after a restore of an older backup) exactly those
+# (#365); install.sh leaves these legacy copies in place (inert under the image
+# layer). While they remain (or after a restore of an older backup) exactly those
 # paths, owned by uid 0, with mode exactly 0755 and of the expected type
 # (directory, regular file), are counted as <guard> instead. A guard entry with any other owner, mode or type
 # (a symlink, a setuid bit, a uid-1000 copy) stays <foreign>. Counts only.
@@ -899,7 +899,7 @@ if docker info >/dev/null 2>&1; then
         warn "hermes_data has ${FOREIGN} entries owned by a UID other than HAVEN_UID=${CFG_UID}" \
              "Privately verify the intended owner, group, mount and read requirements for each affected entry, including credentials. Use the reviewed identity procedure for any targeted correction. Legacy root-owned 0755 secret-guard copies are not counted."
       else
-        pass "hermes_data is owned by HAVEN_UID=${CFG_UID} (${GUARD_ENTRIES:-0} legacy root-owned secret-guard entries not counted; install.sh removes them once the image layer is verified)"
+        pass "hermes_data is owned by HAVEN_UID=${CFG_UID} (${GUARD_ENTRIES:-0} legacy root-owned secret-guard entries not counted; inert under the image layer)"
       fi
     fi
   else
