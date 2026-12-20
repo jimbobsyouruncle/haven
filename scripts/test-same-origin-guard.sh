@@ -56,9 +56,11 @@ pass() { printf '[ OK ] %s\n' "$*"; }
 fail() { printf '[FAIL] %s\n' "$*" >&2; FAILED=1; }
 
 LOCAL_DOMAIN="jarvis.lan"
+# shellcheck disable=SC2034 # read by tls.sh
 TLS_ENABLED="yes"
 TLS_DOMAIN="test.example"
 ACME_EMAIL="ci@test.example"
+# shellcheck disable=SC2034 # read by tls.sh
 TLS_VALIDATION="dns"
 ACME_DNS_PROVIDER="cloudflare"
 ACME_CA="$TLS_CA_STAGING_URL"
