@@ -214,6 +214,13 @@ wildcard_block() {  # FILE -> the https://*.{$TLS_DOMAIN} site
 admin_route_expected="$(printf '%s\n' \
   '		@haven_admin host admin.{$TLS_DOMAIN}' \
   '		handle @haven_admin {' \
+  '			route {' \
+  '				request_header -X-Haven-Reauth-Until' \
+  '				forward_auth auth:8080 {' \
+  '					uri /verify' \
+  '					copy_headers X-Haven-Reauth-Until' \
+  '				}' \
+  '			}' \
   '			reverse_proxy haven-admin:8090 {' \
   '				header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""' \
   '				header_up -Authorization' \
@@ -223,7 +230,7 @@ admin_route_expected="$(printf '%s\n' \
   '		}')"
 n_admin_on="$(grep -c 'haven-admin:8090' "$WORK/on" || true)"
 if [[ "$n_admin_on" == "1" ]] &&
-   [[ "$(wildcard_block "$WORK/on" | grep -v '^[[:space:]]*#' | grep -A8 '@haven_admin host')" == "$admin_route_expected" ]]; then
+   [[ "$(wildcard_block "$WORK/on" | grep -v '^[[:space:]]*#' | grep -A15 '@haven_admin host')" == "$admin_route_expected" ]]; then
   pass "auth-on render routes admin.{\$TLS_DOMAIN} to haven-admin:8090 once, in the wildcard site, with haven_auth/Authorization stripped"
 else
   fail "auth-on render does not carry exactly the expected admin route in the wildcard site"
@@ -237,6 +244,26 @@ if [[ -n "$admin_line" && -n "$auth_line" && -n "$trusted_line" ]] &&
   pass "the admin route sits after import trusted_only and import auth"
 else
   fail "the admin route is not after import trusted_only and import auth in the wildcard site"
+fi
+
+# #411: the freshness header is stripped from client requests before the gate,
+# is set only by copy_headers from the auth service's /verify, appears once in
+# the admin handle and nowhere in an upstream-bound header_up/header_down.
+fresh_h='X-Haven-Reauth-Until'
+wc="$(wildcard_block "$WORK/on" | grep -v '^[[:space:]]*#')"
+strip_line="$(printf '%s\n' "$wc" | grep -n "request_header -$fresh_h" | head -1 | cut -d: -f1)"
+gate_line="$(printf '%s\n' "$wc" | grep -n 'import auth' | head -1 | cut -d: -f1)"
+if [[ -n "$strip_line" && -n "$gate_line" ]] && (( strip_line < gate_line )) &&
+   [[ "$(printf '%s\n' "$wc" | grep -c "copy_headers $fresh_h")" == 1 ]] &&
+   [[ "$(grep -c "copy_headers $fresh_h" "$WORK/on")" == 1 ]]; then
+  pass "the reauth freshness header is stripped before the gate and copied from the auth service only for the admin host"
+else
+  fail "the reauth freshness header is not stripped-then-copied as designed"
+fi
+if grep -q "$fresh_h" "$WORK/off" "$WORK/tls_authoff" 2>/dev/null; then
+  fail "a render without the login gate mentions the reauth freshness header"
+else
+  pass "renders without the login gate carry no reauth freshness header"
 fi
 
 # --- TLS ON, auth OFF: no gate and no dangling import -----------------------
