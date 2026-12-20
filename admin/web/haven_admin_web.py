@@ -1228,6 +1228,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
     sys_version = ""
     timeout = 30  # a slow or idle client cannot hold a thread
 
+    def parse_request(self):
+        """Source pin (ADR-0009, #440): only Caddy's pinned address may send a request.
+
+        Any other peer, such as the status container that shares the admin
+        network, gets a fixed 403 before the request is looked at. The only
+        exception is the container's own healthcheck on loopback, GET /healthz.
+        With no pinned address configured nothing passes.
+        """
+        if not super().parse_request():
+            return False
+        peer = self.client_address[0]
+        pinned = self.server.proxy_addr
+        if pinned is not None and peer == pinned:
+            return True
+        if peer == "127.0.0.1" and self.command in ("GET", "HEAD") and self.path == "/healthz":
+            return True
+        self.close_connection = True
+        self.respond(403, "Forbidden.\n")
+        return False
+
     def headers_common(self, content_type, length):
         domain = self.server.domain
         self.send_header("Content-Type", content_type)
@@ -1635,7 +1655,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, domain, agent_socket, status_target=STATUS_TARGET):
+    def __init__(self, address, domain, agent_socket, status_target=STATUS_TARGET, proxy_addr=None):
+        self.proxy_addr = proxy_addr  # None: refuse every peer (fail closed)
         self.domain = domain
         self.agent_socket = agent_socket
         self.status_target = status_target
@@ -1663,12 +1684,24 @@ def status_target(environ):
     return match.group(1), int(match.group(2))
 
 
+def proxy_addr(environ):
+    """Caddy's pinned IPv4 address on the admin network. Missing or invalid is fatal (fail closed)."""
+    raw = environ.get("HAVEN_ADMIN_PROXY_ADDR", "")
+    try:
+        address = ipaddress.IPv4Address(raw)
+    except ValueError:
+        raise SystemExit("haven-admin: HAVEN_ADMIN_PROXY_ADDR must be Caddy's pinned IPv4 address.") from None
+    if str(address) != raw or address.is_unspecified or address.is_loopback or address.is_multicast:
+        raise SystemExit("haven-admin: HAVEN_ADMIN_PROXY_ADDR must be Caddy's pinned IPv4 address.")
+    return raw
+
+
 def main():
     if os.geteuid() == 0:
         print("haven-admin: refusing to run as root.", file=sys.stderr)
         return 1
     domain, port, agent_socket = config(os.environ)
-    server = Server(("0.0.0.0", port), domain, agent_socket, status_target(os.environ))  # internal network, reached only through Caddy
+    server = Server(("0.0.0.0", port), domain, agent_socket, status_target(os.environ), proxy_addr(os.environ))  # internal network, reached only through Caddy
     print(f"haven-admin: listening on {port}", file=sys.stderr, flush=True)
     server.serve_forever()
     return 0

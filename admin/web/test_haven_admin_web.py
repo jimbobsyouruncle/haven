@@ -127,7 +127,7 @@ class ConsoleTests(unittest.TestCase):
         self.status = FakeStatus()
         threading.Thread(target=self.status.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.server = web.Server(("127.0.0.1", 0), DOMAIN, self.socket_path,
-                                 ("127.0.0.1", self.status.server_address[1]))
+                                 ("127.0.0.1", self.status.server_address[1]), "127.0.0.1")
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
 
     def tearDown(self):
@@ -1739,6 +1739,67 @@ class ConsoleTests(unittest.TestCase):
                          [("GET", "/status/api"), ("POST", "/status/diagnostic")])
         for forbidden in ("urllib.request", "urlopen", "docker.sock", "requests."):
             self.assertNotIn(forbidden, source)
+
+    # source pin (#440) -----------------------------------------------------------
+
+    def serve(self, proxy):
+        server = web.Server(("127.0.0.1", 0), DOMAIN, self.socket_path,
+                            ("127.0.0.1", self.status.server_address[1]), proxy)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+        return server.server_address[1]
+
+    def raw(self, port, method, path, headers=None, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            response = conn.getresponse()
+            return response.status, response.read().decode(), dict(response.getheaders())
+        finally:
+            conn.close()
+
+    def test_a_peer_other_than_caddy_gets_a_fixed_403_before_anything_runs(self):
+        port = self.serve("172.28.250.2")  # the test client is 127.0.0.1, not Caddy
+        self.personas(persona("assistant"))
+        form = {"Content-Type": "application/x-www-form-urlencoded", "Origin": ORIGIN,
+                "Cookie": f"__Host-haven_admin_csrf={TOKEN}"}
+        for method, path in (("GET", "/"), ("GET", "/status"), ("GET", "/personas"), ("GET", "/static/console.css"),
+                             ("HEAD", "/system"), ("GET", "/healthz?x=1"), ("PUT", "/"), ("GET", "/job?id=" + JOB)):
+            status, body, headers = self.raw(port, method, path)
+            self.assertEqual(status, 403, (method, path))
+            self.assertEqual(body, "" if method == "HEAD" else "Forbidden.\n")
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.assertNotIn("Set-Cookie", headers)
+        for path in ("/diagnostic", "/create", "/archive"):
+            status, body, _ = self.raw(port, "POST", path, form, f"csrf={TOKEN}")
+            self.assertEqual((status, body), (403, "Forbidden.\n"), path)
+        self.assertEqual(self.agent.requests, [])
+        self.assertEqual(self.status.requests, [])
+
+    def test_the_pinned_caddy_address_passes(self):
+        port = self.serve("127.0.0.1")
+        status, body, _ = self.raw(port, "GET", "/personas")
+        self.assertEqual(status, 200)
+        self.assertIn("Create a persona", body)
+        self.assertEqual(self.raw(port, "GET", "/healthz")[0], 200)
+        self.assertEqual(self.raw(port, "POST", "/diagnostic", {"Content-Type": "application/x-www-form-urlencoded",
+                                                                 "Origin": ORIGIN, "Cookie": f"__Host-haven_admin_csrf={TOKEN}"},
+                                 f"csrf={TOKEN}")[0], 200)
+
+    def test_no_pinned_address_refuses_every_peer_except_the_loopback_healthcheck(self):
+        port = self.serve(None)
+        for path in ("/", "/personas", "/static/console.js"):
+            self.assertEqual(self.raw(port, "GET", path)[0], 403, path)
+        self.assertEqual(self.raw(port, "GET", "/healthz")[0], 200)  # the container's own check
+        self.assertEqual(self.raw(port, "POST", "/healthz")[0], 403)
+
+    def test_proxy_addr_config_fails_closed(self):
+        self.assertEqual(web.proxy_addr({"HAVEN_ADMIN_PROXY_ADDR": "172.28.250.2"}), "172.28.250.2")
+        for bad in (None, "", "caddy", "172.28.250", "172.28.250.2/28", "172.28.250.2 ", "0.0.0.0", "127.0.0.1",
+                    "224.0.0.1", "::1", "172.028.250.2", "172.28.250.256", "1.2.3.4\n"):
+            env = {} if bad is None else {"HAVEN_ADMIN_PROXY_ADDR": bad}
+            with self.assertRaises(SystemExit, msg=bad):
+                web.proxy_addr(env)
 
 
 class ConfigTests(unittest.TestCase):

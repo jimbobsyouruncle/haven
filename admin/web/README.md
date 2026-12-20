@@ -32,6 +32,10 @@ or verified on a host yet.
   persona storage. It refuses to start as root. Its only network is the
   internal `haven-admin` network, which only Caddy and the status service also
   join (#440): it reads the status JSON and posts the diagnostic, nothing else.
+  The console answers only Caddy's pinned address on that network
+  (`HAVEN_ADMIN_PROXY_ADDR`, `172.28.250.2`): any other peer, such as the status
+  container, gets a fixed 403, and the console will not start without the
+  address. Only the container's own loopback `GET /healthz` is exempt.
 - Its only backend is the agent socket (`/run/haven-admin/agent.sock`, the
   read-only bind of `${HAVEN_DATA_DIR}/admin-agent`). It sends the reads
   `list`, `catalog`, `status`, `job`, `deploy_status` and `backup_status`, the

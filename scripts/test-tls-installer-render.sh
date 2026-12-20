@@ -145,7 +145,18 @@ assert admin["environment"]["HAVEN_ADMIN_STATUS"] == "status:8088"
 members = {n for n, v in spec["services"].items() if "admin-net" in (v.get("networks") or {})}
 assert members == {"haven-admin", "proxy", "status"}, members
 assert set(spec["services"]["status"]["networks"]) == {"default", "admin-net"}
-assert not spec["services"]["status"].get("ports")'; then
+assert not spec["services"]["status"].get("ports")
+# #440 source pin: Caddy has a fixed address in the admin subnet, the console is told it,
+# no IPv6, and the status service cannot forge it (all capabilities dropped).
+net = spec["networks"]["admin-net"]
+assert not net.get("enable_ipv6") and [c["subnet"] for c in net["ipam"]["config"]] == ["172.28.250.0/28"], net
+assert spec["services"]["proxy"]["networks"]["admin-net"]["ipv4_address"] == "172.28.250.2"
+assert admin["environment"]["HAVEN_ADMIN_PROXY_ADDR"] == "172.28.250.2"
+others = [n for n, v in spec["services"].items() if n != "proxy" and "ipv4_address" in json.dumps(v.get("networks") or {})]
+assert not others, others
+status = spec["services"]["status"]
+assert status["cap_drop"] == ["ALL"] and not status.get("cap_add") and not status.get("privileged"), status
+assert not status.get("network_mode") and not status.get("sysctls")'; then
     pass "Compose runs haven-admin as its own UID/GID, read-only, no capabilities, no socket or ports, on the internal network shared with the proxy and the status service only"
   else
     fail "Compose does not keep haven-admin inside the ADR-0009 boundary"

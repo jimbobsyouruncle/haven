@@ -361,15 +361,29 @@ agent.
 - **What this adds to the trust boundary.** The status service is reachable from
   the console, and the console's port is now reachable from the status service,
   as it already is from Caddy. Docker network membership gives no per-port
-  control. The status service already holds a read-only Docker socket (itself
-  host-equivalent), so a compromised status service could already do more than
-  call the console. It could now also send requests to the console that skip
-  Caddy's login, admin-session and re-entry checks, because it can forge the
-  headers Caddy sets. The console's Origin and CSRF checks do not stop a caller
-  that controls both sides. This needs the owner's explicit decision before the
-  change merges. The status service holds no secrets, reads no user content and
-  runs only its reviewed source (read-only bind mount). A console-side secret
-  shared with Caddy would close the gap and is not part of this change.
+  control, so without more the status service could send requests that skip
+  Caddy's login, admin-session and re-entry checks, because it could forge the
+  headers Caddy sets. The Origin and CSRF checks do not stop a caller that
+  controls both sides.
+- **Source pin (owner decision on #440, 2026-12-20).** `admin-net` has a fixed
+  IPv4 subnet (`172.28.250.0/28`, IPv6 off) and Caddy a fixed address on it
+  (`.2`). The console is given that address (`HAVEN_ADMIN_PROXY_ADDR`) and
+  answers a request only when its TCP peer is exactly that address. Any other
+  peer, including the status container, gets a fixed `403 Forbidden` with no
+  detail before the request is parsed further, and only the method, path and
+  status are logged, as before. The one exception is the container's own
+  healthcheck, `GET /healthz` from loopback. A missing or invalid address stops
+  the console at start, and a server built without one refuses every peer. The
+  status container runs with `cap_drop: ALL` and no `cap_add`, so it has neither
+  `NET_RAW` nor `NET_ADMIN` and cannot forge Caddy's address. The Compose test
+  asserts the subnet, Caddy's address, the capability drop and the admin-net
+  members.
+- **Residual risk.** The status container already holds the Docker socket, which
+  is host-equivalent, so compromising it already compromises the host. The pin
+  removes the direct route to the console; it does not make the status service
+  less privileged. Anything that can run as root on the host, or reach the
+  Docker API, can still reach the console as Caddy. The owner accepted this risk
+  on #440.
 - **Rollback.** Remove the overlay's `status` network entry. The console's Status
   page then shows "Status unavailable". `status.<TLS_DOMAIN>` is unchanged by
   this amendment.

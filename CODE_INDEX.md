@@ -196,6 +196,7 @@
 - def read_cookie(header, name, pattern)
 - def client_address(header)
 - class Handler(BaseHTTPRequestHandler)
+  - def parse_request()
   - def headers_common(content_type, length)
   - def respond(status, body, content_type, extra)
   - def reauth_until()
@@ -223,9 +224,10 @@
   - def refuse()
   - def log_message(fmt, *args)
 - class Server(ThreadingHTTPServer)
-  - def __init__(address, domain, agent_socket, status_target)
+  - def __init__(address, domain, agent_socket, status_target, proxy_addr)
 - def config(environ)
 - def status_target(environ)
+- def proxy_addr(environ)
 - def main()
 
 ## admin/web/test_haven_admin_web.py
@@ -254,6 +256,8 @@
   - def doctor_job(**more)
   - def status_calls()
   - def agent_ops()
+  - def serve(proxy)
+  - def raw(port, method, path, headers, body)
 - class ConfigTests(TestCase)
 
 ## auth/Dockerfile
