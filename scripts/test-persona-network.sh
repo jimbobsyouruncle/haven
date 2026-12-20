@@ -115,7 +115,7 @@ repo="$(dirname "$script_dir")"
   source "$script_dir/lib/tls.sh"
   tls_render_to_file "$repo/status/Caddyfile.tmpl" "on auth" "$scratch/rendered"
 )
-for section in trusted_only secure_headers auth persona_files persona_app; do
+for section in trusted_only secure_headers auth same_origin_guard persona_files persona_app; do
   sed -n "/^(${section}) {$/,/^}$/p" "$scratch/rendered"
 done > "$scratch/proxy.caddy"
 cat >> "$scratch/proxy.caddy" <<'EOF'
