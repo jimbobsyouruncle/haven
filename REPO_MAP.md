@@ -45,14 +45,14 @@
 
 - admin/agent/README.md - haven-admin-agent
 - admin/agent/haven-admin
-- admin/agent/haven-admin-agent
 - admin/agent/haven-admin-agent.service
-- admin/agent/test-haven-admin-agent
+- admin/agent/haven_admin_agent.py - haven-admin-agent: the web console's only privileged path (ADR-0009).
+- admin/agent/test_haven_admin_agent.py - Offline tests for haven-admin-agent: real Unix socket, fake persona scripts.
 ## admin/web
 
 - admin/web/README.md - haven-admin web console
-- admin/web/haven-admin-web
-- admin/web/test-haven-admin-web
+- admin/web/haven_admin_web.py - haven-admin: the owner's web console (ADR-0009, issues #348, #349, #350 and #388).
+- admin/web/test_haven_admin_web.py - Offline tests for the haven-admin web console (issues #348, #349, #350 and #388).
 ## auth
 
 - auth/Dockerfile

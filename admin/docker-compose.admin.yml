@@ -43,7 +43,9 @@ services:
     pids_limit: 64
     volumes:
       - type: bind
-        source: ./admin/web/haven-admin-web
+        # Source is named .py for the code index (#372). The container path and
+        # the command above keep the old name, so the entry point is unchanged.
+        source: ./admin/web/haven_admin_web.py
         target: /app/haven-admin-web
         read_only: true
         bind:

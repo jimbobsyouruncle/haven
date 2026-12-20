@@ -7,10 +7,10 @@ here is deployed or verified on a host yet.
 
 | File | Purpose |
 | --- | --- |
-| `haven-admin-agent` | Root service on a Unix socket. Python standard library only. |
+| `haven_admin_agent.py` | Root service on a Unix socket. Python standard library only. |
 | `haven-admin` | CLI client for the same socket. Run it with `sudo`. |
 | `haven-admin-agent.service` | systemd unit template. `@HAVEN_APP_DIR@` is the trusted checkout. |
-| `test-haven-admin-agent` | Offline tests: real socket, fake persona scripts, no root or Docker. |
+| `test_haven_admin_agent.py` | Offline tests: real socket, fake persona scripts, no root or Docker. |
 
 ## Boundary
 
@@ -113,5 +113,5 @@ job id at once.
 ## Tests
 
 ```bash
-python3 admin/agent/test-haven-admin-agent
+python3 admin/agent/test_haven_admin_agent.py
 ```

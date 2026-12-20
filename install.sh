@@ -1120,7 +1120,7 @@ ensure_admin_identity || true
 # config, so `up -d` recreates haven-admin. Unusable hash = console not deployed.
 HAVEN_ADMIN_CODE_SHA=""
 if [[ -n "${HAVEN_ADMIN_UID:-}" ]]; then
-  HAVEN_ADMIN_CODE_SHA="$(sha256sum "$APP_DIR/admin/web/haven-admin-web" 2>/dev/null | cut -d' ' -f1)"
+  HAVEN_ADMIN_CODE_SHA="$(sha256sum "$APP_DIR/admin/web/haven_admin_web.py" 2>/dev/null | cut -d' ' -f1)"
   [[ "$HAVEN_ADMIN_CODE_SHA" =~ ^[0-9a-f]{64}$ ]] || { warn "Cannot hash the console source; the console is not deployed."; HAVEN_ADMIN_CODE_SHA=""; HAVEN_ADMIN_UID=""; HAVEN_ADMIN_GID=""; }
 fi
 export HAVEN_ADMIN_UID HAVEN_ADMIN_GID
