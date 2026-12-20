@@ -305,26 +305,23 @@ PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor 
 ENC_BASE_FAILED=$FAILED; ENC_BASE_WARNED=$WARNED
 pk alpha '0:unencrypted'
 PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-none "$DECL"
-grep -q 'Persona alpha is unencrypted\.' "$OUT" && pass "no marker: persona reported unencrypted" ||
-  fail "no marker: persona not reported unencrypted"
-[[ "$FAILED" == "$ENC_BASE_FAILED" && "$WARNED" == "$ENC_BASE_WARNED" ]] &&
-  pass "no marker: no new warning or failure" || fail "no marker: counts changed"
+if grep -q 'Persona alpha is unencrypted\.' "$OUT"; then pass "no marker: persona reported unencrypted"; else fail "no marker: persona not reported unencrypted"; fi
+if [[ "$FAILED" == "$ENC_BASE_FAILED" && "$WARNED" == "$ENC_BASE_WARNED" ]]; then
+  pass "no marker: no new warning or failure"; else fail "no marker: counts changed"; fi
 
 : > "$MARKER"
 touch "$PK_DIR/units-enabled"
 pk device '0:programmed'
 pk alpha '0:encrypted'
 PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-ok "$DECL"
-grep -q 'Persona alpha is encrypted and its key is present' "$OUT" && pass "marker: encrypted persona passes" ||
-  fail "marker: encrypted persona not reported"
-grep -q 'device key is programmed' "$OUT" && pass "marker: device key reported programmed" ||
-  fail "marker: device key not reported"
-[[ "$FAILED" == "$ENC_BASE_FAILED" ]] && pass "marker: no failure when healthy" || fail "marker: unexpected failure"
+if grep -q 'Persona alpha is encrypted and its key is present' "$OUT"; then pass "marker: encrypted persona passes"; else fail "marker: encrypted persona not reported"; fi
+if grep -q 'device key is programmed' "$OUT"; then pass "marker: device key reported programmed"; else fail "marker: device key not reported"; fi
+if [[ "$FAILED" == "$ENC_BASE_FAILED" ]]; then pass "marker: no failure when healthy"; else fail "marker: unexpected failure"; fi
 # A marker that is a symlink is unsafe, as provisioning also refuses it.
 rm -f "$MARKER"; ln -s "$WORK" "$MARKER"
 PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-link "$DECL"
-grep -q 'marker is not a root-owned regular file' "$OUT" && [[ "$FAILED" -gt "$ENC_BASE_FAILED" ]] &&
-  pass "symlinked marker: reported as a failure" || fail "symlinked marker not reported"
+if grep -q 'marker is not a root-owned regular file' "$OUT" && [[ "$FAILED" -gt "$ENC_BASE_FAILED" ]]; then
+  pass "symlinked marker: reported as a failure"; else fail "symlinked marker not reported"; fi
 rm -f "$MARKER"; : > "$MARKER"
 
 expect_fail() { # <label> <pattern>
@@ -347,8 +344,8 @@ expect_fail "device key not programmed" 'device key is missing or not programmed
 pk device '0:programmed'
 rm -f "$PK_DIR/units-enabled"
 PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-units "$DECL"
-[[ "$FAILED" == "$((ENC_BASE_FAILED + 2))" ]] && grep -q 'haven-persona-keys.service is not enabled' "$OUT" &&
-  pass "boot units not enabled: one failure per unit" || fail "boot units not enabled: not reported as two failures"
+if [[ "$FAILED" == "$((ENC_BASE_FAILED + 2))" ]] && grep -q 'haven-persona-keys.service is not enabled' "$OUT"; then
+  pass "boot units not enabled: one failure per unit"; else fail "boot units not enabled: not reported as two failures"; fi
 
 # No run printed the sentinel key bytes or any tool output.
 if grep -rqF -- "$SENTINEL" "$WORK"/out.enc-* ; then

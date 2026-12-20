@@ -26,7 +26,8 @@ source "$script_dir/lib/haven-env.sh"
 data="$HAVEN_DATA_DIR"
 [[ "$data" != / && -d "$data" && ! -L "$data" ]] ||
   die "HAVEN_DATA_DIR must be an existing directory and not a symlink."
-[[ "$(stat -c '%u' -- "$data")" == 0 ]] && (( (8#$(stat -c '%a' -- "$data") & 022) == 0 )) ||
+if [[ "$(stat -c '%u' -- "$data")" != 0 ]] || (( (8#$(stat -c '%a' -- "$data") & 022) != 0 )); then
   die "HAVEN_DATA_DIR must be owned and writable only by root."
+fi
 
 exec python3 -IB "$script_dir/persona-keys.py" unlock "$data"

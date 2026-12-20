@@ -1136,29 +1136,26 @@ rc=0
 run_install ok "$WORK/pb-fresh.log" "$SYSD" "$INSTALL_ARGV" "$ROOT_PATH" || rc=$?
 check "root run with the persona boot units exits 0" "0" "$rc"
 for u in "$PK_UNIT" "$PS_UNIT"; do
-  cmp -s "$REPO/deploy/$u" "$SYSD/$u" && ok "$u installed byte-identical" || bad "$u not installed"
+  if cmp -s "$REPO/deploy/$u" "$SYSD/$u"; then ok "$u installed byte-identical"; else bad "$u not installed"; fi
   check "$u has mode 0644" "644" "$(stat -c '%a' "$SYSD/$u" 2>/dev/null)"
-  grep -qxF "enable $u" "$SYSTEMCTL_ARGV" && ok "$u enabled" || bad "$u not enabled"
-  [[ -e "$WORK/sysstate/$u.enabled" ]] && ok "$u reports enabled" || bad "$u does not report enabled"
+  if grep -qxF "enable $u" "$SYSTEMCTL_ARGV"; then ok "$u enabled"; else bad "$u not enabled"; fi
+  if [[ -e "$WORK/sysstate/$u.enabled" ]]; then ok "$u reports enabled"; else bad "$u does not report enabled"; fi
   if grep -Eq "^(start|restart) $u|^enable --now $u" "$SYSTEMCTL_ARGV"; then
     bad "$u was started (it must only be enabled)"
   else
     ok "$u was not started"
   fi
 done
-grep -q 'EVENT .*event=persona_boot_units_installed' "$INSTALL_LOG" && ok "persona_boot_units_installed logged" ||
-  bad "persona_boot_units_installed not logged"
-grep -Eq '(^|[[:space:]])sudo([[:space:]]|$)' "$INSTALL_ARGV" "$SYSTEMCTL_ARGV" && bad "sudo used" || ok "no sudo used"
+if grep -q 'EVENT .*event=persona_boot_units_installed' "$INSTALL_LOG"; then ok "persona_boot_units_installed logged"; else bad "persona_boot_units_installed not logged"; fi
+if grep -Eq '(^|[[:space:]])sudo([[:space:]]|$)' "$INSTALL_ARGV" "$SYSTEMCTL_ARGV"; then bad "sudo used"; else ok "no sudo used"; fi
 
 # Non-root: nothing installed, one warning, exit 0.
 rm -f "$SYSD/$PK_UNIT" "$SYSD/$PS_UNIT"; : > "$SYSTEMCTL_ARGV"; : > "$INSTALL_LOG"
 rc=0
 run_install ok "$WORK/pb-nonroot.log" "$SYSD" "$INSTALL_ARGV" || rc=$?
 check "non-root run exits 0" "0" "$rc"
-[[ ! -e "$SYSD/$PK_UNIT" && ! -e "$SYSD/$PS_UNIT" ]] && ok "non-root run installs no persona unit" ||
-  bad "non-root run installed a persona unit"
-grep -q 'EVENT .*event=persona_boot_units_failed .*reason=not_root' "$INSTALL_LOG" && ok "reason=not_root logged" ||
-  bad "reason=not_root not logged"
+if [[ ! -e "$SYSD/$PK_UNIT" && ! -e "$SYSD/$PS_UNIT" ]]; then ok "non-root run installs no persona unit"; else bad "non-root run installed a persona unit"; fi
+if grep -q 'EVENT .*event=persona_boot_units_failed .*reason=not_root' "$INSTALL_LOG"; then ok "reason=not_root logged"; else bad "reason=not_root not logged"; fi
 
 # Persona encryption in use but python3-cryptography missing: fail before
 # changing anything. Fixtures relocate the marker only with the test flag.
@@ -1176,8 +1173,8 @@ rc=0
 HAVEN_PERSONA_ENCRYPTION_TEST=1 HAVEN_PERSONA_ENCRYPTION="$WORK/enc-marker" HAVEN_PERSONA_KEYS="$WORK/enc-keys" \
   run_install ok "$WORK/pb-nocrypto.log" "$SYSD" "$INSTALL_ARGV" "$BIN_NOCRYPTO:$ROOT_PATH" || rc=$?
 check "marker present and python3-cryptography missing: install fails closed" "1" "$rc"
-grep -q 'python3-cryptography is missing' "$WORK/pb-nocrypto.log" && ok "the missing package is named" || bad "missing package not named"
-[[ ! -s "$SYSTEMCTL_ARGV" ]] && ok "nothing was changed before the refusal" || bad "systemctl ran before the refusal"
+if grep -q 'python3-cryptography is missing' "$WORK/pb-nocrypto.log"; then ok "the missing package is named"; else bad "missing package not named"; fi
+if [[ ! -s "$SYSTEMCTL_ARGV" ]]; then ok "nothing was changed before the refusal"; else bad "systemctl ran before the refusal"; fi
 # Without the marker and key store the package is not required (Jarvis today).
 rc=0
 HAVEN_PERSONA_ENCRYPTION_TEST=1 HAVEN_PERSONA_ENCRYPTION="$WORK/no-marker" HAVEN_PERSONA_KEYS="$WORK/no-keys" \
