@@ -37,6 +37,9 @@
 #       nothing. A persona named admin, a shared UID/GID, a reserved UID, an
 #       extra group or a login shell is refused: no account is created, the
 #       IDs are empty, the directory is root:root and admin-agent.env removed
+#   (k) service entry points (#372): every ExecStart script of each unit file
+#       install.sh installs exists and equals a pinned list; a rename is an
+#       owner decision
 #
 #   Against an install.sh without the wiring (the base commit) cases (a)-(c)
 #   and (h) fail.
@@ -883,6 +886,54 @@ reset_nss
 FLOCK_ID_RC=1 refuse_case lock_busy
 reset_admin
 reset_nss
+
+# ---------------------------------------------------------------------------
+# (k) service entry points are pinned (#372). Every unit file that install.sh
+# installs (found by its name in install.sh, so a new install is covered
+# automatically) must run a script that exists and is in the pinned list.
+# Renaming a unit's entry file breaks the unit during a deploy.
+PINNED_ENTRY_POINTS='
+haven-admin-agent.service admin/agent/haven_admin_agent.py
+haven-backup-capture.service backup/backup-containers.sh
+haven-backup-capture.service backup/backup.sh
+haven-backup-check.service backup/backup.sh
+haven-backup-upload.service backup/backup.sh
+haven-backup.service backup/backup.sh
+haven-canvas.service scripts/canvas-runtime.sh
+haven-check.service backup/backup.sh
+haven-deploy@.service scripts/deploy-instance.sh
+haven-docker-prune.service scripts/prune-docker-cache.sh
+haven-firewall.service scripts/sandbox-firewall.sh
+haven-persona-keys.service scripts/persona-unlock-boot.sh
+haven-persona-start.service scripts/persona-reconcile.sh
+haven-tls-check.service scripts/tls-audit.sh
+haven-tls-check.service scripts/tls-check.sh
+'
+found_entries=""
+while IFS= read -r unit_file; do
+  uname="$(basename "$unit_file")"
+  grep -qF -- "$uname" "$REPO/install.sh" || continue
+  while IFS= read -r rel; do
+    found_entries+="${uname} ${rel}"$'\n'
+  done < <(grep -E '^ExecStart(Pre)?=' "$unit_file" |
+    grep -oE '(@HAVEN_APP_DIR@|__REPO_DIR__|/opt/haven)/[^[:space:]]+' |
+    sed -E 's#^(@HAVEN_APP_DIR@|__REPO_DIR__|/opt/haven)/##' | sort -u)
+done < <(cd "$REPO" && find . -name '*.service' -not -path './.git/*' | sed 's#^\./##' | sort | sed "s#^#$REPO/#")
+found_entries="$(printf '%s' "$found_entries" | sort -u)"
+pinned_sorted="$(printf '%s' "$PINNED_ENTRY_POINTS" | sed '/^$/d' | sort -u)"
+missing_entries=""
+while read -r uname rel; do
+  [[ -n "$uname" ]] || continue
+  [[ -f "$REPO/$rel" ]] || missing_entries+=" ${uname}:${rel}"
+done <<< "$found_entries"
+if [[ -z "$missing_entries" && "$found_entries" == "$pinned_sorted" && -n "$found_entries" ]]; then
+  ok "(k) service entry points exist and match the pinned list"
+else
+  bad "(k) service entry points differ from the pinned list. Renaming a unit's entry file is an owner decision (see #372); deploys re-render units and a renamed script breaks the service. Missing files:${missing_entries:- none}. Found:
+${found_entries}
+Pinned:
+${pinned_sorted}"
+fi
 
 # ---------------------------------------------------------------------------
 echo
