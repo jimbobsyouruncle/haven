@@ -249,6 +249,7 @@
 - scripts/persona-hermes.sh - Manage one provisioned persona Compose project from a trusted operator declaration.
 - scripts/persona-keys.py - Manage per-persona fscrypt keys as root (ADR-0011).
 - scripts/persona-reconcile.sh - Reconcile every operator-reviewed persona declaration during normal deployment.
+- scripts/persona-restore.sh - Restore an archived persona as root (ADR-0009 archive_persona, issue #444).
 - scripts/persona-routes.sh - Regenerate each declared persona's Caddy route file from its reviewed app
 - scripts/persona-unlock-boot.sh - FILE: scripts/persona-unlock-boot.sh
 - scripts/provision-persona.sh - Provision and verify a dedicated Haven persona identity and storage as root.
@@ -315,6 +316,7 @@
 - scripts/test-persona-keys.py - Offline unit tests for the persona key wrapping in persona-keys.py (ADR-0011).
 - scripts/test-persona-launcher.sh - Offline launcher and deployment-reconcile checks for declared persona apps.
 - scripts/test-persona-network.sh - Run only on a disposable CI Docker host. The firewall remains until teardown
+- scripts/test-persona-restore.sh - Offline fixture for persona-restore.sh (#444). Run as root in a disposable
 - scripts/test-persona-routes.sh - Offline checks for scripts/persona-routes.sh. Docker, curl and the
 - scripts/test-pr-update-train.py - Offline tests for .github/workflows/pr-update-train.yml.
 - scripts/test-provision-persona.sh - Run as root in a disposable environment. Account mutations use only fixtures.
