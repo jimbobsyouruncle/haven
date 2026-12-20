@@ -204,6 +204,10 @@ check_persona_reservations() {
        grep -Eq '^persona_identities[[:space:]]*:[[:space:]]*incomplete$' "$root/MANIFEST.txt"; then
     warn "Snapshot has incomplete persona identity reservations. Use a verified record for identity recovery."
   fi
+  if [[ -f "$root/MANIFEST.txt" && ! -L "$root/MANIFEST.txt" ]] &&
+     grep -Eq '^persona_skipped[[:space:]]*:[[:space:]]*[a-z][a-z0-9-]*:(locked|unverified)' "$root/MANIFEST.txt"; then
+    warn "Snapshot skipped locked or unverified encrypted personas; their data is not in it (see persona_skipped in MANIFEST.txt)."
+  fi
 }
 
 check_canvas_copy() {
