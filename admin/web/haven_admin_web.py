@@ -36,6 +36,8 @@ AGENT_TIMEOUT = 300
 # before they reach a URL.
 PERSONA_NAME = re.compile(r"[a-z][a-z0-9-]{0,25}")
 APP_NAME = re.compile(r"[a-z][a-z0-9-]{0,15}")
+# <persona>-<UTC timestamp>, an archive directory name (#445). The agent checks it again.
+ARCHIVE_NAME = re.compile(r"([a-z][a-z0-9-]{0,25})-[0-9]{8}T[0-9]{6}Z")
 ROUTE_HOST = re.compile(r"[a-z][a-z0-9-]{0,62}")
 DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
 RESERVED_PERSONAS = ("backup", "canvas", "deploy", "hermes", "ollama", "webui")
@@ -70,6 +72,9 @@ FORMS = {
     "/credential-reset": ("app_credential_reset", frozenset({"csrf", "persona"})),
     # The owner types the password (#352). The agent sets it like a reset and returns no value.
     "/credential-set": ("app_credential_set", frozenset({"csrf", "persona", "password", "again"})),
+    # Restore an archive (#445). Posted only from its confirmation page. It deletes nothing,
+    # so by the owner's decision it needs no password re-entry.
+    "/restore": ("restore_persona", frozenset({"csrf", "archive", "confirm"})),
     # A read: starts one doctor.sh run as a job. No persona, no field but the token.
     "/doctor": ("doctor", frozenset({"csrf"})),
 }
@@ -88,6 +93,7 @@ STEP_LABELS = {
     "reconcile": "Start apps and apply the internet setting",
     "routes": "Write routes and reload Caddy",
     "doctor": "Run doctor.sh",
+    "restore": "Move the archive's data and declaration back and check the persona",
     "archive": "Remove containers, route and network, then move the data into the archive",
 }
 # The owner-only restore and backup removal steps.
@@ -190,6 +196,13 @@ def valid_persona(value):
     return value
 
 
+def valid_archive(value):
+    match = ARCHIVE_NAME.fullmatch(value)
+    if not match or match.group(1) in RESERVED_PERSONAS:
+        raise FormError("Pick an archive from the Archived personas page.")
+    return value
+
+
 def valid_apps(values, catalog):
     if not values:
         raise FormError("Pick at least one app. Disabling a persona is a separate step.")
@@ -240,6 +253,8 @@ def build_request(path, fields, catalog, current=None):
     request = {"op": op}
     if "persona" in allowed:
         request["persona"] = valid_persona(one(fields, "persona"))
+    if "archive" in allowed:
+        request["archive"] = valid_archive(one(fields, "archive"))
     if path in CREDENTIAL_PATHS:
         request["app"] = "files"
     if "password" in allowed:
@@ -551,7 +566,7 @@ def render_confirm(domain, path, persona, app, csrf, nav=()):
             "and declaration move into a new root-only directory, <code>persona-archive/"
             f"{e(persona)}-&lt;UTC time&gt;/</code> in the Haven data directory. The persona disappears from "
             "this console.</p>"
-            "<p><strong>No persona data is deleted.</strong> Restoring it is an owner step on the host.</p>"
+            "<p><strong>No persona data is deleted.</strong> You can bring it back from <strong>Archived personas</strong>.</p>"
             "<p><strong>Backups still hold this persona's data</strong> until their retention expires, about "
             "six months. Removing it from backups is also an owner step on the host. See "
             f'<a href="{e(ARCHIVE_GUIDE)}" target="_blank" rel="noopener noreferrer">Archive or restore a '
@@ -638,6 +653,7 @@ ICONS = {
     "close": '<path d="M6 6l12 12M18 6 6 18"/>',
     "chevron": '<path d="m9 6 6 6-6 6"/>',
     "globe": '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>',
+    "archive": '<rect x="3" y="4" width="18" height="4"/><path d="M5 8v11h14V8M10 12h4"/>',
     "check": '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
 }
 
@@ -669,6 +685,7 @@ def sidebar(personas, active, selected):
         + item("personas", "/#personas", "Personas", "personas")
         + (f'<li><ul class="nav-sub" aria-label="Personas">{subs}</ul></li>' if subs else "")
         + item("create", "/#create", "Create persona", "create")
+        + item("archives", "/archives", "Archived personas", "archive")
         + item("shared", "/#shared", "Shared services", "shared")
         + item("system", "/system", "System health", "health")
         + "</ul></nav>")
@@ -708,6 +725,78 @@ def page(domain, title, body, refresh=False, heading=None, active="dashboard", p
 </body>
 </html>
 """
+
+
+def human_size(count):
+    size = float(count)
+    for unit in ("bytes", "KiB", "MiB", "GiB"):
+        if size < 1024 or unit == "GiB":
+            return f"{int(size)} bytes" if unit == "bytes" else f"{size:.1f} {unit}"
+        size /= 1024
+
+
+def archive_entries(result):
+    """The archives the agent reported, each field checked again; anything else is dropped."""
+    out = []
+    for item in (result or {}).get("archives", []) if isinstance(result, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        name, persona, when, size = (item.get(k) for k in ("archive", "persona", "archived", "size"))
+        match = ARCHIVE_NAME.fullmatch(name) if isinstance(name, str) else None
+        if not match or match.group(1) != persona or persona in RESERVED_PERSONAS or type(size) is not int \
+                or not isinstance(when, str) or not re.fullmatch(r"[0-9T:Z-]{20}", when):
+            continue
+        out.append({"archive": name, "persona": persona, "archived": when.replace("T", " ").rstrip("Z") + " UTC",
+                    "size": size, "encrypted": item.get("encrypted") is True})
+    return out
+
+
+def render_archives(domain, archives, in_use, csrf, error=None, nav=()):
+    """The Archived personas page: one row per archive, Rehydrate and a disabled permanent delete."""
+    banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
+    if not archives:
+        body = ('<p class="empty">No archived personas. Archive a disabled persona from its page and it '
+                'appears here, ready to rehydrate.</p>')
+    else:
+        rows = []
+        for item in archives:
+            name = item["archive"]
+            taken = item["persona"] in in_use
+            if taken:
+                rehydrate = (f'<button type="button" disabled aria-describedby="why-{e(name)}">Rehydrate</button>'
+                             f'<span class="hint" id="why-{e(name)}">A persona named {e(item["persona"])} '
+                             "already exists.</span>")
+            else:
+                rehydrate = f'<a class="button" href="/restore?archive={e(urllib.parse.quote(name))}">Rehydrate</a>'
+            rows.append(
+                f'<tr><th scope="row">{e(item["persona"])}</th><td data-label="Archived">{e(item["archived"])}</td>'
+                f'<td data-label="Size">{e(human_size(item["size"]))}</td>'
+                f'<td data-label="Encrypted">{badge("encrypted", "ok") if item["encrypted"] else badge("not encrypted", "muted")}</td>'
+                f'<td data-label="Actions">{rehydrate} '
+                '<button type="button" disabled aria-describedby="why-delete">Delete permanently</button> '
+                '<span class="hint" id="why-delete">Coming with #410</span></td></tr>')
+        body = ('<table class="personas"><thead><tr><th scope="col">Persona</th><th scope="col">Archived</th>'
+                '<th scope="col">Size</th><th scope="col">Encrypted</th><th scope="col">Actions</th></tr></thead>'
+                f'<tbody>{"".join(rows)}</tbody></table>')
+    return page(domain, "Haven admin: archived personas", (
+        f'{banner}<p>An archive holds a persona\'s data and declaration, moved out of service and kept. '
+        "Rehydrating brings it back <strong>disabled</strong>; re-enable it from its page to start its apps. "
+        f"Backups also hold archived data until their retention expires.</p>{body}"),
+        heading="Archived personas", active="archives", personas=nav)
+
+
+def render_restore_confirm(domain, archive, csrf, nav=()):
+    persona = ARCHIVE_NAME.fullmatch(archive).group(1)
+    fields = hidden("csrf", csrf) + hidden("archive", archive) + hidden("confirm", "yes")
+    return page(domain, "Haven admin: confirm", (
+        f'<h2>{e(f"Rehydrate {persona}?")}</h2>'
+        f"<p>The archive <code>{e(archive)}</code> is renamed back into place, with its owners and modes kept, "
+        "and its declaration returns. Provisioning then checks the persona.</p>"
+        f"<p>{e(persona)} comes back <strong>disabled</strong>: no app runs until you re-enable it from its page. "
+        "<strong>Nothing is deleted</strong>, and a failure leaves the archive where it is so you can retry.</p>"
+        f'<form method="post" action="/restore" class="panel">{fields}'
+        f'<button type="submit">Rehydrate {e(persona)}</button> <a href="/archives">Cancel</a></form>'),
+        heading="Confirm", active="archives", personas=nav)
 
 
 def render_page(domain, personas, selected, error=None, catalog=None, csrf=None, preselect=None):
@@ -771,8 +860,16 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         else:
             parts.append('<p>Fix the cause and archive the persona again: the archive resumes where it stopped.</p>')
         parts.append('<p class="hint">Backups still hold its data until their retention expires, about six '
-                     f'months. <a href="{e(ARCHIVE_GUIDE)}" target="_blank" rel="noopener noreferrer">Restore '
-                     'it or remove it from backups</a> as an owner step on the host.</p>')
+                     f'months. <a href="/archives">Rehydrate it</a> from Archived personas, or <a href="{e(ARCHIVE_GUIDE)}" '
+                     'target="_blank" rel="noopener noreferrer">remove it from backups</a> as an owner step on the host.</p>')
+    elif job.get("op") == "restore_persona" and state in ("succeeded", "failed"):
+        if state == "succeeded" and persona:
+            parts.append(f'<p>{e(persona)} is back and <strong>disabled</strong>. Open its page and choose '
+                         f'<strong>Re-enable</strong> to start its apps.</p>'
+                         f'<p><a class="button" href="/?persona={urllib.parse.quote(persona)}">Open {e(persona)}</a></p>')
+        else:
+            parts.append('<p>The archive was left in place. Fix the cause and rehydrate it again: the restore '
+                         'resumes where it stopped.</p>')
     elif state == "succeeded" and job.get("op") == "disable_persona":
         parts.append(f'<p>{e(persona)} is disabled. Its data is kept. Re-enable it from the console.</p>')
     elif state == "succeeded" and isinstance(entry, dict):
@@ -787,6 +884,8 @@ def render_job(domain, job, entry=None, error=None, nav=()):
     elif error:
         parts.append(f'<p class="banner" role="alert">{e(error)}</p>')
     back = f"/?persona={urllib.parse.quote(persona)}" if persona and not (archived and state == "succeeded") else "/"
+    if job.get("op") == "restore_persona":
+        back = "/archives"
     parts.append(f'<p><a href="{e(back)}">Back to the console</a></p>')
     # A persona's job belongs to that persona's sidebar item while it is listed.
     listed = persona in nav
@@ -1032,7 +1131,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         persona = job.get("persona") if job else None
         # An archived persona has no status and no app links.
         if job and job.get("state") == "succeeded" and isinstance(persona, str) and PERSONA_NAME.fullmatch(persona) \
-                and persona not in RESERVED_PERSONAS and job.get("op") != "archive_persona":
+                and persona not in RESERVED_PERSONAS and job.get("op") not in ("archive_persona", "restore_persona"):
             try:
                 entry = self.agent({"op": "status", "persona": persona})
                 entry = entry if isinstance(entry, dict) else None
@@ -1058,6 +1157,45 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 backup = result
         token, csrf_cookie = self.csrf()
         return self.respond(status, render_system(self.server.domain, deploy, backup, token, error, nav),
+                            "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
+
+    def archives(self, error=None, status=200):
+        """The Archived personas page. Reads only."""
+        archives, in_use = [], set()
+        try:
+            archives = archive_entries(self.agent({"op": "list_archives"}))
+            in_use = {p.get("persona") for p in (self.agent({"op": "list"}) or {}).get("personas", [])
+                      if isinstance(p, dict)}
+        except AgentError as failure:
+            error = error or str(failure)
+        except (AttributeError, TypeError):
+            error = error or "The admin agent sent an invalid response."
+        token, csrf_cookie = self.csrf()
+        return self.respond(status, render_archives(self.server.domain, archives, in_use, token, error,
+                                                    self.nav_names()),
+                            "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
+
+    def restore_confirm(self, query):
+        """GET: the confirmation page for one archive. Nothing changes."""
+        params = urllib.parse.parse_qs(query, max_num_fields=4)
+        archive = (params.get("archive") or [""])[0]
+        try:
+            valid_archive(archive)
+            listed = {a["archive"]: a for a in archive_entries(self.agent({"op": "list_archives"}))}
+            if archive not in listed:
+                raise FormError("No such archive.")
+            names = {p.get("persona") for p in (self.agent({"op": "list"}) or {}).get("personas", [])
+                     if isinstance(p, dict)}
+            if listed[archive]["persona"] in names:
+                raise FormError("A persona with that name already exists.")
+        except FormError as error:
+            return self.archives(error=str(error), status=400)
+        except AgentError as failure:
+            return self.archives(error=str(failure), status=failure.status)
+        except (AttributeError, TypeError):
+            return self.archives(error="The admin agent sent an invalid response.", status=502)
+        token, csrf_cookie = self.csrf()
+        return self.respond(200, render_restore_confirm(self.server.domain, archive, token, self.nav_names()),
                             "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
 
     def static(self, path):
@@ -1111,6 +1249,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.job(parsed.query)
         if parsed.path == "/system":
             return self.system()
+        if parsed.path == "/archives":
+            return self.archives()
+        if parsed.path == "/restore":
+            return self.restore_confirm(parsed.query)
         if parsed.path == "/credential-set":
             return self.credential_set(parsed.query)
         if parsed.path in CONFIRM:
@@ -1188,8 +1330,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.credential_saved(request["persona"], result)
                 return self.credential(request["persona"], result, path == "/credential-reset")
         except FormError as error:
+            if path == "/restore":
+                return self.archives(error=str(error), status=400)
             return self.home(error=str(error), status=400)
         except AgentError as failure:
+            if path == "/restore":
+                return self.archives(error=str(failure), status=failure.status)
             if path == "/doctor":
                 return self.system(error=str(failure), status=failure.status)
             return self.home(requested, error=str(failure), status=failure.status)
@@ -1197,6 +1343,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
             if path == "/doctor":
                 return self.system(error="The admin agent sent an invalid response.", status=502)
+            if path == "/restore":
+                return self.archives(error="The admin agent sent an invalid response.", status=502)
             return self.home(requested, error="The admin agent sent an invalid response.", status=502)
         return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
 

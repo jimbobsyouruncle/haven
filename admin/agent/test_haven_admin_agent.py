@@ -40,6 +40,10 @@ fi
 exit 0
 """
 
+# persona-restore.sh (#445): records its argv like the other fakes; --list prints list.out.
+FAKE_RESTORE = FAKE_SCRIPT.replace(
+    'echo "API_TOKEN', '[ "${1:-}" = --list ] && { [ -e "$here/fail-$name" ] && exit 3; cat "$here/list.out"; exit 0; }\necho "API_TOKEN', 1)
+
 FAKE_APP_CHECK = """import sys
 print("hermes hermes 4 192.0.2.4 8501")
 print("files files 2 192.0.2.2 8080")
@@ -111,9 +115,10 @@ class AgentTests(unittest.TestCase):
         self.root = root
         self.scripts = root / "app/scripts"
         self.scripts.mkdir(parents=True)
-        for name in ("provision-persona.sh", "persona-hermes.sh", "persona-routes.sh", "persona-archive.sh"):
+        for name in ("provision-persona.sh", "persona-hermes.sh", "persona-routes.sh", "persona-archive.sh",
+                     "persona-restore.sh"):
             path = self.scripts / name
-            path.write_text(FAKE_SCRIPT)
+            path.write_text(FAKE_RESTORE if name == "persona-restore.sh" else FAKE_SCRIPT)
             path.chmod(0o755)
         (self.scripts / "persona-app-check.py").write_text(FAKE_APP_CHECK)
         for app, routed in (("hermes", True), ("files", True), ("sample-web", False)):
@@ -533,6 +538,128 @@ class AgentTests(unittest.TestCase):
         finally:
             os.close(fd)
         self.assertEqual(self.calls(), ["persona-archive.sh test"])
+
+    # archives (#445) --------------------------------------------------------
+    ARCHIVE = "test-20261219T120000Z"
+
+    def archive_dir(self, name=ARCHIVE):
+        path = self.root / "data/persona-archive" / name
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def test_list_archives_runs_only_the_list_flag_and_checks_every_line(self):
+        (self.scripts / "list.out").write_text(
+            f"{self.ARCHIVE}\ttest\t2026-12-19T12:00:00Z\t4096\tyes\n"
+            "work-20261101T010203Z\twork\t2026-11-01T01:02:03Z\t10\tno\n"
+            "persona-restore: noise on stderr\n"
+            "../x-20261219T120000Z\tx\t2026-12-19T12:00:00Z\t1\tno\n"       # path characters
+            "test-20261219T120000Z\twork\t2026-12-19T12:00:00Z\t1\tno\n"      # name and persona disagree
+            "canvas-20261219T120000Z\tcanvas\t2026-12-19T12:00:00Z\t1\tno\n"  # reserved
+            "<b>-20261219T120000Z\t<b>\t2026-12-19T12:00:00Z\t1\tno\n")
+        response = self.call(op="list_archives")
+        self.assertTrue(response["ok"], response)
+        self.assertEqual(response["result"], {"archives": [
+            {"archive": self.ARCHIVE, "persona": "test", "archived": "2026-12-19T12:00:00Z", "size": 4096,
+             "encrypted": True},
+            {"archive": "work-20261101T010203Z", "persona": "work", "archived": "2026-11-01T01:02:03Z",
+             "size": 10, "encrypted": False}]})
+        self.assertEqual(self.calls(), ["persona-restore.sh --list"])
+        for fields in ({"archive": self.ARCHIVE}, {"path": "/"}):
+            self.assertEqual(self.call(op="list_archives", **fields)["error"], "bad_request")
+        self.assertEqual(self.calls(), ["persona-restore.sh --list"])
+        # No archives: an empty list. A failing script: a refusal, no output echoed.
+        (self.scripts / "list.out").write_text("")
+        self.assertEqual(self.call(op="list_archives")["result"], {"archives": []})
+        (self.scripts / "fail-persona-restore.sh").touch()
+        response = self.call(op="list_archives")
+        self.assertEqual((response["ok"], response["error"]), (False, "failed"))
+        self.assertNotIn("failed step", json.dumps(response))
+
+    def test_restore_runs_only_the_restore_script_with_the_archive_name(self):
+        self.archive_dir()
+        response = self.call(op="restore_persona", archive=self.ARCHIVE, client="192.0.2.9")
+        self.assertTrue(response["ok"], response)
+        job = self.wait_job(response["result"]["job"])
+        self.assertEqual((job["state"], job["op"], job["persona"]), ("succeeded", "restore_persona", "test"))
+        self.assertEqual([(s["name"], s["state"]) for s in job["steps"]], [("restore", "succeeded")])
+        self.assertEqual(self.calls(), [f"persona-restore.sh {self.ARCHIVE}"])
+        self.assertEqual((self.scripts / "persona-restore.sh.stdin").read_text(), "")
+        self.assertEqual(self.docker_calls(), [])
+        self.assertNotIn("supersecretvalue123", "\n".join(job["steps"][0]["output"]))
+        audit = [l for l in self.audit_lines() if l["op"] == "restore_persona"]
+        self.assertEqual([l["result"] for l in audit], [f"accepted job={job['id']}", f"succeeded job={job['id']}"])
+        for line in audit:
+            self.assertEqual((line["args"], line["client"]), ({"archive": self.ARCHIVE}, "192.0.2.9"))
+        self.assertNotIn("supersecretvalue123", self.cfg.audit_log.read_text())
+
+    def test_restore_needs_no_reauth_window_by_decision(self):
+        # Owner decision on #445: restore deletes nothing and needs no password re-entry.
+        self.assertNotIn("restore_persona", agent.FRESH_OPS)
+        self.assertNotIn("list_archives", agent.FRESH_OPS)
+
+    def test_restore_refusals_run_nothing(self):
+        self.archive_dir()
+        self.archive_dir("hermes-20261219T120000Z")
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        (self.root / "data/persona-archive/file-20261219T120000Z").write_text("not a directory")
+        (self.root / "data/persona-archive/link-20261219T120000Z").symlink_to(self.root)
+        cases = [
+            ({"archive": self.ARCHIVE}, "conflict"),                     # name in use
+            ({"archive": "ghost-20261219T120000Z"}, "not_found"),        # unknown archive
+            ({"archive": "file-20261219T120000Z"}, "not_found"),         # not a directory
+            ({"archive": "link-20261219T120000Z"}, "not_found"),         # a symlink
+            ({"archive": "hermes-20261219T120000Z"}, "invalid_field"),   # reserved persona
+            ({"archive": "../test-20261219T120000Z"}, "invalid_field"),
+            ({"archive": "x/../test-20261219T120000Z"}, "invalid_field"),
+            ({"archive": "/etc/passwd"}, "invalid_field"),
+            ({"archive": "test-20261219T120000Z/"}, "invalid_field"),
+            ({"archive": "test-20261219T120000Z\n"}, "invalid_field"),
+            ({"archive": "test-20261219T120000Z extra"}, "invalid_field"),
+            ({"archive": "test-2026121T120000Z"}, "invalid_field"),
+            ({"archive": "Test-20261219T120000Z"}, "invalid_field"),
+            ({"archive": "-rf-20261219T120000Z"}, "invalid_field"),
+            ({"archive": "--list"}, "invalid_field"),
+            ({"archive": ""}, "invalid_field"),
+            ({"archive": None}, "invalid_field"),
+            ({"archive": [self.ARCHIVE]}, "invalid_field"),
+            ({"archive": 5}, "invalid_field"),
+            ({}, "bad_request"),
+            ({"archive": self.ARCHIVE, "persona": "test"}, "bad_request"),
+            ({"archive": self.ARCHIVE, "path": "/srv"}, "bad_request"),
+        ]
+        for fields, code in cases:
+            with self.subTest(fields=fields):
+                response = self.call(op="restore_persona", **fields)
+                self.assertEqual((response["ok"], response["error"]), (False, code))
+        self.assertEqual(self.calls(), [])
+        self.assertNotIn("../test", self.cfg.audit_log.read_text())
+        # Deletion is still not an operation (#410).
+        for op in ("delete_archive", "purge_archive", "delete_persona"):
+            self.assertEqual(self.call(op=op, archive=self.ARCHIVE)["error"], "unknown_op")
+
+    def test_restore_failure_and_lock(self):
+        self.archive_dir()
+        (self.scripts / "fail-persona-restore.sh").touch()
+        job = self.wait_job(self.call(op="restore_persona", archive=self.ARCHIVE)["result"]["job"])
+        self.assertEqual((job["state"], job["message"]), ("failed", "A step failed."))
+        self.assertIn(("restore_persona", f"failed job={job['id']}"),
+                      [(l["op"], l["result"]) for l in self.audit_lines()])
+        fd = os.open(self.cfg.lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.assertEqual(self.call(op="restore_persona", archive=self.ARCHIVE)["error"], "busy")
+        finally:
+            os.close(fd)
+        self.assertEqual(self.calls(), [f"persona-restore.sh {self.ARCHIVE}"])
+
+    def test_cli_archives_and_restore_requests(self):
+        loader = importlib.machinery.SourceFileLoader("haven_admin_cli", str(HERE / "haven-admin"))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        parse = module.build_parser().parse_args
+        self.assertEqual(module.request_for(parse(["archives"])), {"op": "list_archives"})
+        self.assertEqual(module.request_for(parse(["restore", self.ARCHIVE])),
+                         {"op": "restore_persona", "archive": self.ARCHIVE})
 
     # app credentials (#352) ---------------------------------------------------
     OLD = "old-synthetic-password-0123456789"

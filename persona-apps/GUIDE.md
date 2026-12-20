@@ -157,8 +157,12 @@ Archiving needs the persona to be disabled first.
    shows the result, and the persona disappears from the console. If the job
    fails, fix the cause and archive again: it resumes where it stopped.
 
-The console runs only `persona-archive.sh`. It has no restore button and no
-way to remove the persona from backups. Both stay owner steps on the host, in
+To bring an archive back, open **Archived personas** in the sidebar and choose
+**Rehydrate** on its row. A confirmation page follows, then a job. The persona
+returns **disabled**: open its page and choose **Re-enable** to start its apps,
+with its data intact. Rehydrate is disabled while a persona of that name
+exists. **Delete permanently** shows "Coming with #410". The console has no way
+to remove the persona from backups, which stays an owner step on the host, in
 [step 8](#8-archive-or-restore-a-persona).
 
 ### Check system health
@@ -400,7 +404,8 @@ same archive. Doctor, the backup and the console stop listing the persona.
 hold the persona's data until retention expires, about six months. To keep an
 archive for longer, copy it somewhere safe yourself.
 
-**Restore an archive.** List the archives, then restore one by its directory
+**Restore an archive.** The console's **Archived personas** page runs the same
+script. From the host, list the archives, then restore one by its directory
 name. The persona name must not be in use:
 
 ```bash

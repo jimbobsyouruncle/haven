@@ -86,9 +86,12 @@ def build_parser():
     p = sub.add_parser("archive", help="archive a disabled persona; its data moves to the archive directory")
     p.add_argument("persona")
     p.add_argument("--confirm", required=True, metavar="PERSONA", help="type the persona name again to confirm")
+    sub.add_parser("archives", help="list archived personas")
+    p = sub.add_parser("restore", help="restore an archived persona; it comes back disabled")
+    p.add_argument("archive", metavar="ARCHIVE_NAME", help="<persona>-<UTC timestamp>, as 'archives' shows")
     p = sub.add_parser("reapply-routes", help="regenerate persona browser routes")
     p.add_argument("persona", nargs="?")
-    for name in ("create", "set-apps", "set-internet", "disable", "enable", "archive", "reapply-routes"):
+    for name in ("create", "set-apps", "set-internet", "disable", "enable", "archive", "restore", "reapply-routes"):
         sub.choices[name].add_argument("--no-wait", action="store_true", help="return the job id at once")
     return parser
 
@@ -97,6 +100,10 @@ def request_for(args):
     command = args.command
     if command in ("list", "catalog"):
         return {"op": command}
+    if command == "archives":
+        return {"op": "list_archives"}
+    if command == "restore":
+        return {"op": "restore_persona", "archive": args.archive}
     if command == "status":
         return {"op": "status", "persona": args.persona}
     if command == "job":
