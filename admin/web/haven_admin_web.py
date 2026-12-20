@@ -471,6 +471,24 @@ def enable_form(name, catalog, csrf):
             f'<a class="button" href="{e(query_link("/archive", persona=name))}">Archive persona</a></div>')
 
 
+def reauth_panel(domain, next_path, mode):
+    """The in-page password prompt (#472). It posts straight to the auth service's /auth/reauth.
+
+    Caddy sends that path to the auth service, so this console never receives the password,
+    and nothing here carries one. `next` is where the auth service sends the browser back to;
+    it checks that address again. mode "stay" (script on) hides the prompt once confirmed;
+    "go" returns to `next`.
+    """
+    return (f'<form method="post" action="/auth/reauth" class="panel reauth" data-reauth="{e(mode)}">'
+            f'{hidden("next", f"https://admin.{domain}{next_path}")}'
+            '<p><strong>Confirm your Haven password</strong> to continue. It stays open for a few minutes.</p>'
+            '<label for="reauth-pw">Haven password</label>'
+            '<input id="reauth-pw" name="password" type="password" required maxlength="256" '
+            'autocomplete="current-password">'
+            '<p class="hint bad" role="alert" data-reauth-error hidden></p>'
+            '<button type="submit">Confirm password</button></form>')
+
+
 def password_link(name):
     return (f'<a class="button" href="{e(query_link("/credential-set", persona=name))}">'
             'Set FileBrowser password</a>')
@@ -479,8 +497,7 @@ def password_link(name):
 def render_credential_set(domain, persona, csrf, fresh, nav=()):
     """The form where the owner types FileBrowser's admin password. Nothing here holds a value."""
     if not fresh:
-        body = ('<p>Confirm your Haven password first, then come back to this page: '
-                f'<a href="https://{e(domain)}/auth/reauth?next=https://admin.{e(domain)}/">confirm password</a>.</p>')
+        body = reauth_panel(domain, query_link("/credential-set", persona=persona), "go")
     else:
         body = (f'<form method="post" action="/credential-set" class="panel" autocomplete="off">'
                 f'{hidden("csrf", csrf)}{hidden("persona", persona)}'
@@ -561,7 +578,7 @@ def edit_forms(entry, catalog, csrf):
             f'<a class="button" href="{e(query_link("/disable", persona=name))}">Disable persona</a></div>')
 
 
-def render_confirm(domain, path, persona, app, csrf, nav=()):
+def render_confirm(domain, path, persona, app, csrf, nav=(), fresh=True):
     """The confirmation step for a disable or archive action, worded to say data is kept."""
     if path == "/archive":
         fields = hidden("csrf", csrf) + hidden("persona", persona) + hidden("confirm", "yes")
@@ -578,6 +595,7 @@ def render_confirm(domain, path, persona, app, csrf, nav=()):
             "six months. Removing it from backups is also an owner step on the host. See "
             f'<a href="{e(ARCHIVE_GUIDE)}" target="_blank" rel="noopener noreferrer">Archive or restore a '
             "persona</a> in the persona guide.</p>"
+            + ("" if fresh else reauth_panel(domain, query_link("/archive", persona=persona), "stay")) +
             f'<form method="post" action="/archive" class="panel">{fields}'
             '<label for="typed">Type the persona name to confirm</label>'
             '<input id="typed" name="typed" required maxlength="26" autocomplete="off" autocapitalize="none" '
@@ -1477,7 +1495,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except AgentError as failure:
             return self.home(error=str(failure), status=failure.status)
         token, csrf_cookie = self.csrf()
-        return self.respond(200, render_confirm(self.server.domain, path, persona, app, token, self.nav_names()),
+        return self.respond(200, render_confirm(self.server.domain, path, persona, app, token, self.nav_names(),
+                                                     bool(self.reauth_until())),
                             "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
 
     def do_GET(self):
@@ -1552,7 +1571,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if refusal:
             return self.respond(403, refusal)
         if path in FRESH_PATHS and not self.reauth_until():  # #425; the agent checks again
-            return self.respond(403, f"Refused: confirm your password at https://{self.server.domain}/auth/reauth?next=https://admin.{self.server.domain}/ and retry.\n")
+            return self.reauth_prompt(path)
         body, failure = self.read_body()
         if failure:
             return self.respond(*failure)
@@ -1599,6 +1618,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.archives(error="The admin agent sent an invalid response.", status=502)
             return self.home(requested, error="The admin agent sent an invalid response.", status=502)
         return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
+
+    def reauth_prompt(self, path):
+        """403 page that asks for the password in the page (#472). The action did not run.
+
+        The body is read only to learn the persona, so the prompt can return to the right page.
+        Nothing from it is echoed. The password goes from the browser to the auth service.
+        """
+        persona = None
+        body, failure = self.read_body()
+        if not failure:
+            try:
+                persona = valid_persona(one(parse_form(body), "persona"))
+            except FormError:
+                persona = None
+        if persona is None:
+            back = "/personas"
+        elif path in ("/archive", "/credential-set"):
+            back = query_link(path, persona=persona)
+        else:
+            back = query_link("/personas", persona=persona)
+        return self.respond(403, page(self.server.domain, "Haven admin: confirm password", (
+            "<h2>Confirm your password</h2><p>This action needs your Haven password again. "
+            "<strong>Nothing was changed.</strong> Confirm it here, then repeat the action.</p>"
+            + reauth_panel(self.server.domain, back, "go")), heading="Confirm password"),
+            "text/html; charset=utf-8")
 
     def credential_set(self, query):
         """GET: the form to type FileBrowser's password. Changes nothing."""
