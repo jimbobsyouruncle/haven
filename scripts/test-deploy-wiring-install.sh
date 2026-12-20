@@ -1001,7 +1001,7 @@ net_run() {
     source "$1"; admin_network_reconcile "$2"' _ "$ADMIN_LIB" "$OVERLAY"
 }
 # Only the haven-admin network is ever named by a mutating call.
-only_admin() { ! grep -E '^network (rm|disconnect)' "$NET_STATE/calls" | grep -qv 'haven-admin'; }
+only_admin() { ! grep -qvE '^(network (rm|disconnect) .*haven-admin|[^n]|network (ls|inspect))' "$NET_STATE/calls"; }
 
 net_case absent absent; net_run; rc=$?
 if (( rc == 0 )) && ! grep -qE '^(network rm|network disconnect|stop)' "$NET_STATE/calls"; then ok "(l) network absent: no action"
