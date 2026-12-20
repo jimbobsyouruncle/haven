@@ -73,12 +73,16 @@ printf 'hermes\\trunning\\n'
 FAKE_DOCTOR = """#!/bin/sh
 here="$(dirname "$0")"
 { printf 'doctor.sh'; for a in "$@"; do printf ' %s' "$a"; done; printf '\\n'; } >> "$here/scripts/calls.log"
+env | sort > "$here/doctor.env"
 [ -e "$here/slow-doctor" ] && sleep 2
 cat "$here/doctor.out"
 exit "$(cat "$here/doctor.rc" 2>/dev/null || echo 0)"
 """
 
-DOCTOR_OUT = """
+DOCTOR_OUT = """============================================================
+  haven health check  ::  2026-12-19 21:00:00
+============================================================
+
 Host
   \u2713 Disk 40% full
   - an info line is not a result
@@ -1007,6 +1011,30 @@ class AgentTests(unittest.TestCase):
         self.assertEqual([i["section"] for i in result["groups"]["fail"]], ["Containers"])
         self.assertEqual([r["level"] for r in result["remedies"]], ["warn", "fail"])
         self.assertFalse(any("an info line" in i["text"] for g in result["groups"].values() for i in g))
+
+    def test_doctor_summary_ignores_the_banner_bars_at_the_top(self):
+        # Before the fix the banner was read as the summary block: counts came out
+        # 0/0/0 and every result line was listed as a remedy.
+        job = self.wait_job(self.call(op="doctor")["result"]["job"])
+        result = job["result"]
+        self.assertEqual(result["summary"], {"pass": 2, "warn": 1, "fail": 1})
+        self.assertEqual(sum(len(g) for g in result["groups"].values()), 5)
+        self.assertEqual(len(result["remedies"]), 2)
+        self.assertFalse(any("Disk" in r["text"] or "accepted" in r["text"] for r in result["remedies"]))
+
+    def test_parse_doctor_without_a_summary_line_counts_the_results(self):
+        result = agent.parse_doctor("====\n  banner\n====\n\nHost\n  \u2713 Disk ok\n  ! slow\n".encode(), 1)
+        self.assertEqual(result["summary"], {"pass": 1, "warn": 1, "fail": 0})
+        self.assertEqual(result["remedies"], [])
+
+    def test_doctor_environment_is_exactly_path_lc_all_and_home(self):
+        self.wait_job(self.call(op="doctor")["result"]["job"])
+        env = dict(l.split("=", 1) for l in (self.root / "app/doctor.env").read_text().splitlines() if "=" in l)
+        env.pop("PWD", None)
+        env.pop("_", None)
+        env.pop("SHLVL", None)
+        self.assertEqual(env, {"PATH": agent.CLEAN_PATH, "LC_ALL": "C", "HOME": "/root"})
+        self.assertEqual(agent.DOCTOR_ENV, {"PATH": agent.CLEAN_PATH, "LC_ALL": "C", "HOME": "/root"})
 
     def test_doctor_output_is_redacted_but_markup_is_kept_for_the_web_to_escape(self):
         job = self.wait_job(self.call(op="doctor")["result"]["job"])

@@ -84,6 +84,9 @@ LOCAL_DOMAIN = os.getenv("LOCAL_DOMAIN", "yourhostname.com")
 # no credential of any kind.
 TLS_ENABLED = os.getenv("TLS_ENABLED", "no")
 TLS_DOMAIN = os.getenv("TLS_DOMAIN", "")
+# Set to "1" only by admin/docker-compose.admin.yml, so it is present exactly
+# when the admin console is deployed.
+ADMIN_CONSOLE_DEPLOYED = os.getenv("HAVEN_ADMIN_CONSOLE") == "1"
 DOCKER_SOCK = os.getenv("DOCKER_SOCKET", "/var/run/docker.sock")
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://ollama:11434")
@@ -1067,6 +1070,8 @@ def render_hub(data: Dict[str, Any]) -> str:
     # the TLS-off hub keeps today's links exactly.
     admin_link = (f'\n  <a href="{html.escape(base_url("admin"))}/">Admin</a>'
                   if TLS_ENABLED in _TLS_ON_VALUES else "")
+    if ADMIN_CONSOLE_DEPLOYED and TLS_ENABLED in _TLS_ON_VALUES:
+        admin_link += f'\n  <a href="{html.escape(base_url("admin"))}/system">System health</a>'
 
     cards = "".join(
         f"<a class='tile' href='{href}' target='_blank'><h3>{html.escape(title)}</h3>"
