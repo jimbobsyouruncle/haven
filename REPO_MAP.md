@@ -236,7 +236,6 @@
 - scripts/ci-parity.sh - Run the repository's offline pre-push checks in one command.
 - scripts/deploy-forced-command.sh
 - scripts/deploy-host.py - Reconcile the canonical Haven installation to an approved main commit.
-- scripts/deploy-image-gate.sh - FILE: scripts/deploy-image-gate.sh
 - scripts/deploy-instance.sh
 - scripts/deploy-provenance.py - Fail-closed main deployment provenance; API reads only, no host mutation.
 - scripts/deploy-remote.sh - Called by deploy-host.py while it holds the deployment locks.
@@ -261,8 +260,6 @@
 - scripts/setup-agent-workspace.sh - FILE: scripts/setup-agent-workspace.sh
 - scripts/setup-persona.sh - Prepare application configuration for a dedicated Haven persona.
 - scripts/sync-agent-repos.sh - FILE: scripts/sync-agent-repos.sh
-- scripts/test-agent-image-hybrid-cutover.sh - FILE: scripts/test-agent-image-hybrid-cutover.sh
-- scripts/test-agent-image-repo-migration.sh - FILE: scripts/test-agent-image-repo-migration.sh
 - scripts/test-auth-render.sh - FILE: scripts/test-auth-render.sh
 - scripts/test-b77-port80-dynamic.sh - B77 dynamic proof: with TLS on, port 80 is redirect-only.
 - scripts/test-backup-containers.sh - FILE: scripts/test-backup-containers.sh
@@ -283,7 +280,6 @@
 - scripts/test-deploy-build-gate.sh - FILE: scripts/test-deploy-build-gate.sh
 - scripts/test-deploy-forced-command.sh
 - scripts/test-deploy-host.py - Focused offline tests for the canonical deployment driver.
-- scripts/test-deploy-image-gate.sh
 - scripts/test-deploy-provenance.sh - Offline API/event fixtures for the existing deployment workflow.
 - scripts/test-deploy-trigger.sh
 - scripts/test-deploy-wiring-install.sh - FILE: scripts/test-deploy-wiring-install.sh
@@ -297,8 +293,6 @@
 - scripts/test-doctor-resolv-conf.sh - FILE: scripts/test-doctor-resolv-conf.sh
 - scripts/test-doctor-runpod-key.sh - FILE: scripts/test-doctor-runpod-key.sh
 - scripts/test-doctor-sandbox-firewall.sh - FILE: scripts/test-doctor-sandbox-firewall.sh
-- scripts/test-doctor-sandbox-image.sh - FILE: scripts/test-doctor-sandbox-image.sh
-- scripts/test-doctor-startup-grace.sh - FILE: scripts/test-doctor-startup-grace.sh
 - scripts/test-doctor-webui-agent-guard.sh - Offline fixtures for doctor.sh's WebUI agent guard check (#401).
 - scripts/test-env-pin-migration.sh - FILE: scripts/test-env-pin-migration.sh
 - scripts/test-git-reason.sh - FILE: scripts/test-git-reason.sh
@@ -338,7 +332,6 @@
 - scripts/test-tls-dry-run-renewal.sh - FILE: scripts/test-tls-dry-run-renewal.sh
 - scripts/test-tls-installer-render.sh - FILE: scripts/test-tls-installer-render.sh
 - scripts/test-uninstall.sh - FILE: scripts/test-uninstall.sh
-- scripts/test-workspace-git-acl.sh - FILE: scripts/test-workspace-git-acl.sh
 - scripts/tls-alert.sh - FILE: scripts/tls-alert.sh
 - scripts/tls-audit.sh - FILE: scripts/tls-audit.sh
 - scripts/tls-check.sh - FILE: scripts/tls-check.sh

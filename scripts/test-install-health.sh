@@ -305,7 +305,7 @@ run_install() {
       HERMES_HEALTH="$health" \
       LOCAL_DOMAIN=example.test OPENROUTER_API_KEY=stub RUNPOD_API_KEY=stub \
       RUNPOD_POD_ID=stub RUNPOD_HOST=stub PI_HOST=stub \
-      OPENHANDS_SANDBOX_HOST=example.test PEER_HOSTNAMES="none" \
+      PEER_HOSTNAMES="none" \
       USER=fixture \
       bash "$APP/install.sh" --non-interactive >> "$log" 2>&1 || rc=$?
   return "$rc"
@@ -394,20 +394,13 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
-echo "== sandbox git ownership: scoped /etc/gitconfig, no blanket safe.directory =="
+echo "== git ownership: no blanket safe.directory =="
 if ! grep -qF "safe.directory '*'" "$REPO/doctor.sh" \
    && ! grep -Eq "safe\.directory[[:space:]]*=[[:space:]]*['\"]?\\*" "$REPO/doctor.sh"; then
   ok "doctor.sh recommends no blanket safe.directory"
 else
   bad "doctor.sh still recommends a blanket safe.directory"
 fi
-if grep -qF '/etc/gitconfig' "$REPO/doctor.sh" \
-   && grep -qF './install.sh' "$REPO/doctor.sh"; then
-  ok "doctor.sh names /etc/gitconfig and re-running install.sh"
-else
-  bad "doctor.sh does not name /etc/gitconfig or re-running install.sh"
-fi
-
 # Behavioural: the legacy workspace is retained data now (ADR-0012). The
 # install path no longer prepares or refreshes it: it writes no sandbox config,
 # changes nothing under the clone and pulls no agent-server image.

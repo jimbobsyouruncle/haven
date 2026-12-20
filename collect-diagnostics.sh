@@ -189,7 +189,7 @@ context on how the pieces fit together:
   - webui_data/ holds ALL user state: chats, documents, vectors, and every
     UI-made setting (connections, functions/pipes and their valve values).
   - The Pi has no GPU. Local models run on CPU and are slow by nature.
-  - The legacy OpenHands runtime is retired (ADR-0012). haven-openhands being
+  - The legacy 1.10 runtime is retired (ADR-0012). haven-openhands being
     absent is expected; it running is a leftover. Its state stays on disk.
   - ./doctor.sh is a health checker; its output is included below.
 EOF
@@ -301,7 +301,7 @@ if [[ -f "$ENV_FILE" ]]; then
   printf 'permissions: %s (expected 600)\n\n' "$(stat -c '%a' "$ENV_FILE" 2>/dev/null)"
 
   # Keys whose values are safe and useful to show verbatim.
-  SAFE_KEYS="OLLAMA_NUM_PARALLEL|OLLAMA_MAX_LOADED_MODELS|OLLAMA_KEEP_ALIVE|OLLAMA_CONTEXT_LENGTH|OLLAMA_FLASH_ATTENTION|OLLAMA_KV_CACHE_TYPE|OLLAMA_MEM_LIMIT|WEBUI_MEM_LIMIT|OLLAMA_CPUS|WEBUI_CPUS|WEBUI_AUTH|VLLM_PORT|VLLM_MODEL_NAME|POD_WARMUP_TIMEOUT|RAG_EMBEDDING_MODEL|ENABLE_OPENAI_API|SCARF_NO_ANALYTICS|DO_NOT_TRACK|ANONYMIZED_TELEMETRY|PEER_HOSTNAME|PEER_HOSTNAMES|OPENHANDS_PORT|OPENHANDS_IMAGE|OPENHANDS_AGENT_IMAGE_REPOSITORY|OPENHANDS_AGENT_IMAGE_TAG|OPENHANDS_LOG_ALL_EVENTS|OPENHANDS_MEM_LIMIT|OPENHANDS_CPUS|STATUS_UID|DOCKER_GID"
+  SAFE_KEYS="OLLAMA_NUM_PARALLEL|OLLAMA_MAX_LOADED_MODELS|OLLAMA_KEEP_ALIVE|OLLAMA_CONTEXT_LENGTH|OLLAMA_FLASH_ATTENTION|OLLAMA_KV_CACHE_TYPE|OLLAMA_MEM_LIMIT|WEBUI_MEM_LIMIT|OLLAMA_CPUS|WEBUI_CPUS|WEBUI_AUTH|VLLM_PORT|VLLM_MODEL_NAME|POD_WARMUP_TIMEOUT|RAG_EMBEDDING_MODEL|ENABLE_OPENAI_API|SCARF_NO_ANALYTICS|DO_NOT_TRACK|ANONYMIZED_TELEMETRY|PEER_HOSTNAME|PEER_HOSTNAMES|STATUS_UID|DOCKER_GID"
 
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ "$line" =~ ^[[:space:]]*# ]] && continue

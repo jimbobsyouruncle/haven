@@ -3,10 +3,10 @@
 # FILE: scripts/check-git-remotes.sh
 # PURPOSE (plain English):
 #   Report any agent clone whose git config embeds a credential in a remote
-#   URL. OpenHands' app-server clones with `https://<token>@github.com/...`
+#   URL. The retired 1.10 app-server cloned with `https://<token>@github.com/...`
 #   and git stores that URL in project/<repo>/.git/config. The token is
-#   therefore written to disk in plain text. The agent-server pin that stops
-#   this (>= 1.37.0) has shipped (1.37.1-python); a legacy clone can still
+#   therefore written to disk in plain text. Later agent-server versions
+#   (>= 1.37.0) stopped this and the runtime is retired; a legacy clone can still
 #   carry an embedded credential, so detecting it is the control.
 #
 #   This script is DETECTION ONLY. It never rewrites, strips or re-clones a

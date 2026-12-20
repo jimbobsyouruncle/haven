@@ -168,7 +168,6 @@ RUNPOD_POD_ID=fixture
 PEER_HOSTNAME=fixture
 OPENROUTER_API_KEY=fixture
 OPENHANDS_WORKSPACE=$WORK/ws
-OPENHANDS_SANDBOX_HOST=example.test
 OPENHANDS_STATE_DIR=$WORK/ohstate
 EOF
 chmod 600 "$APPD/.env"
@@ -315,6 +314,47 @@ if [[ "$FAILED" == "$((BASE_FAILED + 1))" ]] && grep -qF 'Hermes /agent-repos is
   pass "(9) a read-write /agent-repos is one extra failure"
 else
   fail "(9) expected one extra failure for a read-write /agent-repos (failures ${FAILED}/${BASE_FAILED})"
+fi
+
+# (10) Upgrade fixture (#420): an .env written by an older install still
+# carries the retired 1.10 runtime settings. Doctor must ignore them: the same
+# counts as the baseline, and no OpenHands app-server, sandbox or startup-grace
+# line. The leftover-container warnings of (7) and (8) are the only legacy
+# lines doctor may print, and only for a container that is still running.
+inventory "$NOW" "haven|$(head_of haven)|updated" "shared-actions|$(head_of shared-actions)|up-to-date"
+cp "$APPD/.env" "$WORK/env.before-old-vars"
+cat >> "$APPD/.env" <<'EOF2'
+OPENHANDS_PORT=3001
+OPENHANDS_IMAGE=docker.openhands.dev/openhands/openhands:1.10
+OPENHANDS_AGENT_IMAGE_REPOSITORY=ghcr.io/jimbobsyouruncle/openhands-agent-server-hybrid
+OPENHANDS_AGENT_IMAGE_TAG=1.37.1-python-hybrid.3
+OPENHANDS_SANDBOX_HOST=jarvis.lan
+OPENHANDS_SANDBOX_UID=10001
+OPENHANDS_STARTUP_GRACE_SECONDS=120
+OPENHANDS_LOG_ALL_EVENTS=false
+OPENHANDS_MEM_LIMIT=3g
+OPENHANDS_CPUS=2.5
+EOF2
+cp "$APPD/.env" "$WORK/env.with-old-vars"
+run_doctor old-env "$REPOS"
+if [[ "$WARNED" == "$BASE_WARNED" && "$FAILED" == "$BASE_FAILED" ]]; then
+  pass "(10) an .env with the retired variables gives the baseline counts"
+else
+  fail "(10) retired variables changed the counts: warnings ${WARNED}/${BASE_WARNED}, failures ${FAILED}/${BASE_FAILED}"
+fi
+# The retained-data variables OPENHANDS_WORKSPACE and OPENHANDS_STATE_DIR are
+# still reported; everything else about the retired runtime is gone.
+LEFT="$(grep -iE 'OpenHands|sandbox image|startup grace|SANDBOX_HOST' "$OUT" | grep -vE 'OPENHANDS_(WORKSPACE|STATE_DIR)')"
+if [[ -n "$LEFT" ]]; then
+  fail "(10) doctor printed a retired-runtime line for an old .env"
+  printf '%s\n' "$LEFT" >&2
+else
+  pass "(10) doctor prints no OpenHands app-server, sandbox or startup-grace line"
+fi
+if cmp -s "$APPD/.env" "$WORK/env.with-old-vars"; then
+  pass "(10) doctor leaves the old .env untouched"
+else
+  fail "(10) doctor rewrote the .env"
 fi
 
 echo "---"

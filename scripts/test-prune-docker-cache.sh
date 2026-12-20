@@ -392,13 +392,12 @@ run_install() {
       -u BACKUP_CONF_DIR -u RESTIC_CACHE_DIR -u HAVEN_HERMES_HOME_DIR \
       -u HAVEN_BACKUP_MODE -u BACKUP_CONTAINER_CONTROL \
       -u HAVEN_UID -u HAVEN_GID \
-      -u OPENHANDS_IMAGE -u OPENHANDS_AGENT_IMAGE_TAG \
       -u HAVEN_BUILD_CACHE_CAP \
       PATH="$I_BIN:$PATH" \
       HAVEN_ENV_FILE="$I_LAYOUT" \
       LOCAL_DOMAIN=example.test OPENROUTER_API_KEY=stub RUNPOD_API_KEY=stub \
       RUNPOD_POD_ID=stub RUNPOD_HOST=stub PI_HOST=stub \
-      OPENHANDS_SANDBOX_HOST=example.test PEER_HOSTNAMES="none" \
+      PEER_HOSTNAMES="none" \
       USER=fixture \
       bash "$I_APP/install.sh" --non-interactive --no-start >> "$log" 2>&1 || rc=$?
   return "$rc"

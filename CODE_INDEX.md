@@ -443,7 +443,6 @@
 - cleanup_runpod_tmp()
 - runpod_skip()
 - runpod_key_check()
-- container_env()
 - install_hint()
 - doctor_webui_agent_guard()
 - proxy_https_code()
@@ -452,8 +451,6 @@
 - proxy_https_gate_answer()
 - proxy_https_verdict()
 - proxy_http_redirect_only()
-- sandbox_image_probe()
-- grace_epoch()
 - resolv_skip()
 
 ## hermes/Dockerfile
@@ -522,7 +519,6 @@
 - canvas_hold_for_deploy()
 - canvas_before_render()
 - canvas_stop_for_start()
-- grant_workspace_git_acl()
 - install_firewall_unit()
 - install_persona_boot_units()
 - install_deploy_unit()
@@ -755,10 +751,6 @@
   - def deploy(sha, bootstrap)
 - def main()
 
-## scripts/deploy-image-gate.sh
-- resolve_pin()
-- probe_manifest()
-
 ## scripts/deploy-instance.sh
 - (no symbols)
 
@@ -827,7 +819,6 @@
 - (no symbols)
 
 ## scripts/lib/installer-env-render.sh
-- installer_render_openhands_grace()
 - installer_render_prune_settings()
 
 ## scripts/lib/persona-reservations.sh
@@ -1147,14 +1138,6 @@
 - planned_action()
 - inv_add()
 
-## scripts/test-agent-image-hybrid-cutover.sh
-- run_install()
-- env_value()
-
-## scripts/test-agent-image-repo-migration.sh
-- run_install()
-- env_value()
-
 ## scripts/test-auth-render.sh
 - pass()
 - fail()
@@ -1300,10 +1283,6 @@
   - def deploy(fail)
   - def assert_persistent_data()
 
-## scripts/test-deploy-image-gate.sh
-- probes_used()
-- run_gate()
-
 ## scripts/test-deploy-provenance.sh
 - (no symbols)
 
@@ -1398,21 +1377,6 @@
 - assert_warn()
 - check_skip_flavour()
 
-## scripts/test-doctor-sandbox-image.sh
-- pass()
-- fail()
-- summary_count()
-- run_doctor()
-- check_env_flavour()
-- run_pair()
-- check_skip_flavour()
-- run_no_docker()
-
-## scripts/test-doctor-startup-grace.sh
-- pass()
-- fail()
-- run_doctor()
-
 ## scripts/test-doctor-webui-agent-guard.sh
 - pass()
 - fail()
@@ -1421,6 +1385,8 @@
 ## scripts/test-env-pin-migration.sh
 - run_install()
 - env_value()
+- env_value_of_old()
+- write_old_env()
 
 ## scripts/test-git-reason.sh
 - pass()
@@ -1765,13 +1731,6 @@
 - write_full_install()
 - write_data_dirs()
 - write_siblings()
-
-## scripts/test-workspace-git-acl.sh
-- pass()
-- fail()
-- has_entry()
-- new_ws()
-- as_uid()
 
 ## scripts/tls-alert.sh
 - usage()

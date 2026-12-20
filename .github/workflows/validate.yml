@@ -178,13 +178,6 @@ jobs:
           bash scripts/test-sync-agent-repos.sh
           bash scripts/test-git-reason.sh
 
-      - name: Workspace .git ACL fixtures
-        if: steps.components.outputs.full == 'true'
-        # Offline. install.sh's runtime uid grant on the workspace .git: bad
-        # uids and a symlinked .git are refused; as root, two synthetic uids
-        # prove sandbox- and root-owned object dirs become writable.
-        run: sudo -n bash scripts/test-workspace-git-acl.sh
-
       - name: Readability probe tests
         if: steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true' || steps.components.outputs.status == 'true'
         # Offline. Proves the open(2)-based readability probe used in system
@@ -223,17 +216,6 @@ jobs:
         # export, so the probe no longer warns "Could not reach the backup
         # repository" on a host whose repository opens fine.
         run: bash scripts/test-doctor-backup-probe.sh
-
-      - name: Doctor startup-grace tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
-        # Offline. RUNS doctor.sh (stubbed docker/curl/jq/getfacl, fixture JSON on
-        # disk) to prove the new warning-only startup-grace check: a healthy
-        # fixture passes, an in-window ERROR row warns with the remedy and exits 1
-        # (never 2), an unreachable app-server prints a skip note and leaves the
-        # exit code as the healthy run does, and the ERROR row on page 2 proves the
-        # pager is followed. The harness fails against a doctor.sh without the
-        # check.
-        run: bash scripts/test-doctor-startup-grace.sh
 
       - name: Doctor RunPod key tests
         if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
@@ -353,22 +335,6 @@ jobs:
         # the check.
         run: bash scripts/test-doctor-sandbox-firewall.sh
 
-      - name: Doctor sandbox-image tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
-        # Offline. RUNS doctor.sh (a fixture-driven docker stub on PATH) to prove
-        # the new warning-only sandbox-image drift probe: the app-server's
-        # AGENT_SERVER_IMAGE_* pair is compared with the resolved pin, and every
-        # live oh-agent-server container's real image is compared with that same
-        # repository:tag. A fully hybrid stack passes at the probe-free baseline
-        # exit code; a stock sandbox image warns naming the container and warns
-        # that the app-server build may not honour the override, exit 1, never 2;
-        # a stock or half or absent env pair warns naming BOTH seen values, exit
-        # 1; and no docker, an erroring docker, an absent app-server container or
-        # an unreadable sandbox image each print a skip note and leave every
-        # summary count as the baseline had it. The harness fails against a
-        # doctor.sh without the probe.
-        run: bash scripts/test-doctor-sandbox-image.sh
-
       - name: Doctor WebUI agent guard tests
         if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
         # Offline. RUNS doctor.sh's WebUI agent guard check (#401) against a
@@ -455,17 +421,6 @@ jobs:
         # failure, and never uses StrictHostKeyChecking=no or accept-new.
         # ssh, ssh-keyscan and ssh-keygen are stubbed on PATH.
         run: bash scripts/test-deploy-trigger.sh
-
-      - name: Deploy image gate tests
-        if: steps.components.outputs.full == 'true'
-        # Offline, with no root, network or Docker. Proves
-        # scripts/deploy-image-gate.sh resolves the pin from install.sh's STEP 8
-        # defaults, probes the GHCR manifest anonymously, exits 0 on HTTP 200,
-        # retries on 404, times out non-zero, and FAILS CLOSED on an unexpected
-        # HTTP status or a transport error rather than proceeding. curl is
-        # stubbed on PATH; retry/timeout are squeezed to seconds. The harness
-        # fails against a tree without scripts/deploy-image-gate.sh.
-        run: bash scripts/test-deploy-image-gate.sh
 
       - name: Host bootstrap / migration tests
         if: steps.components.outputs.full == 'true'
@@ -613,20 +568,10 @@ jobs:
         # on, the three public names must be https://<TLS_DOMAIN>,
         # https://hermes.<TLS_DOMAIN> and https://status.<TLS_DOMAIN>, with no
         # http:// name for those hosts left anywhere; with TLS off the URLs are
-        # exactly today's http://<LOCAL_DOMAIN> set. The OpenHands row must stay
-        # the loopback SSH-tunnel address in both cases. Fails against the
+        # exactly today's http://<LOCAL_DOMAIN> set. No row for the retired 1.10
+        # runtime may return in either case (ADR-0012). Fails against the
         # pre-cutover app.py, which emitted http:// names unconditionally.
         run: python3 status/test_hub_urls.py
-
-      - name: Agent-server image repository tests
-        if: steps.components.outputs.full == 'true'
-        # Offline. Proves install.sh's STEP 2b migration moves the canonical
-        # ghcr.io/openhands/agent-server repository in an existing .env to the
-        # CDN default that does not trigger the app server's silent re-pin,
-        # preserves an owner-chosen repository untouched, writes the new default
-        # when no .env exists, and is idempotent on a second run. Docker and
-        # friends are stubbed on PATH; the run uses --no-start.
-        run: bash scripts/test-agent-image-repo-migration.sh
 
       - name: Tailscale address retirement tests
         if: steps.components.outputs.full == 'true'
@@ -638,17 +583,6 @@ jobs:
         # nothing. tailscale and getent are stubbed on PATH; the run uses
         # --no-start.
         run: bash scripts/test-install-tailscale-migration.sh
-
-      - name: Agent-server hybrid cutover tests
-        if: steps.components.outputs.full == 'true'
-        # Offline. Proves install.sh's STEP 2b pair-exact migration cuts a
-        # previously deployed host over from the OLD default pair
-        # (docker.openhands.dev/openhands/agent-server AND 1.37.1-python) to the
-        # derived hybrid defaults, preserves an owner-chosen repository and/or
-        # tag untouched (a partial match leaves BOTH alone and logs it), writes
-        # the new defaults when no .env exists, and is idempotent on a second
-        # run. Docker and friends are stubbed on PATH; the run uses --no-start.
-        run: bash scripts/test-agent-image-hybrid-cutover.sh
 
       - name: Secret-guard hook tests
         if: steps.components.outputs.full == 'true' || steps.components.outputs.hermes == 'true'
@@ -915,9 +849,7 @@ jobs:
           RUNPOD_HOST=runpod-worker.example.test RUNPOD_API_KEY=x \
           RUNPOD_POD_ID=x WEBUI_SECRET_KEY=x STATUS_UID=1000 DOCKER_GID=999 \
           OLLAMA_MEM_LIMIT=8g WEBUI_MEM_LIMIT=3g OLLAMA_CPUS=3.5 WEBUI_CPUS=2.0 \
-          LOCAL_DOMAIN=example.test OPENHANDS_SANDBOX_HOST=example.test \
-          OPENHANDS_WORKSPACE=/tmp/agent-workspace \
-          OPENHANDS_STATE_DIR=/tmp/openhands-state \
+          LOCAL_DOMAIN=example.test \
           HAVEN_DATA_DIR=/tmp/agent-data \
           HAVEN_LOG_DIR=/tmp/agent-log \
           BACKUP_LOG=/tmp/agent-log/backup.log \
@@ -926,7 +858,7 @@ jobs:
           docker compose -f docker-compose.yml config --quiet
           # The overlays are deployed on every install but were never validated
           # here, so a broken overlay reached the Pi before anything caught it.
-          # The retired OpenHands overlay is no longer deployed (ADR-0012).
+          # The retired 1.10 overlay is no longer deployed (ADR-0012).
           docker compose -f docker-compose.yml \
                          -f hermes/docker-compose.hermes.yml \
                          config --quiet
