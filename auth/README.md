@@ -23,6 +23,9 @@ in `auth/Dockerfile`. The same pin appears once on the test side, in
 | GET | `/auth/login` | Login form. `next` is carried in a hidden input. |
 | POST | `/auth/login` | Verifies credentials, sets the cookie, 302 to `next`. |
 | GET | `/verify` | 200 on a valid cookie, otherwise 302 to the login form. While the session is fresh (see below) the 200 also carries `X-Haven-Reauth-Until: <epoch seconds>`. |
+| GET | `/verify-admin` | The admin route's gate (#425): 200 only with a valid `haven_auth` **and** a live `__Host-haven_admin` cookie bound to it, with the same freshness header as `/verify`. A valid `haven_auth` without the admin cookie is a 302 to `/auth/admin-session` on the admin host; no `haven_auth` is the normal login redirect. |
+| GET | `/auth/admin-session` | Admin host only (other `Host` values never get a cookie). Needs a valid `haven_auth` and an open password re-entry window, then sets the admin cookie and 302s to `next` (which must be on the admin host). Without the window it 302s to `/auth/reauth` and back. |
+| POST | `/auth/admin-logout` | Admin host only, `Origin` exactly `https://admin.<TLS_DOMAIN>`. Revokes the session server-side and clears the cookie. |
 | GET | `/auth/reauth` | Password re-entry form (`next` as for login). A missing or invalid session is sent to the login form. |
 | POST | `/auth/reauth` | Checks the password again for the current session, opens the freshness window, 302 to `next`. |
 
@@ -40,6 +43,8 @@ Names only. No value belongs in a tracked file.
 | `HAVEN_AUTH_RATE_LIMIT` | no | Login attempts per source IP, default 5. |
 | `HAVEN_AUTH_RATE_WINDOW` | no | Window in seconds, default 60. |
 | `HAVEN_AUTH_REAUTH_WINDOW` | no | Seconds a password re-entry stays fresh, default 300. |
+| `HAVEN_AUTH_ADMIN_MAX_AGE` | no | Admin session absolute lifetime in seconds, default 28800 (8 h). |
+| `HAVEN_AUTH_ADMIN_IDLE` | no | Admin session idle limit in seconds, default 1800 (30 min). |
 | `PORT` | no | Default 8080. |
 | `HOST` | no | Default is the container wildcard interface. |
 
@@ -71,6 +76,37 @@ recent second proof of the owner password. `POST /auth/reauth` takes the
 - Flow for the console: link the browser to
   `https://$TLS_DOMAIN/auth/reauth?next=<admin URL>`; the form posts back
   there, and the 302 returns to `next` with the window open. No CORS is needed.
+
+## Admin-only session (#425)
+
+`admin.<TLS_DOMAIN>` needs a second cookie, `__Host-haven_admin`: host-only (no
+`Domain`; the `__Host-` prefix makes browsers refuse any copy that has one),
+`Path=/`, `Secure`, `HttpOnly`, `SameSite=Strict`, `Max-Age` equal to the
+absolute limit. `haven_auth` alone is refused there.
+
+- **Issue.** Only `GET /auth/admin-session` on the admin host sets it, and only
+  while the password re-entry window (above) is open. A stolen `haven_auth` can
+  therefore not mint one without the password. Persona hosts and the apex never
+  receive a `Set-Cookie` from this endpoint, and a sibling host cannot set a
+  cookie that the browser will accept as `__Host-haven_admin` for the admin host.
+- **Value.** `<256 random bits>.<HMAC-SHA256 hex>`. The key is
+  `HMAC-SHA256(HAVEN_AUTH_COOKIE_SECRET, "haven-auth/admin-session/v1")`, so a
+  `haven_auth` signature is never valid here and no new secret is needed.
+  Compared in constant time.
+- **State.** The id names an in-memory row: absolute expiry (never past the
+  bound `haven_auth` session's own), last use and the SHA-256 of the `haven_auth`
+  value it was issued against. Each successful `/verify-admin` renews the idle
+  clock. A different Haven login, logout, either limit or a restart ends it, and
+  an ended value cannot be replayed. At most 64 live sessions; the least recently
+  used is dropped first.
+- **Caddy.** The admin route calls `/verify-admin` instead of `/verify`, and
+  strips the admin cookie from requests to the console. Only `/auth/admin-*`
+  skips that gate, and it is still behind the `haven_auth` gate.
+- **Logs** hold method, path and status only.
+- **Consumers.** The console and the agent require the freshness header for
+  `archive_persona` (see ADR-0009); #410 and #352 do the same for their operations.
+- **Not yet built:** a logout button in the console (lane E). Until then the
+  session ends on its limits, on a restart, or with `POST /auth/admin-logout`.
 
 ## Rotating the password
 

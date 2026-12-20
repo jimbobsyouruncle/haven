@@ -167,6 +167,8 @@ class AgentTests(unittest.TestCase):
         return json.loads(data)
 
     def call(self, **request):
+        if request.get("op") == "archive_persona":  # #425: an open re-entry window unless the test says otherwise
+            request.setdefault("reauth_until", int(time.time()) + 300)
         return self.raw(json.dumps(request).encode() + b"\n")
 
     def audit_lines(self):
@@ -436,6 +438,33 @@ class AgentTests(unittest.TestCase):
         self.call(op="status", persona="test")
         self.assertEqual(len(self.docker_calls()), 1)
         self.assertTrue(self.docker_calls()[0].startswith("ps --all --filter label=com.docker.compose.project="))
+
+    def test_archive_needs_a_fresh_reauth_window(self):
+        """#425: the console's value is checked for shape and recency; the agent cannot verify it further."""
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n", mode=0o600)
+        now = int(time.time())
+        for until in (None, 0, now - 1, now + 901, now + 10**12, True, "9999999999", float(now + 60), [now + 60], -1):
+            with self.subTest(until=until):
+                response = self.call(op="archive_persona", persona="test", confirm="test", reauth_until=until)
+                self.assertEqual((response["ok"], response["error"]), (False, "reauth_required"))
+        # Absent altogether is refused too.
+        raw = json.dumps({"op": "archive_persona", "persona": "test", "confirm": "test"}).encode() + b"\n"
+        self.assertEqual(self.raw(raw)["error"], "reauth_required")
+        self.assertEqual(self.calls(), [])
+        # An open window passes; the same value is refused once the window has closed.
+        until = int(time.time()) + 2
+        response = self.call(op="archive_persona", persona="test", confirm="test", reauth_until=until)
+        self.assertTrue(response["ok"], response)
+        self.wait_job(response["result"]["job"])
+        self.assertEqual(self.calls(), ["persona-archive.sh test"])
+        time.sleep(max(0, until - time.time()) + 0.2)
+        self.assertEqual(self.call(op="archive_persona", persona="test", confirm="test",
+                                   reauth_until=until)["error"], "reauth_required")
+        self.assertEqual(self.calls(), ["persona-archive.sh test"])
+        # Other operations never need it, and the value is not an argument.
+        self.assertTrue(self.call(op="list")["ok"])
+        self.assertTrue(self.call(op="list", reauth_until=until)["ok"])
+        self.assertNotIn("reauth_until", self.cfg.audit_log.read_text())
 
     def test_archive_refusals_run_nothing(self):
         self.declare("live", "PERSONA_ID=live\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")

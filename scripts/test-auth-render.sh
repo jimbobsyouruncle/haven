@@ -214,23 +214,29 @@ wildcard_block() {  # FILE -> the https://*.{$TLS_DOMAIN} site
 admin_route_expected="$(printf '%s\n' \
   '		@haven_admin host admin.{$TLS_DOMAIN}' \
   '		handle @haven_admin {' \
-  '			route {' \
-  '				request_header -X-Haven-Reauth-Until' \
-  '				forward_auth auth:8080 {' \
-  '					uri /verify' \
-  '					copy_headers X-Haven-Reauth-Until' \
-  '				}' \
+  '			handle /auth/admin-* {' \
+  '				reverse_proxy auth:8080' \
   '			}' \
-  '			reverse_proxy haven-admin:8090 {' \
-  '				header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""' \
-  '				header_up -Authorization' \
-  '				header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""' \
-  '				header_down -Clear-Site-Data' \
+  '			handle {' \
+  '				route {' \
+  '					request_header -X-Haven-Reauth-Until' \
+  '					forward_auth auth:8080 {' \
+  '						uri /verify-admin' \
+  '						copy_headers X-Haven-Reauth-Until' \
+  '					}' \
+  '					reverse_proxy haven-admin:8090 {' \
+  '						header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""' \
+  '						header_up Cookie "(^|;)[[:blank:]]*__Host-haven_admin[[:blank:]]*=[^;]*" ""' \
+  '						header_up -Authorization' \
+  '						header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""' \
+  '						header_down -Clear-Site-Data' \
+  '					}' \
+  '				}' \
   '			}' \
   '		}')"
 n_admin_on="$(grep -c 'haven-admin:8090' "$WORK/on" || true)"
 if [[ "$n_admin_on" == "1" ]] &&
-   [[ "$(wildcard_block "$WORK/on" | grep -v '^[[:space:]]*#' | grep -A15 '@haven_admin host')" == "$admin_route_expected" ]]; then
+   [[ "$(wildcard_block "$WORK/on" | grep -v '^[[:space:]]*#' | grep -A21 '@haven_admin host')" == "$admin_route_expected" ]]; then
   pass "auth-on render routes admin.{\$TLS_DOMAIN} to haven-admin:8090 once, in the wildcard site, with haven_auth/Authorization stripped"
 else
   fail "auth-on render does not carry exactly the expected admin route in the wildcard site"
@@ -259,6 +265,26 @@ if [[ -n "$strip_line" && -n "$gate_line" ]] && (( strip_line < gate_line )) &&
   pass "the reauth freshness header is stripped before the gate and copied from the auth service only for the admin host"
 else
   fail "the reauth freshness header is not stripped-then-copied as designed"
+fi
+# #425: the admin route is gated by /verify-admin (haven_auth AND the host-only
+# admin cookie). Plain /verify must not appear in the admin handle, the issuing
+# and revoking paths are the only ones that skip it, and no other host's block
+# mentions the admin cookie or its endpoints.
+admin_handle="$(printf '%s\n' "$wc" | awk '/@haven_admin host/{f=1} f{print} f&&/import \/data\/persona-files/{exit}')"
+if [[ "$(printf '%s\n' "$admin_handle" | grep -c 'uri /verify-admin')" == 1 ]] &&
+   ! printf '%s\n' "$admin_handle" | grep -qE 'uri /verify$' &&
+   [[ "$(printf '%s\n' "$admin_handle" | grep -c 'handle /auth/admin-\*')" == 1 ]] &&
+   [[ "$(grep -c 'uri /verify-admin' "$WORK/on")" == 1 ]] &&
+   [[ "$(grep -c 'handle /auth/admin-' "$WORK/on")" == 1 ]]; then
+  pass "the admin route requires /verify-admin; only /auth/admin-* skips it, and only on the admin host"
+else
+  fail "the admin route is not gated by /verify-admin as designed"
+  printf '%s\n' "$admin_handle" >&2
+fi
+if grep -qE 'verify-admin|auth/admin-|__Host-haven_admin' "$WORK/off" "$WORK/tls_authoff" 2>/dev/null; then
+  fail "a render without the login gate mentions the admin session"
+else
+  pass "renders without the login gate carry no admin session wiring"
 fi
 if grep -q "$fresh_h" "$WORK/off" "$WORK/tls_authoff" 2>/dev/null; then
   fail "a render without the login gate mentions the reauth freshness header"

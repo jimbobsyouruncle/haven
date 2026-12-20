@@ -2,9 +2,12 @@
 
 **Status:** Approved by the owner on 2026-12-16. It records the decision in
 [epic #345](https://github.com/jimbobsyouruncle/haven/issues/345). The owner
-explicitly approved the socket mount, no password re-entry, and the existing
-Haven login for the admin route (see [Accepted risk](#accepted-risk)). Nothing
-here is implemented, deployed or verified. Amended on 2026-12-18 to add
+explicitly approved the socket mount. On 2026-12-19 the owner replaced the
+original acceptance of cookie impersonation with an admin-only session and
+password re-entry ([#414](https://github.com/jimbobsyouruncle/haven/issues/414),
+built in [#425](https://github.com/jimbobsyouruncle/haven/issues/425); see
+[Admin session and cookie impersonation](#admin-session-and-cookie-impersonation)).
+Nothing here is implemented, deployed or verified. Amended on 2026-12-18 to add
 `archive_persona` ([#402](https://github.com/jimbobsyouruncle/haven/issues/402),
 [#388](https://github.com/jimbobsyouruncle/haven/issues/388)); see
 [Archiving a persona](#archiving-a-persona).
@@ -45,8 +48,8 @@ narrow exception for the console. Every other ADR-0008 guardrail still applies.
   persona UIDs. This follows the [status backup socket](../../../status/README.md#private-backups-verification-socket)
   pattern in the opposite direction.
 - **Trust consequence.** Anyone who controls `haven-admin`, or holds a valid
-  `haven_auth` session from an allowed network, can perform every allowlisted
-  operation. They cannot do more than that. The allowlist, input validation and
+  `haven_auth` session and a live admin session from an allowed
+  network, can perform every allowlisted operation. They cannot do more than that. The allowlist, input validation and
   the agent's own checks are the boundary, not the web app.
 
 ### Operation allowlist
@@ -103,9 +106,10 @@ declaration.
 ### Ingress
 
 `admin.<TLS_DOMAIN>` is served inside the authenticated HTTPS wildcard site with
-`trusted_only` (LAN and tailnet), `auth` (`forward_auth`) and `secure_headers`.
-As with persona app routes, Caddy strips `haven_auth` and `Authorization` from
-upstream requests. Persona routes always contain a hyphen
+`trusted_only` (LAN and tailnet), `auth` (`forward_auth`), a second
+`forward_auth` to `/verify-admin` that also needs the admin session cookie, and
+`secure_headers`. As with persona app routes, Caddy strips `haven_auth`, the
+admin cookie and `Authorization` from upstream requests. Persona routes always contain a hyphen
 (`<persona>-<app>`), so they cannot collide with `admin`.
 
 The `haven_auth` cookie is `SameSite=Lax` on the parent domain, so persona app
@@ -119,18 +123,17 @@ against cross-site request forgery. Every state-changing request must therefore:
 The console sends no CORS headers. As ADR-0008 requires, persona bridges must
 not reach the host, Caddy or the admin network.
 
-**Re-authentication.** The first release requires no password re-entry. No
-operation deletes data. `disable_persona` is reversible, and `archive_persona`
-moves data without deleting it. It needs an
-explicit confirmation step in the UI. A later operation that deletes data or
-exposes secrets needs re-authentication and its own ADR amendment. The auth
-service provides the mechanism since #411; see
-[Password re-entry](#password-re-entry).
+**Re-authentication.** `disable_persona` is reversible and needs the
+confirmation step in the UI. `archive_persona` moves data without deleting it
+and needs both that confirmation and an open password re-entry window (see
+[Password re-entry](#password-re-entry)). A later operation that deletes data
+or exposes secrets (#410, #352) needs the same window and its own ADR amendment.
 
 ### Password re-entry
 
-Amendment of 2026-12-19 (owner decisions on #362 and #414, built in #411). This
-adds the mechanism only. No operation uses it yet: #410, #352 and #425 do.
+Amendment of 2026-12-19 (owner decisions on #362 and #414, built in #411 and
+#425). `archive_persona` is the first operation to use it. #410 and #352 add
+theirs.
 
 | Control | Setting |
 | --- | --- |
@@ -144,6 +147,25 @@ adds the mechanism only. No operation uses it yet: #410, #352 and #425 do.
 
 A consumer must treat only a numeric header value later than the current time as
 fresh, and must still require its own CSRF and Origin checks.
+
+**Enforcement (#425).** Operations in the agent's `FRESH_OPS` (today
+`archive_persona`) need an open window, in two places:
+
+- The console refuses the POST (403, with the re-entry link) unless the request
+  carries a numeric `X-Haven-Reauth-Until` in the future. It reads only the header
+  Caddy set from the auth service's answer; Caddy drops any client copy first.
+- The console passes that value to the agent as `reauth_until`. For a web caller
+  the agent refuses (`reauth_required`) unless it is an integer later than now and
+  no more than 900 s ahead. The root CLI is exempt, as the owner at a shell already
+  holds more than the console does.
+
+**Limit of the agent check.** The agent cannot verify the value independently. It
+holds no secret shared with the auth service, and giving it one would put a host
+secret path into the agent that this ADR keeps out. So it protects against a
+console bug or a request that skipped the console's check, not against a
+compromised `haven-admin`, which can write any number. That residual is inside
+the existing trust consequence (control of `haven-admin`). Closing it needs a
+value signed by the auth service and verified by the agent, a separate decision.
 
 ### Archiving a persona
 
@@ -188,14 +210,35 @@ never holds the restic password or R2 credentials, and the console offers no
 backup removal. The console says that backups still hold an archived persona's
 data until retention expires.
 
-### Accepted risk
+### Admin session and cookie impersonation
 
-The admin route uses only the existing single-password Haven login and the
-LAN/tailnet allowlist. Someone with a stolen `haven_auth` cookie on an allowed
-network can therefore act as the owner within the operation allowlist. The
-owner accepted this risk on 2026-12-16. Stronger authentication that stops a
-cookie alone from impersonating the owner is deferred to later identity work
-(HAVEN-ID-006). It is not part of epic #345.
+Amendment of 2026-12-19 (owner decision on #414, built in #425). It replaces the
+risk the owner accepted on 2026-12-16, that anyone with a stolen `haven_auth`
+cookie on an allowed network could act as the owner. `haven_auth` is
+`Domain=<TLS_DOMAIN>`, `SameSite=Lax` and lives a day, so every subdomain
+receives it.
+
+| Control | Setting |
+| --- | --- |
+| Admin cookie | `__Host-haven_admin`: no `Domain` (host-only, enforced by the prefix), `Path=/`, `Secure`, `HttpOnly`, `SameSite=Strict`. Only `admin.<TLS_DOMAIN>` receives it |
+| Limits | `HAVEN_AUTH_ADMIN_MAX_AGE` 8 h absolute and `HAVEN_AUTH_ADMIN_IDLE` 30 min idle, defaults, both settable. Never past the `haven_auth` session it is bound to |
+| Issue | `GET /auth/admin-session`, answered only for `Host: admin.<TLS_DOMAIN>`, needs a valid `haven_auth` and an open password re-entry window. A stolen `haven_auth` cannot mint the cookie without the password. No other host receives a `Set-Cookie` from it |
+| Gate | The admin Caddy route calls `/verify-admin`: `haven_auth` and a live admin session, or it redirects to issue one. Caddy strips the admin cookie before the console |
+| Value | A random id with an HMAC under a key derived from `HAVEN_AUTH_COOKIE_SECRET` with its own label, so `haven_auth` signatures are never valid for it. Constant-time comparison |
+| State | In the auth service's memory, bound to the hash of the issuing `haven_auth` value. Logout (`POST /auth/admin-logout`, exact admin `Origin`), a new Haven login, either limit or a restart ends it, and an ended value cannot be replayed |
+| Destructive and credential actions | Need the password re-entry window as well; see [Password re-entry](#password-re-entry) |
+
+What this does not stop: an attacker who holds `haven_auth` and the owner's
+password, or who controls `haven-admin`, `haven-auth` or the owner's browser.
+Anyone able to read the admin cookie from the owner's browser (it is `HttpOnly`,
+so not from page script) can use it until a limit ends it, from an allowed
+network only. The `trusted_only` allowlist and the CSRF and Origin checks above
+are unchanged.
+
+**Passkeys are deferred.** WebAuthn would replace the password proof and bind
+the session to a device. The owner parked it in
+[#426](https://github.com/jimbobsyouruncle/haven/issues/426). It is not part of
+epic #345.
 
 ### Concurrency and audit
 

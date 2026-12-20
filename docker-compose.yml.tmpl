@@ -573,6 +573,9 @@ services:
       HAVEN_AUTH_HASH: ${HAVEN_AUTH_HASH:-}
       HAVEN_AUTH_COOKIE_SECRET: ${HAVEN_AUTH_COOKIE_SECRET:-}
       HAVEN_AUTH_COOKIE_MAX_AGE: ${HAVEN_AUTH_COOKIE_MAX_AGE:-86400}
+      # #425: the admin console's own session, in seconds (8 h absolute, 30 min idle).
+      HAVEN_AUTH_ADMIN_MAX_AGE: ${HAVEN_AUTH_ADMIN_MAX_AGE:-28800}
+      HAVEN_AUTH_ADMIN_IDLE: ${HAVEN_AUTH_ADMIN_IDLE:-1800}
       TLS_DOMAIN: ${TLS_DOMAIN:-}
     # Inherit auth/Dockerfile's Python loopback probe and timing settings.
     # A Compose override previously targeted an unresolved display placeholder.

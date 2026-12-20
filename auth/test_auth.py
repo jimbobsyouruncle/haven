@@ -78,6 +78,11 @@ class ServerCase(unittest.TestCase):
                 ),
                 "targets": app.TargetValidator(self.config.tls_domain),
                 "fresh": app.FreshSessions(self.config.reauth_window),
+                "admin": app.AdminSessions(
+                    self.config.admin_key,
+                    self.config.admin_max_age,
+                    self.config.admin_idle,
+                ),
             },
         )
         self.server = ThreadingHTTPServer((LOOPBACK, 0), handler)
@@ -497,6 +502,257 @@ class ReauthTests(ServerCase):
         for _, headers, body in outcomes:
             self.assertNotIn(PASSWORD.encode(), body)
             self.assertNotIn("Set-Cookie", headers)
+
+
+class AdminSessionTests(ServerCase):
+    """#425: the host-only admin cookie and the /verify-admin gate."""
+
+    HOST = "admin." + DOMAIN
+    NAME = "__Host-haven_admin"
+
+    def haven(self, exp=None):
+        return self.signed(exp or int(time.time()) + 3 * 86400)
+
+    def cookies(self, haven=None, admin=None):
+        parts = []
+        if haven is not None:
+            parts.append("haven_auth=%s" % haven)
+        if admin is not None:
+            parts.append("%s=%s" % (self.NAME, admin))
+        return {"Cookie": "; ".join(parts)} if parts else {}
+
+    def make_fresh(self, haven):
+        headers = {"Content-Type": "application/x-www-form-urlencoded",
+                   "Cookie": "haven_auth=%s" % haven, "Origin": APEX}
+        status = self.request(
+            "POST", "/auth/reauth",
+            body=urllib.parse.urlencode({"password": PASSWORD, "next": ADMIN + "/"}),
+            headers=headers)[0]
+        self.assertEqual(status, 302)
+
+    def issue(self, haven, host=None, query=""):
+        headers = dict(self.cookies(haven), Host=self.HOST if host is None else host)
+        return self.request("GET", "/auth/admin-session" + query, headers=headers)
+
+    def admin_cookie(self, headers):
+        first = headers["Set-Cookie"].split(";")[0]
+        name, _, value = first.partition("=")
+        self.assertEqual(name, self.NAME)
+        return value
+
+    def gate(self, haven=None, admin=None, extra=None):
+        headers = dict(self.cookies(haven, admin), **(extra or {}))
+        return self.request("GET", "/verify-admin", headers=headers)
+
+    def session(self):
+        """A haven cookie with an open re-entry window and its admin cookie."""
+        haven = self.haven()
+        self.make_fresh(haven)
+        status, headers, _ = self.issue(haven)
+        self.assertEqual(status, 302)
+        return haven, self.admin_cookie(headers)
+
+    def at(self, offset):
+        real = time.time
+        return mock.patch.object(app.time, "time", lambda: real() + offset)
+
+    def test_haven_auth_alone_is_refused(self):
+        haven = self.haven()
+        status, headers, _ = self.gate(haven)
+        self.assertEqual(status, 302)
+        self.assertEqual(
+            headers["Location"],
+            "https://%s/auth/admin-session?next=%s"
+            % (self.HOST, urllib.parse.quote(ADMIN + "/", safe="")),
+        )
+        self.assertNotIn("Set-Cookie", headers)
+        # Fresh re-entry does not stand in for the admin cookie either.
+        self.make_fresh(haven)
+        self.assertEqual(self.gate(haven)[0], 302)
+
+    def test_admin_cookie_alone_is_refused(self):
+        haven, admin = self.session()
+        for sent in (None, "", "garbage"):
+            status, headers, _ = self.gate(sent, admin)
+            self.assertEqual(status, 302)
+            self.assertIn("/auth/login?next=", headers["Location"])
+
+    def test_issue_needs_fresh_password(self):
+        haven = self.haven()
+        status, headers, _ = self.issue(haven, query="?next=" + urllib.parse.quote(ADMIN + "/job?id=1", safe=""))
+        self.assertEqual(status, 302)
+        self.assertNotIn("Set-Cookie", headers)
+        loc = urllib.parse.urlsplit(headers["Location"])
+        self.assertEqual((loc.netloc, loc.path), (DOMAIN, "/auth/reauth"))
+        back = urllib.parse.parse_qs(loc.query)["next"][0]
+        self.assertTrue(back.startswith(ADMIN + "/auth/admin-session?next="))
+        self.make_fresh(haven)
+        status, headers, _ = self.issue(haven, query="?next=" + urllib.parse.quote(ADMIN + "/job?id=1", safe=""))
+        self.assertEqual((status, headers["Location"]), (302, ADMIN + "/job?id=1"))
+        self.assertTrue(headers["Set-Cookie"].startswith(self.NAME + "="))
+
+    def test_issue_needs_haven_auth(self):
+        for sent in (None, "garbage", self.signed(int(time.time()) - 5)):
+            status, headers, _ = self.issue(sent)
+            self.assertEqual(status, 302)
+            self.assertNotIn("Set-Cookie", headers)
+            self.assertIn("/auth/login?next=", headers["Location"])
+
+    def test_cookie_is_host_only_and_strict(self):
+        haven = self.haven()
+        self.make_fresh(haven)
+        _, headers, _ = self.issue(haven)
+        attrs = [part.strip() for part in headers["Set-Cookie"].split(";")]
+        names = [part.split("=")[0].lower() for part in attrs]
+        self.assertNotIn("domain", names)
+        self.assertEqual(attrs[0].split("=")[0], "__Host-haven_admin")
+        for flag in ("Secure", "HttpOnly", "SameSite=Strict", "Path=/",
+                     "Max-Age=%d" % self.config.admin_max_age):
+            self.assertIn(flag, attrs)
+        self.assertEqual(self.config.admin_max_age, 28800)
+        self.assertEqual(self.config.admin_idle, 1800)
+
+    def test_only_the_admin_host_issues(self):
+        haven = self.haven()
+        self.make_fresh(haven)
+        for host in (DOMAIN, "alice-files." + DOMAIN, "hermes." + DOMAIN,
+                     "evil-admin." + DOMAIN, "admin." + DOMAIN + ".evil.test", ""):
+            status, headers, _ = self.issue(haven, host=host)
+            self.assertEqual(status, 302, host)
+            self.assertNotIn("Set-Cookie", headers, host)
+
+    def test_next_stays_on_the_admin_host(self):
+        haven = self.haven()
+        self.make_fresh(haven)
+        for hostile in ("https://evil.test/", "https://%s/x" % DOMAIN,
+                        "https://alice-files.%s/" % DOMAIN, "http://%s/" % self.HOST,
+                        "https://%s.evil.test/" % self.HOST, "//evil.test/"):
+            location = self.issue(haven, query="?next=" + urllib.parse.quote(hostile, safe=""))[1]["Location"]
+            self.assertEqual(location, ADMIN + "/", hostile)
+
+    def test_both_cookies_pass_and_carry_freshness(self):
+        haven, admin = self.session()
+        status, headers, _ = self.gate(haven, admin)
+        self.assertEqual(status, 200)
+        self.assertGreater(int(headers[FRESH]), time.time())
+        self.make_fresh(self.haven(int(time.time()) + 3 * 86400 + 1))
+        # Another Haven login (another cookie value) does not carry the session.
+        other = self.haven(int(time.time()) + 3 * 86400 + 1)
+        self.assertEqual(self.gate(other, admin)[0], 302)
+
+    def test_client_forged_freshness_header_is_ignored(self):
+        haven, admin = self.session()
+        with self.at(400):  # the real window (300 s) has closed
+            status, headers, _ = self.gate(
+                haven, admin, {FRESH: str(int(time.time()) + 9999)})
+        self.assertEqual(status, 200)
+        self.assertNotIn(FRESH, headers)
+
+    def test_idle_limit(self):
+        haven, admin = self.session()
+        with self.at(1799):
+            self.assertEqual(self.gate(haven, admin)[0], 200)
+        # The use at +1799 restarts the idle clock; 1801 s of silence ends it.
+        with self.at(1799 + 1500):
+            self.assertEqual(self.gate(haven, admin)[0], 200)
+        with self.at(1799 + 1500 + 1801):
+            self.assertEqual(self.gate(haven, admin)[0], 302)
+        with self.at(1799 + 1500):  # gone for good, not just late
+            self.assertEqual(self.gate(haven, admin)[0], 302)
+
+    def test_absolute_limit(self):
+        haven, admin = self.session()
+        offset = 0
+        while offset < 28800 - 600:  # keep it busy so only the absolute limit applies
+            offset += 600
+            with self.at(offset):
+                self.assertEqual(self.gate(haven, admin)[0], 200, offset)
+        with self.at(28801):
+            self.assertEqual(self.gate(haven, admin)[0], 302)
+
+    def test_limits_are_settable(self):
+        config = app.Config(base_env(HAVEN_AUTH_ADMIN_MAX_AGE="600", HAVEN_AUTH_ADMIN_IDLE="60"))
+        self.assertEqual((config.admin_max_age, config.admin_idle), (600, 60))
+        config = app.Config(base_env(HAVEN_AUTH_ADMIN_MAX_AGE="0", HAVEN_AUTH_ADMIN_IDLE="x"))
+        self.assertEqual((config.admin_max_age, config.admin_idle), (28800, 1800))
+
+    def test_never_outlives_the_haven_session(self):
+        haven = self.haven(int(time.time()) + 120)
+        self.make_fresh(haven)
+        admin = self.admin_cookie(self.issue(haven)[1])
+        with self.at(100):
+            self.assertEqual(self.gate(haven, admin)[0], 200)
+        with self.at(121):
+            self.assertEqual(self.gate(haven, admin)[0], 302)
+
+    def logout(self, admin, origin=None, host=None):
+        headers = dict(self.cookies(None, admin), Host=host or self.HOST)
+        if origin is not None:
+            headers["Origin"] = origin
+        return self.request("POST", "/auth/admin-logout", body="", headers=headers)
+
+    def test_logout_revokes_the_cookie_value(self):
+        haven, admin = self.session()
+        status, headers, _ = self.logout(admin, origin=ADMIN)
+        self.assertEqual(status, 302)
+        cleared = headers["Set-Cookie"]
+        self.assertTrue(cleared.startswith(self.NAME + "=;"))
+        self.assertIn("Max-Age=0", cleared)
+        self.assertNotIn("Domain", cleared)
+        # Replaying the very same cookie value after logout fails.
+        self.assertEqual(self.gate(haven, admin)[0], 302)
+
+    def test_logout_refuses_other_origins_and_hosts(self):
+        haven, admin = self.session()
+        for origin, host in ((None, None), ("https://evil.test", None), (APEX, None),
+                             ("https://alice-files." + DOMAIN, None), (ADMIN, DOMAIN)):
+            status, headers, _ = self.logout(admin, origin=origin, host=host)
+            self.assertEqual(status, 403, (origin, host))
+            self.assertNotIn("Set-Cookie", headers)
+        self.assertEqual(self.gate(haven, admin)[0], 200)
+        self.assertEqual(self.request("GET", "/auth/admin-logout",
+                                      headers=self.cookies(None, admin))[0], 404)
+
+    def test_forged_and_foreign_values_are_refused(self):
+        haven, admin = self.session()
+        sid = admin.partition(".")[0]
+        wrong_key = hmac.new(SECRET.encode(), sid.encode(), hashlib.sha256).hexdigest()
+        for forged in (sid, sid + ".", sid + "." + "0" * 64, sid + "." + wrong_key,
+                       "other." + admin.partition(".")[2], haven, "\xff.\xff", ""):
+            self.assertEqual(self.gate(haven, forged)[0], 302, forged)
+
+    def test_key_is_domain_separated_from_haven_auth(self):
+        self.assertNotEqual(self.config.admin_key, self.config.cookie_secret)
+        self.assertEqual(len(self.config.admin_key), 32)
+        # A haven_auth cookie is never an admin cookie and vice versa.
+        haven, admin = self.session()
+        self.assertIsNone(app.verified_expiry(admin, self.config.cookie_secret))
+        self.assertIsNone(app.verified_expiry(admin, self.config.admin_key))
+
+    def test_restart_ends_sessions(self):
+        haven, admin = self.session()
+        fresh = app.AdminSessions(self.config.admin_key, 60, 60)
+        self.assertFalse(fresh.check(admin, haven))
+
+    def test_store_is_bounded(self):
+        store = app.AdminSessions(self.config.admin_key, 3600, 3600)
+        haven = self.haven()
+        values = [store.issue(haven, int(time.time()) + 3600)
+                  for _ in range(app.MAX_ADMIN_SESSIONS + 10)]
+        self.assertLessEqual(len(store._rows), app.MAX_ADMIN_SESSIONS)
+        self.assertTrue(store.check(values[-1], haven))
+
+    def test_no_secret_in_logs(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            haven, admin = self.session()
+            self.gate(haven, admin)
+            self.logout(admin, origin=ADMIN)
+        logged = err.getvalue()
+        self.assertIn("/auth/admin-session", logged)
+        for secret in (admin, admin.partition(".")[0], haven, SECRET, PASSWORD,
+                       self.config.admin_key.hex()):
+            self.assertNotIn(secret, logged)
 
 
 class FreshSessionsTests(unittest.TestCase):

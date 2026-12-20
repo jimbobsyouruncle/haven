@@ -16,6 +16,7 @@ import socketserver
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -112,7 +113,10 @@ class ConsoleTests(unittest.TestCase):
         headers["Cookie"] = cookie if cookie is not None else f"__Host-haven_admin_csrf={TOKEN}"
         if token is not None:
             fields = [("csrf", token)] + list(fields)
+        if path == "/archive":  # #425: an open re-entry window unless the test says otherwise
+            headers["X-Haven-Reauth-Until"] = str(int(time.time()) + 300)
         headers.update(extra or {})
+        headers = {k: v for k, v in headers.items() if v is not None}
         return self.get(path, "POST", headers, urllib.parse.urlencode(fields))
 
     def writes(self):
@@ -607,6 +611,26 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(self.post("/archive", self.ARCHIVE, **kwargs)[0], 403, kwargs)
         self.assertEqual(self.agent.requests, [])
 
+    def test_archive_needs_a_fresh_reauth_window(self):
+        """#425: a missing, stale or malformed header is refused before the agent; a valid one is passed on."""
+        self.lifecycle_agent(apps=())
+        now = int(time.time())
+        for value in (None, "", "0", str(now - 1), "abc", "-5", "1e12", f"{now + 60} ", "9" * 40):
+            status, _, body = self.post("/archive", self.ARCHIVE, extra={"X-Haven-Reauth-Until": value})
+            self.assertEqual(status, 403, value)
+            self.assertIn("/auth/reauth", body)
+        self.assertEqual(self.writes(), [])
+        # Only the Caddy-set header counts: the agent is handed what the console saw, and nothing else.
+        status, _, _ = self.post("/archive", self.ARCHIVE, extra={"X-Haven-Reauth-Until": str(now + 120)})
+        self.assertEqual(status, 303)
+        self.assertEqual(self.writes()[0]["reauth_until"], now + 120)
+        # The window closes: the same header value is refused again. Origin and CSRF still come first.
+        self.writes().clear()
+        self.assertEqual(self.post("/archive", self.ARCHIVE, extra={"X-Haven-Reauth-Until": str(int(time.time()) - 1)})[0], 403)
+        self.assertEqual(self.post("/archive", self.ARCHIVE, origin=None)[0], 403)
+        # Reads and other changes do not need it.
+        self.assertEqual(self.post("/disable", [("persona", "assistant"), ("confirm", "yes")])[0], 303)
+
     def test_archive_needs_confirm_and_the_typed_name(self):
         self.lifecycle_agent(apps=())
         for fields in (
@@ -633,8 +657,10 @@ class ConsoleTests(unittest.TestCase):
         self.lifecycle_agent(apps=())
         status, headers, _ = self.post("/archive", self.ARCHIVE)
         self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
-        self.assertEqual(self.writes(), [{"op": "archive_persona", "persona": "assistant", "confirm": "assistant",
-                                          "client": "192.0.2.7"}])
+        request = self.writes()[0]
+        self.assertGreater(request.pop("reauth_until"), time.time())
+        self.assertEqual(request, {"op": "archive_persona", "persona": "assistant", "confirm": "assistant",
+                                   "client": "192.0.2.7"})
         # An agent refusal (enabled meanwhile) is shown, not followed.
         self.agent.replies["archive_persona"] = {"ok": False, "error": "conflict",
                                                  "message": "That persona is enabled. Disable it before archiving it."}
