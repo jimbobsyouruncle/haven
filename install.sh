@@ -2173,6 +2173,12 @@ if ! "${COMPOSE[@]}" up "${UP_ARGS[@]}"; then
 fi
 PHASE_UP=$(( SECONDS - _phase_mark )); _phase_mark=$SECONDS
 event "stack_started"
+# Compose leaves an unchanged running container (Caddy) off a network that was
+# recreated, so confirm every pinned member is attached, reattaching once (#484).
+if (( ${ADMIN_OVERLAY_ACTIVE:-0} )); then
+  admin_network_verify "$APP_DIR/admin/docker-compose.admin.yml" ||
+    die "A container is not attached to haven-admin at its pinned address after compose up (#484)."
+fi
 
 # ---------------------------------------------------------------------------
 # STEP 9a-5. Retire what is left of the legacy OpenHands runtime (ADR-0012)

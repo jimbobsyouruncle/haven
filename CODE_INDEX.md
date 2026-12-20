@@ -811,6 +811,7 @@
 - admin_network_pinned_subnet()
 - admin_network_pinned_addrs()
 - admin_network_reconcile()
+- admin_network_verify()
 
 ## scripts/lib/build-gate.sh
 - build_gate_file_sha()
@@ -1338,6 +1339,7 @@
 - net_run()
 - event()
 - only_admin()
+- verify_run()
 
 ## scripts/test-doctor-agent-repos.sh
 - pass()
