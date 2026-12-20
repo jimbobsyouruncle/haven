@@ -737,6 +737,21 @@ root-owned, not as the persona (see the loop below).
 keeps in its own directory, such as Hermes's `.env`, are inside the encrypted
 snapshot, so restore them only into the same persona.
 
+**Encrypted personas (ADR-0011).** Capture reads each persona's state through
+the root key tool before copying. An unlocked encrypted persona is captured as
+plaintext, protected by the restic repository encryption, and the snapshot
+holds no fscrypt key material. A persona whose key is absent (locked), or
+whose state cannot be verified, is not copied at all: no encoded names and no
+ciphertext. The run is incomplete, the manifest's `persona_skipped` line and
+the `event=persona_capture` entry (`skipped=`) name the persona, and doctor
+reports the incomplete capture. Fix the unlock (`systemctl status
+haven-persona-keys`), then run a new backup. To restore an encrypted persona
+onto any Pi, provision it afresh there with the host marker present, so it gets
+a new key wrapped by that Pi's OTP key, confirm
+`sudo python3 -IB ./scripts/persona-keys.py status research "$HAVEN_DATA_DIR/research_data"`
+prints `encrypted`, then use the copy steps below into the new encrypted
+directory. No key is restored and none is needed.
+
 A full `restore.sh` leaves persona directories untouched. To restore one
 persona selectively, restore its subtree into a scratch directory, stop the
 persona, then copy it back with the reserved owner. For example, as root, for
