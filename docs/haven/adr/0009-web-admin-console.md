@@ -10,7 +10,10 @@ built in [#425](https://github.com/jimbobsyouruncle/haven/issues/425); see
 Nothing here is implemented, deployed or verified. Amended on 2026-12-18 to add
 `archive_persona` ([#402](https://github.com/jimbobsyouruncle/haven/issues/402),
 [#388](https://github.com/jimbobsyouruncle/haven/issues/388)); see
-[Archiving a persona](#archiving-a-persona).
+[Archiving a persona](#archiving-a-persona). Amended on 2026-12-20 to add
+`app_credential_reveal` and `app_credential_reset`
+([#352](https://github.com/jimbobsyouruncle/haven/issues/352)); see
+[App credentials](#app-credentials-reveal-and-reset).
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0006](0006-installation-root.md),
 [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294) and the
@@ -69,6 +72,7 @@ scripts.
 | `restart_app` | write | A narrow restart subcommand added to the persona launcher in its child issue |
 | `disable_persona` | write | Sets `PERSONA_APPS=` as the CLI guide does. Storage, identity and network stay |
 | `enable_persona` | write | `set_apps` with an app list the owner confirms |
+| `app_credential_reveal`, `app_credential_reset` | secret | FileBrowser's admin password only; see [App credentials](#app-credentials-reveal-and-reset) |
 | `archive_persona` | write | `persona-archive.sh PERSONA` for a disabled persona whose name the owner typed; see [Archiving a persona](#archiving-a-persona) |
 | `reapply_routes` | write | `persona-routes.sh [PERSONA]` |
 | `doctor` | read | `doctor.sh` |
@@ -128,6 +132,7 @@ confirmation step in the UI. `archive_persona` moves data without deleting it
 and needs both that confirmation and an open password re-entry window (see
 [Password re-entry](#password-re-entry)). A later operation that deletes data
 or exposes secrets (#410, #352) needs the same window and its own ADR amendment.
+[App credentials](#app-credentials-reveal-and-reset) is that amendment for #352.
 
 ### Password re-entry
 
@@ -148,8 +153,8 @@ theirs.
 A consumer must treat only a numeric header value later than the current time as
 fresh, and must still require its own CSRF and Origin checks.
 
-**Enforcement (#425).** Operations in the agent's `FRESH_OPS` (today
-`archive_persona`) need an open window, in two places:
+**Enforcement (#425).** Operations in the agent's `FRESH_OPS` (`archive_persona`,
+`app_credential_reveal`, `app_credential_reset`) need an open window, in two places:
 
 - The console refuses the POST (403, with the re-entry link) unless the request
   carries a numeric `X-Haven-Reauth-Until` in the future. It reads only the header
@@ -166,6 +171,56 @@ console bug or a request that skipped the console's check, not against a
 compromised `haven-admin`, which can write any number. That residual is inside
 the existing trust consequence (control of `haven-admin`). Closing it needs a
 value signed by the auth service and verified by the agent, a separate decision.
+
+### App credentials: reveal and reset
+
+Amendment of 2026-12-20 (owner decisions on #352, 2026-12-19 and 2026-12-20).
+The transport below is confirmed by the owner at the pre-PR security stop; until
+then this section is a proposal.
+
+Two operations expose a secret, so both are in `FRESH_OPS`. They take a persona
+name and the literal app `files`. Any other app is refused. Each needs an open
+[password re-entry window](#password-re-entry) for a web caller, checked by the
+console and again by the agent. The root CLI is exempt, as for archive.
+
+| Operation | What it does |
+| --- | --- |
+| `app_credential_reveal` | Reads `<persona>_data/.secrets/files-admin-password` and returns its value in the response. Refused unless the path is a root-owned `0600` regular file with one link, in a root-owned `0700` directory, with no symlink on the way, and its content is the expected password shape |
+| `app_credential_reset` | Generates a new password from the system CSPRNG, applies it, then replaces the root-only record. A persona created before #428 has no record yet, and this creates it |
+
+**Reset.** The agent takes the apply lock, finds the persona's one running
+`files` container by Compose labels, stages the new record beside the old one,
+and runs `docker exec -i CONTAINER /home/filebrowser/filebrowser user set admin
+--admin --password` with the password on the container process's standard input.
+The password is never in an argument or an environment variable, so it is not in
+`docker inspect`, `ps` or the process list. Only on success does the agent
+rename the staged record over the old one, then run `provision-persona.sh
+--declaration` so the persona-owned `files-config.yaml` carries the new
+password. FileBrowser re-applies the configured password at each start, so a
+config left on the old value would revert it. If FileBrowser rejects the
+change, the staged record is removed and nothing changes.
+
+**Transport and lifetime.** The value is returned only in the response to the
+request that asked for it: root-only file, agent, Unix socket (`SO_PEERCRED`
+checked), `haven-admin`, Caddy, TLS, browser. The console shows it in the
+response to a `POST` (no redirect, so it is never in a URL, a job, a cookie or a
+history entry) with `Cache-Control: no-store`. No job, job output, audit line,
+log line or error message holds it. The agent and the console keep it in memory
+only while the request runs and keep no copy. Python cannot wipe a string, so
+the memory is released rather than cleared. It is not shown again without a new
+re-entry.
+
+**Audit.** One line when the request is accepted and one with its result: time,
+interface, peer UID, client address, operation, persona and app. Never the value,
+and none of the output of `docker` or the scripts.
+
+**Limits.** The agent cannot verify the re-entry value (see above), so control
+of `haven-admin` can ask for the password without the owner's password. That
+control already grants every allowlisted operation; these two add the ability to
+read, or to change, one app password per persona. The record is also readable
+by the persona's own FileBrowser config (`0400`, persona UID) as #428 decided.
+Reset changes only FileBrowser's `admin` user. It does not reveal or change any
+other credential, and it does not read the FileBrowser database.
 
 ### Archiving a persona
 
