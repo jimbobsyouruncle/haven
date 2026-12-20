@@ -415,9 +415,10 @@ and unlocks it, moves the declaration back, then runs
 directory stays and the same command resumes. It prints no secrets.
 
 Provisioning recreates the user and group with the reserved IDs, so the files
-keep their owner. The persona comes back disabled. Restore its app list in the
-declaration and run [step 2](#2-deploy-it) to start it and
-`sudo ./scripts/persona-routes.sh research` to restore its routes.
+keep their owner. The persona comes back disabled. Turn it on in the admin
+console (**Re-enable persona**, then choose its apps): that starts its apps and writes its
+routes. Without the console, restore its app list in the declaration, run
+[step 2](#2-deploy-it) and then `sudo ./scripts/persona-routes.sh research`.
 
 **Encrypt an existing persona (opt-in).** Once the host marker
 `/etc/haven/persona-encryption` exists, new personas are encrypted. An older
