@@ -305,9 +305,7 @@ RUNPOD_API_KEY=fixture
 RUNPOD_POD_ID=fixture
 PEER_HOSTNAME=fixture
 OPENROUTER_API_KEY=fixture
-OPENHANDS_PORT=3001
 OPENHANDS_WORKSPACE=$WORK/ws
-OPENHANDS_SANDBOX_HOST=example.test
 OPENHANDS_STATE_DIR=$WORK/ohstate
 EOF
 chmod 600 "$APPD/.env"
@@ -349,9 +347,7 @@ RUNPOD_API_KEY=fixture
 RUNPOD_POD_ID=fixture
 PEER_HOSTNAME=fixture
 OPENROUTER_API_KEY=fixture
-OPENHANDS_PORT=3001
 OPENHANDS_WORKSPACE=$WORK/ws
-OPENHANDS_SANDBOX_HOST=example.test
 OPENHANDS_STATE_DIR=$WORK/ohstate
 TLS_ENABLED=$on
 TLS_DOMAIN=$dom
@@ -428,10 +424,10 @@ if grep -q 'port 80 returned HTTP 200' "$OUT"; then
 else
   fail "TLS on: a port-80 200 application answer was NOT reported"
 fi
-if grep -q 'http://' "$OUT" && grep -q 'expected a 3xx redirect' "$OUT"; then
-  pass "TLS on: the failure names the URL and the expected 3xx"
+if grep -q 'port 80 returned HTTP 200 for proxy.example.test/hub, expected a 3xx redirect' "$OUT"; then
+  pass "TLS on: the failure names the host, path and the expected 3xx"
 else
-  fail "TLS on: the failure does not name the URL and the expected 3xx"
+  fail "TLS on: the failure does not name the host, path and the expected 3xx"
 fi
 if [[ "$RC" == "2" ]]; then
   pass "TLS on: the plaintext bypass FAILS the run (exit 2)"

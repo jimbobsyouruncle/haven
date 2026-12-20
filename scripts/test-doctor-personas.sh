@@ -20,6 +20,11 @@
 #         marker -> encrypted passes, and a locked persona, a key file and
 #         policy that disagree, an unprogrammed device key or a disabled boot
 #         unit each fail; no output ever carries tool output or the sentinel.
+#     (9) a leftover <persona>_data.plaintext warns with the persona name and
+#         the owner removal command, never a file name or content, a symlink
+#         or non-directory is a warning without detail, an encrypted persona
+#         gets one flash-residue note, an unencrypted host gets neither, and
+#         doctor removes nothing.
 #
 # USAGE:
 #   bash scripts/test-doctor-personas.sh [path-to-doctor.sh]
@@ -158,7 +163,6 @@ RUNPOD_POD_ID=fixture
 PEER_HOSTNAME=fixture
 OPENROUTER_API_KEY=fixture
 OPENHANDS_WORKSPACE=$WORK/ws
-OPENHANDS_SANDBOX_HOST=example.test
 OPENHANDS_STATE_DIR=$WORK/ohstate
 EOF
 chmod 600 "$APPD/.env"
@@ -308,6 +312,7 @@ PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor 
 if grep -q 'Persona alpha is unencrypted\.' "$OUT"; then pass "no marker: persona reported unencrypted"; else fail "no marker: persona not reported unencrypted"; fi
 if [[ "$FAILED" == "$ENC_BASE_FAILED" && "$WARNED" == "$ENC_BASE_WARNED" ]]; then
   pass "no marker: no new warning or failure"; else fail "no marker: counts changed"; fi
+if ! grep -q 'survive in flash storage\|leftover plaintext' "$OUT"; then pass "unencrypted host: no flash note and no leftover warning"; else fail "unencrypted host: unexpected flash note or leftover warning"; fi
 
 : > "$MARKER"
 touch "$PK_DIR/units-enabled"
@@ -317,6 +322,8 @@ PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor 
 if grep -q 'Persona alpha is encrypted and its key is present' "$OUT"; then pass "marker: encrypted persona passes"; else fail "marker: encrypted persona not reported"; fi
 if grep -q 'device key is programmed' "$OUT"; then pass "marker: device key reported programmed"; else fail "marker: device key not reported"; fi
 if [[ "$FAILED" == "$ENC_BASE_FAILED" ]]; then pass "marker: no failure when healthy"; else fail "marker: unexpected failure"; fi
+if [[ "$(grep -c 'survive in flash storage' "$OUT")" == 1 ]]; then pass "encrypted persona: flash note appears once"; else fail "encrypted persona: flash note missing or repeated"; fi
+if ! grep -q 'leftover plaintext' "$OUT" && [[ "$WARNED" == "$ENC_BASE_WARNED" ]]; then pass "encrypted persona without leftover: no leftover warning"; else fail "encrypted persona without leftover: unexpected warning"; fi
 # A marker that is a symlink is unsafe, as provisioning also refuses it.
 rm -f "$MARKER"; ln -s "$WORK" "$MARKER"
 PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-link "$DECL"
@@ -346,6 +353,44 @@ rm -f "$PK_DIR/units-enabled"
 PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-units "$DECL"
 if [[ "$FAILED" == "$((ENC_BASE_FAILED + 2))" ]] && grep -q 'haven-persona-keys.service is not enabled' "$OUT"; then
   pass "boot units not enabled: one failure per unit"; else fail "boot units not enabled: not reported as two failures"; fi
+
+# Leftover plaintext directory from persona-encrypt.sh. A file inside carries a
+# sentinel name and content that must never be printed or touched.
+pk alpha '0:encrypted'; pk device '0:programmed'; touch "$PK_DIR/units-enabled"
+mkdir -p "$APPD/alpha_data.plaintext"
+LEFT_NAME="leftover-secret-name-$$"
+printf 'leftover-secret-content\n' > "$APPD/alpha_data.plaintext/$LEFT_NAME"
+PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-left "$DECL"
+if [[ "$WARNED" == "$((ENC_BASE_WARNED + 1))" && "$FAILED" == "$ENC_BASE_FAILED" ]] \
+   && grep -q 'Persona alpha has a leftover plaintext directory' "$OUT" \
+   && grep -qF -- "sudo rm -rf --one-file-system -- $APPD/alpha_data.plaintext" "$OUT"; then
+  pass "leftover plaintext: one warning naming the persona with the removal command"
+else
+  fail "leftover plaintext: warning or removal command missing"
+fi
+if grep -qF -- "$LEFT_NAME" "$OUT" || grep -q 'leftover-secret-content' "$OUT"; then
+  fail "leftover plaintext: output names a file or content"; else pass "leftover plaintext: no file name or content printed"; fi
+if [[ "$(grep -c 'survive in flash storage' "$OUT")" == 1 ]]; then pass "leftover plus encrypted: flash note once"; else fail "leftover plus encrypted: flash note count wrong"; fi
+if [[ -f "$APPD/alpha_data.plaintext/$LEFT_NAME" ]]; then pass "leftover plaintext: doctor removed nothing"; else fail "leftover plaintext: doctor removed content"; fi
+# A leftover on an unencrypted host warns but gives no flash note.
+rm -f "$MARKER"; : > "$MARKER"; pk alpha '0:unencrypted'
+PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-left-unenc "$DECL"
+if grep -q 'Persona alpha has a leftover plaintext directory' "$OUT" && ! grep -q 'flash storage' "$OUT"; then
+  pass "unencrypted persona with leftover: warning, no flash note"; else fail "unencrypted persona with leftover: wrong output"; fi
+# A symlink or a regular file at the path is a warning without detail, and the
+# link is not followed.
+rm -rf "$APPD/alpha_data.plaintext"
+mkdir -p "$WORK/elsewhere"; printf 'x\n' > "$WORK/elsewhere/$LEFT_NAME"
+ln -s "$WORK/elsewhere" "$APPD/alpha_data.plaintext"
+PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-left-link "$DECL"
+if [[ "$WARNED" == "$((ENC_BASE_WARNED + 1))" ]] && grep -q 'Persona alpha has a leftover plaintext path that is not a plain directory' "$OUT" \
+   && ! grep -qF -- "$LEFT_NAME" "$OUT" && ! grep -qF -- "$WORK/elsewhere" "$OUT" && ! grep -q 'rm -rf' "$OUT"; then
+  pass "symlinked leftover: warning without detail, not followed"; else fail "symlinked leftover: wrong output"; fi
+rm -f "$APPD/alpha_data.plaintext"; : > "$APPD/alpha_data.plaintext"
+PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-left-file "$DECL"
+if [[ "$WARNED" == "$((ENC_BASE_WARNED + 1))" ]] && grep -q 'leftover plaintext path that is not a plain directory' "$OUT"; then
+  pass "non-directory leftover: warning without detail"; else fail "non-directory leftover: wrong output"; fi
+rm -f "$APPD/alpha_data.plaintext"
 
 # No run printed the sentinel key bytes or any tool output.
 if grep -rqF -- "$SENTINEL" "$WORK"/out.enc-* ; then

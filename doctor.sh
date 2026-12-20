@@ -283,12 +283,6 @@ HERMES_DATA_DIR="${HERMES_DATA_DIR:-${HAVEN_HERMES_DATA_DIR}}"
 DOCTOR_TRIAGE_STALL_MIN="${DOCTOR_TRIAGE_STALL_MIN:-15}"
 DEPLOY_ENV="${DEPLOY_ENV:-$HAVEN_ENV_FILE}"
 
-# Read one environment variable from a container's config (not a live exec).
-container_env() {
-  docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null \
-    | grep -E "^$2=" | head -1 | cut -d= -f2-
-}
-
 # Every compose command must use the same project, env file and BOTH compose
 # files (the base file and the Hermes overlay). Running without the overlay
 # makes `--remove-orphans` treat hermes-agent as an orphan -- so remedies always
@@ -1030,22 +1024,6 @@ else
        "Check: docker logs --tail 50 open-webui"
 fi
 
-# OpenHands is loopback-only by design, so this probe works on the Pi itself
-# but will never be reachable from elsewhere without an SSH tunnel.
-OH_PORT="$(env_get OPENHANDS_PORT)"
-OH_PORT="${OH_PORT:-3001}"
-OH_RUNNING=0
-declare -a SANDBOXES=()
-[[ "$(docker inspect -f '{{.State.Status}}' haven-openhands 2>/dev/null)" == "running" ]] && OH_RUNNING=1
-if (( OH_RUNNING )); then
-  if curl -fsS --max-time 5 "http://127.0.0.1:${OH_PORT}" >/dev/null 2>&1; then
-    pass "OpenHands responding on 127.0.0.1:${OH_PORT} (tunnel to reach it remotely)"
-  else
-    warn "OpenHands container exists but is not answering on ${OH_PORT}" \
-         "Optional feature. Check: docker logs --tail 50 haven-openhands"
-  fi
-fi
-
 # Check every logical path the proxy is supposed to serve. Checking them
 # individually means a single broken route is identified precisely, rather
 # than reported as a vague "the proxy is unhappy".
@@ -1235,360 +1213,6 @@ else
        "Optional feature. Chat still works on :3000. Check: docker logs --tail 30 haven-proxy; docker logs --tail 30 haven-status"
 fi
 
-# --- Pinned sandbox image reaches the app-server, and the sandboxes --------
-# The stack pins the hybrid agent-server image, but two independent things
-# can leave a stock image running: the env pair never reaching the app-server
-# (host .env carries explicit OPENHANDS_AGENT_IMAGE_* values), or the
-# app-server build ignoring the override. Neither is visible from the UI, so
-# this probe compares the container env AND every live sandbox's real image
-# against the resolved pin. It is WARNING-ONLY: warn/pass/skip, never fail().
-# Anything it cannot read is a skip, so a host without Docker stays quiet.
-sandbox_image_probe() {  # uses the SANDBOXES array already collected above
-  local repo_want tag_want want skip seen_repo seen_tag unreadable=() drift=0 sb img
-  repo_want="$(env_get OPENHANDS_AGENT_IMAGE_REPOSITORY)"
-  repo_want="${repo_want:-ghcr.io/jimbobsyouruncle/openhands-agent-server-hybrid}"
-  tag_want="$(env_get OPENHANDS_AGENT_IMAGE_TAG)"
-  tag_want="${tag_want:-1.37.1-python-hybrid.3}"
-  want="${repo_want}:${tag_want}"
-
-  skip=""
-  if ! command -v docker >/dev/null 2>&1; then
-    skip="docker is not installed"
-  elif ! docker inspect -f '{{.Id}}' haven-openhands >/dev/null 2>&1; then
-    skip="cannot read the app-server container haven-openhands"
-  fi
-  if [[ -n "$skip" ]]; then
-    (( QUIET )) || printf '  %s-%s sandbox image check skipped (%s)\n' "$C_DIM" "$C_RST" "$skip"
-    return 0
-  fi
-
-  seen_repo="$(container_env haven-openhands AGENT_SERVER_IMAGE_REPOSITORY)"
-  seen_tag="$(container_env haven-openhands AGENT_SERVER_IMAGE_TAG)"
-  if [[ "${seen_repo}:${seen_tag}" == "$want" ]]; then
-    pass "App-server carries the pinned sandbox image env (${want})"
-  else
-    warn "OpenHands app-server does not carry the pinned sandbox image env" \
-         "Running container has AGENT_SERVER_IMAGE_REPOSITORY=${seen_repo:-unset} and AGENT_SERVER_IMAGE_TAG=${seen_tag:-unset}; the pin resolves to ${want}. A host .env with explicit OPENHANDS_AGENT_IMAGE_* values overrides the default: unset them by name, then re-run ./install.sh so the overlay env is recreated, and start a NEW conversation."
-  fi
-
-  for sb in "${SANDBOXES[@]}"; do
-    img="$(docker inspect -f '{{.Config.Image}}' "$sb" 2>/dev/null)"
-    if [[ -z "$img" ]]; then
-      unreadable+=("$sb")
-      continue
-    fi
-    if [[ "$img" != "$want" ]]; then
-      drift=$(( drift + 1 ))
-      warn "${sb} runs image ${img}, not the pinned ${want}" \
-           "A sandbox keeps the config it was created with, so fixing the env never reaches it: start a NEW conversation (and remove the old one: docker rm -f ${sb}). If a FRESH sandbox still runs ${img} while the app-server carries ${want}, the app-server build does not honour the override - report that finding and investigate upstream at the deployed app-server tag, or bump the pin. Do not patch around it here."
-    fi
-  done
-
-  if (( ${#SANDBOXES[@]} == 0 )); then
-    pass "Sandbox image pin ${want}: no live sandbox to compare yet (one starts with each new conversation)"
-  elif (( drift == 0 && ${#unreadable[@]} == 0 )); then
-    pass "Every live sandbox runs the pinned image ${want}"
-  fi
-  if (( ${#unreadable[@]} > 0 )); then
-    (( QUIET )) || printf '  %s-%s sandbox image check skipped for %d sandbox(es): cannot read the container image (%s)\n' \
-      "$C_DIM" "$C_RST" "${#unreadable[@]}" "${unreadable[*]}"
-  fi
-  return 0
-}
-
-# ---------------------------------------------------------------------------
-# 5. OpenHands sandbox wiring
-#
-# OpenHands starts a separate agent-server container ("sandbox") for every
-# conversation. Three connections must all work, and each one failing looks
-# the same in the UI ("Disconnected" / "Network Error"):
-#   a) sandbox -> OpenHands   webhooks, via host.docker.internal:<OH port>
-#   b) browser -> sandbox     direct to a random host port on the Pi
-#   c) sandbox -> /workspace  write access as the sandbox's own uid
-# Each check below names exactly which of these is broken.
-# ---------------------------------------------------------------------------
-if (( OH_RUNNING )); then
-  section "OpenHands sandbox"
-
-  # --- (a) Webhook path -----------------------------------------------------
-  # This build only reads the legacy name SANDBOX_HOST_PORT. Without it,
-  # webhooks go to port 3000 -- which is Open WebUI -- and fail with 405.
-  SHP="$(container_env haven-openhands SANDBOX_HOST_PORT)"
-  if [[ "$SHP" == "$OH_PORT" ]]; then
-    pass "SANDBOX_HOST_PORT=${SHP} (webhooks target OpenHands, not Open WebUI)"
-  elif [[ -z "$SHP" ]]; then
-    if [[ -n "$(container_env haven-openhands OH_SANDBOX_HOST_PORT)" ]]; then
-      fail "Only OH_SANDBOX_HOST_PORT is set; this build ignores it" \
-           "Rename it to SANDBOX_HOST_PORT in openhands/docker-compose.openhands.yml, then: ${COMPOSE_CMD} up -d openhands"
-    else
-      fail "SANDBOX_HOST_PORT is not set; sandbox webhooks will hit Open WebUI on :3000" \
-           "Add 'SANDBOX_HOST_PORT: \${OPENHANDS_PORT:-3001}' to openhands/docker-compose.openhands.yml, then: ${COMPOSE_CMD} up -d openhands"
-    fi
-  else
-    fail "SANDBOX_HOST_PORT=${SHP} does not match OPENHANDS_PORT=${OH_PORT}" \
-         "They must match. Fix the compose file, then: ${COMPOSE_CMD} up -d openhands"
-  fi
-
-  # The UI port must be on loopback (for the tunnel) and on the Docker bridge
-  # (for webhooks) -- and NEVER on all interfaces, which would publish root
-  # code execution to the LAN.
-  BINDINGS="$(docker inspect -f '{{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{.HostIp}}:{{.HostPort}} {{end}}{{end}}' haven-openhands 2>/dev/null)"
-  if [[ " $BINDINGS" =~ (^|[[:space:]])(:|0\.0\.0\.0:|::?:)${OH_PORT}([[:space:]]|$) ]]; then
-    fail "OpenHands UI port ${OH_PORT} is published on ALL interfaces" \
-         "This exposes root-level code execution to your LAN. Bind it to 127.0.0.1 and 172.17.0.1 only in openhands/docker-compose.openhands.yml."
-  else
-    pass "OpenHands UI port not exposed to the LAN"
-  fi
-  if [[ "$BINDINGS" == *"172.17.0.1:${OH_PORT}"* ]]; then
-    if curl -s -o /dev/null --max-time 5 "http://172.17.0.1:${OH_PORT}/" 2>/dev/null; then
-      pass "OpenHands reachable from sandboxes on the Docker bridge (172.17.0.1:${OH_PORT})"
-    else
-      fail "OpenHands bridge binding exists but does not answer" \
-           "Check: docker logs --tail 50 haven-openhands"
-    fi
-  else
-    fail "OpenHands is not bound on the Docker bridge (172.17.0.1:${OH_PORT})" \
-         "Sandboxes cannot deliver webhooks. Add '- \"172.17.0.1:\${OPENHANDS_PORT:-3001}:3000\"' under ports, then: ${COMPOSE_CMD} up -d openhands"
-  fi
-
-  # --- (b) Browser -> sandbox path ------------------------------------------
-  # The browser is handed http://<this host>:<random port>. It has to be a
-  # name or IP your PC can reach, and it has to actually be THIS Pi.
-  SB_HOST="$(env_get OPENHANDS_SANDBOX_HOST)"
-  PATTERN="$(container_env haven-openhands SANDBOX_CONTAINER_URL_PATTERN)"
-  if [[ -z "$PATTERN" || "$PATTERN" == *"//localhost"* || "$PATTERN" == *"//127."* ]]; then
-    fail "Sandbox URL pattern is '${PATTERN:-unset (defaults to localhost)}'" \
-         "Remote browsers will show 'Network Error'. Set OPENHANDS_SANDBOX_HOST in .env (e.g. jarvis.lan), then: ${COMPOSE_CMD} up -d openhands"
-  else
-    pass "Sandbox URL pattern: ${PATTERN}"
-    if [[ -n "$SB_HOST" && "$PATTERN" != *"//${SB_HOST}:"* ]]; then
-      warn "Running container uses a different host than OPENHANDS_SANDBOX_HOST=${SB_HOST}" \
-           ".env was changed but the container was not recreated. Run: ${COMPOSE_CMD} up -d openhands"
-    fi
-  fi
-
-  if [[ -n "$SB_HOST" ]]; then
-    LOCAL_IPS="$(hostname -I 2>/dev/null)"
-    RESOLVED="$(getent ahostsv4 "$SB_HOST" 2>/dev/null | awk 'NR==1 {print $1}')"
-    if [[ -z "$RESOLVED" ]]; then
-      warn "The Pi cannot resolve OPENHANDS_SANDBOX_HOST=${SB_HOST}" \
-           "Only your PC needs to resolve it, but confirm it points to one of this Pi's addresses: ${LOCAL_IPS}"
-    elif [[ " ${LOCAL_IPS} " == *" ${RESOLVED} "* ]]; then
-      pass "${SB_HOST} resolves to ${RESOLVED}, an address on this Pi"
-    else
-      fail "${SB_HOST} resolves to ${RESOLVED}, which is NOT this Pi (this Pi: ${LOCAL_IPS% })" \
-           "Browsers will be sent to the wrong machine. Fix the DNS record (e.g. Pi-hole Local DNS) or set OPENHANDS_SANDBOX_HOST to this Pi's LAN IP."
-    fi
-  fi
-
-  # CORS: the sandbox only accepts browser calls from origins it was told
-  # about. localhost and 127.0.0.1 are different origins to a browser.
-  CORS="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' haven-openhands 2>/dev/null | grep -E '^OH_PERMITTED_CORS_ORIGINS_[0-9]+=' | cut -d= -f2- | tr '\n' ' ')"
-  if [[ "$CORS" == *"http://localhost:${OH_PORT}"* && "$CORS" == *"http://127.0.0.1:${OH_PORT}"* ]]; then
-    pass "CORS allows both tunnel origins (localhost and 127.0.0.1 :${OH_PORT})"
-  elif [[ -n "$CORS" ]]; then
-    warn "CORS origins: ${CORS% }" \
-         "Opening the UI from an origin not listed here gives 'Network Error'. Allow both http://localhost:${OH_PORT} and http://127.0.0.1:${OH_PORT}."
-  else
-    warn "No OH_PERMITTED_CORS_ORIGINS_* set" \
-         "Browsers reaching the UI through the SSH tunnel will be blocked by the sandbox. Add both tunnel origins to the compose file."
-  fi
-
-  # --- Live sandboxes -------------------------------------------------------
-  # Sandboxes keep the config they were created with, so a fix to OpenHands
-  # does not reach sandboxes that were already running.
-  mapfile -t SANDBOXES < <(docker ps --filter name=oh-agent-server --format '{{.Names}}' 2>/dev/null)
-  if (( ${#SANDBOXES[@]} == 0 )); then
-    pass "No sandbox running (one starts with each new conversation)"
-  fi
-
-  sandbox_image_probe
-
-  for sb in "${SANDBOXES[@]}"; do
-    WH="$(container_env "$sb" OH_WEBHOOKS_0_BASE_URL)"
-    if [[ "$WH" == *":${OH_PORT}/"* ]]; then
-      pass "${sb}: webhooks -> ${WH}"
-    else
-      fail "${sb}: webhooks -> ${WH:-unset} (stale config)" \
-           "Remove stale sandboxes and start a new conversation: docker rm -f ${sb}"
-    fi
-
-    LOGS="$(docker logs --tail 500 "$sb" 2>&1)"
-    N405="$(grep -c '405 Method Not Allowed' <<<"$LOGS")"
-    (( N405 > 0 )) && warn "${sb}: ${N405} webhook 405 error(s) in recent logs" \
-         "Webhooks are reaching the wrong service. Check SANDBOX_HOST_PORT and recreate the sandbox."
-    if grep -q "Permission denied" <<<"$LOGS"; then
-      warn "${sb}: 'Permission denied' in recent logs" \
-           "Workspace permissions problem. See the workspace ACL checks below."
-    fi
-    if grep -q "dubious ownership" <<<"$LOGS"; then
-      warn "${sb}: git reports 'dubious ownership' of /workspace" \
-           "This sandbox predates the shipped fix, or the /etc/gitconfig mount is missing. Every new sandbox mounts a read-only system git config that trusts only /workspace and /workspace/project/*, so git accepts the bind mount. Re-run ./install.sh, then start a NEW conversation: an existing sandbox keeps the mounts it was created with."
-    fi
-
-    # Test the exact URL the browser is given, from the Pi itself. This proves
-    # the host resolves here and the port is published; it cannot see a
-    # firewall between your PC and the Pi.
-    SB_PORT="$(docker port "$sb" 8000/tcp 2>/dev/null | head -1 | awk -F: '{print $NF}')"
-    if [[ -n "$SB_HOST" && -n "$SB_PORT" ]]; then
-      if curl -fsS --max-time 5 "http://${SB_HOST}:${SB_PORT}/health" >/dev/null 2>&1; then
-        pass "${sb}: agent API answers at http://${SB_HOST}:${SB_PORT} (from your PC: Test-NetConnection ${SB_HOST} -Port ${SB_PORT})"
-      else
-        warn "${sb}: agent API not answering at http://${SB_HOST}:${SB_PORT}" \
-             "Check the port mapping: docker port ${sb}"
-      fi
-    fi
-  done
-
-  STALE="$(docker ps -aq --filter name=oh-agent-server --filter status=exited 2>/dev/null | wc -l | tr -d ' ')"
-  if (( STALE > 5 )); then
-    warn "${STALE} stopped sandbox containers" \
-         "Safe to remove (conversation history lives in the workspace): docker ps -aq --filter name=oh-agent-server --filter status=exited | xargs -r docker rm"
-  fi
-
-  # --- (c) Workspace permissions --------------------------------------------
-  # agent-server ignores SANDBOX_USER_ID and runs as its own 'openhands' user,
-  # so the workspace needs an ACL for that uid. Without it the sandbox exits at
-  # startup ("Sandbox failed to start within 120s").
-  if [[ -n "${OH_WS:-}" && -d "${OH_WS}" ]]; then
-    OH_SB_UID="$(env_get OPENHANDS_SANDBOX_UID)"
-    if [[ -z "$OH_SB_UID" && ${#SANDBOXES[@]} -gt 0 ]]; then
-      OH_SB_UID="$(docker exec "${SANDBOXES[0]}" id -u 2>/dev/null)"
-    fi
-    OH_SB_UID="${OH_SB_UID:-10001}"
-
-    if command -v getfacl >/dev/null 2>&1; then
-      ACL="$(getfacl -p "$OH_WS" 2>/dev/null)"
-      if grep -q "^user:${OH_SB_UID}:rwx" <<<"$ACL" && grep -q "^default:user:${OH_SB_UID}:rwx" <<<"$ACL"; then
-        if grep -E "^user:${OH_SB_UID}:" <<<"$ACL" | grep '#effective' >/dev/null; then
-          fail "Workspace ACL for uid ${OH_SB_UID} is restricted by the ACL mask" \
-               "Fix: sudo setfacl -R -m m::rwx ${OH_WS}"
-        else
-          pass "Workspace ACL grants sandbox uid ${OH_SB_UID} rwx (including new files)"
-        fi
-      else
-        fail "Workspace ${OH_WS} has no rwx ACL for sandbox uid ${OH_SB_UID}" \
-             "The sandbox cannot start. Fix: sudo setfacl -R -m u:${OH_SB_UID}:rwx ${OH_WS} && sudo setfacl -R -d -m u:${OH_SB_UID}:rwx ${OH_WS}"
-      fi
-
-      # Directories created before the ACL existed do not inherit it.
-      MISSING=()
-      while IFS= read -r d; do
-        getfacl -p "$d" 2>/dev/null | grep "^user:${OH_SB_UID}:rwx" >/dev/null || MISSING+=("$d")
-      done < <(find "$OH_WS" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
-      if (( ${#MISSING[@]} > 0 )); then
-        fail "${#MISSING[@]} workspace folder(s) missing the sandbox ACL: $(printf '%s ' "${MISSING[@]:0:5}")" \
-             "Fix: sudo setfacl -R -m u:${OH_SB_UID}:rwx ${OH_WS} && sudo setfacl -R -d -m u:${OH_SB_UID}:rwx ${OH_WS}"
-      fi
-    fi
-
-    # A root-owned project/ broke 'git init' once already.
-    ROOT_OWNED="$(find "$OH_WS" -maxdepth 2 -user root ! -path '*/.git/*' 2>/dev/null | head -5)"
-    if [[ -n "$ROOT_OWNED" ]]; then
-      # Never derive the owner from the calling user: doctor runs under sudo, so
-      # `id -un` is root and the printed fix would hand the whole workspace to
-      # root. Use the stack identity, then the workspace's own owner.
-      WS_OWNER="$(env_get HAVEN_UID)"; WS_OWNER="${WS_OWNER:-$(stat -c '%u' "$OH_WS" 2>/dev/null)}"
-      WS_GROUP="$(env_get HAVEN_GID)"; WS_GROUP="${WS_GROUP:-$(stat -c '%g' "$OH_WS" 2>/dev/null)}"
-      fail "Root-owned files in the workspace: $(echo "$ROOT_OWNED" | tr '\n' ' ')" \
-           "Fix: sudo chown -R ${WS_OWNER}:${WS_GROUP} ${OH_WS} && sudo setfacl -R -m u:${OH_SB_UID}:rwx ${OH_WS}"
-    else
-      pass "No root-owned files at the top of the workspace"
-    fi
-  fi
-else
-  # The app-server is not running, so section 5 cannot inspect containers --
-  # but the image pin is still checkable, and a stock sandbox left over from
-  # before the cut-over is exactly the drift this probe exists to surface.
-  sandbox_image_probe
-fi
-
-# ---------------------------------------------------------------------------
-# 5a. OpenHands sandbox startup grace (WARNING-ONLY)
-#
-# Placed OUTSIDE the container-inspect gate above on purpose: the only thing
-# that decides whether this check runs is whether the app-server answers, so a
-# warning still surfaces when the container is not detected. It never calls
-# fail(), so it adds no path to exit 2.
-# ---------------------------------------------------------------------------
-# --- Startup grace: starts marked terminally ERROR ------------------------
-# The app-server gives a new sandbox only its built-in grace to answer
-# /health (15s in the 1.10 build). This Pi's agent-server answers at ~21s, so
-# a start that loses the race is set to ERROR with "Sandbox entered error
-# state" and never recovers. The circuit is OPENHANDS_STARTUP_GRACE_SECONDS in
-# openhands/docker-compose.openhands.yml.
-#
-# WARNING-ONLY: a read-only inspection must never turn a deploy red, so this
-# check never calls fail(). The search endpoint paginates and page 1 alone
-# hides the older rows, so every page is followed until a row falls outside
-# the window. Only a count and the remedy are printed -- no task text, no
-# credential. The window is overridable so the offline harness can drive it.
-STARTUP_GRACE_WINDOW_MINUTES="${STARTUP_GRACE_WINDOW_MINUTES:-30}"
-grace_epoch() {
-  local v="$1"
-  [[ -z "$v" ]] && { printf '0'; return; }
-  if [[ "$v" =~ ^[0-9]+$ ]]; then
-    if (( ${#v} >= 13 )); then printf '%s' "$(( v / 1000 ))"; else printf '%s' "$v"; fi
-    return
-  fi
-  date -u -d "$v" +%s 2>/dev/null || printf '0'
-}
-if [[ ! "$STARTUP_GRACE_WINDOW_MINUTES" =~ ^[0-9]+$ ]]; then
-  (( QUIET )) || printf '  %s-%s startup-grace check skipped (STARTUP_GRACE_WINDOW_MINUTES is not whole minutes)\n' "$C_DIM" "$C_RST"
-elif ! command -v jq >/dev/null 2>&1; then
-  (( QUIET )) || printf '  %s-%s startup-grace check skipped (jq not available)\n' "$C_DIM" "$C_RST"
-else
-  GRACE_CUTOFF=$(( $(date +%s) - STARTUP_GRACE_WINDOW_MINUTES * 60 ))
-  GRACE_PAGE_ID=""
-  GRACE_COUNT=0
-  GRACE_PAGES=0
-  GRACE_SKIP=""
-  while :; do
-    GRACE_PAGES=$(( GRACE_PAGES + 1 ))
-    GRACE_URL="http://127.0.0.1:${OH_PORT}/api/v1/app-conversations/start-tasks/search"
-    [[ -n "$GRACE_PAGE_ID" ]] && GRACE_URL="${GRACE_URL}?page_id=${GRACE_PAGE_ID}"
-    GRACE_BODY="$(curl -fsS --max-time 10 -H 'Accept: application/json' "$GRACE_URL" 2>/dev/null)"
-    if [[ -z "$GRACE_BODY" ]]; then
-      GRACE_SKIP="app-server not answering on ${OH_PORT}"
-      break
-    fi
-    if ! printf '%s' "$GRACE_BODY" | jq -e 'has("items") or has("data")' >/dev/null 2>&1; then
-      GRACE_SKIP="unexpected app-server response"
-      break
-    fi
-    GRACE_OUT_OF_WINDOW=0
-    while IFS=$'\t' read -r g_status g_ts g_err; do
-      [[ -n "$g_status" || -n "$g_ts" ]] || continue
-      g_epoch="$(grace_epoch "$g_ts")"
-      if (( g_epoch > 0 && g_epoch < GRACE_CUTOFF )); then
-        GRACE_OUT_OF_WINDOW=1
-        break
-      fi
-      if [[ "$g_status" == "ERROR" && "$g_err" == *"Sandbox entered error state"* ]]; then
-        GRACE_COUNT=$(( GRACE_COUNT + 1 ))
-      fi
-    done < <(printf '%s' "$GRACE_BODY" | jq -r '
-      (.items // .data // [])[]
-      | [ (.status // ""),
-          (.updated_at // .created_at // .updated_at_ns // "" | tostring),
-          ([(.error // empty),(.error_detail // empty),(.detail // empty),(.message // empty)] | map(tostring) | join(" ")) ]
-      | @tsv' 2>/dev/null)
-    (( GRACE_OUT_OF_WINDOW )) && break
-    GRACE_PAGE_ID="$(printf '%s' "$GRACE_BODY" | jq -r '.next_page_id // empty' 2>/dev/null)"
-    [[ -n "$GRACE_PAGE_ID" ]] || break
-    (( GRACE_PAGES >= 50 )) && break
-  done
-  if [[ -n "$GRACE_SKIP" ]]; then
-    (( QUIET )) || printf '  %s-%s startup-grace check skipped (%s)\n' "$C_DIM" "$C_RST" "$GRACE_SKIP"
-  elif (( GRACE_COUNT > 0 )); then
-    warn "${GRACE_COUNT} sandbox start(s) in the last ${STARTUP_GRACE_WINDOW_MINUTES}m were marked terminally ERROR (\"Sandbox entered error state\")" \
-         "The app-server startup grace is too short for this Pi. Set OPENHANDS_STARTUP_GRACE_SECONDS in .env (see openhands/docker-compose.openhands.yml), then: ${COMPOSE_CMD} up -d openhands"
-  else
-    pass "No sandbox start marked terminally ERROR in the last ${STARTUP_GRACE_WINDOW_MINUTES}m"
-  fi
-  unset GRACE_PAGE_ID GRACE_BODY GRACE_URL g_status g_ts g_err g_epoch
-fi
-
 # ---------------------------------------------------------------------------
 # 5a2. Sandbox network containment (WARNING-ONLY)
 #
@@ -1623,11 +1247,11 @@ unset SBX_RESULT SBX_SKIP SBX_RC
 # ---------------------------------------------------------------------------
 # 5b. Agent clone credentials
 #
-# OpenHands' app-server clones with `https://<token>@github.com/...`, and git
+# The retired 1.10 app-server cloned with `https://<token>@github.com/...`, and git
 # stores that URL verbatim in project/<repo>/.git/config. The token is then on
 # disk in plain text. Hand-stripping the URL does not hold: the next clone
-# rewrites it. The agent-server pin that stops this (>= 1.37.0) has shipped
-# (1.37.1-python); detection stays the control here regardless. A credential
+# rewrites it. Later agent-server versions (>= 1.37.0) stopped it and the
+# runtime is now retired; detection stays the control here regardless. A credential
 # still on disk is now a defect, not a tolerable warning, so this check FAILS
 # the deploy (exit 2 -> red). An unreadable config or a missing check is still
 # only a warning -- neither proves a credential is present.
@@ -2079,12 +1703,24 @@ if (( ${#PERSONA_FILES[@]} )); then
       fi
     done
   fi
+  PE_ANY_ENC=0
   for PF in "${PERSONA_FILES[@]}"; do
     PN="$(basename "$PF" .env)"
     PE_DIR="${HAVEN_DATA_DIR}/${PN}_data"
     if [[ ! "$PN" =~ ^[a-z][a-z0-9-]{0,25}$ ]]; then
       continue
-    elif [[ ! -d "$PE_DIR" ]]; then
+    fi
+    # A leftover from persona-encrypt.sh. Diagnostic only: nothing is read from
+    # inside it, followed or removed, so no file name or content can be printed.
+    PE_ASIDE="${HAVEN_DATA_DIR}/${PN}_data.plaintext"
+    if [[ -L "$PE_ASIDE" || ( -e "$PE_ASIDE" && ! -d "$PE_ASIDE" ) ]]; then
+      warn "Persona ${PN} has a leftover plaintext path that is not a plain directory" \
+           "Review it as the owner. Doctor does not read or remove it."
+    elif [[ -d "$PE_ASIDE" ]]; then
+      warn "Persona ${PN} has a leftover plaintext directory from its encryption migration" \
+           "After confirming the persona works, remove it as root: sudo rm -rf --one-file-system -- $(printf '%q' "$PE_ASIDE")"
+    fi
+    if [[ ! -d "$PE_DIR" ]]; then
       info "Persona ${PN}: no data directory yet; encryption state not checked."
     elif (( ! PE_ROOT )); then
       info "Persona ${PN}: run doctor as root to check encryption."
@@ -2098,8 +1734,9 @@ if (( ${#PERSONA_FILES[@]} )); then
           else
             info "Persona ${PN} is unencrypted."
           fi ;;
-        0:encrypted) pass "Persona ${PN} is encrypted and its key is present" ;;
+        0:encrypted) pass "Persona ${PN} is encrypted and its key is present"; PE_ANY_ENC=1 ;;
         3:locked)
+          PE_ANY_ENC=1
           fail "Persona ${PN} is encrypted and locked: its key is not present" \
                "Its apps are refused until it unlocks. Check: systemctl status haven-persona-keys" ;;
         *)
@@ -2108,7 +1745,10 @@ if (( ${#PERSONA_FILES[@]} )); then
       esac
     fi
   done
-  unset PE_OWNER PE_MARKER PE_TOOL PE_ROOT PE_MARKED PE_UNIT PE_DIR PE_RC PE_STATE
+  if (( PE_ANY_ENC )); then
+    info "Encrypted personas: plaintext written before a migration may survive in flash storage (wear levelling). Only the key protects data written after it."
+  fi
+  unset PE_ANY_ENC PE_ASIDE PE_OWNER PE_MARKER PE_TOOL PE_ROOT PE_MARKED PE_UNIT PE_DIR PE_RC PE_STATE
   unset PERSONA_CAPTURE PC_TS PC_STATUS PC_LIST PC_EPOCH PF PN PAPPS PRUNNING PMISSING PAPP_LIST PA PDECL_EPOCH
 fi
 unset PERSONA_DECLARATIONS PERSONA_FILES

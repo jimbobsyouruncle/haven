@@ -1107,7 +1107,7 @@ run_real_install() { # app layout log
       HAVEN_ENV_FILE="$layout" \
       LOCAL_DOMAIN=example.test OPENROUTER_API_KEY=stub RUNPOD_API_KEY=stub \
       RUNPOD_POD_ID=stub RUNPOD_HOST=stub PI_HOST=stub \
-      OPENHANDS_SANDBOX_HOST=example.test PEER_HOSTNAMES="none" \
+      PEER_HOSTNAMES="none" \
       USER=fixture \
       bash "$app/install.sh" --no-start --non-interactive >> "$log" 2>&1 || rc=$?
   return "$rc"

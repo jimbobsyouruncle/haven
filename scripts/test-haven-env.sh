@@ -691,18 +691,6 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 6. install.sh STEP 8 template renders the startup-grace default
-# ---------------------------------------------------------------------------
-echo "== install.sh STEP 8 template: OPENHANDS_STARTUP_GRACE_SECONDS =="
-# shellcheck source=scripts/lib/installer-env-render.sh
-source "$REPO/scripts/lib/installer-env-render.sh"
-
-check "STEP 8 renders the default grace (120) when unset" \
-  "OPENHANDS_STARTUP_GRACE_SECONDS=120" "$(installer_render_openhands_grace '')"
-check "STEP 8 preserves an owner-set grace (180)" \
-  "OPENHANDS_STARTUP_GRACE_SECONDS=180" "$(installer_render_openhands_grace 180)"
-
-# ---------------------------------------------------------------------------
 echo
 if (( FAIL != 0 )); then
   printf 'FAILED: %d of %d checks\n' "$FAIL" "$(( PASS + FAIL ))" >&2

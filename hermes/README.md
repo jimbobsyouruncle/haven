@@ -309,15 +309,7 @@ rebuilds. The gate never records a cause for a mismatch; treat a mismatch as
 | `${HAVEN_DATA_DIR}/hermes_data/workspace` | `/root/workspace` | read-write | Persistent WebUI workspace; the same host folder the container also sees at `/root/.hermes/workspace`. |
 | `${AGENT_REPOS_DIR}` | `/agent-repos` | **read-only** | The agent repo reference tree: one read-only clone of every non-fork repo you own, each on its own default branch, built by `scripts/sync-agent-repos.sh`. Defaults to `${HOME}/hybrid-ai-repos` when unset. |
 
-`${OPENHANDS_WORKSPACE}` is required. If it is unset, compose fails loudly with:
-
-```
-error while interpolating services.hermes.volumes... required variable OPENHANDS_WORKSPACE is missing a value: OPENHANDS_WORKSPACE must be set - run ./install.sh
-```
-
-The clone must never be the deployment directory. `scripts/setup-agent-workspace.sh` refuses
-to create or use a workspace that is, or is inside, the deployment directory, so `.env` and
-the log files stay out of reach of the read-only mount.
+The deployment directory, `.env` and the log files are never mounted into Hermes.
 
 There is **no Docker socket** in this container. Hermes cannot start, stop, or inspect other
 containers.

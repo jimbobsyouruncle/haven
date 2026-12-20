@@ -61,15 +61,14 @@ The old advisory ShellCheck step is gone from validation. It was `continue-on-er
 
 Only runs if `validate` passed.
 
-1. Runs `scripts/deploy-image-gate.sh`, a fail-closed pre-flight gate that polls GHCR until the sandbox image tag pinned by `install.sh` STEP 8 is published, so the deploy cannot race the image build. It needs no token and no tailnet; `permissions` stay `contents: read`. Bounded at 36 minutes, just past the build workflow's 30-minute ceiling.
-2. Joins the tailnet as an ephemeral node tagged `tag:ci`
-3. Confirms the Pi is reachable, retrying for ~50 seconds while mesh routes establish
-4. Connects as the dedicated `haven-deploy` account and sends exactly one command string, `deploy <sha>`, through `scripts/deploy-trigger.sh`
-5. The forced command starts `haven-deploy@<sha>.service`. The root bootstrap
+1. Joins the tailnet as an ephemeral node tagged `tag:ci`
+2. Confirms the Pi is reachable, retrying for ~50 seconds while mesh routes establish
+3. Connects as the dedicated `haven-deploy` account and sends exactly one command string, `deploy <sha>`, through `scripts/deploy-trigger.sh`
+4. The forced command starts `haven-deploy@<sha>.service`. The root bootstrap
    requires same-attempt deployment eligibility and checks the requested SHA against current
    main in both GitHub and its fetch. It stages the candidate, checks recovery
    artifacts, and snapshots the previous checkout and controls before switching.
-6. The host verifies the proxy, enabled Compose services, application health and
+5. The host verifies the proxy, enabled Compose services, application health and
    canonical wiring in `ExecStartPost`. The job stays pending until the root
    required health and security checks pass. See the [deployment runbook](../deploy/README.md).
 
@@ -192,7 +191,7 @@ existing bootstrap handoff pattern.
 
 `dependabot.yml` keeps the SHA-pinned actions in the workflows current. It opens one grouped pull request weekly on Sunday at 22:00 America/New_York (all actions in a single group, commit prefix `ci`, at most 5 open at a time) that bumps every pin it finds.
 
-Dependabot also proposes supported Dockerfile base image updates. These pins still move by hand:
+Dependabot also proposes supported Dockerfile base image updates (`/auth`, `/hermes`, `/status`, `/caddy`) and, through the `docker-compose` ecosystem, updates to the persona app image pins in `persona-apps/files/compose.yml` and `persona-apps/sample-web/compose.yml` (`/persona-apps/files`, `/persona-apps/sample-web`; weekly, 7-day cooldown, at most 5 open). Keep the tag next to the digest in those pins. Review each such PR as a change that reaches every persona on the next deploy. These pins still move by hand:
 
 | Pin | Where | Why Dependabot does not cover it |
 |---|---|---|
