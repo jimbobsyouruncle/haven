@@ -90,6 +90,8 @@
 - deploy/haven-docker-prune.service
 - deploy/haven-docker-prune.timer
 - deploy/haven-firewall.service
+- deploy/haven-persona-keys.service
+- deploy/haven-persona-start.service
 - deploy/haven-prune.service
 - deploy/haven-prune.timer
 - deploy/haven-tls-check.service
@@ -244,6 +246,7 @@
 - scripts/persona-keys.py - Manage per-persona fscrypt keys as root (ADR-0011).
 - scripts/persona-reconcile.sh - Reconcile every operator-reviewed persona declaration during normal deployment.
 - scripts/persona-routes.sh - Regenerate each declared persona's Caddy route file from its reviewed app
+- scripts/persona-unlock-boot.sh - FILE: scripts/persona-unlock-boot.sh
 - scripts/provision-persona.sh - Provision and verify a dedicated Haven persona identity and storage as root.
 - scripts/prune-conversations.sh - FILE: scripts/prune-conversations.sh
 - scripts/prune-docker-cache.sh - FILE: scripts/prune-docker-cache.sh
@@ -300,6 +303,8 @@
 - scripts/test-install-tailscale-migration.sh - FILE: scripts/test-install-tailscale-migration.sh
 - scripts/test-persona-app-check.py - Offline checks for persona app declarations (scripts/persona-app-check.py).
 - scripts/test-persona-archive.sh - Offline fixture for persona-archive.sh (#402). Run as root in a disposable
+- scripts/test-persona-boot-units.sh - FILE: scripts/test-persona-boot-units.sh
+- scripts/test-persona-boot-unlock.sh - Root fixture for the ADR-0011 boot unlock (scripts/persona-unlock-boot.sh, the
 - scripts/test-persona-encryption.sh - Real fscrypt fixture for ADR-0011 on a scratch ext4 image. Run as root in a
 - scripts/test-persona-firewall.py - Offline checks for persona route addressing and rules (scripts/persona-firewall.py).
 - scripts/test-persona-hermes.sh - Run on the disposable ARM runner beside the existing Hermes smoke container.

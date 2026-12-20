@@ -313,6 +313,7 @@
 - canvas_stop_for_start()
 - grant_workspace_git_acl()
 - install_firewall_unit()
+- install_persona_boot_units()
 - install_deploy_unit()
 - install_deploy_polkit_rule()
 - install_prune_scheduler()
@@ -772,6 +773,7 @@
 - def create(persona, path)
 - def status(persona, path)
 - def unlock(data_dir)
+- def device()
 - def discard(persona, path)
 - def archive(persona, name)
 - def main(argv)
@@ -787,6 +789,9 @@
 - derive()
 - hosts()
 - restore()
+
+## scripts/persona-unlock-boot.sh
+- die()
 
 ## scripts/provision-persona.sh
 - die()
@@ -1120,6 +1125,8 @@
 - expect()
 - capture()
 - declare_alpha()
+- pk()
+- expect_fail()
 
 ## scripts/test-doctor-proxy-b77.sh
 - pass()
@@ -1226,6 +1233,23 @@
 - reject()
 - declare_persona()
 - listing()
+
+## scripts/test-persona-boot-units.sh
+- has()
+- lacks()
+- directives()
+
+## scripts/test-persona-boot-unlock.sh
+- finish()
+- set_device()
+- keys()
+- boot()
+- run_boot()
+- state()
+- reboot()
+- fail()
+- expect_state()
+- leak()
 
 ## scripts/test-persona-encryption.sh
 - finish()

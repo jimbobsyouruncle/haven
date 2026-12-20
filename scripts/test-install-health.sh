@@ -72,6 +72,7 @@ cp "$REPO/scripts/lib/secret-guard-integrity.sh" "$APP/scripts/lib/"
 cp "$REPO/status/Caddyfile.tmpl" "$APP/status/Caddyfile.tmpl"
 cp "$REPO/docker-compose.yml.tmpl" "$APP/docker-compose.yml.tmpl"
 cp "$REPO/deploy/haven-firewall.service" "$APP/deploy/"
+cp "$REPO/deploy/haven-persona-keys.service" "$REPO/deploy/haven-persona-start.service" "$APP/deploy/"
 # Give the scratch workspace a git dir so install writes the exclude.
 mkdir -p "$APP/openhands" "$WORK/ws/.git/info"
 : > "$WORK/ws/.git/info/exclude"
@@ -1095,6 +1096,71 @@ else
 fi
 check "the retired overlay file is gone from the tree (ADR-0012 step 3)" "no" \
   "$([[ -f "$REPO/openhands/docker-compose.openhands.yml" ]] && echo yes || echo no)"
+
+# ---------------------------------------------------------------------------
+echo
+echo "== the deploy path installs and enables the persona boot units (ADR-0011) =="
+PK_UNIT=haven-persona-keys.service
+PS_UNIT=haven-persona-start.service
+rm -f "$SYSD/$PK_UNIT" "$SYSD/$PS_UNIT"; : > "$INSTALL_ARGV"; : > "$SYSTEMCTL_ARGV"; : > "$SUDO_ARGV"
+rm -rf "${WORK:?}/sysstate"; mkdir -p "$WORK/sysstate"; : > "$INSTALL_LOG"
+rc=0
+run_install ok "$WORK/pb-fresh.log" "$SYSD" "$INSTALL_ARGV" "$ROOT_PATH" || rc=$?
+check "root run with the persona boot units exits 0" "0" "$rc"
+for u in "$PK_UNIT" "$PS_UNIT"; do
+  if cmp -s "$REPO/deploy/$u" "$SYSD/$u"; then ok "$u installed byte-identical"; else bad "$u not installed"; fi
+  check "$u has mode 0644" "644" "$(stat -c '%a' "$SYSD/$u" 2>/dev/null)"
+  if grep -qxF "enable $u" "$SYSTEMCTL_ARGV"; then ok "$u enabled"; else bad "$u not enabled"; fi
+  if [[ -e "$WORK/sysstate/$u.enabled" ]]; then ok "$u reports enabled"; else bad "$u does not report enabled"; fi
+  if grep -Eq "^(start|restart) $u|^enable --now $u" "$SYSTEMCTL_ARGV"; then
+    bad "$u was started (it must only be enabled)"
+  else
+    ok "$u was not started"
+  fi
+done
+if grep -q 'EVENT .*event=persona_boot_units_installed' "$INSTALL_LOG"; then ok "persona_boot_units_installed logged"; else bad "persona_boot_units_installed not logged"; fi
+if grep -Eq '(^|[[:space:]])sudo([[:space:]]|$)' "$INSTALL_ARGV" "$SYSTEMCTL_ARGV"; then bad "sudo used"; else ok "no sudo used"; fi
+
+# Non-root: nothing installed, one warning, exit 0.
+rm -f "$SYSD/$PK_UNIT" "$SYSD/$PS_UNIT"; : > "$SYSTEMCTL_ARGV"; : > "$INSTALL_LOG"
+rc=0
+run_install ok "$WORK/pb-nonroot.log" "$SYSD" "$INSTALL_ARGV" || rc=$?
+check "non-root run exits 0" "0" "$rc"
+if [[ ! -e "$SYSD/$PK_UNIT" && ! -e "$SYSD/$PS_UNIT" ]]; then ok "non-root run installs no persona unit"; else bad "non-root run installed a persona unit"; fi
+if grep -q 'EVENT .*event=persona_boot_units_failed .*reason=not_root' "$INSTALL_LOG"; then ok "reason=not_root logged"; else bad "reason=not_root not logged"; fi
+
+# Persona encryption in use but python3-cryptography missing: fail before
+# changing anything. Fixtures relocate the marker only with the test flag.
+BIN_NOCRYPTO="$WORK/bin-nocrypto"
+mkdir -p "$BIN_NOCRYPTO"
+cat > "$BIN_NOCRYPTO/python3" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in *"import cryptography"*) exit 1 ;; esac
+exec /usr/bin/python3 "$@"
+EOF
+chmod +x "$BIN_NOCRYPTO/python3"
+: > "$WORK/enc-marker"
+: > "$SYSTEMCTL_ARGV"
+rc=0
+HAVEN_PERSONA_ENCRYPTION_TEST=1 HAVEN_PERSONA_ENCRYPTION="$WORK/enc-marker" HAVEN_PERSONA_KEYS="$WORK/enc-keys" \
+  run_install ok "$WORK/pb-nocrypto.log" "$SYSD" "$INSTALL_ARGV" "$BIN_NOCRYPTO:$ROOT_PATH" || rc=$?
+check "marker present and python3-cryptography missing: install fails closed" "1" "$rc"
+if grep -q 'python3-cryptography is missing' "$WORK/pb-nocrypto.log"; then ok "the missing package is named"; else bad "missing package not named"; fi
+if [[ ! -s "$SYSTEMCTL_ARGV" ]]; then ok "nothing was changed before the refusal"; else bad "systemctl ran before the refusal"; fi
+# Without the marker and key store the package is not required (Jarvis today).
+rc=0
+HAVEN_PERSONA_ENCRYPTION_TEST=1 HAVEN_PERSONA_ENCRYPTION="$WORK/no-marker" HAVEN_PERSONA_KEYS="$WORK/no-keys" \
+  run_install ok "$WORK/pb-nomarker.log" "$SYSD" "$INSTALL_ARGV" "$BIN_NOCRYPTO:$ROOT_PATH" || rc=$?
+check "no marker: python3-cryptography is not required" "0" "$rc"
+# The overrides are ignored without the test flag: this host's real paths decide.
+if [[ -e /etc/haven/persona-encryption || -e /etc/haven/persona-keys ]]; then
+  echo "SKIPPED: this host uses persona encryption."
+else
+  rc=0
+  HAVEN_PERSONA_ENCRYPTION="$WORK/enc-marker" \
+    run_install ok "$WORK/pb-noflag.log" "$SYSD" "$INSTALL_ARGV" "$BIN_NOCRYPTO:$ROOT_PATH" || rc=$?
+  check "marker override without the test flag is ignored" "0" "$rc"
+fi
 
 # ---------------------------------------------------------------------------
 echo
