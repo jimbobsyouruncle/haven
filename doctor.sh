@@ -1753,6 +1753,66 @@ if (( ${#PERSONA_FILES[@]} )); then
 fi
 unset PERSONA_DECLARATIONS PERSONA_FILES
 
+# ADR-0011 readiness. Until the owner creates the host marker, say which steps
+# remain, in ADR-0011 order, with fixed words only: never tool output or key
+# material. Information only; it changes no pass, warning or failure count.
+RD_MARKER=/etc/haven/persona-encryption
+if [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 && -n "${HAVEN_PERSONA_ENCRYPTION:-}" ]]; then
+  RD_MARKER="$HAVEN_PERSONA_ENCRYPTION"
+fi
+if [[ ! -e "$RD_MARKER" && ! -L "$RD_MARKER" ]]; then
+  section "Persona encryption readiness"
+  RD_ROOT=0
+  if (( EUID == 0 )) || [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]]; then RD_ROOT=1; fi
+  RD_TODO=0
+  if python3 -I -c 'import cryptography' >/dev/null 2>&1; then
+    info "1. python3-cryptography: importable (done)"
+  else
+    info "1. python3-cryptography: not importable. Run ./install.sh as root; it installs the package."
+    RD_TODO=1
+  fi
+  if (( RD_ROOT )); then
+    RD_FS="$(findmnt -no SOURCE,FSTYPE -T "${HAVEN_DATA_DIR}" 2>/dev/null | head -1 || true)"
+    RD_SRC="${RD_FS%% *}"; RD_TYPE="${RD_FS##* }"
+    if [[ "$RD_TYPE" == ext4 && -n "$RD_SRC" ]] &&
+       dumpe2fs -h "$RD_SRC" 2>/dev/null | grep -i '^Filesystem features:' | grep -qw encrypt; then
+      info "2. Data filesystem: ext4 with the encrypt feature (done)"
+    else
+      info "2. Data filesystem: not ext4 with the encrypt feature. Owner host step: tune2fs -O encrypt on the unmounted data filesystem (ADR-0011). No script runs it."
+      RD_TODO=1
+    fi
+    if [[ "$(python3 -IB "$SCRIPT_DIR/scripts/persona-keys.py" device 2>/dev/null)" == programmed ]]; then
+      info "3. Device key: programmed (done)"
+    else
+      info "3. Device key: not programmed or not readable. Owner host step: program the Pi 5 OTP key (ADR-0011). It cannot be undone. No script runs it."
+      RD_TODO=1
+    fi
+    unset RD_FS RD_SRC RD_TYPE
+  else
+    info "2. Data filesystem: run doctor as root to check it."
+    info "3. Device key: run doctor as root to check it."
+    RD_TODO=1
+  fi
+  RD_UNITS=1
+  for RD_UNIT in haven-persona-keys.service haven-persona-start.service; do
+    systemctl is-enabled "$RD_UNIT" >/dev/null 2>&1 || RD_UNITS=0
+  done
+  if (( RD_UNITS )); then
+    info "4. Boot units: both enabled (done)"
+  else
+    info "4. Boot units: not both enabled. Run ./install.sh as root."
+    RD_TODO=1
+  fi
+  info "5. Owner checks doctor cannot read: the scratch Pi 5 test, and the backup checks on real hardware (listed on #389)."
+  if (( RD_TODO )); then
+    info "Not ready: finish steps 1 to 4 above before creating the marker."
+  else
+    info "Ready: create the marker once the owner checks in step 5 are done: sudo install -m 0644 -o root -g root /dev/null ${RD_MARKER}"
+  fi
+  unset RD_ROOT RD_TODO RD_UNITS RD_UNIT
+fi
+unset RD_MARKER
+
 # ---------------------------------------------------------------------------
 # 8. Data
 # ---------------------------------------------------------------------------

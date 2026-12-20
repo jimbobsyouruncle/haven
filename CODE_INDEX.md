@@ -538,6 +538,7 @@
 - die()
 - hr()
 - event()
+- _apt_install()
 - prompt_secret()
 - query_tailnet()
 - admin_identity_check()
@@ -1386,6 +1387,9 @@
 - declare_alpha()
 - pk()
 - expect_fail()
+- rd_state()
+- rd_expect()
+- rd_absent()
 
 ## scripts/test-doctor-proxy-b77.sh
 - pass()
@@ -1456,6 +1460,7 @@
 - firewall_sudo()
 - set_stack_tls()
 - have_line()
+- enc_install()
 
 ## scripts/test-install-tailscale-migration.sh
 - run_install()
