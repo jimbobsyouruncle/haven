@@ -82,8 +82,9 @@ def check(label: str, got, want) -> None:
         bad(f"{label} (want {want!r}, got {got!r})")
 
 
-def render(tls_enabled, tls_domain):
+def render(tls_enabled, tls_domain, console=""):
     """Fresh import per call: app.py reads its env at import time."""
+    os.environ["HAVEN_ADMIN_CONSOLE"] = console
     os.environ["LOCAL_DOMAIN"] = LOCAL
     os.environ["TLS_ENABLED"] = tls_enabled
     os.environ["TLS_DOMAIN"] = tls_domain
@@ -254,6 +255,16 @@ if TUNNEL_ROW in hub_off or "OpenHands" in hub_off:
     bad("TLS off: hub still lists the retired OpenHands SSH-tunnel row")
 else:
     ok("TLS off: hub no longer lists the retired OpenHands row")
+
+# System health link (#353): only with TLS on and the admin overlay deployed.
+HEALTH = f'<a href="https://admin.{PUBLIC}/system">System health</a>'
+check("console not deployed: no System health link", HEALTH in hub, False)
+check("console deployed, TLS on: hub links System health",
+      HEALTH in render("yes", PUBLIC, "1")[0], True)
+check("console flag not exactly 1: no System health link",
+      HEALTH in render("yes", PUBLIC, "yes")[0], False)
+check("console deployed, TLS off: no System health link",
+      "System health" in render("no", "", "1")[0], False)
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
