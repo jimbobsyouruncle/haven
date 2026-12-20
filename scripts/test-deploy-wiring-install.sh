@@ -41,6 +41,10 @@
 #       install.sh installs exists and equals a pinned list; a rename is an
 #       owner decision
 #
+#   (l) the haven-admin network reconcile (#484): absent, correct, old config,
+#       members off their pinned addresses, an ip_range,
+#       with attached containers, and a removal failure (fake docker)
+#
 #   Against an install.sh without the wiring (the base commit) cases (a)-(c)
 #   and (h) fail.
 #
@@ -110,6 +114,7 @@ mkdir -p "$APP/status"
 cp "$REPO/scripts/lib/tls.sh" "$APP/scripts/lib/"
 cp "$REPO/scripts/lib/installer-env-render.sh" "$APP/scripts/lib/"
 cp "$REPO/scripts/lib/secret-guard-integrity.sh" "$APP/scripts/lib/"
+cp "$REPO/scripts/lib/admin-network.sh" "$APP/scripts/lib/"
 cp "$REPO/status/Caddyfile.tmpl" "$APP/status/Caddyfile.tmpl"
 cp "$REPO/docker-compose.yml.tmpl" "$APP/docker-compose.yml.tmpl"
 cp "$UNIT_SRC" "$RULE_SRC" "$APP/deploy/"
@@ -934,6 +939,135 @@ ${found_entries}
 Pinned:
 ${pinned_sorted}"
 fi
+
+# (l) the haven-admin network is moved to the pinned subnet before compose up
+# (#484). A fake docker keeps its state in files and logs every call. Network
+# state: $S/net (absent unless present), $S/subnet, $S/ipv6, $S/ctrs (ids).
+echo "(l) haven-admin network reconcile (#484)"
+OVERLAY="$REPO/admin/docker-compose.admin.yml"
+ADMIN_LIB="$REPO/scripts/lib/admin-network.sh"
+PINNED="$(bash -c 'source "$1"; admin_network_pinned_subnet "$2"' _ "$ADMIN_LIB" "$OVERLAY")"
+PROXY_ADDR="$(sed -n 's/^ *HAVEN_ADMIN_PROXY_ADDR: *\([0-9.]*\).*/\1/p' "$OVERLAY")"
+IPV4_PIN="$(bash -c 'source "$1"; admin_network_pinned_addrs "$2"' _ "$ADMIN_LIB" "$OVERLAY" | awk '$1 == "haven-proxy" { print $2 }')"
+if python3 - "$PINNED" "$PROXY_ADDR" "$IPV4_PIN" <<'PY'
+import ipaddress, sys
+net = ipaddress.ip_network(sys.argv[1])
+assert ipaddress.ip_address(sys.argv[2]) in net
+assert sys.argv[2] == sys.argv[3]
+PY
+then ok "(l) pinned subnet ${PINNED} is read from the overlay and holds HAVEN_ADMIN_PROXY_ADDR ${PROXY_ADDR}"
+else bad "(l) overlay subnet '${PINNED}', proxy addr '${PROXY_ADDR}' and Caddy ipv4_address '${IPV4_PIN}' drifted"; fi
+PIN_ADDRS="$(bash -c 'source "$1"; admin_network_pinned_addrs "$2"' _ "$ADMIN_LIB" "$OVERLAY" | tr '\n' ';')"
+check "(l) overlay pins each admin-net member (proxy .2, console .3, status .4)" \
+  "haven-admin 172.28.250.3;haven-proxy 172.28.250.2;haven-status 172.28.250.4;" "$(printf '%s' "$PIN_ADDRS" | tr ';' '\n' | sort | tr '\n' ';')"
+if awk '/admin_network_reconcile "\$APP_DIR/{r=NR} /"\$\{COMPOSE\[@\]\}" up "\$\{UP_ARGS/{u=NR} END{exit !(r && u && r<u)}' "$REPO/install.sh"; then
+  ok "(l) install.sh reconciles the network before the compose up"
+else bad "(l) install.sh does not call admin_network_reconcile before compose up"; fi
+
+NETBIN="$WORK/netbin"; mkdir -p "$NETBIN"
+cat > "$NETBIN/docker" <<'EOF'
+#!/usr/bin/env bash
+S="$NET_STATE"
+printf '%s\n' "$*" >> "$S/calls"
+case "$1 $2" in
+  "network ls") [[ -f "$S/net" ]] && echo haven-admin; echo haven-canvas-egress; exit 0 ;;
+  "network inspect")
+    [[ "$3" == haven-admin && -f "$S/net" ]] || exit 1
+    case "$*" in
+      *IPv4Address*) [[ -f "$S/members" ]] && cat "$S/members" ;;
+      *EnableIPv6*) echo "$(cat "$S/ipv6") $(cat "$S/subnet") " ;;
+      *) tr '\n' ' ' < "$S/ctrs" ;;
+    esac; exit 0 ;;
+  "network disconnect") [[ "$3" == -f && "$4" == haven-admin ]] || exit 1
+    grep -qx "$5" "$S/ctrs" || exit 1; echo "$5" >> "$S/disconnected"; exit 0 ;;
+  "network rm") [[ "$3" == haven-admin ]] || exit 1
+    [[ -f "$S/rm_fails" ]] && exit 1; mv "$S/net" "$S/net.gone"; exit 0 ;;
+  "inspect --format") if [[ -f "$S/console_running" ]]; then echo true; else echo false; fi; exit 0 ;;
+  "stop haven-admin") echo stopped >> "$S/stopped"; exit 0 ;;
+esac
+exit 1
+EOF
+chmod +x "$NETBIN/docker"
+
+# net_case NAME SUBNET|absent IPV6 [CONTAINER_ID...]: a fresh fake network state.
+net_case() {
+  NET_STATE="$WORK/net-$1"; export NET_STATE; mkdir -p "$NET_STATE"
+  : > "$NET_STATE/calls"; : > "$NET_STATE/ctrs"
+  if [[ "$2" != absent ]]; then
+    : > "$NET_STATE/net"; echo "$2" > "$NET_STATE/subnet"; echo "$3" > "$NET_STATE/ipv6"
+    shift 3
+    (( $# == 0 )) || printf '%s\n' "$@" > "$NET_STATE/ctrs"
+  fi
+}
+net_run() {
+  PATH="$NETBIN:$PATH" bash -c '
+    ok() { :; }; warn() { :; }; log() { :; }
+    event() { printf "%s\n" "$1" >> "$NET_STATE/events"; }
+    source "$1"; admin_network_reconcile "$2"' _ "$ADMIN_LIB" "$OVERLAY"
+}
+# Only the haven-admin network is ever named by a mutating call.
+only_admin() { ! grep -qvE '^(network (rm|disconnect) .*haven-admin|[^n]|network (ls|inspect))' "$NET_STATE/calls"; }
+
+net_case absent absent; net_run; rc=$?
+if (( rc == 0 )) && ! grep -qE '^(network rm|network disconnect|stop)' "$NET_STATE/calls"; then ok "(l) network absent: no action"
+else bad "(l) network absent: rc=$rc calls: $(cat "$NET_STATE/calls")"; fi
+
+net_case right "$PINNED" false aaa111
+printf 'haven-proxy 172.28.250.2/28\nhaven-admin 172.28.250.3/28\nhaven-status 172.28.250.4/28\n' > "$NET_STATE/members"
+net_run; rc=$?
+if (( rc == 0 )) && ! grep -qE '^(network rm|network disconnect|stop)' "$NET_STATE/calls" && [[ -f "$NET_STATE/net" ]]; then
+  ok "(l) network already correct: not removed, no container touched"
+else bad "(l) network correct: rc=$rc calls: $(cat "$NET_STATE/calls")"; fi
+net_run; rc=$?
+if (( rc == 0 )) && [[ -f "$NET_STATE/net" ]]; then ok "(l) a second run on the correct network is still a no-op"
+else bad "(l) rerun rc=$rc"; fi
+
+net_case old 172.28.99.0/24 false cad000proxy cad111admin
+: > "$NET_STATE/console_running"; net_run; rc=$?
+if (( rc == 0 )) && [[ ! -f "$NET_STATE/net" ]] \
+   && [[ "$(sort "$NET_STATE/disconnected")" == "$(printf 'cad000proxy\ncad111admin\n')" ]] \
+   && [[ -f "$NET_STATE/stopped" ]] && only_admin \
+   && ! grep -q 'haven-status' "$NET_STATE/calls"; then
+  ok "(l) old subnet: haven-admin stopped, only the attached containers disconnected, network removed"
+else bad "(l) old subnet: rc=$rc calls: $(cat "$NET_STATE/calls")"; fi
+net_run; rc=$?
+if (( rc == 0 )) && (( $(grep -c '^network rm' "$NET_STATE/calls") == 1 )); then
+  ok "(l) rerun after removal (network absent) is a no-op"
+else bad "(l) rerun after removal rc=$rc"; fi
+
+# #484 recovery: the host's network has the right subnet but haven-admin took
+# Caddy's .2 and status is on a dynamic address. Stale -> recreated cleanly, with
+# only the attached containers disconnected (haven-status is attached here too, so
+# the disconnect list comes from the network, never from the compose file).
+net_case members "$PINNED" false cad000proxy cad111admin cad222status
+printf 'haven-admin 172.28.250.2/28\nhaven-proxy 172.28.250.9/28\nhaven-status 172.28.250.5/28\n' > "$NET_STATE/members"
+: > "$NET_STATE/console_running"; net_run; rc=$?
+if (( rc == 0 )) && [[ ! -f "$NET_STATE/net" ]] && (( $(wc -l < "$NET_STATE/disconnected") == 3 )) && only_admin; then
+  ok "(l) right subnet but a member off its pinned address: network recreated"
+else bad "(l) member off pinned address rc=$rc calls: $(cat "$NET_STATE/calls")"; fi
+# A container that is not pinned holding .2 is stale on its own.
+net_case stranger "$PINNED" false cad999x
+printf 'haven-proxy 172.28.250.2/28\nsome-other 172.28.250.4/28\n' > "$NET_STATE/members"
+net_run; rc=$?
+if (( rc == 0 )) && [[ ! -f "$NET_STATE/net" ]]; then ok "(l) an unpinned container holding a pinned address: network recreated"
+else bad "(l) stranger on a pinned address rc=$rc"; fi
+# An ip_range in the live ipam (a different config) is stale.
+net_case iprange "${PINNED}+172.28.250.8/29" false; net_run; rc=$?
+if (( rc == 0 )) && [[ ! -f "$NET_STATE/net" ]]; then ok "(l) a live ip_range that the overlay lacks: network recreated"
+else bad "(l) ip_range rc=$rc"; fi
+
+net_case oldv6 "$PINNED" true; net_run; rc=$?
+if (( rc == 0 )) && [[ ! -f "$NET_STATE/net" && ! -f "$NET_STATE/stopped" && ! -f "$NET_STATE/disconnected" ]]; then
+  ok "(l) right subnet with IPv6 on: removed; console not running so not stopped; nothing to disconnect"
+else bad "(l) ipv6 case rc=$rc"; fi
+
+net_case rmfail 172.28.99.0/24 false cad000proxy; touch "$NET_STATE/rm_fails"; net_run; rc=$?
+if (( rc != 0 )) && grep -qx admin_network_remove_failed "$NET_STATE/events" && [[ -f "$NET_STATE/net" ]]; then
+  ok "(l) removal failure: reconcile fails"
+else bad "(l) removal failure rc=$rc"; fi
+if grep -qE 'die "Could not move the haven-admin network' "$REPO/install.sh"; then
+  ok "(l) install.sh turns a reconcile failure into die, before compose up"
+else bad "(l) install.sh has no die on reconcile failure"; fi
 
 # ---------------------------------------------------------------------------
 echo

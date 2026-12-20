@@ -214,6 +214,8 @@ hr
 # ---------------------------------------------------------------------------
 # shellcheck source=scripts/lib/tls.sh
 source "${SCRIPT_DIR}/scripts/lib/tls.sh"
+# shellcheck source=scripts/lib/admin-network.sh
+source "${SCRIPT_DIR}/scripts/lib/admin-network.sh"
 
 # --dry-run runs BEFORE the dependency probe and the Docker daemon check: it
 # must work on a host that is not yet provisioned. It writes no host file. On
@@ -2012,6 +2014,7 @@ COMPOSE=(
 COMPOSE_BUILD=("${COMPOSE[@]}")
 if tls_is_on && tls_auth_is_on && [[ -n "${HAVEN_ADMIN_UID:-}" && -n "${HAVEN_ADMIN_GID:-}" ]]; then
   COMPOSE+=(-f "$APP_DIR/admin/docker-compose.admin.yml")
+  ADMIN_OVERLAY_ACTIVE=1
   log "haven-admin console: deployed at https://admin.${TLS_DOMAIN}"
   event "admin_console_enabled"
 else
@@ -2148,6 +2151,13 @@ fi
 HAVEN_CADDY_CONFIG_HASH="$(sha256sum "$APP_DIR/status/Caddyfile")" ||
   die "Could not hash the validated Caddy configuration."
 export HAVEN_CADDY_CONFIG_HASH="${HAVEN_CADDY_CONFIG_HASH%% *}"
+# Bring an older haven-admin network to the overlay's pinned subnet first, so
+# Compose never recreates it mid-up (#484). Idempotent; fails the deploy if the
+# network cannot be removed rather than starting a broken up.
+if (( ${ADMIN_OVERLAY_ACTIVE:-0} )); then
+  admin_network_reconcile "$APP_DIR/admin/docker-compose.admin.yml" ||
+    die "Could not move the haven-admin network to its pinned subnet; not running compose up."
+fi
 UP_ARGS=(-d --remove-orphans)
 if [[ "${HAVEN_DESIRED_DEPLOY:-0}" == 1 ]]; then
   "${COMPOSE[@]}" config --quiet || die "Full Compose configuration failed validation."
