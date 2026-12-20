@@ -44,7 +44,7 @@ admin_network_pinned_addrs() {
 # admin_network_reconcile OVERLAY: return 0 when the network is absent, already
 # correct, or removed; return 1 (after a warn) when it could not be removed.
 admin_network_reconcile() {
-  local overlay="$1" net=haven-admin want found have id members pinned stale cname cip expect
+  local overlay="$1" net=haven-admin want found have raw v6 rest entry esub erange id members pinned stale cname cip expect
   local -a attached=()
   want="$(admin_network_pinned_subnet "$overlay")"
   [[ "$want" =~ ^[0-9.]+/[0-9]+$ ]] || { warn "Cannot read the pinned haven-admin subnet from ${overlay}."; return 1; }
@@ -57,11 +57,26 @@ admin_network_reconcile() {
     return 0
   fi
 
-  # One line: the IPv6 flag, then every IPAM subnet. Correct = IPv4-only and
-  # exactly the pinned subnet.
-  have="$(docker network inspect "$net" \
-    --format '{{.EnableIPv6}} {{range .IPAM.Config}}{{.Subnet}}{{if .IPRange}}+{{.IPRange}}{{end}} {{end}}')" || {
+  # One line: the IPv6 flag, then "subnet|ip_range;" per IPAM entry. Docker may
+  # render an unset IPRange as a zero netip.Prefix ("invalid Prefix"), which is
+  # truthy in a template, so it is printed unconditionally and normalized here.
+  # Correct = IPv4-only, exactly the pinned subnet and no ip_range.
+  raw="$(docker network inspect "$net" \
+    --format '{{.EnableIPv6}} {{range .IPAM.Config}}{{.Subnet}}|{{.IPRange}};{{end}}')" || {
     warn "Could not inspect the ${net} network."; return 1; }
+  v6="${raw%% *}"; rest=""
+  [[ "$raw" == *" "* ]] && rest="${raw#* }"
+  have="$v6"
+  while [[ -n "$rest" ]]; do
+    entry="${rest%%;*}"
+    [[ "$rest" == *";"* ]] && rest="${rest#*;}" || rest=""
+    [[ -n "${entry//[[:space:]]/}" ]] || continue
+    esub="${entry%%|*}"; erange="${entry#*|}"
+    [[ "$entry" == *"|"* ]] || erange=""
+    case "$esub" in ""|"invalid Prefix"|"<nil>") esub="invalid-subnet" ;; esac
+    case "$erange" in ""|"invalid Prefix"|"<nil>") erange="" ;; esac
+    have+=" ${esub}${erange:++$erange}"
+  done
   have="${have%"${have##*[![:space:]]}"}"
   # Members must also sit on their pinned addresses, and no other container may
   # hold one: a recreated network once handed Caddy's .2 to haven-admin (#484).

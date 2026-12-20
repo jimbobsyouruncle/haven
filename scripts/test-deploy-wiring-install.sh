@@ -975,7 +975,7 @@ case "$1 $2" in
     [[ "$3" == haven-admin && -f "$S/net" ]] || exit 1
     case "$*" in
       *IPv4Address*) [[ -f "$S/members" ]] && cat "$S/members" ;;
-      *EnableIPv6*) echo "$(cat "$S/ipv6") $(cat "$S/subnet") " ;;
+      *EnableIPv6*) echo "$(cat "$S/ipv6") $(cat "$S/subnet")|$(cat "$S/iprange" 2>/dev/null);" ;;
       *) tr '\n' ' ' < "$S/ctrs" ;;
     esac; exit 0 ;;
   "network disconnect") [[ "$3" == -f && "$4" == haven-admin ]] || exit 1
@@ -1052,9 +1052,26 @@ net_run; rc=$?
 if (( rc == 0 )) && [[ ! -f "$NET_STATE/net" ]]; then ok "(l) an unpinned container holding a pinned address: network recreated"
 else bad "(l) stranger on a pinned address rc=$rc"; fi
 # An ip_range in the live ipam (a different config) is stale.
-net_case iprange "${PINNED}+172.28.250.8/29" false; net_run; rc=$?
+net_case iprange "$PINNED" false; echo 172.28.250.8/29 > "$NET_STATE/iprange"; net_run; rc=$?
 if (( rc == 0 )) && [[ ! -f "$NET_STATE/net" ]]; then ok "(l) a live ip_range that the overlay lacks: network recreated"
 else bad "(l) ip_range rc=$rc"; fi
+
+# Docker renders an unset IPRange as a zero netip.Prefix: "invalid Prefix" (or
+# <nil>, or empty). With members on their pinned addresses that is a no-op.
+for zero in "invalid Prefix" "<nil>" ""; do
+  net_case "zero-${#zero}" "$PINNED" false aaa111
+  printf 'haven-proxy 172.28.250.2/28\nhaven-admin 172.28.250.3/28\nhaven-status 172.28.250.4/28\n' > "$NET_STATE/members"
+  printf '%s' "$zero" > "$NET_STATE/iprange"; : > "$NET_STATE/events"
+  net_run; rc=$?
+  if (( rc == 0 )) && grep -qx admin_network_ok "$NET_STATE/events" && [[ -f "$NET_STATE/net" ]] \
+     && ! grep -qE '^(network rm|network disconnect|stop)' "$NET_STATE/calls"; then
+    ok "(l) zero IPRange '${zero}': no-op, admin_network_ok, nothing removed"
+  else bad "(l) zero IPRange '${zero}' rc=$rc events: $(cat "$NET_STATE/events") calls: $(cat "$NET_STATE/calls")"; fi
+done
+# A zero Subnet is a mismatch, not a crash.
+net_case zerosub "invalid Prefix" false; net_run; rc=$?
+if (( rc == 0 )) && [[ ! -f "$NET_STATE/net" ]]; then ok "(l) zero Subnet: treated as a mismatch, network recreated"
+else bad "(l) zero Subnet rc=$rc"; fi
 
 net_case oldv6 "$PINNED" true; net_run; rc=$?
 if (( rc == 0 )) && [[ ! -f "$NET_STATE/net" && ! -f "$NET_STATE/stopped" && ! -f "$NET_STATE/disconnected" ]]; then
