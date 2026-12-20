@@ -279,8 +279,13 @@ read it:
   read a root-owned file. Compose receives only its path, so `docker inspect`
   shows no password.
 
-Read it as the owner until the console reveal ships:
-`sudo cat $HAVEN_DATA_DIR/research_data/.secrets/files-admin-password`.
+When you enable `files` from the console, its job page links to "Set FileBrowser
+password": type a password of 24 to 64 letters, digits, hyphens or underscores
+(it is stored as the same root-only record). Show or reset it from the persona page of the web console ("Reveal password"
+and "Reset password"). Both ask you to confirm your Haven password first, and
+the value appears once on the next page. Reset also works for a persona created
+before this record existed. As the owner at a shell you can still read the
+record: `sudo cat $HAVEN_DATA_DIR/research_data/.secrets/files-admin-password`.
 FileBrowser resets `admin` to a configured password at every start, so a
 password changed in its UI returns to this one on the next restart.
 
