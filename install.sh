@@ -352,83 +352,12 @@ else
   log "No .env present -- generating from scratch (v${TARGET_ENV_VERSION})."
 fi
 
-# ---------------------------------------------------------------------------
-# STEP 2b. Migrate stale OpenHands image pins
-# ---------------------------------------------------------------------------
-# Older installs pinned the app-server at :1.8 and the agent-server at
-# 1.26.0-python. Those images embed credentials in git clone URLs and reach
-# model context, which 1.10 / 1.37.1-python fix. Older installs also set
-# OPENHANDS_AGENT_IMAGE_REPOSITORY to the canonical ghcr.io/openhands/agent-server,
-# which the app server reserves for its own bundled SDK version: with that exact
-# repository set it silently re-pins AGENT_SERVER_IMAGE_TAG, so the 1.37.1-python
-# tag never takes effect. STEP 8 rewrites the .env as ${VAR:-default}, so a stale
-# value loaded above would survive every deploy and the new default would never
-# take effect. Unset the EXACT stale values here so the ${VAR:-default} in STEP 8
-# then writes the new pin. Any other value is an owner-chosen pin and is preserved
-# untouched. Idempotent: after one run the loaded value no longer matches, so a
-# second run migrates nothing.
-#
-# The next migration cuts the sandbox over from the stock agent-server to the
-# derived hybrid image (ghcr.io/jimbobsyouruncle/openhands-agent-server-hybrid),
-# which adds the tooling the repo's ShellCheck gate needs. It is PAIR-EXACT on
-# purpose: it unsets OPENHANDS_AGENT_IMAGE_REPOSITORY and
-# OPENHANDS_AGENT_IMAGE_TAG only when BOTH load as the OLD default pair
-# (docker.openhands.dev/openhands/agent-server AND 1.37.1-python). A deployed
-# host carries that pair verbatim, so the two independent unsets above would not
-# clear it and ${VAR:-default} in STEP 8 would keep the stale pair forever. The
-# pair check is used instead of two independent unsets so that a host which
-# customised EITHER half is treated as an owner-chosen pin: unsets keyed off the
-# value alone would silently reset a custom tag to the new default. On a partial
-# match both values are left untouched and the pin is logged as left alone.
-#
-# The next migration cuts the hybrid image over from the TAGGED build it first
-# shipped (ghcr.io/jimbobsyouruncle/openhands-agent-server-hybrid at
-# 1.37.1-python-hybrid.1) to the current hybrid tag (the hybrid.3 build, whose
-# Semgrep is raised to 1.179.0 to match the CI SAST gate). This one is PAIR-EXACT
-# too, and for the same reason: an already-migrated host carries the hybrid.1
-# pair verbatim in its stack env, and STEP 8 preserves an explicit value as an
-# owner pin, so without this branch the host would stay on hybrid.1 forever. The
-# pair check keeps a host which customised EITHER half (a private repository, or
-# a self-built tag) on its owner-chosen pin -- unsets keyed off the value alone
-# would silently reset it. Idempotent: after one run the loaded pair no longer
-# matches, so a second run migrates nothing.
-#
-# The final migration is the last one: it bumps the hybrid.2 pair (the hybrid.2
-# build, whose ShellCheck was raised to 0.11.0) to the current hybrid.3 tag. It
-# is PAIR-EXACT for the same reason again -- a host that already took hybrid.2
-# carries that pair verbatim, and STEP 8 would preserve it as an owner pin, so
-# without this branch the host would stay on hybrid.2 forever. Idempotent: after
-# one run the loaded pair no longer matches, so a second run migrates nothing.
-if [[ "${OPENHANDS_IMAGE:-}" == "docker.openhands.dev/openhands/openhands:1.8" ]]; then
-  log "Migrating OPENHANDS_IMAGE off the stale :1.8 pin to the current default."
-  unset OPENHANDS_IMAGE
-fi
-if [[ "${OPENHANDS_AGENT_IMAGE_TAG:-}" == "1.26.0-python" ]]; then
-  log "Migrating OPENHANDS_AGENT_IMAGE_TAG off the stale 1.26.0-python pin to the current default."
-  unset OPENHANDS_AGENT_IMAGE_TAG
-fi
-if [[ "${OPENHANDS_AGENT_IMAGE_REPOSITORY:-}" == "ghcr.io/openhands/agent-server" ]]; then
-  log "Migrating OPENHANDS_AGENT_IMAGE_REPOSITORY off the canonical ghcr.io/openhands/agent-server repository to the current default."
-  unset OPENHANDS_AGENT_IMAGE_REPOSITORY
-fi
-if [[ "${OPENHANDS_AGENT_IMAGE_REPOSITORY:-}" == "docker.openhands.dev/openhands/agent-server" \
-   && "${OPENHANDS_AGENT_IMAGE_TAG:-}" == "1.37.1-python" ]]; then
-  log "Migrating the stock agent-server pin (docker.openhands.dev/openhands/agent-server:1.37.1-python) to the derived hybrid image."
-  unset OPENHANDS_AGENT_IMAGE_REPOSITORY
-  unset OPENHANDS_AGENT_IMAGE_TAG
-elif [[ "${OPENHANDS_AGENT_IMAGE_REPOSITORY:-}" == "ghcr.io/jimbobsyouruncle/openhands-agent-server-hybrid" \
-     && "${OPENHANDS_AGENT_IMAGE_TAG:-}" == "1.37.1-python-hybrid.1" ]]; then
-  log "Migrating the derived hybrid image pin (ghcr.io/jimbobsyouruncle/openhands-agent-server-hybrid:1.37.1-python-hybrid.1) to the current hybrid tag."
-  unset OPENHANDS_AGENT_IMAGE_REPOSITORY
-  unset OPENHANDS_AGENT_IMAGE_TAG
-elif [[ "${OPENHANDS_AGENT_IMAGE_REPOSITORY:-}" == "ghcr.io/jimbobsyouruncle/openhands-agent-server-hybrid" \
-     && "${OPENHANDS_AGENT_IMAGE_TAG:-}" == "1.37.1-python-hybrid.2" ]]; then
-  log "Migrating the derived hybrid image pin (ghcr.io/jimbobsyouruncle/openhands-agent-server-hybrid:1.37.1-python-hybrid.2) to the current hybrid tag."
-  unset OPENHANDS_AGENT_IMAGE_REPOSITORY
-  unset OPENHANDS_AGENT_IMAGE_TAG
-elif [[ -n "${OPENHANDS_AGENT_IMAGE_REPOSITORY:-}" || -n "${OPENHANDS_AGENT_IMAGE_TAG:-}" ]]; then
-  log "Leaving the OpenHands agent-server image pin alone (not a known stale default pair)."
-fi
+# The retired 1.10 runtime's settings (OPENHANDS_PORT, _IMAGE, _AGENT_IMAGE_*,
+# _SANDBOX_HOST, _STARTUP_GRACE_SECONDS, _LOG_ALL_EVENTS, _MEM_LIMIT, _CPUS,
+# _SANDBOX_UID) are no longer read, defaulted, migrated or prompted for
+# (ADR-0012, #420). An old .env that still has them keeps them: STEP 8 retains
+# unowned keys verbatim. OPENHANDS_WORKSPACE and OPENHANDS_STATE_DIR are not in
+# that list; they name retained data and are still resolved and written.
 
 # Advance previous managed defaults. Other explicit image overrides survive.
 case "${OLLAMA_IMAGE:-}" in
@@ -877,23 +806,11 @@ if [[ -n "${DISCOVERED_IP:-}" && ! "$DISCOVERED_IP" =~ ^100\.([0-9]{1,3}\.){2}[0
     warn "'${DISCOVERED_IP}' does not look like a 100.x.x.x mesh address."
 fi
 
-# --- OpenHands: workspace path and browser-reachable sandbox host ----------
+# --- Retained legacy workspace path -----------------------------------------
 # OPENHANDS_WORKSPACE is resolved by the shared helper above, from the
 # environment, an existing env file, or the default sibling directory.
 # AGENT_REPOS_DIR is resolved by the shared helper the same way. Refreshed near
 # the start of every run by scripts/sync-agent-repos.sh, before .env is loaded.
-if [[ -z "${OPENHANDS_SANDBOX_HOST:-}" ]]; then
-  _default_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')"
-  if (( NON_INTERACTIVE )); then
-    OPENHANDS_SANDBOX_HOST="$_default_ip"
-    warn "OPENHANDS_SANDBOX_HOST defaulted to ${OPENHANDS_SANDBOX_HOST}"
-  else
-    read -r -p "    Host your browser uses to reach this Pi (e.g. jarvis.lan) [${_default_ip}]: " OPENHANDS_SANDBOX_HOST < /dev/tty
-    OPENHANDS_SANDBOX_HOST="${OPENHANDS_SANDBOX_HOST:-$_default_ip}"
-  fi
-  unset _default_ip
-fi
-[[ -n "$OPENHANDS_SANDBOX_HOST" ]] || die "OPENHANDS_SANDBOX_HOST could not be determined."
 
 # ---------------------------------------------------------------------------
 # STEP 7. Data folders
@@ -1233,21 +1150,12 @@ BACKUP_LOG=${BACKUP_LOG}
 # survives every reinstall. docker-compose.yml fails closed if it is unset.
 BACKUP_GROUP_GID=${BACKUP_GROUP_GID:-${BACKUP_GROUP_GID_DEFAULT}}
 
-# --- OpenHands maintenance agent -------------------------------------------
-OPENHANDS_PORT=${OPENHANDS_PORT:-3001}
+# --- Retained legacy agent paths (ADR-0012: data stays in place) -----------
 OPENHANDS_WORKSPACE=${OPENHANDS_WORKSPACE}
 # Read-only local copy of every non-fork repo you own. Mounted into Hermes at
 # /agent-repos. Refreshed on every deploy by scripts/sync-agent-repos.sh.
 AGENT_REPOS_DIR=${AGENT_REPOS_DIR}
-OPENHANDS_SANDBOX_HOST=${OPENHANDS_SANDBOX_HOST}
 OPENHANDS_STATE_DIR=${OPENHANDS_STATE_DIR}
-OPENHANDS_IMAGE=${OPENHANDS_IMAGE:-docker.openhands.dev/openhands/openhands:1.10}
-OPENHANDS_AGENT_IMAGE_REPOSITORY=${OPENHANDS_AGENT_IMAGE_REPOSITORY:-ghcr.io/jimbobsyouruncle/openhands-agent-server-hybrid}
-OPENHANDS_AGENT_IMAGE_TAG=${OPENHANDS_AGENT_IMAGE_TAG:-1.37.1-python-hybrid.3}
-$(installer_render_openhands_grace "${OPENHANDS_STARTUP_GRACE_SECONDS:-}")
-OPENHANDS_LOG_ALL_EVENTS=${OPENHANDS_LOG_ALL_EVENTS:-false}
-OPENHANDS_MEM_LIMIT=${OPENHANDS_MEM_LIMIT:-3g}
-OPENHANDS_CPUS=${OPENHANDS_CPUS:-2.5}
 
 # --- Agent Canvas public Developer persona -----------------------------------
 CANVAS_ENABLED=${CANVAS_ENABLED:-off}
@@ -1438,42 +1346,6 @@ hr
 # runtime that used it is retired (ADR-0012) and Hermes no longer mounts it.
 # The clone, its conversations and OPENHANDS_STATE_DIR stay in place untouched;
 # deleting them is a separate, owner-approved step.
-#
-# grant_workspace_git_acl below has no caller since then. It is kept, with its
-# fixture test (scripts/test-workspace-git-acl.sh), until the workspace tooling
-# is removed with the rest of the legacy files.
-#
-# Keep the workspace .git writable by the account that runs workspace git.
-# setup-agent-workspace.sh runs that git as HAVEN_UID (through runuser when
-# root) or, with no HAVEN_UID, as the invoking account: STATUS_UID in both
-# cases. Object directories made by the sandbox uid or by root are otherwise
-# not writable by it, and its fetch fails with "insufficient permission".
-#
-# Trust boundary: root changes ACLs in a tree the sandbox can write. The grant
-# is limited to .git and gives the sandbox nothing new. -P (physical walk)
-# makes setfacl skip a symlink argument and every symlink below it, so a .git
-# swapped for a symlink after the check below is still not followed.
-# Rollback: setfacl -R -P -x u:<uid> <ws>/.git; setfacl -R -P -d -x u:<uid> <ws>/.git
-grant_workspace_git_acl() { # <workspace> <runtime uid> [command prefix, e.g. sudo -n]
-  local ws="$1" ruid="$2"
-  shift 2
-  local git_dir="${ws}/.git"
-  if [[ ! "$ruid" =~ ^[0-9]+$ ]]; then
-    warn "Workspace runtime uid '${ruid}' is not numeric; not granting it access to ${git_dir}."
-    return 1
-  fi
-  ruid=$((10#$ruid))
-  if (( ruid == 0 )); then
-    log "Workspace git runs as root; no .git ACL needed."
-    return 0
-  fi
-  if [[ -L "$git_dir" || ! -d "$git_dir" ]]; then
-    warn "${git_dir} is not a real directory (missing or a symlink); not changing its ACLs."
-    return 1
-  fi
-  "$@" setfacl -R -P -m "u:${ruid}:rwx" "$git_dir" || return 1
-  "$@" setfacl -R -P -d -m "u:${ruid}:rwx" "$git_dir" || return 1
-}
 
 
 # ---------------------------------------------------------------------------

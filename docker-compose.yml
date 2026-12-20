@@ -12,7 +12,7 @@
 #     - proxy       : Caddy, giving you one address for everything
 #
 #   Hermes Agent lives in hermes/docker-compose.hermes.yml and is layered on
-#   top as an overlay. The legacy OpenHands overlay
+#   top as an overlay. The legacy 1.10 overlay
 #   (formerly openhands/) is retired and no longer deployed
 #   (ADR-0012).
 #
@@ -391,8 +391,8 @@ services:
   # Port 3000 remains published on open-webui so existing bookmarks and the
   # health checks in install.sh keep working unchanged.
   #
-  # OpenHands is DELIBERATELY not proxied. See the note at the end of
-  # status/Caddyfile for why.
+  # Agent Canvas is not proxied here; it has its own ingress
+  # (openhands/canvas-ingress.caddyfile).
   # -------------------------------------------------------------------------
   proxy:
     image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
@@ -450,5 +450,5 @@ networks:
     name: haven
 
   # The internal coder-net (haven-coder) network was removed with the legacy
-  # OpenHands runtime (ADR-0012): it existed only so Hermes could reach the
-  # OpenHands API. install.sh removes the empty network from a host.
+  # 1.10 runtime (ADR-0012): it existed only so Hermes could reach that
+  # runtime's API. install.sh removes the empty network from a host.

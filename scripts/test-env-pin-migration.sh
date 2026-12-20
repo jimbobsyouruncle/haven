@@ -2,24 +2,24 @@
 # ---------------------------------------------------------------------------
 # FILE: scripts/test-env-pin-migration.sh
 # PURPOSE (plain English):
-#   Offline tests for install.sh's stale OpenHands image-pin migration. They
-#   need NO root, NO Docker and NO network: every host command install.sh probes
-#   is stubbed on PATH, and the whole run is pointed at a scratch app/data tree
-#   with --no-start so install.sh writes .env and stops before touching Docker.
+#   Offline tests for install.sh's handling of an OLD .env (#420, ADR-0012) and
+#   of the managed Caddy image pin. They need NO root, NO Docker and NO
+#   network: every host command install.sh probes is stubbed on PATH, and the
+#   whole run is pointed at a scratch app/data tree with --no-start so
+#   install.sh writes .env and stops before touching Docker.
 #
-#   The bug this covers: install.sh STEP 8 rewrites .env as ${VAR:-default}, so
-#   a stale pin loaded from the existing .env survives every deploy and the new
-#   default never takes effect on an already-deployed host. The migration
-#   (STEP 2b) unsets the EXACT stale values after the .env load, so STEP 8 then
-#   writes the new pins. Any owner-chosen value is left untouched.
+#   The upgrade fixture: an .env from an older install carries the retired
+#   1.10 runtime settings (OPENHANDS_PORT, _IMAGE, _AGENT_IMAGE_*, _SANDBOX_HOST,
+#   _STARTUP_GRACE_SECONDS, _LOG_ALL_EVENTS, _MEM_LIMIT, _CPUS). They must be
+#   harmless: install.sh still exits 0, asks for nothing, migrates nothing and
+#   keeps the old values verbatim.
 #
 # CASES:
-#   (a) seeded .env with BOTH stale pins -> the written .env carries the NEW pins
-#   (b) seeded .env with custom values  -> preserved byte-for-byte
-#   (c) no .env                         -> the NEW defaults are written
-#   (d) a second run over the migrated .env -> no change, no migration logged
+#   (a) old .env with every retired variable -> installs, values kept verbatim
+#   (b) a second run                         -> each value kept exactly once
+#   (c) no .env                              -> no retired variable written
 #
-#   The Caddy image pin gets the same four cases, (e) through (h):
+#   The Caddy image pin has four cases, (e) through (h):
 #   (e) legacy CADDY_IMAGE=haven-caddy:2.8.4-dns -> migrated to 2.11.7-dns
 #   (f) custom CADDY_IMAGE             -> preserved byte-for-byte
 #   (g) no .env                        -> the new CADDY_IMAGE default is written
@@ -42,10 +42,6 @@ for t in mktemp stat grep; do
   command -v "$t" >/dev/null 2>&1 || { echo "error: $t is required" >&2; exit 2; }
 done
 
-STALE_IMAGE="docker.openhands.dev/openhands/openhands:1.8"
-NEW_IMAGE="docker.openhands.dev/openhands/openhands:1.10"
-STALE_TAG="1.26.0-python"
-NEW_TAG="1.37.1-python-hybrid.3"
 
 PASS=0
 FAIL=0
@@ -161,12 +157,11 @@ run_install() { # log
       -u BACKUP_CONF_DIR -u RESTIC_CACHE_DIR -u HAVEN_HERMES_HOME_DIR \
       -u HAVEN_BACKUP_MODE -u BACKUP_CONTAINER_CONTROL \
       -u HAVEN_UID -u HAVEN_GID -u HAVEN_LAYOUT_UID -u HAVEN_LAYOUT_GID \
-      -u OPENHANDS_IMAGE -u OPENHANDS_AGENT_IMAGE_TAG \
       PATH="$BIN:$PATH" \
       HAVEN_ENV_FILE="$LAYOUT" \
       LOCAL_DOMAIN=example.test OPENROUTER_API_KEY=stub RUNPOD_API_KEY=stub \
       RUNPOD_POD_ID=stub RUNPOD_HOST=stub PI_HOST=stub \
-      OPENHANDS_SANDBOX_HOST=example.test PEER_HOSTNAMES="none" \
+      PEER_HOSTNAMES="none" \
       USER=fixture \
       bash "$APP/install.sh" --non-interactive --no-start >> "$log" 2>&1 || rc=$?
   return "$rc"
@@ -180,89 +175,83 @@ env_value() { # file key
 LOG="$WORK/install.log"
 
 # ---------------------------------------------------------------------------
-echo "== (a) both stale pins are migrated to the new defaults =="
-: > "$LOG"
-{
-  printf 'OPENHANDS_IMAGE=%s\n' "$STALE_IMAGE"
-  printf 'OPENHANDS_AGENT_IMAGE_TAG=%s\n' "$STALE_TAG"
-} > "$STACK"
-chmod 600 "$STACK"
-rc=0
-run_install "$LOG" || rc=$?
-check "install.sh exits 0 with --no-start" "0" "$rc"
-check "OPENHANDS_IMAGE is the new pin" "$NEW_IMAGE" "$(env_value "$STACK" OPENHANDS_IMAGE)"
-check "OPENHANDS_AGENT_IMAGE_TAG is the new pin" "$NEW_TAG" "$(env_value "$STACK" OPENHANDS_AGENT_IMAGE_TAG)"
-check "installer writes the default startup grace" "120" "$(env_value "$STACK" OPENHANDS_STARTUP_GRACE_SECONDS)"
-check "installer writes the default prune retention" "90" "$(env_value "$STACK" HAVEN_PRUNE_QUARANTINE_RETENTION_DAYS)"
-if grep -q 'Migrating OPENHANDS_IMAGE' "$LOG" \
-   && grep -q 'Migrating OPENHANDS_AGENT_IMAGE_TAG' "$LOG"; then
-  ok "one migration line per stale pin was logged"
-else
-  bad "the migration was not logged"
-  sed 's/^/      /' "$LOG" >&2
-fi
+# Upgrade fixture (#420, ADR-0012): an .env written by an older install still
+# carries the retired 1.10 runtime settings. They must be harmless: install.sh
+# runs cleanly, never asks for or defaults them, never migrates them, and keeps
+# the owner's old values verbatim.
+RETIRED_VARS="OPENHANDS_PORT OPENHANDS_IMAGE OPENHANDS_AGENT_IMAGE_REPOSITORY OPENHANDS_AGENT_IMAGE_TAG OPENHANDS_SANDBOX_HOST OPENHANDS_STARTUP_GRACE_SECONDS OPENHANDS_LOG_ALL_EVENTS OPENHANDS_MEM_LIMIT OPENHANDS_CPUS"
 
-# ---------------------------------------------------------------------------
-echo
-echo "== (b) owner-chosen custom values are preserved =="
+# The value write_old_env wrote for KEY.
+env_value_of_old() { # key
+  local t="$WORK/old-fixture.env"
+  write_old_env "$t"
+  env_value "$t" "$1"
+}
+
+write_old_env() { # file
+  {
+    printf 'OPENHANDS_PORT=3001\n'
+    printf 'OPENHANDS_IMAGE=%s\n' "$OLD_IMAGE"
+    printf 'OPENHANDS_AGENT_IMAGE_REPOSITORY=ghcr.io/jimbobsyouruncle/openhands-agent-server-hybrid\n'
+    printf 'OPENHANDS_AGENT_IMAGE_TAG=%s\n' "$OLD_TAG"
+    printf 'OPENHANDS_SANDBOX_HOST=jarvis.lan\n'
+    printf 'OPENHANDS_STARTUP_GRACE_SECONDS=180\n'
+    printf 'OPENHANDS_LOG_ALL_EVENTS=false\n'
+    printf 'OPENHANDS_MEM_LIMIT=3g\n'
+    printf 'OPENHANDS_CPUS=2.5\n'
+    printf 'HAVEN_PRUNE_ALLOW_LEASE_LESS=1\nHAVEN_PRUNE_QUARANTINE_RETENTION_DAYS=\n'
+  } > "$1"
+  chmod 600 "$1"
+}
+OLD_IMAGE="docker.openhands.dev/openhands/openhands:1.8"
+OLD_TAG="1.26.0-python"
+
+echo "== (a) an old .env with every retired variable still installs =="
 : > "$LOG"
-CUSTOM_IMAGE="docker.openhands.dev/openhands/openhands:1.9-custom"
-CUSTOM_TAG="custom"
-{
-  printf 'OPENHANDS_IMAGE=%s\n' "$CUSTOM_IMAGE"
-  printf 'OPENHANDS_AGENT_IMAGE_TAG=%s\n' "$CUSTOM_TAG"
-  printf '%s\n' 'OPENHANDS_STARTUP_GRACE_SECONDS=180' 'HAVEN_PRUNE_ALLOW_LEASE_LESS=1' 'HAVEN_PRUNE_QUARANTINE_RETENTION_DAYS='
-} > "$STACK"
-chmod 600 "$STACK"
+write_old_env "$STACK"
 rc=0
 run_install "$LOG" || rc=$?
-check "install.sh exits 0 with custom pins" "0" "$rc"
-check "custom OPENHANDS_IMAGE is preserved" "$CUSTOM_IMAGE" "$(env_value "$STACK" OPENHANDS_IMAGE)"
-check "custom OPENHANDS_AGENT_IMAGE_TAG is preserved" "$CUSTOM_TAG" "$(env_value "$STACK" OPENHANDS_AGENT_IMAGE_TAG)"
-check "installer preserves custom startup grace" "180" "$(env_value "$STACK" OPENHANDS_STARTUP_GRACE_SECONDS)"
+check "install.sh exits 0 with an old .env" "0" "$rc"
+for v in $RETIRED_VARS; do
+  want="$(env_value_of_old "$v")"
+  check "old $v is kept verbatim" "$want" "$(env_value "$STACK" "$v")"
+done
+if grep -q 'Migrating OPENHANDS\|OPENHANDS_SANDBOX_HOST' "$LOG"; then
+  bad "install.sh still acts on a retired variable"; sed 's/^/      /' "$LOG" >&2
+else
+  ok "install.sh logs no migration and asks for no sandbox host"
+fi
 check "installer preserves explicit lease-less opt-in" "1" "$(env_value "$STACK" HAVEN_PRUNE_ALLOW_LEASE_LESS)"
 check "installer preserves an explicit empty prune retention" "HAVEN_PRUNE_QUARANTINE_RETENTION_DAYS=" \
   "$(grep '^HAVEN_PRUNE_QUARANTINE_RETENTION_DAYS=' "$STACK")"
-if grep -q 'Migrating OPENHANDS_IMAGE\|Migrating OPENHANDS_AGENT_IMAGE_TAG' "$LOG"; then
-  bad "a custom value was wrongly migrated"
-else
-  ok "no migration was logged for custom values"
-fi
+check "retained OPENHANDS_WORKSPACE is still written" "$WORK/ws" "$(env_value "$STACK" OPENHANDS_WORKSPACE)"
+check "retained OPENHANDS_STATE_DIR is still written" "$WORK/ohstate" "$(env_value "$STACK" OPENHANDS_STATE_DIR)"
 
 # ---------------------------------------------------------------------------
 echo
-echo "== (c) with no .env the new defaults are written =="
+echo "== (b) a second run keeps each old value exactly once =="
+: > "$LOG"
+cp "$STACK" "$WORK/after-1.env"
+rc=0
+run_install "$LOG" || rc=$?
+check "a second install.sh run exits 0" "0" "$rc"
+for v in $RETIRED_VARS; do
+  check "$v appears once after the second run" "1" "$(grep -c "^${v}=" "$STACK")"
+  check "$v is unchanged by the second run" "$(grep "^${v}=" "$WORK/after-1.env")" "$(grep "^${v}=" "$STACK")"
+done
+
+# ---------------------------------------------------------------------------
+echo
+echo "== (c) with no .env no retired variable is written or required =="
 : > "$LOG"
 rm -f "$STACK"
 rc=0
 run_install "$LOG" || rc=$?
 check "install.sh exits 0 with no .env" "0" "$rc"
-check "the new OPENHANDS_IMAGE default was written" "$NEW_IMAGE" "$(env_value "$STACK" OPENHANDS_IMAGE)"
-check "the new OPENHANDS_AGENT_IMAGE_TAG default was written" "$NEW_TAG" "$(env_value "$STACK" OPENHANDS_AGENT_IMAGE_TAG)"
-
-# ---------------------------------------------------------------------------
-echo
-echo "== (d) a second run over the migrated .env changes nothing =="
-: > "$LOG"
-{
-  printf 'OPENHANDS_IMAGE=%s\n' "$STALE_IMAGE"
-  printf 'OPENHANDS_AGENT_IMAGE_TAG=%s\n' "$STALE_TAG"
-} > "$STACK"
-chmod 600 "$STACK"
-run_install "$WORK/first.log" || true
-IMAGE_AFTER_1="$(env_value "$STACK" OPENHANDS_IMAGE)"
-TAG_AFTER_1="$(env_value "$STACK" OPENHANDS_AGENT_IMAGE_TAG)"
-: > "$LOG"
-rc=0
-run_install "$LOG" || rc=$?
-check "a second install.sh run exits 0" "0" "$rc"
-check "OPENHANDS_IMAGE is unchanged on the second run" "$IMAGE_AFTER_1" "$(env_value "$STACK" OPENHANDS_IMAGE)"
-check "OPENHANDS_AGENT_IMAGE_TAG is unchanged on the second run" "$TAG_AFTER_1" "$(env_value "$STACK" OPENHANDS_AGENT_IMAGE_TAG)"
-if grep -q 'Migrating OPENHANDS_IMAGE\|Migrating OPENHANDS_AGENT_IMAGE_TAG' "$LOG"; then
-  bad "the migration re-ran on an already-migrated .env"
-else
-  ok "the migration is idempotent (nothing logged on the second run)"
-fi
+for v in $RETIRED_VARS; do
+  check "$v is not written to a new .env" "0" "$(grep -c "^${v}=" "$STACK")"
+done
+check "installer writes the default prune retention" "90" "$(env_value "$STACK" HAVEN_PRUNE_QUARANTINE_RETENTION_DAYS)"
 
 # ---------------------------------------------------------------------------
 # Advance both previous managed DNS image tags without rewriting custom pins.
