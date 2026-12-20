@@ -259,4 +259,4 @@ fi
 rm -- "$archive/ARCHIVE" "$archive/.restoring"
 rmdir -- "$archive"
 sync -f -- "$archives"
-step "restored. It is disabled: restore its app list in the declaration, deploy, then run persona-routes.sh $persona"
+step "restored. It is disabled: turn it on in the admin console (Re-enable persona, choose its apps), which starts its apps and writes its routes"
