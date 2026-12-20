@@ -35,7 +35,6 @@
 - .github/workflows/ollama-arm64.yml
 - .github/workflows/open-webui-arm64.yml
 - .github/workflows/pr-update-train.yml
-- .github/workflows/sandbox-image.yml
 - .github/workflows/sast-checks.yml
 - .github/workflows/status-arm64.yml
 - .github/workflows/validate.yml
@@ -183,21 +182,10 @@
 ## openhands
 
 - openhands/AGENTS.md - OpenHands Maintenance Agent Instructions
-- openhands/README.md - openhands/ — natural-language code maintenance
+- openhands/README.md - openhands/ — Agent Canvas runbook and retired-service notes
 - openhands/canvas-ingress.caddyfile
-- openhands/docker-compose.openhands.yml - FILE: openhands/docker-compose.openhands.yml
-- openhands/sandbox-gitconfig
-## openhands/agent-server
-
-- openhands/agent-server/Dockerfile
-## openhands/prompts
-
-- openhands/prompts/feature.md - Implement a requested feature
-- openhands/prompts/fix-from-diagnostics.md - Fix a failure from diagnostics
-- openhands/prompts/security-review.md - Security review (read-only)
 ## openhands/scripts
 
-- openhands/scripts/openhands-control.sh - FILE: openhands/scripts/openhands-control.sh
 - openhands/scripts/test-canvas-offline.sh - Exercise the pinned ARM64 Canvas bundle with synthetic data and no host access.
 - openhands/scripts/test-canvas-personas.mjs
 - openhands/scripts/test-canvas-personas.sh - Qualify the persona launcher boundary with two offline, disposable Canvas runtimes.

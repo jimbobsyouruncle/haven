@@ -135,6 +135,28 @@ section 5 and the startup grace, which now report skips), the unused
 references, the overlay file and `openhands/` tooling, and the CI and image
 publication listed above.
 
+## Implementation status (step 3)
+
+Implemented in source on the CI-and-image-publication PR (Refs #420); not
+deployed or runtime-verified:
+
+- `.github/workflows/sandbox-image.yml` and the Dependabot entry for
+  `/openhands/agent-server` are removed. No required check is touched.
+- The overlay file, `openhands/agent-server/`, `openhands/scripts/openhands-control.sh`,
+  `openhands/sandbox-gitconfig` and `openhands/prompts/` are removed, with the
+  overlay's references in `bootstrap.sh`, `uninstall.sh`, the install and
+  diagnostics permission lists and the docs. Canvas files under `openhands/`
+  stay. Registry images are not deleted. `OPENHANDS_STATE_DIR` and the
+  conversations are untouched.
+- A revert of the step 2 and step 3 PRs restores the overlay and image build.
+
+Still deferred (lane A, larger than the cross-lane allowance; follow-up issues
+needed): the `OPENHANDS_*` settings in `install.sh` env rendering and
+`.env.example`, the image-pin migrations and their tests, the dead probes in
+`doctor.sh`, `grant_workspace_git_acl`, `scripts/setup-agent-workspace.sh`,
+`scripts/prune-conversations.sh` and its units. Step 4 (data deletion) still
+needs a separate owner approval.
+
 ## Reference inventory (main at 47b49eb, 2026-12-19)
 
 | Area | Files |

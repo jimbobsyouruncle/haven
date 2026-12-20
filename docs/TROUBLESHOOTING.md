@@ -503,9 +503,8 @@ HAVEN_ENV_FILE=/etc/hybrid-ai/hybrid-ai.env ./doctor.sh --no-cloud
 
 Two files matter here. `HAVEN_ENV_FILE` is the LAYOUT file: it holds path
 and identity settings only, never a secret. `HAVEN_STACK_ENV_FILE` is the
-STACK file: the one handed to `docker compose --env-file`, alongside the three
-compose files (`docker-compose.yml`, `openhands/docker-compose.openhands.yml`
-and `hermes/docker-compose.hermes.yml`); `install.sh` writes it, and it holds the
+STACK file: the one handed to `docker compose --env-file`, alongside the two
+compose files (`docker-compose.yml` and `hermes/docker-compose.hermes.yml`); `install.sh` writes it, and it holds the
 secrets. On a bootstrapped host the layout file
 is `/etc/hybrid-ai/hybrid-ai.env` and the stack file is
 `/etc/hybrid-ai/stack.env`; they are separate files, and `install.sh` writes ONLY
@@ -523,7 +522,7 @@ empty id would make the whole stack run as uid 0 and the old paths would point
 the containers at trees the migration had already moved away.
 
 If the whole stack unexpectedly runs as root (`docker compose --env-file .env -f
-docker-compose.yml -f openhands/docker-compose.openhands.yml -f
+docker-compose.yml -f
 hermes/docker-compose.hermes.yml ps` shows `root` for the Hermes or status
 container), check `HAVEN_UID` in the layout
 file, then confirm the stack file's copy after the next `install.sh` run matches
@@ -565,9 +564,8 @@ not in the secrets file's permissions.
 
 If you prefer to check by hand, or `doctor.sh` itself will not run, these five commands isolate the failing layer. The first one that fails tells you which section to read.
 
-The stack is three compose files, always applied together and in this order:
-`docker-compose.yml`, `openhands/docker-compose.openhands.yml` and
-`hermes/docker-compose.hermes.yml`. Every compose command must pass all three,
+The stack is two compose files, always applied together and in this order:
+`docker-compose.yml` and `hermes/docker-compose.hermes.yml`. Every compose command must pass both,
 with `--env-file` naming the stack env file; the commands below run from the repo
 root. (The code passes `--project-directory` explicitly; compose otherwise uses
 the current directory.) A command that omits either overlay does not see those
@@ -579,7 +577,6 @@ compose treats them as orphans.
 # 1. Are the containers running?
 docker compose --env-file .env \
   -f docker-compose.yml \
-  -f openhands/docker-compose.openhands.yml \
   -f hermes/docker-compose.hermes.yml ps
 
 # 2. Is the web UI responding?
@@ -611,9 +608,8 @@ Step 5 failing with "connection refused" is **normal** when you have not used th
 
 ## Containers
 
-**Nothing listed by the three-file compose `ps`** (`docker-compose.yml` plus the
-`openhands/docker-compose.openhands.yml` and `hermes/docker-compose.hermes.yml`
-overlays)
+**Nothing listed by the two-file compose `ps`** (`docker-compose.yml` plus the
+`hermes/docker-compose.hermes.yml` overlay)
 
 You are probably in the wrong directory, or `.env` does not exist.
 
@@ -646,11 +642,9 @@ docker unpause open-webui
 ```bash
 docker compose --env-file .env \
   -f docker-compose.yml \
-  -f openhands/docker-compose.openhands.yml \
   -f hermes/docker-compose.hermes.yml logs --tail 100 open-webui
 docker compose --env-file .env \
   -f docker-compose.yml \
-  -f openhands/docker-compose.openhands.yml \
   -f hermes/docker-compose.hermes.yml logs --tail 100 ollama
 ```
 
@@ -672,7 +666,6 @@ before removing images from an active host.
 ```bash
 docker compose --env-file .env \
   -f docker-compose.yml \
-  -f openhands/docker-compose.openhands.yml \
   -f hermes/docker-compose.hermes.yml down      # NEVER add -v
 ./install.sh
 ```
@@ -848,7 +841,7 @@ Ensure you selected the document (`#` in the message box) or attached the collec
 du -sh webui_data/vector_db
 ```
 
-If it is empty after uploading, embedding is failing. Check `docker compose --env-file .env -f docker-compose.yml -f openhands/docker-compose.openhands.yml -f hermes/docker-compose.hermes.yml logs open-webui` for errors — on a 4 GB Pi this is usually memory pressure.
+If it is empty after uploading, embedding is failing. Check `docker compose --env-file .env -f docker-compose.yml -f hermes/docker-compose.hermes.yml logs open-webui` for errors — on a 4 GB Pi this is usually memory pressure.
 
 **Embedding is extremely slow**
 
@@ -942,98 +935,16 @@ sets conservatively and deliberately. Use a smaller model rather than raising it
 
 ---
 
-## OpenHands maintenance agent
+## OpenHands maintenance agent (retired)
 
-OpenHands is optional. Chat, the cloud pipe and backups all work without it,
-so `install.sh` warns rather than failing when it does not come up.
-
-**`OpenHands workspace ACLs not applied` during a deploy.** That warning comes
-from `prepare_openhands_workspace`, which runs `docker pull` on the pinned
-agent-server image before it applies the workspace ACLs. If the pull fails — for
-example because the deploy raced the image build and the tag's manifest was not
-published yet — the ACL step is skipped and the warning prints. The deploy
-workflow now gates on the image manifest before it triggers the remote install:
-`scripts/deploy-image-gate.sh` polls GHCR for the tag pinned by `install.sh`
-STEP 8 and fails closed if it never appears, so a deploy can no longer start
-against a missing image. If you still see the warning, the host's own
-`OPENHANDS_AGENT_IMAGE_TAG` in `.env` may differ from the repo default the gate
-checks (the gate does not read a host-customised tag); confirm the tag exists
-with `docker manifest inspect <repo>:<tag>` and re-run
-`./openhands/scripts/openhands-control.sh start`.
-
-**The container vanished after a deploy or re-install.** Almost certainly a
-`docker compose up -d --remove-orphans` that omitted one of the two overlay
-files (`openhands/docker-compose.openhands.yml` or
-`hermes/docker-compose.hermes.yml`), which makes compose treat OpenHands as an
-orphan and delete it. State in
-`~/.openhands` survives, so recovery is just a start:
-
-```bash
-./openhands/scripts/openhands-control.sh start
-```
-
-Use that wrapper rather than bare `docker compose` — it always passes all three
-files (`docker-compose.yml`, `openhands/docker-compose.openhands.yml` and
-`hermes/docker-compose.hermes.yml`).
-
-**`OPENHANDS_WORKSPACE must be set`.** The overlay deliberately has no default
-for the workspace, so it fails loudly rather than silently mounting the
-deployment directory (which holds `.env`). Run `./install.sh`, or create the
-clone by hand:
-
-```bash
-./scripts/setup-agent-workspace.sh
-./scripts/setup-agent-workspace.sh --check
-```
-
-**`SECURITY: .env found inside the agent workspace`.** Something copied rather
-than cloned. Remove the file — its presence defeats the isolation the separate
-workspace exists to provide.
-
-**The workspace-root `AGENTS.md` looks stale.** `setup-agent-workspace.sh`
-refreshes the existing clone on every run: it fetches, then fast-forwards only
-when the tree is clean and on the default branch. If it warns that it skipped
-the refresh, the clone is dirty or on another branch, or the fetch failed — it
-never resets or discards work. Bring it up to date by hand, or re-run:
-
-```bash
-./scripts/setup-agent-workspace.sh
-```
-
-**A multi-repo job edits the wrong tree.** The workspace root
-(`${OPENHANDS_WORKSPACE}`) is a hybrid-ai clone holding `AGENTS.md`; it is not
-the target of a job unless the task says so. A job on another owned repository
-is cloned into `${OPENHANDS_WORKSPACE}/project/<repo-name>`, and the agent
-works only inside that clone. Repositories do not all use `main`, so the agent
-fetches and branches from the remote default branch rather than a local `main`
-or `master`.
-
-**The UI will not load.** It binds to loopback only and there is no Caddy
-route, by design. Reach it through a tunnel:
-
-```bash
-ssh -L 3001:127.0.0.1:3001 <user>@<pi-tailnet-name>
-./openhands/scripts/openhands-control.sh logs
-```
-
-**First start times out.** The image is large and the first pull on a Pi can
-exceed the health-check window. Watch the pull, then re-check.
-
-**`500: Sandbox entered error state` on every dispatch.** The app-server gives a
-new sandbox only its built-in startup grace to answer `/health` (15 s in the
-1.10 build), but this Pi's agent-server answers at ~21 s. A start that loses
-that race is marked terminally `ERROR` and never recovers, so every dispatch
-fails. The circuit is `OPENHANDS_STARTUP_GRACE_SECONDS`, which the overlay
-passes to the app-server as `SANDBOX_STARTUP_GRACE_SECONDS`.
-
-| Symptom | Cause | Fix |
-|---|---|---|
-| `500: Sandbox entered error state` on builder dispatches | Startup-grace race: the app-server's built-in 15 s grace expires before this Pi's agent-server answers `/health` at ~21 s | Set `OPENHANDS_STARTUP_GRACE_SECONDS` (default 120) in `.env`, then: `./openhands/scripts/openhands-control.sh start`. Keep it in `openhands/docker-compose.openhands.yml` so a deploy cannot revert it. |
-| Doctor warns that sandbox starts were marked terminally ERROR | The same race, detected live: recent `app-conversations/start-tasks/search` rows are `ERROR` with `Sandbox entered error state` | Same as above. The warning is advisory only; it never fails the deploy. |
-
-The start-tasks timestamps are offset-less UTC (e.g. `2026-10-18T22:03:34.402382`),
-so doctor.sh parses them with `date -u -d`; a naive `date -d` would read them in
-the host's local zone and count stale rows as recent.
+The legacy OpenHands 1.10 service, its compose overlay, control script and derived
+agent-server image are retired ([ADR-0012](haven/adr/0012-retire-legacy-openhands.md)).
+Nothing in this repository starts them. Authenticated Agent Canvas is the coding path; see
+[`openhands/README.md`](../openhands/README.md). `OPENHANDS_STATE_DIR` and the conversations
+under `${OPENHANDS_WORKSPACE}/conversations/` stay on the host until a separately approved
+deletion. If `./doctor.sh` warns that `haven-openhands` or an `oh-agent-server*` sandbox is
+still running, re-run `./install.sh`: its `compose up --remove-orphans` removes the service
+and it stops any leftover sandbox container.
 
 ---
 
@@ -1152,43 +1063,6 @@ directly.
 
 ---
 
-## `fatal: detected dubious ownership in repository at '/workspace/project/...'`
-
-Git inside an OpenHands sandbox refuses the mounted workspace and exits 128.
-
-Cause: the sandbox runs as the image's unprivileged uid (10001), while the bind-mounted
-workspace is owned by the host account. Git compares uids, not permissions, so it rejects the
-repository. `sudo git` fails the same way, because git compares the process uid. The
-`SANDBOX_USER_ID` line in the overlay is inert — app-server 1.10.0 and agent-server 1.37.1 never
-read it.
-
-The shipped fix is a system git config. `install.sh` copies the source file
-`openhands/sandbox-gitconfig` to `$OPENHANDS_WORKSPACE/.sandbox-gitconfig` with mode `0644`,
-chowned to the stack uid/gid, and the overlay bind-mounts it read-only at `/etc/gitconfig` in
-every new sandbox. It lists the two workspace roots and nothing else:
-
-```ini
-[safe]
-	directory = /workspace
-	directory = /workspace/project/*
-```
-
-Verify in a fresh sandbox:
-
-```bash
-docker exec <sandbox> git -C /workspace/project/hybrid-ai remote -v   # exits 0
-docker exec <sandbox> git -C /workspace/project/hybrid-ai merge-base origin/main HEAD
-```
-
-If you still see this, the sandbox predates the fix or the mount is missing. Re-run
-`./install.sh`, then start a new conversation: an existing sandbox keeps the mounts it was
-created with.
-
-Do not use `safe.directory '*'`. It marks every repository on the system trusted, including any
-untrusted clone. Do not edit `.git/config` — the config is a system file, mounted read-only.
-
----
-
 ## Agent clone embeds a credential in its git remote
 
 `./doctor.sh` fails for every agent clone whose git config stores a
@@ -1232,107 +1106,10 @@ re-clones that project — which the agent-server does on demand — it writes t
 minutes and then silently regresses. That is why detection, not removal, is the
 control until the upgrade.
 
-**The real fix: upgrade the agent-server.** An OpenHands agent-server at
-**`1.37.0` or newer** stops embedding credentials in the clone URL and uses a
-credential helper instead, so nothing sensitive lands in `.git/config`. That
-pin has now shipped: the stack defaults to agent-server
-**`1.37.1-python-hybrid.3`** and app-server **`:1.10`**. The default repository is
-the derived hybrid image
-`ghcr.io/jimbobsyouruncle/openhands-agent-server-hybrid` (it adds
-shellcheck/semgrep/sqlite3/rsync/restic on top of the stock agent-server), not the
-canonical `ghcr.io/openhands/agent-server`: the app server reserves the canonical
-repository for its own bundled SDK version and silently re-pins the tag when it is
-set, so a non-canonical repository lets the tag take effect. The hybrid image
-installs the pinned ShellCheck **0.11.0** binary to `/usr/local/bin/shellcheck` so
-the sandbox PATH matches the CI gate's version (`ludeeus/action-shellcheck` 2.0.0,
-track `stable`), and the pinned Semgrep **1.179.0** wheel so it matches the SAST
-gate (`semgrep/semgrep:1.179.0`); apt's older shellcheck package is deliberately
-not used.
-
-On upgrade, `install.sh` STEP 2b unsets one exact stale value at a time; STEP 8's
-`${VAR:-default}` then writes the current default in its place. It clears the
-stale app-server pin `docker.openhands.dev/openhands/openhands:1.8`, the stale
-agent tag `1.26.0-python` and the canonical agent repository
-`ghcr.io/openhands/agent-server`. Three migrations match the repository and tag
-as a PAIR, so a host that customised either half keeps its owner-chosen pin: the
-OLD default pair (`docker.openhands.dev/openhands/agent-server` AND
-`1.37.1-python`), and the earlier hybrid tags `1.37.1-python-hybrid.1` and
-`1.37.1-python-hybrid.2` (bumped to the current hybrid.3 default). Any other
-repository or tag is an owner pin and is left untouched, and STEP 8 preserves an
-explicit owner value too. A clone made before the upgrade can still carry a stale
-embedded credential, so rotate the token and re-check to confirm the old value is
-gone.
-
-### A sandbox is running the stock image, not the hybrid one
-
-Symptom: tools that only the hybrid image carries are missing inside a
-conversation (`shellcheck`, `semgrep`, `sqlite3`, `rsync`, `restic`), or you
-spot a live sandbox running `docker.openhands.dev/openhands/agent-server` with a
-stock tag such as `1.33.0-python` or `1.37.1-python` — even though the stack
-defaults to the hybrid pin. Before 2026-10-19 this was invisible: the UI looks
-the same either way.
-
-`./doctor.sh` now says which of two very different faults you have. In the
-"OpenHands sandbox" section, immediately after the live-sandbox list, a
-warning-only probe resolves the expected pin from
-`OPENHANDS_AGENT_IMAGE_REPOSITORY` / `OPENHANDS_AGENT_IMAGE_TAG` (the same
-defaults `install.sh` uses: `ghcr.io/jimbobsyouruncle/openhands-agent-server-hybrid`
-and `1.37.1-python-hybrid.3`). It then compares the `hybrid-ai-openhands`
-container's own `AGENT_SERVER_IMAGE_REPOSITORY` / `AGENT_SERVER_IMAGE_TAG` pair
-with that pin, and every live `oh-agent-server-*` container's real image
-(`docker inspect -f '{{.Config.Image}}'`) with `repository:tag`.
-
-The probe never fails a run. It warns, passes, or prints a skip note, so a
-warning here is never the reason a deploy stopped. Docker absent, `docker
-inspect` erroring, or the app-server container missing each print a skip note
-and leave the exit code alone.
-
-**Warn branch 1 — the env is not reaching the app-server.**
-
-```text
-! OpenHands app-server does not carry the pinned sandbox image env
-```
-
-The warning names both values it actually saw, for example
-`AGENT_SERVER_IMAGE_REPOSITORY=docker.openhands.dev/openhands/agent-server` and
-`AGENT_SERVER_IMAGE_TAG=1.37.1-python`. Image pins are not secrets, so they are
-printed in full. The cause is a host `.env` that carries explicit
-`OPENHANDS_AGENT_IMAGE_*` lines. `install.sh` writes
-`${OPENHANDS_AGENT_IMAGE_REPOSITORY:-…}` in STEP 8, so an explicit value
-survives every deploy. The STEP 2b migration only unsets the exact stale pairs
-it knows about.
-
-Remedy: unset those variables **by name** in the host `.env` (do not delete the
-file), re-run `./install.sh` so the overlay env is recreated, then start a NEW
-conversation. A running sandbox keeps the config it was created with, so the fix
-cannot reach it.
-
-**Warn branch 2 — the app-server build is not honouring the override.**
-
-```text
-! oh-agent-server-xxxxx runs image docker.openhands.dev/openhands/agent-server:1.33.0-python, not the pinned ghcr.io/jimbobsyouruncle/openhands-agent-server-hybrid:1.37.1-python-hybrid.3
-```
-
-If that sandbox is old, it is simply pre-cutover: remove it
-(`docker rm -f <name>`) and start a new conversation. But if a **fresh**
-sandbox still runs the stock image while the app-server carries the hybrid
-pair, the app-server build is ignoring the override. OpenHands reserves the
-canonical `ghcr.io/openhands/agent-server` repository and re-pins its tag; the
-hybrid repository is deliberately not canonical so the pin should take effect.
-When it does not, that is an upstream finding: report it and investigate at the
-deployed app-server tag (or bump the pin). Do not patch the stack around it.
-
-**Post-merge decision tree:**
-
-| What doctor reports | Meaning | What to do |
-|---|---|---|
-| app env ≠ hybrid pair | host `.env` carries explicit `OPENHANDS_AGENT_IMAGE_*` values | unset them by name, re-run `./install.sh`, start a fresh sandbox |
-| app env = hybrid pair, but a fresh sandbox is stock | the app-server build ignores the override | investigate upstream at the deployed app-server tag, or bump the pin |
-| app env and every sandbox are hybrid | the earlier stock observation was a stale pre-cutover sandbox | remove stale sandboxes and re-check |
-
-`scripts/test-doctor-sandbox-image.sh` covers all of it offline: a fixture-driven
-`docker` stub on `PATH`, no daemon, no network. It also proves the probe is
-warning-only — a drift case exits 1 and never 2.
+**The legacy fix is retired.** The OpenHands agent-server that embedded the credential, and
+the derived image that carried it, are no longer deployed ([ADR-0012](haven/adr/0012-retire-legacy-openhands.md)).
+Detection by `./doctor.sh` stays: rotate the token for any clone that still shows the
+embedded value, then re-check.
 
 ---
 
@@ -1430,7 +1207,7 @@ kanban data in `hermes_data/` untouched:
 ${COMPOSE_CMD} up -d --force-recreate hermes
 ```
 
-`${COMPOSE_CMD}` is the full compose invocation `doctor.sh` uses (project `hybrid-ai`, all three
+`${COMPOSE_CMD}` is the full compose invocation `doctor.sh` uses (project `hybrid-ai`, both
 compose files). Recreate rather than `docker exec` into the container: the background gateway is
 what the image `CMD` starts, and an `exec`ed one is not tracked as that process.
 
@@ -2277,7 +2054,7 @@ Both the installer and the pod emit structured, greppable records of what happen
 | Installer | `${HAVEN_LOG_DIR:?HAVEN_LOG_DIR must be set - run ./install.sh}/install.log` on the Pi (gitignored, mode 0600) | One entry per `install.sh` run |
 | Backup | the resolved `BACKUP_LOG`: `${HAVEN_LOG_DIR:?HAVEN_LOG_DIR must be set - run ./install.sh}/backup.log` in user mode, the units' `/var/log/hybrid-ai-backup/backup.log` in system mode | One entry per backup/restore run |
 | Pod | `/var/log/hybrid-ai-events.log` and the RunPod console | Pod lifecycle, watchdog, vLLM health |
-| Pipe | `docker compose --env-file .env -f docker-compose.yml -f openhands/docker-compose.openhands.yml -f hermes/docker-compose.hermes.yml logs open-webui` | Per-request outcomes |
+| Pipe | `docker compose --env-file .env -f docker-compose.yml -f hermes/docker-compose.hermes.yml logs open-webui` | Per-request outcomes |
 
 Each path is resolved by `scripts/lib/haven-env.sh`. With no settings the
 helper default is the deployment directory. The compose bind sources are
@@ -2315,7 +2092,6 @@ The two to alert on are `watchdog_disabled` and `podstop_exhausted`. Both mean t
 ```bash
 docker compose --env-file .env \
   -f docker-compose.yml \
-  -f openhands/docker-compose.openhands.yml \
   -f hermes/docker-compose.hermes.yml logs open-webui | grep runpod_pipe
 ```
 
@@ -2338,7 +2114,6 @@ Trace a single request:
 ```bash
 docker compose --env-file .env \
   -f docker-compose.yml \
-  -f openhands/docker-compose.openhands.yml \
   -f hermes/docker-compose.hermes.yml logs open-webui | grep 'request_id=a1b2c3d4'
 ```
 
@@ -2347,7 +2122,6 @@ Measure typical cold-start latency:
 ```bash
 docker compose --env-file .env \
   -f docker-compose.yml \
-  -f openhands/docker-compose.openhands.yml \
   -f hermes/docker-compose.hermes.yml logs open-webui \
   | grep -o 'wake_seconds=[0-9.]*' | cut -d= -f2 | sort -n | tail -5
 ```

@@ -5,7 +5,6 @@ docker-compose.yml
 docker-compose.yml.tmpl
 doctor.sh
 install.sh
-openhands/docker-compose.openhands.yml
 openwebui/runpod_core.py
 openwebui/runpod_pipe.py
 openwebui/test_refactor.py

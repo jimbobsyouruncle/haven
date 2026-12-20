@@ -73,10 +73,8 @@ cp "$REPO/status/Caddyfile.tmpl" "$APP/status/Caddyfile.tmpl"
 cp "$REPO/docker-compose.yml.tmpl" "$APP/docker-compose.yml.tmpl"
 cp "$REPO/deploy/haven-firewall.service" "$APP/deploy/"
 cp "$REPO/deploy/haven-persona-keys.service" "$REPO/deploy/haven-persona-start.service" "$APP/deploy/"
-# The sandbox git config is shipped by install.sh; copy it so the install path
-# can run, and give the scratch workspace a git dir so install writes the exclude.
+# Give the scratch workspace a git dir so install writes the exclude.
 mkdir -p "$APP/openhands" "$WORK/ws/.git/info"
-cp "$REPO/openhands/sandbox-gitconfig" "$APP/openhands/sandbox-gitconfig"
 : > "$WORK/ws/.git/info/exclude"
 # The agent scripts are not under test here; stub them so the run is quiet.
 printf '#!/usr/bin/env bash\nexit 0\n' > "$APP/scripts/setup-agent-workspace.sh"
@@ -397,32 +395,6 @@ fi
 # ---------------------------------------------------------------------------
 echo
 echo "== sandbox git ownership: scoped /etc/gitconfig, no blanket safe.directory =="
-GITCFG="$REPO/openhands/sandbox-gitconfig"
-if [[ -f "$GITCFG" ]]; then
-  ok "openhands/sandbox-gitconfig exists"
-else
-  bad "openhands/sandbox-gitconfig is missing"
-fi
-if grep -qF 'directory = /workspace' "$GITCFG" \
-   && grep -qF 'directory = /workspace/project/*' "$GITCFG"; then
-  ok "the config scopes trust to the workspace roots"
-else
-  bad "the config does not list the workspace roots"
-fi
-if grep -Eq '^[[:space:]]*directory[[:space:]]*=[[:space:]]*\*[[:space:]]*$' "$GITCFG"; then
-  bad "the config contains a blanket safe.directory '*'"
-else
-  ok "the config contains no blanket safe.directory '*'"
-fi
-
-COMPOSE="$REPO/openhands/docker-compose.openhands.yml"
-if grep -qF '.sandbox-gitconfig:/etc/gitconfig:ro' "$COMPOSE" \
-   && grep -qF ':/workspace:rw' "$COMPOSE"; then
-  ok "the overlay mounts the config read-only at /etc/gitconfig"
-else
-  bad "the overlay does not mount the config at /etc/gitconfig"
-fi
-
 if ! grep -qF "safe.directory '*'" "$REPO/doctor.sh" \
    && ! grep -Eq "safe\.directory[[:space:]]*=[[:space:]]*['\"]?\\*" "$REPO/doctor.sh"; then
   ok "doctor.sh recommends no blanket safe.directory"
@@ -1122,7 +1094,7 @@ if grep -qE 'prune-conversations|haven-prune\.(service|timer)' <<< "$(grep -vE '
 else
   ok "install.sh only references the conversation prune to disable its timer"
 fi
-check "the overlay file is kept in the tree so a revert restores it" "yes" \
+check "the retired overlay file is gone from the tree (ADR-0012 step 3)" "no" \
   "$([[ -f "$REPO/openhands/docker-compose.openhands.yml" ]] && echo yes || echo no)"
 
 # ---------------------------------------------------------------------------

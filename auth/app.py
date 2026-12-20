@@ -6,6 +6,12 @@ host. This service answers 200 only when it is shown a cookie it issued,
 and sends anything else to a login form. It is inert on its own: no compose
 service, no published ports, no Caddy reference.
 
+Password re-entry (#411): POST /auth/reauth checks the owner password again
+and records, server-side and keyed to the caller's session cookie, that the
+session is fresh for a short window. /verify then adds the response header
+X-Haven-Reauth-Until (epoch seconds) while the window is open. Caddy copies it
+onto the request to the admin console and strips any client-supplied copy.
+
 Always unauthenticated: GET /healthz.
 """
 
@@ -26,6 +32,9 @@ DEFAULT_PORT = 8080
 DEFAULT_COOKIE_MAX_AGE = 86400
 DEFAULT_RATE_LIMIT = 5
 DEFAULT_RATE_WINDOW = 60
+DEFAULT_REAUTH_WINDOW = 300
+MAX_FRESH_ENTRIES = 1024
+REAUTH_HEADER = "X-Haven-Reauth-Until"
 MAX_FORM_BYTES = 16384
 # Built from octets so no literal wildcard address is spelled out in tracked text.
 WILDCARD = ".".join(["0"] * 4)
@@ -52,6 +61,20 @@ _LOGIN_PAGE = """<!DOCTYPE html>
 <label>Username <input type="text" name="username" autocomplete="username"></label>
 <label>Password <input type="password" name="password" autocomplete="current-password"></label>
 <button type="submit">Sign in</button>
+</form>
+</body>
+</html>
+"""
+
+_REAUTH_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Confirm password</title></head>
+<body>
+<h1>Confirm your password</h1>
+<form method="post" action="/auth/reauth">
+<input type="hidden" name="next" value="{next}">
+<label>Password <input type="password" name="password" autocomplete="current-password"></label>
+<button type="submit">Confirm</button>
 </form>
 </body>
 </html>
@@ -110,6 +133,9 @@ class Config:
         self.rate_window = _positive_int(
             environ.get("HAVEN_AUTH_RATE_WINDOW"), DEFAULT_RATE_WINDOW
         )
+        self.reauth_window = _positive_int(
+            environ.get("HAVEN_AUTH_REAUTH_WINDOW"), DEFAULT_REAUTH_WINDOW
+        )
         self.port = _positive_int(environ.get("PORT"), DEFAULT_PORT)
         # Wildcard default: the container listens on all of its own interfaces.
         self.host = (environ.get("HOST") or WILDCARD).strip() or WILDCARD
@@ -133,6 +159,49 @@ class RateLimiter:
             count += 1
             self._state[source] = (start, count)
             return count <= self.limit
+
+
+class FreshSessions:
+    """Server-side record of which sessions re-entered the password recently.
+
+    Keyed by the SHA-256 of the session cookie value, so the cookie itself is
+    never stored. In memory: a restart forgets every window, which fails
+    closed (the owner re-enters the password). The browser holds nothing it
+    could forge or extend.
+    """
+
+    def __init__(self, window):
+        self.window = window
+        self._lock = threading.Lock()
+        self._until = {}
+
+    @staticmethod
+    def _key(cookie_value):
+        return hashlib.sha256(cookie_value.encode("utf-8", "replace")).hexdigest()
+
+    def mark(self, cookie_value, session_exp):
+        """Open a window. It never outlives the session cookie itself."""
+        now = int(time.time())
+        until = min(now + self.window, int(session_exp))
+        with self._lock:
+            for key in [k for k, v in self._until.items() if v <= now]:
+                del self._until[key]
+            if len(self._until) >= MAX_FRESH_ENTRIES:
+                del self._until[min(self._until, key=self._until.get)]
+            self._until[self._key(cookie_value)] = until
+        return until
+
+    def until(self, cookie_value):
+        """Epoch second the window closes, or None when not fresh."""
+        key = self._key(cookie_value)
+        with self._lock:
+            until = self._until.get(key)
+            if until is None:
+                return None
+            if until <= int(time.time()):
+                del self._until[key]
+                return None
+            return until
 
 
 def sign_expiry(secret, exp):
@@ -195,6 +264,7 @@ class Handler(BaseHTTPRequestHandler):
     config = None
     limiter = None
     targets = None
+    fresh = None
 
     def log_message(self, fmt, *args):
         # Method and path only. No cookies, no bodies, no credentials.
@@ -230,6 +300,31 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.end_headers()
 
+    def _session_cookie(self):
+        value = None
+        for item in self.headers.get("Cookie", "").split(";"):
+            name, sep, candidate = item.partition("=")
+            if sep and name.strip() == COOKIE_NAME:
+                value = candidate.strip()
+        return value
+
+    def _login_redirect(self, target):
+        self._redirect(
+            self.targets.default
+            + "auth/login?next="
+            + urllib.parse.quote(target, safe="")
+        )
+
+    def _origin_allowed(self):
+        """Exact Origin match: the apex or the admin host, never another subdomain.
+
+        A missing Origin is refused, so a forged cross-site or persona-app
+        POST cannot reach the password check.
+        """
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        domain = self.config.tls_domain
+        return origin in ("https://" + domain, "https://admin." + domain)
+
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/healthz":
@@ -238,17 +333,25 @@ class Handler(BaseHTTPRequestHandler):
             query = urllib.parse.parse_qs(parsed.query)
             target = self.targets.sanitize((query.get("next") or [""])[0])
             self._send(200, _LOGIN_PAGE.format(next=html.escape(target, quote=True)))
+        elif parsed.path == "/auth/reauth":
+            query = urllib.parse.parse_qs(parsed.query)
+            target = self.targets.sanitize((query.get("next") or [""])[0])
+            value = self._session_cookie()
+            if value is None or not verified_expiry(value, self.config.cookie_secret):
+                self._login_redirect(target)
+                return
+            self._send(200, _REAUTH_PAGE.format(next=html.escape(target, quote=True)))
         elif parsed.path == "/verify":
-            raw = self.headers.get("Cookie", "")
-            value = None
-            for item in raw.split(";"):
-                name, sep, candidate = item.partition("=")
-                if sep and name.strip() == COOKIE_NAME:
-                    value = candidate.strip()
+            value = self._session_cookie()
             if value is not None and verified_expiry(
                 value, self.config.cookie_secret
             ):
-                self._send(200, "ok\n")
+                until = self.fresh.until(value) if self.fresh else None
+                self._send(
+                    200,
+                    "ok\n",
+                    [(REAUTH_HEADER, str(until))] if until else None,
+                )
                 return
             # Rebuild what Caddy asked for, but only trust it if it is https on
             # our own domain; otherwise send the browser to the domain root.
@@ -261,17 +364,54 @@ class Handler(BaseHTTPRequestHandler):
             if forwarded("X-Forwarded-Proto", "https").lower() == "https":
                 if host and uri.startswith("/"):
                     original = "https://%s%s" % (host, uri)
-            target = self.targets.sanitize(original)
-            self._redirect(
-                self.targets.default
-                + "auth/login?next="
-                + urllib.parse.quote(target, safe="")
-            )
+            self._login_redirect(self.targets.sanitize(original))
         else:
             self._send(404, "not found\n")
 
+    def _reauth(self):
+        """POST /auth/reauth: second password check for an existing session.
+
+        Order matters: Origin and session are checked before the limiter and
+        bcrypt, so forged or unauthenticated posts cost nothing and cannot burn
+        the owner's attempt budget. The limiter is the login limiter.
+        """
+        # The body is never read on the early refusals, so close the connection.
+        if not self._origin_allowed():
+            self._send(403, "forbidden\n", close=True)
+            return
+        value = self._session_cookie()
+        session_exp = (
+            verified_expiry(value, self.config.cookie_secret) if value is not None else None
+        )
+        if not session_exp:
+            self._send(401, _ERROR_PAGE, close=True)
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > MAX_FORM_BYTES:
+            self._send(401, _ERROR_PAGE, close=True)
+            return
+        form = urllib.parse.parse_qs(
+            self.rfile.read(length).decode("utf-8", "replace"), keep_blank_values=True
+        )
+        password = (form.get("password") or [""])[0]
+        target = self.targets.sanitize((form.get("next") or [""])[0])
+        if not self.limiter.allow(self.client_address[0]):
+            self._send(429, _ERROR_PAGE)
+            return
+        if not _check_password(self.config, password):
+            self._send(401, _ERROR_PAGE)
+            return
+        self.fresh.mark(value, session_exp)
+        self._redirect(target)
+
     def do_POST(self):
         parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/auth/reauth":
+            self._reauth()
+            return
         if parsed.path != "/auth/login":
             self._send(404, "not found\n", close=True)
             return
@@ -324,6 +464,17 @@ class Handler(BaseHTTPRequestHandler):
         self._redirect(target, [("Set-Cookie", cookie)])
 
 
+def _check_password(config, password):
+    """bcrypt check shared by login and re-entry; a bad stored hash still costs one."""
+    try:
+        return bcrypt.checkpw(
+            password.encode("utf-8", "replace"), config.password_hash
+        )
+    except ValueError:
+        bcrypt.checkpw(password.encode("utf-8", "replace"), _DUMMY_HASH)
+        return False
+
+
 def build_server(config):
     handler = type(
         "BoundHandler",
@@ -332,6 +483,7 @@ def build_server(config):
             "config": config,
             "targets": TargetValidator(config.tls_domain),
             "limiter": RateLimiter(config.rate_limit, config.rate_window),
+            "fresh": FreshSessions(config.reauth_window),
         },
     )
     return ThreadingHTTPServer((config.host, config.port), handler)
