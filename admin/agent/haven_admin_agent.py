@@ -8,7 +8,8 @@ UID may call it, checked with SO_PEERCRED. Write operations run the existing
 persona scripts with fixed argument vectors and a cleared environment, never
 through a shell, one at a time under the host lock that the deploy-time
 persona-reconcile.sh also takes. Every request is appended to a root-only
-audit log. Python standard library only.
+audit log. app_credential_reveal and app_credential_reset (ADR-0009, #352) answer in
+the response and never record the password. Python standard library only.
 """
 import argparse
 import collections
@@ -55,6 +56,15 @@ RESERVED_PERSONAS = frozenset({"backup", "deploy", "hermes", "ollama", "webui", 
 APP_NAME = re.compile(r"[a-z][a-z0-9-]{0,15}")
 RESERVED_APPS = frozenset({"persona", "projects"})
 JOB_ID = re.compile(r"[0-9a-f]{32}")
+# App credentials (#352): FileBrowser's admin password only, as provision-persona.sh
+# records it. The record is 32 URL-safe characters; the bound is wider for safety.
+CREDENTIAL_APPS = frozenset({"files"})
+PASSWORD_RECORD = re.compile(rb"[A-Za-z0-9_-]{24,64}\n?")
+# A password the owner types (#352): the same shape the provisioner accepts for the
+# record, so provision-persona.sh renders the config for it. 24 to 64 characters.
+TYPED_PASSWORD = re.compile(r"[A-Za-z0-9_-]{24,64}")
+CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
+FILEBROWSER = "/home/filebrowser/filebrowser"
 # The literal declaration format provision-persona.sh --declaration accepts.
 DECLARATION = re.compile(
     r"PERSONA_ID=([a-z][a-z0-9-]*)\n"
@@ -109,6 +119,9 @@ class Config:
         self.backup_log = Path(backup_log) if backup_log else None
         self.admin_uid = more.pop("admin_uid", None)
         self.admin_gid = more.pop("admin_gid", None)
+        # HAVEN_DATA_DIR, where <persona>_data/.secrets holds the root-only records.
+        data_dir = more.pop("data_dir", None)
+        self.data_dir = Path(data_dir) if data_dir else None
         # Files that decide storage and apps must belong to this UID (root).
         self.owner_uid = more.pop("owner_uid", 0)
         self.docker = list(more.pop("docker", None) or ["docker", "--host", "unix:///var/run/docker.sock"])
@@ -155,6 +168,7 @@ def config_from_environment():
         declarations=os.environ.get("HAVEN_PERSONA_DECLARATIONS", "/etc/haven/personas"),
         socket_path=os.path.join(data_dir, "admin-agent", "agent.sock"),
         audit_log=os.path.join(data_dir, "admin-audit", "audit.log"),
+        data_dir=data_dir,
         lock_path="/run/haven-persona-apply.lock",
         backup_log=backup_log,
         admin_uid=optional_id("HAVEN_ADMIN_UID"),
@@ -227,7 +241,19 @@ def make_validators(cfg):
             raise Refused("invalid_field", "Type the persona's name to confirm.")
         return value
 
-    return {"persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm}
+    def credential_app(value):
+        if not isinstance(value, str) or value not in CREDENTIAL_APPS:
+            raise Refused("invalid_field", "Only the files app has a credential to show or reset.")
+        return value
+
+    def password(value):
+        # Never echoes the value, and the request is never logged with it.
+        if not isinstance(value, str) or not TYPED_PASSWORD.fullmatch(value):
+            raise Refused("invalid_field", "Use 24 to 64 letters, digits, hyphens or underscores.")
+        return value
+
+    return {"password": password, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
+            "app": credential_app}
 
 
 # op -> (kind, allowed fields, required fields)
@@ -253,12 +279,21 @@ OPERATIONS = {
     # the owner typed. Runs only persona-archive.sh PERSONA, which repeats
     # every check and moves data without deleting it.
     "archive_persona": ("write", frozenset({"persona", "confirm"}), frozenset({"persona", "confirm"})),
+    # ADR-0009 "App credentials" (#352). Kind "secret": answered in the response,
+    # never as a job, and audited without the value.
+    "app_credential_reveal": ("secret", frozenset({"persona", "app"}), frozenset({"persona", "app"})),
+    "app_credential_reset": ("secret", frozenset({"persona", "app"}), frozenset({"persona", "app"})),
+    # The owner types the password; the agent sets it as reset does and returns no value.
+    "app_credential_set": ("secret", frozenset({"persona", "app", "password"}),
+                           frozenset({"persona", "app", "password"})),
 }
 # Metadata any caller may add: the browser address Caddy forwarded.
 META_FIELDS = frozenset({"op", "client", "reauth_until"})
 # #425: web callers need an open password re-entry window for these. The agent
 # cannot verify the console's copy of the value; it checks shape and recency only.
-FRESH_OPS = frozenset({"archive_persona"})
+FRESH_OPS = frozenset({"archive_persona", "app_credential_reveal", "app_credential_reset", "app_credential_set"})
+# Request fields that hold a secret: validated, used, and never put in the audit record.
+SECRET_FIELDS = frozenset({"password"})
 
 
 def parse_request(cfg, raw, need_fresh=False):
@@ -389,6 +424,112 @@ def run(cfg, argv, stdin_path=None, timeout=STEP_TIMEOUT):
     finally:
         if stdin_path:
             stdin.close()
+
+
+# --------------------------------------------------------------------------
+# App credentials (#352)
+# --------------------------------------------------------------------------
+
+def _private_dir(cfg, name, parent_fd, create=False):
+    """Open a root-owned 0700 directory below parent_fd without following a link."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        if create:
+            try:
+                os.mkdir(name, 0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Refused("unsafe", "The persona's secrets directory is not safe to use.") from None
+    st = os.fstat(fd)
+    if st.st_uid != cfg.owner_uid or stat.S_IMODE(st.st_mode) != 0o700:
+        os.close(fd)
+        raise Refused("unsafe", "The persona's secrets directory is not safe to use.")
+    return fd
+
+
+def secrets_dir(cfg, persona, create=False):
+    """An open descriptor for <persona>_data/.secrets, or None when it does not exist."""
+    if cfg.data_dir is None:
+        raise Refused("unavailable", "The Haven data directory is not configured.")
+    try:
+        top = os.open(cfg.data_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        raise Refused("unavailable", "The Haven data directory is not available.") from None
+    try:
+        state = _private_dir(cfg, f"{valid_persona(persona)}_data", top)
+        if state is None:
+            return None
+        try:
+            return _private_dir(cfg, ".secrets", state, create)
+        finally:
+            os.close(state)
+    finally:
+        os.close(top)
+
+
+def read_password_record(cfg, persona):
+    """The FileBrowser admin password record as text, after every ownership and mode check."""
+    directory = secrets_dir(cfg, persona)
+    if directory is None:
+        raise Refused("not_found", "No FileBrowser password is recorded for this persona. Reset it to create one.")
+    try:
+        try:
+            fd = os.open("files-admin-password", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         dir_fd=directory)
+        except FileNotFoundError:
+            raise Refused("not_found", "No FileBrowser password is recorded for this persona. Reset it to create one.") from None
+        except OSError:
+            raise Refused("unsafe", "The password record is not safe to read.") from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != cfg.owner_uid \
+                    or stat.S_IMODE(st.st_mode) != 0o600 or st.st_size > 80:
+                raise Refused("unsafe", "The password record is not safe to read.")
+            data = os.read(fd, 81)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory)
+    if not PASSWORD_RECORD.fullmatch(data):
+        raise Refused("unsafe", "The password record is not in the expected format.")
+    return data.decode("ascii").strip()
+
+
+def files_container(cfg, persona):
+    """The persona's one running files container, found by Compose labels."""
+    rc, out = run(cfg, cfg.docker + [
+        "ps", "--no-trunc", "--filter", f"label=com.docker.compose.project=haven-persona-{persona}",
+        "--filter", "label=com.docker.compose.service=files", "--filter", "status=running",
+        "--format", "{{.ID}}"], timeout=READ_TIMEOUT)
+    ids = out.decode(errors="replace").split()
+    if rc != 0 or len(ids) != 1 or not CONTAINER_ID.fullmatch(ids[0]):
+        raise Refused("conflict", "FileBrowser is not running for this persona. Start it, then retry.")
+    return ids[0]
+
+
+def set_filebrowser_password(cfg, container, password):
+    """Set admin's password inside the container. The value goes in on stdin only.
+
+    No argument or environment variable holds it, and its output is discarded.
+    """
+    argv = cfg.docker + ["exec", "-i", container, FILEBROWSER, "user", "set", "admin", "--admin", "--password"]
+    try:
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env={"PATH": CLEAN_PATH, "LC_ALL": "C"}, cwd=str(cfg.app_dir), close_fds=True, start_new_session=True)
+        try:
+            proc.communicate(input=password.encode("ascii") + b"\n", timeout=READ_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            return False
+        return proc.returncode == 0
+    except OSError:
+        return False
 
 
 # --------------------------------------------------------------------------
@@ -694,9 +835,14 @@ class Agent:
         else:
             try:
                 op, kind, args, client = parse_request(self.cfg, raw, need_fresh=peer_uid != 0)
-                record.update(op=op, args=args, client=client)
+                record.update(op=op, args={k: v for k, v in args.items() if k not in SECRET_FIELDS}, client=client)
                 if kind == "read":
                     response = {"ok": True, "result": self.read(op, args)}
+                elif kind == "secret":
+                    # Fail closed: the request is on record before any secret is read or changed.
+                    record["result"] = "accepted"
+                    self.audit(record)
+                    response = {"ok": True, "result": self.credential(op, args)}
                 elif kind == "doctor":
                     # start_doctor audits the accepted request before the job starts.
                     return self.start_doctor(op, args, record)
@@ -739,6 +885,56 @@ class Agent:
                 raise Refused("not_found", "Unknown job id.")
             return job
         raise Refused("unknown_op", "Unknown operation.")
+
+    def credential(self, op, args):
+        """Reveal or reset FileBrowser's admin password. The value is only returned, never stored here."""
+        cfg, persona = self.cfg, args["persona"]
+        current = read_declaration(cfg, persona)
+        if current is None:
+            raise Refused("not_found", "No declaration for that persona.")
+        if op == "app_credential_reveal":
+            return {"password": read_password_record(cfg, persona)}
+        if "files" not in current[2]["apps"]:
+            raise Refused("conflict", "FileBrowser is not enabled for this persona.")
+        lock = try_lock(cfg.lock_path)
+        if lock is None:
+            raise Refused("busy", "Another persona change is running. Try again later.")
+        directory = stage = None
+        try:
+            container = files_container(cfg, persona)
+            directory = secrets_dir(cfg, persona, create=True)
+            typed = op == "app_credential_set"
+            password = args["password"] if typed else secrets.token_urlsafe(24)
+            # Stage the new record first, so a failure never loses the only copy.
+            stage = f".new.{secrets.token_hex(8)}"
+            fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                         dir_fd=directory)
+            try:
+                if os.geteuid() == 0:
+                    os.fchown(fd, 0, 0)
+                os.write(fd, password.encode("ascii") + b"\n")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            if not set_filebrowser_password(cfg, container, password):
+                raise Refused("failed", "FileBrowser did not accept the new password. Nothing was changed.")
+            os.rename(stage, "files-admin-password", src_dir_fd=directory, dst_dir_fd=directory)
+            stage = None
+            os.fsync(directory)
+            # Re-render the persona-owned config from the new record, or a restart would revert it.
+            rc, _ = run(cfg, [str(cfg.scripts / "provision-persona.sh"), "--declaration"],
+                        stdin_path=declarations_dir(cfg, persona))
+            # A typed value is never sent back.
+            return {"config": rc == 0} if typed else {"password": password, "config": rc == 0}
+        finally:
+            if stage is not None:
+                try:
+                    os.unlink(stage, dir_fd=directory)
+                except OSError:
+                    pass
+            if directory is not None:
+                os.close(directory)
+            os.close(lock)
 
     def start_write(self, op, args, record):
         lock = try_lock(self.cfg.lock_path)

@@ -36,11 +36,14 @@ or verified on a host yet.
   `list`, `catalog`, `status`, `job`, `deploy_status` and `backup_status`, the
   `doctor` read job, and the writes `create_persona`,
   `set_apps`, `set_internet`, `disable_persona`, `enable_persona` and
-  `archive_persona`, each
+  `archive_persona`, and the secret operations `app_credential_reveal` and
+  `app_credential_reset` (FileBrowser's admin password, behind the password
+  re-entry window), each
   with the browser address Caddy forwarded as `client` for the audit log.
 - `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps`,
   `/internet`, `/enable`, `/disable`, `/app-enable`, `/app-disable` and
-  `/archive`, and `/doctor` (a read job, with only the CSRF field). Every
+  `/archive`, `/credential-reveal`, `/credential-reset`, `/credential-set` (typed password; a form on `GET /credential-set`, linked after an apply that leaves `files` enabled; these four need an open
+  re-entry window and answer with the password page, never a redirect), and `/doctor` (a read job, with only the CSRF field). Every
   other method gets `405`. Before anything reaches the agent, a `POST` must
   have:
   - an `Origin` that equals `https://admin.<TLS_DOMAIN>` exactly, and no
