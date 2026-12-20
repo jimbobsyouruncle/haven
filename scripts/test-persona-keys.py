@@ -260,7 +260,7 @@ class CryptoErase(unittest.TestCase):
     """erase and erase-archive (ADR-0011 Delete). Ownership checks need root, so
     the full-flow tests skip without it; the root fixture is in
     test-persona-encryption.sh."""
-    SECRET = b'KEYMATERIAL-MUST-NOT-APPEAR'
+    MARKER = b'persona-file-content-marker'
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -357,7 +357,7 @@ class CryptoErase(unittest.TestCase):
             self.skipTest('ownership checks need root; see test-persona-encryption.sh')
         os.mkdir(self.data, 0o700)
         with open(os.path.join(self.data, 'ct'), 'wb') as handle:
-            handle.write(self.SECRET)
+            handle.write(self.MARKER)
         if record:
             kek = keys.wrapping_key(DEVICE)
             blob = keys.wrap(kek, 'alpha', IDENTIFIER, os.urandom(64))
@@ -393,7 +393,7 @@ class CryptoErase(unittest.TestCase):
         self.assertFalse(os.path.lexists(keys.key_path('alpha')))
         self.assertEqual(out.strip(), 'persona=alpha erased trimmed=yes')
         for text in (out, err):
-            self.assertNotIn(self.SECRET.decode(), text)
+            self.assertNotIn(self.MARKER.decode(), text)
             self.assertNotIn(IDENTIFIER, text)
 
     def test_locked_persona_is_erased_without_a_removal_call(self):
