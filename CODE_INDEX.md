@@ -930,6 +930,7 @@
 - def check_store(create)
 - def key_path(persona)
 - def read_key_file(persona)
+- def read_record(path)
 - def sync_store()
 - def write_key_file(persona, record)
 - def delete_key_file(persona)
@@ -951,10 +952,23 @@
 - def device()
 - def discard(persona, path)
 - def archive(persona, name)
+- def restore(persona, name)
 - def main(argv)
 
 ## scripts/persona-reconcile.sh
 - trusted()
+
+## scripts/persona-restore.sh
+- die()
+- exists()
+- metadata()
+- trusted()
+- require_unmounted()
+- rename()
+- check_archives()
+- check_data()
+- read_summary()
+- step()
 
 ## scripts/persona-routes.sh
 - usage()
@@ -1473,6 +1487,21 @@
 - same_persona()
 - bridge_of()
 - rules()
+
+## scripts/test-persona-restore.sh
+- finish()
+- archive()
+- provision()
+- reject()
+- declare_persona()
+- listing()
+- restore()
+- refuse()
+- snapshot()
+- now()
+- gone()
+- put_key()
+- size()
 
 ## scripts/test-persona-routes.sh
 - calls()

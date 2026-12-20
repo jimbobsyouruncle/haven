@@ -395,25 +395,24 @@ same archive. Doctor, the backup and the console stop listing the persona.
 hold the persona's data until retention expires, about six months. To keep an
 archive for longer, copy it somewhere safe yourself.
 
-**Restore an archive.** The persona name must not be in use. Set `ARCHIVE` to
-the directory the archive command printed, then run the steps below in a root
-shell (`sudo -i`) from `/opt/haven`:
+**Restore an archive.** List the archives, then restore one by its directory
+name. The persona name must not be in use:
 
 ```bash
-ARCHIVE=/path/from/output/research-20261219T120000Z PERSONA=research
-DATA_DIR=${ARCHIVE%/persona-archive/*}
-KEYS=/etc/haven/persona-keys DECLARATIONS=/etc/haven/personas
-cat "$ARCHIVE/ARCHIVE"
-mv -T -- "$ARCHIVE/${PERSONA}_data" "$DATA_DIR/${PERSONA}_data"
-mv -T -- "$ARCHIVE/$PERSONA.env" "$DECLARATIONS/$PERSONA.env"
-if [[ -e "$KEYS/archived/${ARCHIVE##*/}.key" ]]; then
-  mv -T -- "$KEYS/archived/${ARCHIVE##*/}.key" "$KEYS/$PERSONA.key"
-  python3 -IB scripts/persona-keys.py unlock "$DATA_DIR"
-fi
-rm -- "$ARCHIVE/ARCHIVE" && rmdir -- "$ARCHIVE"
-./scripts/provision-persona.sh "$PERSONA"
-./scripts/provision-persona.sh "$PERSONA" --check
+sudo ./scripts/persona-restore.sh --list
+sudo ./scripts/persona-restore.sh research-20261219T120000Z
 ```
+
+`--list` reads only. It prints one tab-separated line per finished archive:
+name, persona, archived time (UTC), size in bytes and `yes` or `no` for an
+encrypted persona. The restore refuses anything but a name of the form
+`<persona>-<UTC time>` in `persona-archive/`, an unsafe or unfinished archive,
+and a persona name that already has a declaration, data directory or key file.
+It renames the data directory back (never a copy, so owners and modes are kept,
+including the root-only `.secrets`), moves an encrypted persona's key file back
+and unlocks it, moves the declaration back, then runs
+`provision-persona.sh research` and `--check`. If a step fails, the archive
+directory stays and the same command resumes. It prints no secrets.
 
 Provisioning recreates the user and group with the reserved IDs, so the files
 keep their owner. The persona comes back disabled. Restore its app list in the

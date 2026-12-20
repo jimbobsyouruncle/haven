@@ -17,6 +17,8 @@ Commands:
   archive PERSONA NAME Move PERSONA's key file to archived/NAME.key in the store,
                        where NAME is PERSONA-<UTC timestamp> (persona-archive.sh).
                        The key stays wrapped and is never deleted.
+  restore PERSONA NAME Move archived/NAME.key back to PERSONA.key (persona-restore.sh).
+                       Refuses if PERSONA already has a key file. Run unlock afterwards.
 
 Unwrapped keys exist only in this process's memory and reach the kernel
 directly through FS_IOC_ADD_ENCRYPTION_KEY. They are never written to a file,
@@ -180,8 +182,12 @@ def read_key_file(persona):
     """Return the stored record, or None. Refuse anything but a 0600 root file."""
     if not check_store():
         return None
+    return read_record(key_path(persona))
+
+
+def read_record(path):
     try:
-        fd = os.open(key_path(persona), os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return None
     except OSError:
@@ -488,15 +494,47 @@ def archive(persona, name):
     return 0
 
 
+def restore(persona, name):
+    """Reverse archive: move archived/NAME.key back to PERSONA.key."""
+    check_name(persona)
+    if not re.fullmatch(re.escape(persona) + r'-[0-9]{8}T[0-9]{6}Z', name):
+        fail('The archive name must be PERSONA-<UTC timestamp>.')
+    record = read_key_file(persona)
+    archived = os.path.join(STORE, 'archived')
+    target = os.path.join(archived, f'{name}.key')
+    if not os.path.lexists(target):
+        # Already moved back by an earlier run, or never archived.
+        print('key=restored' if record is not None else 'key=none')
+        return 0
+    if record is not None:
+        fail('A key file for this persona already exists.')
+    info = os.lstat(archived)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        fail('The archived key directory must be a root:root 0700 directory.')
+    parse_record(read_record(target))
+    os.link(target, key_path(persona))
+    os.unlink(target)
+    for directory in (archived, STORE):
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    print('key=restored')
+    return 0
+
+
 def main(argv):
     if os.geteuid() != 0:
         fail('Run as root.')
     os.umask(0o077)
     commands = {'create': (create, 2), 'status': (status, 2),
-                'unlock': (unlock, 1), 'device': (device, 0), 'discard': (discard, 2), 'archive': (archive, 2)}
+                'unlock': (unlock, 1), 'device': (device, 0), 'discard': (discard, 2), 'archive': (archive, 2),
+                'restore': (restore, 2)}
     if len(argv) < 1 or argv[0] not in commands or len(argv) - 1 != commands[argv[0]][1]:
         fail('Usage: persona-keys.py {create|status|discard} PERSONA DIR | '
-             'archive PERSONA NAME | unlock DATA_DIR | device')
+             'archive|restore PERSONA NAME | unlock DATA_DIR | device')
     function, _ = commands[argv[0]]
     return function(*argv[1:]) or 0
 
