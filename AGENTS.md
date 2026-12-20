@@ -83,6 +83,19 @@ An orchestrating session may pick issues, delegate them to workers, open PRs and
   - Once the cause is known, an agent may open a fix PR or a revert PR (`git revert -m 1` of the merge) that references that issue. It does not enable auto-merge on it. The owner merges it.
 - **Closing issues.** Reference the issue with `Refs #N`, not a closing keyword. After the merge, close the issue with a comment naming the PR only when every acceptance criterion is verified by tests or CI. When acceptance lists an owner or host check, comment with that check and leave the issue open for the owner. Epics are closed only by the owner.
 
+### Filing issues
+
+Haven has one owner and one host. Keep the open-issue list short enough to read in a minute. These rules bind every session, including triage sessions that file issues on the owner's behalf.
+
+- **Who may file.** Open a new issue only for a bug seen on the host or in CI, the P0 failed-deploy issue above, or work the owner asked for in their own words. Anything else is a comment on an existing issue or a line in the PR.
+- **Leftovers ride along.** A leftover of about 50 changed lines or fewer, in the current issue's lane or allowed by the cross-lane rule above, goes in the same PR. Do not file it.
+- **One list for the rest.** Larger leftovers and deferred ideas go as one line each, with the PR or issue link, in the Parked ideas issue (#450), or in the deferred section of the relevant ADR. Never open an issue for a deferred option.
+- **Stops change the issue, not the count.** When a worker stops for an owner decision, record the decision and any deferred part on the same issue and narrow its scope there. Do not split the deferred part into a sibling issue unless the owner asks.
+- **Split only on a real boundary.** Split an issue only when the parts touch different lanes, need separate deploys to be safe, or need an owner step in between. Aim for PRs of up to about 400 changed lines. An epic has at most 4 child issues unless the owner asks for more.
+- **No checklist-only issues.** Owner checks and host steps go in a checklist at the end of the epic or issue they verify. Do not open tracking issues that only list children; the epic is the tracker.
+- **Proportionate security.** Size security work to one owner reaching Haven over the LAN and tailnet. Fix a concrete risk you find. Do not open new hardening issues beyond the accepted risks recorded in the ADRs unless the owner asks; note the idea in the PR or in #450.
+- **Count first.** Before filing, check the open-issue count. When it is over 25, report the proposed issue to the owner instead of filing it.
+
 ## CI ownership and automatic remediation
 
 Monitor applicable required checks for the current PR head, including its synthetic merge revision where used. Use bounded watches or spaced polling. After a push re-read the head and collect authorized, privacy-safe job details on failure. Diagnose before retrying. Fix in scope, rerun local checks and push to the same branch. Allow at most two retries for an evidenced transient failure on the same head. Obtain renewed authorization before material scope expansion, cross-repo changes, secret/private infrastructure access or production changes beyond approved scope. Do not suppress legitimate findings, relax SAST or checks, or change CI just to make a failure appear green. If blocked or interrupted, report pending checks or exact failures, attempts and a resumable handoff. Monitoring only occurs during the active session.

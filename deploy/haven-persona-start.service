@@ -1,0 +1,43 @@
+# ---------------------------------------------------------------------------
+# FILE: deploy/haven-persona-start.service
+# PURPOSE (plain English):
+#   Starts the declared persona apps at boot (ADR-0011, owner decision 1,
+#   2026-12-18). Compose restart policies stay "no", so a Docker restart cannot
+#   race the firewall; this unit is the only boot start. It runs
+#   scripts/persona-reconcile.sh, which applies and verifies each persona's
+#   firewall before starting its containers.
+#
+#   ORDER: after haven-persona-keys.service (unlock) and haven-firewall.service
+#   and docker.service. The firewall and Docker are REQUIRED: if either failed,
+#   nothing starts. The key unit is only WANTED, so one persona with a bad key
+#   does not stop the others. A locked persona is refused by the reconcile
+#   itself (the provisioner will not touch a locked directory), so a locked
+#   persona never starts with an empty or encoded mount.
+#
+#   ONLY WITH THE HOST MARKER: ConditionPathExists skips this unit until the
+#   owner creates /etc/haven/persona-encryption, so a host that has not enabled
+#   persona encryption keeps today's behaviour (apps start on deploy only).
+#
+#   NO Restart= AT ALL, for the same reason as the firewall unit.
+# ---------------------------------------------------------------------------
+[Unit]
+Description=haven persona apps start (after unlock and firewall, ADR-0011)
+Documentation=file:///opt/haven/deploy/README.md
+ConditionPathExists=/etc/haven/persona-encryption
+After=haven-persona-keys.service haven-firewall.service docker.service
+Wants=haven-persona-keys.service
+Requires=haven-firewall.service docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+WorkingDirectory=/opt/haven
+# Pulling or building must never hold the boot for long; a stuck start fails visibly.
+TimeoutStartSec=600
+ExecStart=/opt/haven/scripts/persona-reconcile.sh
+
+# Deliberately NO Restart= policy. See the file header.
+
+[Install]
+WantedBy=multi-user.target

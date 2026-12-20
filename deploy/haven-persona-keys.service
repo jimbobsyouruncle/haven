@@ -1,0 +1,42 @@
+# ---------------------------------------------------------------------------
+# FILE: deploy/haven-persona-keys.service
+# PURPOSE (plain English):
+#   Unlocks every encrypted persona at boot (ADR-0011). The kernel forgets all
+#   fscrypt keys on a reboot, so each persona's data directory shows encoded
+#   names until its key is added again. This unit runs
+#   scripts/persona-unlock-boot.sh, which unwraps each stored key with the Pi's
+#   OTP device key and adds it to the kernel. No owner input is needed.
+#
+#   FAIL CLOSED: a persona whose key cannot be unwrapped stays locked, the unit
+#   fails visibly (`systemctl status haven-persona-keys`) and the other personas
+#   still unlock. A locked persona is never started: provisioning, --check and
+#   the persona launchers refuse it. No key material is printed or logged.
+#
+#   Without /etc/haven/persona-keys the script does nothing, so a host that has
+#   not enabled persona encryption is unchanged.
+#
+#   NO Restart= AT ALL: there is no retry loop. A wrong or missing key will not
+#   fix itself, and a retry loop only hides the failure.
+# ---------------------------------------------------------------------------
+[Unit]
+Description=haven persona key unlock (fscrypt, ADR-0011)
+Documentation=file:///opt/haven/deploy/README.md
+After=local-fs.target
+Before=haven-persona-start.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Adding a key to the filesystem keyring and reading the OTP key need root.
+User=root
+WorkingDirectory=/opt/haven
+# No leading "-": a failed unlock must fail the unit.
+ExecStart=/opt/haven/scripts/persona-unlock-boot.sh
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+
+# Deliberately NO Restart= policy. See the file header.
+
+[Install]
+WantedBy=multi-user.target

@@ -326,6 +326,8 @@ NETWORKS=( haven haven-coder )
 SYSTEM_UNITS=(
   haven-admin-agent.service
   haven-firewall.service
+  haven-persona-start.service
+  haven-persona-keys.service
   haven-prune.service
   haven-prune.timer
   haven-deploy@.service

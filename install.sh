@@ -251,7 +251,7 @@ if ((${#MISSING[@]} > 0)); then
   Install them first. On Raspberry Pi OS / Debian / Ubuntu:
 
     sudo apt-get update
-    sudo apt-get install -y git jq curl openssl sqlite3 rsync restic apache2-utils
+    sudo apt-get install -y git jq curl openssl sqlite3 rsync restic apache2-utils python3-cryptography
     curl -fsSL https://get.docker.com | sudo sh
     curl -fsSL https://tailscale.com/install.sh | sudo sh
     sudo usermod -aG docker "$USER"   # then log out and back in
@@ -267,6 +267,23 @@ fi
 if ! docker info >/dev/null 2>&1; then
   die "Cannot talk to the Docker daemon. Is it running, and is $USER in the 'docker' group?"
 fi
+
+# ADR-0011: once persona encryption is in use (host marker or key store), the
+# root key tool needs python3-cryptography. Fail before changing anything: a
+# host that cannot unwrap its keys would reboot with every persona locked. Hosts
+# without the marker and key store are unchanged. The path overrides are honoured
+# only with the test-only flag, as in scripts/persona-keys.py.
+_enc_marker=/etc/haven/persona-encryption
+_enc_keys=/etc/haven/persona-keys
+if [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]]; then
+  _enc_marker="${HAVEN_PERSONA_ENCRYPTION:-$_enc_marker}"
+  _enc_keys="${HAVEN_PERSONA_KEYS:-$_enc_keys}"
+fi
+if [[ -e "$_enc_marker" || -L "$_enc_marker" || -e "$_enc_keys" || -L "$_enc_keys" ]] &&
+   ! python3 -I -c 'import cryptography' >/dev/null 2>&1; then
+  die "Persona encryption is in use but python3-cryptography is missing. Install it: sudo apt-get install -y python3-cryptography"
+fi
+unset _enc_marker _enc_keys
 
 ok "docker $(docker version --format '{{.Server.Version}}' 2>/dev/null || echo '?')"
 ok "compose $(docker compose version --short 2>/dev/null || echo '?')"
@@ -1544,6 +1561,64 @@ install_firewall_unit() {
 }
 
 # ---------------------------------------------------------------------------
+# STEP 9a-0. Install and enable the persona boot units (ADR-0011)
+# ---------------------------------------------------------------------------
+# haven-persona-keys.service unlocks encrypted personas at boot and
+# haven-persona-start.service starts the declared persona apps after it (and
+# only once the owner has created /etc/haven/persona-encryption, a condition in
+# the unit). Same rules as the firewall unit: enable only, never start, never
+# sudo, never die. Without root, systemctl or a unit template it warns and
+# records an event.
+install_persona_boot_units() {
+  local unit unit_dir="${HAVEN_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
+  local source_file target_file
+  local units=(haven-persona-keys.service haven-persona-start.service)
+
+  if [[ "$(id -u)" != "0" ]]; then
+    warn "The persona boot units need root to install into ${unit_dir}; not calling sudo."
+    event "persona_boot_units_failed" "reason=not_root"
+    return 0
+  fi
+  if ! command -v systemctl >/dev/null 2>&1; then
+    warn "systemctl is unavailable; install and enable the persona boot units by hand."
+    event "persona_boot_units_failed" "reason=systemctl_missing"
+    return 0
+  fi
+  for unit in "${units[@]}"; do
+    source_file="${APP_DIR}/deploy/${unit}"
+    target_file="${unit_dir}/${unit}"
+    if [[ ! -f "$source_file" ]]; then
+      warn "Missing persona boot unit file: ${source_file}"
+      event "persona_boot_units_failed" "reason=template_missing"
+      return 0
+    fi
+    if ! install -m 0644 "$source_file" "${target_file}.tmp" ||
+       ! mv -f "${target_file}.tmp" "$target_file"; then
+      rm -f "${target_file}.tmp"
+      warn "Could not install ${unit} into ${unit_dir}."
+      event "persona_boot_units_failed" "reason=copy_failed"
+      return 0
+    fi
+  done
+  if ! systemctl daemon-reload; then
+    warn "system daemon reload failed; the persona boot units may not be visible yet."
+    event "persona_boot_units_failed" "reason=daemon_reload"
+    return 0
+  fi
+  for unit in "${units[@]}"; do
+    if ! systemctl enable "$unit" >/dev/null 2>&1 ||
+       [[ "$(systemctl is-enabled "$unit" 2>/dev/null)" != "enabled" ]]; then
+      warn "Could not enable ${unit}; encrypted personas will not unlock at boot."
+      event "persona_boot_units_failed" "reason=enable"
+      return 0
+    fi
+  done
+  ok "Installed and enabled the persona boot units (unlock and start)."
+  event "persona_boot_units_installed"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
 # STEP 9a-1. Re-apply the headless-deploy wiring (system unit + polkit rule)
 # ---------------------------------------------------------------------------
 # scripts/bootstrap.sh installs these ONCE, on a fresh device. Until now that was
@@ -2028,6 +2103,7 @@ install_admin_agent() {
 }
 
 install_firewall_unit || true
+install_persona_boot_units || true
 install_deploy_unit || true
 install_deploy_polkit_rule || true
 install_prune_scheduler || true

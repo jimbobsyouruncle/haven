@@ -294,14 +294,33 @@ The first code PR adds the lane D part of step 1:
   `HAVEN_PERSONA_ENCRYPTION_TEST=1` is set, and tests prove both are ignored
   otherwise.
 
-Still open in step 1: the two boot units and their installation, the
-`python3-cryptography` host package, and doctor reporting.
-They belong to lane A (`install.sh`, `doctor.sh`). Until they ship, an encrypted
-persona stays locked after a reboot until root runs
-`scripts/persona-keys.py unlock "$HAVEN_DATA_DIR"`, so the owner should not
-create the host marker before then. CI proves the behaviour on amd64 with equal
-block and page sizes. The Pi's 4096-byte blocks on 16384-byte pages need a
-check on a scratch Pi before the marker is created.
+The lane A part of step 1 (issue #415) adds:
+
+- `haven-persona-keys.service`, which runs `scripts/persona-unlock-boot.sh`
+  (it resolves the data directory like the provisioner and refuses an unsafe
+  one, then runs `persona-keys.py unlock`), and `haven-persona-start.service`,
+  which runs `persona-reconcile.sh`. `install.sh` installs and enables both on
+  every deploy (enable only, never start). The start unit wants the key unit
+  but does not require it, so one persona with a bad key does not block the
+  others, and it requires the firewall and Docker units. It also carries
+  `ConditionPathExists=/etc/haven/persona-encryption`, so a host without the
+  marker keeps today's behaviour (apps start on deploy only). Dropping that
+  condition to start persona apps at every boot is a separate owner decision.
+- `install.sh` stops with a clear message when the marker or the key store
+  exists and `python3-cryptography` is not importable. Installing the package
+  stays an operator step (`sudo apt-get install -y python3-cryptography`, in
+  the same dependency hint as the other host packages). Hosts without the
+  marker and key store need no new package.
+- `persona-keys.py device`, which prints only `programmed` or fails, and the
+  doctor reporting: per declared persona `encrypted` or `unencrypted`, a
+  failure for a locked persona, a disagreeing key file and policy, a missing
+  or all-zero device key, a malformed marker, or a boot unit that is not
+  enabled while the marker exists. Without the marker it is information only.
+
+Create the host marker only after the package, both units and a clean doctor
+run are in place. CI proves the behaviour on amd64 with equal block and page
+sizes. The Pi's 4096-byte blocks on 16384-byte pages need a check on a scratch
+Pi before the marker is created.
 
 ## Owner decisions (2026-12-18)
 
