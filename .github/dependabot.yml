@@ -53,3 +53,13 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+  # Persona app Compose image pins (tag@sha256). #475
+  - package-ecosystem: "docker-compose"
+    directories:
+      - "/persona-apps/files"
+      - "/persona-apps/sample-web"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5

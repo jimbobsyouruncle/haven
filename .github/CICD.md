@@ -191,7 +191,7 @@ existing bootstrap handoff pattern.
 
 `dependabot.yml` keeps the SHA-pinned actions in the workflows current. It opens one grouped pull request weekly on Sunday at 22:00 America/New_York (all actions in a single group, commit prefix `ci`, at most 5 open at a time) that bumps every pin it finds.
 
-Dependabot also proposes supported Dockerfile base image updates. These pins still move by hand:
+Dependabot also proposes supported Dockerfile base image updates (`/auth`, `/hermes`, `/status`, `/caddy`) and, through the `docker-compose` ecosystem, updates to the persona app image pins in `persona-apps/files/compose.yml` and `persona-apps/sample-web/compose.yml` (`/persona-apps/files`, `/persona-apps/sample-web`; weekly, 7-day cooldown, at most 5 open). Keep the tag next to the digest in those pins. Review each such PR as a change that reaches every persona on the next deploy. These pins still move by hand:
 
 | Pin | Where | Why Dependabot does not cover it |
 |---|---|---|
