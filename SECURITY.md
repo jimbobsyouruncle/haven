@@ -339,10 +339,9 @@ agent-context caller and test workflows.
 The read-only agent token is read-only. An agent using it can read the repository and commit locally, but it
 cannot push, open a PR, or change anything on GitHub.
 
-The app-server used to clone with `https://<token>@github.com/...`, and git stored that URL
-verbatim in `project/<repo>/.git/config`, leaving the token on disk in plain text. The pinned
-agent-server (the pin that stops this is >= 1.37.0; this repo pins `1.37.1-python-hybrid.3`) no
-longer writes the token into the clone URL. Detection remains the control: `./doctor.sh` runs
+The retired 1.10 app-server used to clone with `https://<token>@github.com/...`, and git stored that URL
+verbatim in `project/<repo>/.git/config`, leaving the token on disk in plain text. Its later
+agent-server (>= 1.37.0) stopped writing the token into the clone URL, and the runtime is now retired. Detection remains the control: `./doctor.sh` runs
 `scripts/check-git-remotes.sh` over the agent-clone roots and reports any `remote.*.url`,
 `remote.*.pushurl`, `url.<base>.insteadOf` or `url.<base>.pushInsteadOf` that embeds a
 credential, naming only the path and the config key, never the URL or the token. A finding now

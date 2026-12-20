@@ -174,9 +174,7 @@ EOF
 cat > "$BIN/getent" <<'EOF'
 #!/usr/bin/env bash
 # The pod's MagicDNS name resolves: this is the fallback path of the shared
-# resolver. Everything else does not, because OPENHANDS_SANDBOX_HOST is a lab
-# name only the operator's PC knows, so doctor warns (never fails) about it the
-# same way every run.
+# resolver. Every other name does not resolve.
 case "${1:-}" in
   ahostsv4)
     case "${2:-}" in
@@ -413,7 +411,6 @@ RUNPOD_HOST=runpod-worker.example.test
 PEER_HOSTNAME=fixture
 OPENROUTER_API_KEY=fixture
 OPENHANDS_WORKSPACE=$WORK/ws
-OPENHANDS_SANDBOX_HOST=example.test
 OPENHANDS_STATE_DIR=$WORK/ohstate
 EOF
 chmod 600 "$APPD/.env"
@@ -425,7 +422,7 @@ chmod 600 "$APPD/.env"
 run_parent_apply() { # state-file
   (
     cd "$REPO_ROOT" || exit 1
-    env -u OPENHANDS_PORT IPT_STATE="$1" IPT_MODE=ok \
+    env IPT_STATE="$1" IPT_MODE=ok \
       PATH="$BIN:$PATH" HOME="$WORK/home" \
       bash "$PARENT_SCRIPT" apply
   ) > "$WORK/parent-apply.log" 2>&1

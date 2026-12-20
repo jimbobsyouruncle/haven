@@ -253,7 +253,7 @@ run_install() {
       COMPOSE_ENV_CAPTURE="$CAPTURE" \
       LOCAL_DOMAIN=example.test OPENROUTER_API_KEY=stub RUNPOD_API_KEY=stub \
       RUNPOD_POD_ID=stub RUNPOD_HOST=stub PI_HOST=stub \
-      OPENHANDS_SANDBOX_HOST=example.test PEER_HOSTNAMES="none" \
+      PEER_HOSTNAMES="none" \
       USER=fixture \
       bash "$APP/install.sh" --non-interactive "$@" >> "$log" 2>&1 || rc=$?
   return "$rc"

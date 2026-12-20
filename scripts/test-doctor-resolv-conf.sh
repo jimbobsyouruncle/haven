@@ -340,7 +340,6 @@ RUNPOD_HOST=runpod-worker.example.test
 PEER_HOSTNAME=fixture
 OPENROUTER_API_KEY=fixture
 OPENHANDS_WORKSPACE=$WORK/ws
-OPENHANDS_SANDBOX_HOST=example.test
 OPENHANDS_STATE_DIR=$WORK/ohstate
 EOF
 chmod 600 "$APPD/.env"

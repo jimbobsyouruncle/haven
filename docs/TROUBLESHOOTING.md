@@ -1078,7 +1078,7 @@ is the read-only check behind the failure; it scans the roots named by
 `OPENHANDS_WORKSPACE` (its root clone and `project/*/`) and `AGENT_REPOS_DIR`
 (`*/`), to a depth of four, and never follows a symlink.
 
-This is a failure, not a warning. As of the agent-server `1.37.1` upgrade the
+This is a failure, not a warning. As of agent-server `1.37.1` the
 token is no longer written into clone URLs, so a credential still on disk is a
 defect rather than a tolerable legacy artefact: `doctor.sh` exits `2` and the
 deploy step exits `4` (red). An unreadable `.git/config` or a missing check

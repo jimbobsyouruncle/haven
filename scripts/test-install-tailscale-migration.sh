@@ -161,13 +161,12 @@ run_install() { # log
       -u BACKUP_CONF_DIR -u RESTIC_CACHE_DIR -u HAVEN_HERMES_HOME_DIR \
       -u HAVEN_BACKUP_MODE -u BACKUP_CONTAINER_CONTROL \
       -u HAVEN_UID -u HAVEN_GID -u HAVEN_LAYOUT_UID -u HAVEN_LAYOUT_GID \
-      -u OPENHANDS_IMAGE -u OPENHANDS_AGENT_IMAGE_TAG \
-      -u OPENHANDS_AGENT_IMAGE_REPOSITORY -u TAILSCALE_IP \
+      -u TAILSCALE_IP \
       PATH="$BIN:$PATH" \
       HAVEN_ENV_FILE="$LAYOUT" \
       LOCAL_DOMAIN=example.test OPENROUTER_API_KEY=stub RUNPOD_API_KEY=stub \
       RUNPOD_POD_ID=stub RUNPOD_HOST="$POD_NAME" PI_HOST=stub \
-      OPENHANDS_SANDBOX_HOST=example.test PEER_HOSTNAMES="none" \
+      PEER_HOSTNAMES="none" \
       USER=fixture \
       bash "$APP/install.sh" --non-interactive --no-start >> "$log" 2>&1 || rc=$?
   return "$rc"
