@@ -159,7 +159,7 @@ assert "admin-net" not in spec["services"]["proxy"].get("networks", {})'; then
   # lines of the source and both static files.
   admin_src="$WORK/admin-src"
   mkdir -p "$admin_src"
-  cp -r "${HAVEN_APP_DIR}/admin/web/haven_admin_web.py" "${HAVEN_APP_DIR}/admin/web/static" "$admin_src/"
+  cp -R "${HAVEN_APP_DIR}/admin/web/haven_admin_web.py" "${HAVEN_APP_DIR}/admin/web/static" "$admin_src/"
   admin_render() {  # renders haven-admin with the hash of $admin_src
     local sha
     sha=$(cd "$admin_src" && sha256sum haven_admin_web.py static/console.css static/console.js | sha256sum | cut -d" " -f1)

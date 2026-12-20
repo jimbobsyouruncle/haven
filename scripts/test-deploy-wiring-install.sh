@@ -94,7 +94,7 @@ cp "$REPO/scripts/lib/haven-env.sh" "$APP/scripts/lib/"
 # The console source install.sh hashes into HAVEN_ADMIN_CODE_SHA (#431).
 mkdir -p "$APP/admin/web"
 cp "$REPO/admin/web/haven_admin_web.py" "$APP/admin/web/"
-cp -r "$REPO/admin/web/static" "$APP/admin/web/"
+cp -R "$REPO/admin/web/static" "$APP/admin/web/"
 # The console hash: sha256 over the sha256sum lines of the source and both static files (#438).
 admin_code_sha() { (cd "$APP/admin/web" && sha256sum haven_admin_web.py static/console.css static/console.js | sha256sum | cut -d' ' -f1); }
 if [[ -f "$REPO/scripts/lib/build-gate.sh" ]]; then
