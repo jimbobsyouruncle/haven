@@ -44,8 +44,9 @@ admin_network_pinned_addrs() {
 # admin_network_reconcile OVERLAY: return 0 when the network is absent, already
 # correct, or removed; return 1 (after a warn) when it could not be removed.
 admin_network_reconcile() {
-  local overlay="$1" net=haven-admin want found have id members pinned stale cname cip expect
+  local overlay="$1" net=haven-admin want found have raw v6 rest entry esub erange id members pinned stale cname cip expect
   local -a attached=()
+  ADMIN_NETWORK_DETACHED=()
   want="$(admin_network_pinned_subnet "$overlay")"
   [[ "$want" =~ ^[0-9.]+/[0-9]+$ ]] || { warn "Cannot read the pinned haven-admin subnet from ${overlay}."; return 1; }
 
@@ -57,11 +58,26 @@ admin_network_reconcile() {
     return 0
   fi
 
-  # One line: the IPv6 flag, then every IPAM subnet. Correct = IPv4-only and
-  # exactly the pinned subnet.
-  have="$(docker network inspect "$net" \
-    --format '{{.EnableIPv6}} {{range .IPAM.Config}}{{.Subnet}}{{if .IPRange}}+{{.IPRange}}{{end}} {{end}}')" || {
+  # One line: the IPv6 flag, then "subnet|ip_range;" per IPAM entry. Docker may
+  # render an unset IPRange as a zero netip.Prefix ("invalid Prefix"), which is
+  # truthy in a template, so it is printed unconditionally and normalized here.
+  # Correct = IPv4-only, exactly the pinned subnet and no ip_range.
+  raw="$(docker network inspect "$net" \
+    --format '{{.EnableIPv6}} {{range .IPAM.Config}}{{.Subnet}}|{{.IPRange}};{{end}}')" || {
     warn "Could not inspect the ${net} network."; return 1; }
+  v6="${raw%% *}"; rest=""
+  [[ "$raw" == *" "* ]] && rest="${raw#* }"
+  have="$v6"
+  while [[ -n "$rest" ]]; do
+    entry="${rest%%;*}"
+    [[ "$rest" == *";"* ]] && rest="${rest#*;}" || rest=""
+    [[ -n "${entry//[[:space:]]/}" ]] || continue
+    esub="${entry%%|*}"; erange="${entry#*|}"
+    [[ "$entry" == *"|"* ]] || erange=""
+    case "$esub" in ""|"invalid Prefix"|"<nil>") esub="invalid-subnet" ;; esac
+    case "$erange" in ""|"invalid Prefix"|"<nil>") erange="" ;; esac
+    have+=" ${esub}${erange:++$erange}"
+  done
   have="${have%"${have##*[![:space:]]}"}"
   # Members must also sit on their pinned addresses, and no other container may
   # hold one: a recreated network once handed Caddy's .2 to haven-admin (#484).
@@ -72,6 +88,7 @@ admin_network_reconcile() {
   stale=""
   while read -r cname cip; do
     [[ -n "$cname" ]] || continue
+    ADMIN_NETWORK_DETACHED+=("$cname")
     cip="${cip%%/*}"
     expect="$(awk -v n="$cname" '$1 == n { print $2 }' <<< "$pinned")"
     if [[ -n "$expect" && "$expect" != "$cip" ]]; then stale="${cname} on ${cip}, expected ${expect}"
@@ -83,6 +100,7 @@ admin_network_reconcile() {
   if [[ "$have" == "false ${want}" && -z "$stale" ]]; then
     ok "haven-admin network already uses ${want} with its members on their pinned addresses"
     event "admin_network_ok"
+    ADMIN_NETWORK_DETACHED=()
     return 0
   fi
 
@@ -117,4 +135,48 @@ admin_network_reconcile() {
   fi
   ok "removed the ${net} network; compose up creates it with ${want}"
   event "admin_network_removed"
+}
+
+# admin_network_verify OVERLAY: run after `compose up` on every deploy with the
+# console overlay (#484). Compose leaves a running container whose config is
+# unchanged off a recreated network, so check each running pinned member (and
+# any container the reconcile detached) is on haven-admin at its pinned address.
+# A running member that is missing is reattached once with
+# `docker network connect --ip`; anything still wrong returns 1. Only the
+# haven-admin network and those named containers are ever touched.
+admin_network_verify() {
+  local overlay="$1" net=haven-admin pinned members name ip cur bad=0 n
+  local -a names=()
+  pinned="$(admin_network_pinned_addrs "$overlay")"
+  while read -r name ip; do [[ -n "$name" ]] && names+=("$name"); done <<< "$pinned"
+  for n in "${ADMIN_NETWORK_DETACHED[@]:-}"; do
+    [[ -n "$n" ]] || continue
+    [[ " ${names[*]} " == *" $n "* ]] || names+=("$n")
+  done
+  for name in "${names[@]}"; do
+    [[ "$(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null || true)" == true ]] || continue
+    ip="$(awk -v n="$name" '$1 == n { print $2 }' <<< "$pinned")"
+    members="$(docker network inspect "$net" \
+      --format '{{range .Containers}}{{.Name}} {{.IPv4Address}}{{"\n"}}{{end}}')" || {
+      warn "Could not list the members of ${net}."; return 1; }
+    cur="$(awk -v n="$name" '$1 == n { print $2 }' <<< "$members")"; cur="${cur%%/*}"
+    if [[ -z "$cur" ]]; then
+      warn "${name} is running but not attached to ${net}; reattaching${ip:+ at ${ip}}."
+      event "admin_network_reattach" "container=${name}"
+      if [[ -n "$ip" ]]; then docker network connect --ip "$ip" "$net" "$name" >/dev/null 2>&1 || true
+      else docker network connect "$net" "$name" >/dev/null 2>&1 || true; fi
+      members="$(docker network inspect "$net" \
+        --format '{{range .Containers}}{{.Name}} {{.IPv4Address}}{{"\n"}}{{end}}')" || members=""
+      cur="$(awk -v n="$name" '$1 == n { print $2 }' <<< "$members")"; cur="${cur%%/*}"
+    fi
+    if [[ -z "$cur" ]]; then
+      warn "${name} is not attached to ${net} and reattaching failed."; bad=1
+    elif [[ -n "$ip" && "$cur" != "$ip" ]]; then
+      warn "${name} is on ${cur} on ${net}, expected ${ip}."; bad=1
+    else
+      ok "${name} is attached to ${net}${ip:+ at ${ip}}"
+    fi
+  done
+  if (( bad )); then event "admin_network_verify_failed"; return 1; fi
+  event "admin_network_verified"
 }
