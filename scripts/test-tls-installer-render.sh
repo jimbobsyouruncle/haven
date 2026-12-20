@@ -117,8 +117,8 @@ if [[ ${1:-} == --compose ]]; then
   admin_env=(HAVEN_DATA_DIR="$WORK/data" HAVEN_LOG_DIR="$WORK/log"
              BACKUP_LOG="$WORK/backup.log" BACKUP_GROUP_GID=1234
              LOCAL_DOMAIN=jarvis.lan TLS_DOMAIN=example.test
-             HAVEN_ADMIN_UID=990 HAVEN_ADMIN_GID=990)
-  admin_env+=("HAVEN_ADMIN_CODE_SHA=$(sha256sum "${HAVEN_APP_DIR}/admin/web/haven_admin_web.py" | cut -d" " -f1)")
+             HAVEN_ADMIN_UID=990 HAVEN_ADMIN_GID=990
+             "HAVEN_ADMIN_CODE_SHA=$(printf 'x' | sha256sum | cut -d' ' -f1)")
   admin_base=(docker compose --project-directory "$APP_DIR" -f "$WORK/admin/docker-compose.yml")
   admin_with=("${admin_base[@]}" -f "$APP_DIR/admin/docker-compose.admin.yml")
   if env "${admin_env[@]}" "${admin_with[@]}" config --format json |
@@ -132,7 +132,9 @@ assert not admin.get("ports") and not admin.get("privileged") and not admin.get(
 assert set(admin["networks"]) == {"admin-net"}
 assert spec["networks"]["admin-net"]["internal"] and spec["networks"]["admin-net"]["name"] == "haven-admin"
 mounts = {v["target"]: v for v in admin["volumes"] if v["type"] == "bind"}
-assert set(mounts) == {"/app/haven-admin-web", "/run/haven-admin"}, mounts
+assert set(mounts) == {"/app", "/run/haven-admin"}, mounts
+assert mounts["/app"]["source"].endswith("/admin/web"), mounts["/app"]
+assert admin["command"][-1] == "/app/haven_admin_web.py", admin["command"]
 assert all(v["read_only"] and not v["bind"]["create_host_path"] for v in mounts.values())
 assert mounts["/run/haven-admin"]["source"].endswith("/data/admin-agent")
 assert not any("docker.sock" in json.dumps(v) for v in admin["volumes"])
@@ -151,30 +153,36 @@ assert "admin-net" not in spec["services"]["proxy"].get("networks", {})'; then
   else
     fail "Without the overlay haven-admin or the proxy's admin network remains"
   fi
-  # #431: a console source change alters the rendered config (so `up -d`
-  # recreates haven-admin); an unchanged source renders identically.
+  # #431, #438: a change to the console source or either static file alters
+  # the rendered config (so `up -d` recreates haven-admin); an unchanged tree
+  # renders identically. The hash is install.sh's: sha256 over the sha256sum
+  # lines of the source and both static files.
   admin_src="$WORK/admin-src"
-  cp "${HAVEN_APP_DIR}/admin/web/haven_admin_web.py" "$admin_src"
-  admin_render() {  # SOURCE-FILE: render haven-admin with that file's hash
+  mkdir -p "$admin_src"
+  cp -R "${HAVEN_APP_DIR}/admin/web/haven_admin_web.py" "${HAVEN_APP_DIR}/admin/web/static" "$admin_src/"
+  admin_render() {  # renders haven-admin with the hash of $admin_src
     local sha
-    sha=$(sha256sum "$1" | cut -d" " -f1)
+    sha=$(cd "$admin_src" && sha256sum haven_admin_web.py static/console.css static/console.js | sha256sum | cut -d" " -f1)
     env "${admin_env[@]}" HAVEN_ADMIN_CODE_SHA="$sha" "${admin_with[@]}" config --format json |
       python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["services"]["haven-admin"], sort_keys=True))'
   }
-  admin_before=$(admin_render "$admin_src")
-  admin_same=$(admin_render "$admin_src")
-  printf '\n# changed\n' >> "$admin_src"
-  admin_after=$(admin_render "$admin_src")
+  admin_before=$(admin_render)
+  admin_same=$(admin_render)
   if [[ -n "$admin_before" && "$admin_before" == "$admin_same" ]]; then
-    pass "The haven-admin config is identical when the console source is unchanged"
+    pass "The haven-admin config is identical when the console source and static files are unchanged"
   else
-    fail "The haven-admin config differs although the console source is unchanged"
+    fail "The haven-admin config differs although the console files are unchanged"
   fi
-  if [[ -n "$admin_after" && "$admin_before" != "$admin_after" ]]; then
-    pass "The haven-admin config changes when the console source changes"
-  else
-    fail "The haven-admin config did not change with the console source"
-  fi
+  for admin_changed in haven_admin_web.py static/console.css static/console.js; do
+    printf '\n# changed\n' >> "$admin_src/$admin_changed"
+    admin_after=$(admin_render)
+    if [[ -n "$admin_after" && "$admin_before" != "$admin_after" ]]; then
+      pass "The haven-admin config changes when $admin_changed changes"
+    else
+      fail "The haven-admin config did not change with $admin_changed"
+    fi
+    cp "${HAVEN_APP_DIR}/admin/web/$admin_changed" "$admin_src/$admin_changed"
+  done
   for admin_var in HAVEN_ADMIN_UID HAVEN_ADMIN_GID HAVEN_ADMIN_CODE_SHA TLS_DOMAIN; do
     admin_without=()
     for admin_kv in "${admin_env[@]}"; do

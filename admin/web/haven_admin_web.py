@@ -27,6 +27,7 @@ import socket
 import sys
 import time
 import urllib.parse
+from pathlib import Path
 
 MAX_RESPONSE = 4 * 1024 * 1024
 AGENT_TIMEOUT = 300
@@ -451,7 +452,7 @@ def edit_forms(entry, catalog, csrf):
             f'<a class="button" href="{e(query_link("/disable", persona=name))}">Disable persona</a></div>')
 
 
-def render_confirm(domain, path, persona, app, csrf):
+def render_confirm(domain, path, persona, app, csrf, nav=()):
     """The confirmation step for a disable or archive action, worded to say data is kept."""
     if path == "/archive":
         fields = hidden("csrf", csrf) + hidden("persona", persona) + hidden("confirm", "yes")
@@ -472,7 +473,8 @@ def render_confirm(domain, path, persona, app, csrf):
             '<label for="typed">Type the persona name to confirm</label>'
             '<input id="typed" name="typed" required maxlength="26" autocomplete="off" autocapitalize="none" '
             f'spellcheck="false" pattern="{e(persona)}">'
-            f'<p><button type="submit">Archive {e(persona)}</button> <a href="{e(back)}">Cancel</a></p></form>'))
+            f'<p><button type="submit">Archive {e(persona)}</button> <a href="{e(back)}">Cancel</a></p></form>'),
+            heading="Confirm", active="persona", personas=nav, selected=persona)
     if path == "/disable":
         title = f"Disable {persona}?"
         text = ("All of this persona's apps stop and their containers are removed. Its data, including the "
@@ -489,7 +491,8 @@ def render_confirm(domain, path, persona, app, csrf):
     return page(domain, "Haven admin: confirm", f'<h2>{e(title)}</h2><p>{text}</p>'
                 f'<p><strong>Nothing is deleted.</strong></p>'
                 f'<form method="post" action="{e(path)}" class="panel">{fields}{hidden("confirm", "yes")}'
-                f'<button type="submit">{e(button)}</button> <a href="{e(back)}">Cancel</a></form>')
+                f'<button type="submit">{e(button)}</button> <a href="{e(back)}">Cancel</a></form>',
+                heading="Confirm", active="persona", personas=nav, selected=persona)
 
 
 def create_form(personas, catalog, csrf, preselect=None):
@@ -531,10 +534,66 @@ def shared_links(domain):
     return f'<ul class="tiles">{items}</ul>'
 
 
-def page(domain, title, body, refresh=False):
+# Inline SVG icons, defined once (#438). Each is the inner markup of a 24x24
+# stroke icon; ICONS values are trusted constants and never carry user input.
+ICONS = {
+    "brand": '<path d="M12 3 4 7v5c0 4.5 3.2 7.8 8 9 4.8-1.2 8-4.5 8-9V7z"/>',
+    "dashboard": '<rect x="3" y="3" width="7" height="9"/><rect x="14" y="3" width="7" height="5"/>'
+                 '<rect x="14" y="12" width="7" height="9"/><rect x="3" y="16" width="7" height="5"/>',
+    "personas": '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6"/>'
+                '<path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.4c2 .8 3.5 2.6 3.5 5.6"/>',
+    "persona": '<circle cx="12" cy="8" r="4"/><path d="M4.5 21c0-4 3.4-6.5 7.5-6.5s7.5 2.5 7.5 6.5"/>',
+    "create": '<circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/>',
+    "shared": '<circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/>'
+              '<path d="m8.2 10.8 7.6-3.6M8.2 13.2l7.6 3.6"/>',
+    "health": '<path d="M3 12h4l2.5-6 4 12 2.5-6H21"/>',
+    "menu": '<path d="M4 6h16M4 12h16M4 18h16"/>',
+    "close": '<path d="M6 6l12 12M18 6 6 18"/>',
+    "chevron": '<path d="m9 6 6 6-6 6"/>',
+    "globe": '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>',
+    "check": '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+}
+
+
+def icon(name):
+    return ('<svg class="icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false">'
+            f'{ICONS[name]}</svg>')
+
+
+def sidebar(personas, active, selected):
+    """The dark sidebar. Persona names come only from the agent's list, validated and escaped."""
+    def item(key, href, label, icon_name, extra=""):
+        current = ' aria-current="page"' if key == active else ""
+        return f'<li><a class="nav-link{extra}" href="{href}"{current}>{icon(icon_name)}<span>{e(label)}</span></a></li>'
+
+    def sub(name):
+        chosen = name == selected
+        current = ' aria-current="true"' if chosen and active == "persona" else ""
+        return (f'<li><a class="nav-link sub{" is-selected" if chosen else ""}" '
+                f'href="/?persona={e(urllib.parse.quote(name))}"{current}>{icon("persona")}<span>{e(name)}</span></a></li>')
+
+    subs = "".join(sub(name) for name in personas)
+    return (
+        '<nav id="nav" class="sidebar" aria-label="Console">'
+        f'<div class="side-head"><a class="brand" href="/">{icon("brand")}<span>Haven</span></a>'
+        f'<a class="nav-close" href="#content" data-nav-close>{icon("close")}<span class="sr">Close menu</span></a></div>'
+        '<ul class="nav-list">'
+        + item("dashboard", "/", "Dashboard", "dashboard")
+        + item("personas", "/#personas", "Personas", "personas")
+        + (f'<li><ul class="nav-sub" aria-label="Personas">{subs}</ul></li>' if subs else "")
+        + item("create", "/#create", "Create persona", "create")
+        + item("shared", "/#shared", "Shared services", "shared")
+        + item("system", "/system", "System health", "health")
+        + "</ul></nav>")
+
+
+def page(domain, title, body, refresh=False, heading=None, active="dashboard", personas=(), selected=None):
     # The meta referrer policy overrides Caddy's no-referrer header for this
     # page only, so the browser sends the real Origin on the console's own
     # POSTs (no-referrer makes it "null"). Cross-origin links still send none.
+    # `active` is the sidebar item shown as the current page: dashboard, system
+    # or persona (the persona named by `selected`).
+    heading = heading or "Dashboard"
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -547,11 +606,18 @@ def page(domain, title, body, refresh=False):
 <script src="/static/console.js" defer></script>
 </head>
 <body>
-<header><h1><a href="/">Haven admin</a></h1><span class="host">admin.{e(domain)}</span>
-<nav aria-label="Console"><a href="/system">System health</a></nav></header>
-<main>
+<a class="skip" href="#content">Skip to content</a>
+<div class="shell">
+{sidebar(personas, active, selected)}
+<div class="main-col">
+<header class="topbar"><a class="menu-link" href="#nav" data-nav-toggle aria-controls="nav">{icon("menu")}<span>Menu</span></a>
+<span class="topbar-title">{e(heading)}</span><span class="host">{icon("globe")}admin.{e(domain)}</span></header>
+<main id="content" tabindex="-1">
+<div class="page-header"><h1>{e(heading)}</h1></div>
 {body}
 </main>
+</div>
+</div>
 </body>
 </html>
 """
@@ -571,14 +637,14 @@ def render_page(domain, personas, selected, error=None, catalog=None, csrf=None,
 </section>
 <section aria-labelledby="shared"><h2 id="shared">Shared Haven services</h2>
 {shared_links(domain)}
-</section>""")
+</section>""", heading="Dashboard", personas=persona_names(personas), selected=selected)
 
 
-def render_job(domain, job, entry=None, error=None):
+def render_job(domain, job, entry=None, error=None, nav=()):
     """One job: each step's state and redacted output, and app links once done."""
     if not isinstance(job, dict):
         return page(domain, "Haven admin: job", f'<p class="banner" role="alert">{e(error or "Unknown job.")}</p>'
-                    '<p><a href="/">Back to the console</a></p>')
+                    '<p><a href="/">Back to the console</a></p>', heading="Job", personas=nav)
     state = job.get("state")
     persona = job.get("persona") if isinstance(job.get("persona"), str) and PERSONA_NAME.fullmatch(job["persona"]) else None
     tone = {"succeeded": "ok", "running": "warn"}.get(state, "bad")
@@ -605,7 +671,8 @@ def render_job(domain, job, entry=None, error=None):
     if job.get("op") == "doctor":
         parts.append(render_doctor(job.get("result")))
         parts.append('<p><a href="/system">Back to system health</a></p>')
-        return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running")
+        return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
+                    active="system", personas=nav)
     archived = job.get("op") == "archive_persona"
     if state in ("succeeded", "failed") and job.get("op") in APPLY_OPS:
         parts.append('<p class="hint">The declaration is saved only after provision and reconcile succeed. '
@@ -631,7 +698,10 @@ def render_job(domain, job, entry=None, error=None):
         parts.append(f'<p class="banner" role="alert">{e(error)}</p>')
     back = f"/?persona={urllib.parse.quote(persona)}" if persona and not (archived and state == "succeeded") else "/"
     parts.append(f'<p><a href="{e(back)}">Back to the console</a></p>')
-    return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running")
+    # A persona's job belongs to that persona's sidebar item while it is listed.
+    listed = persona in nav
+    return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
+                active="persona" if listed else "dashboard", personas=nav, selected=persona if listed else None)
 
 
 # The agent already masks secret-shaped values in doctor output. This is the
@@ -724,126 +794,24 @@ def render_doctor(result):
     return "".join(parts)
 
 
-def render_system(domain, deploy, backup, csrf, error=None):
+def render_system(domain, deploy, backup, csrf, error=None, nav=()):
     banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
     return page(domain, "Haven admin: system health", f"""{banner}
 <section aria-labelledby="deploy"><h2 id="deploy">Latest deploy</h2>{render_deploy(deploy)}</section>
 <section aria-labelledby="backup"><h2 id="backup">Latest backup</h2>{render_backup(backup)}</section>
 <section aria-labelledby="doctor"><h2 id="doctor">Doctor</h2>
 <form method="post" action="/doctor">{hidden("csrf", csrf)}<button type="submit">Run doctor</button></form>
-<p class="hint">Runs doctor.sh on the host, one run at a time. It can take a minute.</p></section>""")
+<p class="hint">Runs doctor.sh on the host, one run at a time. It can take a minute.</p></section>""",
+                heading="System health", active="system", personas=nav)
 
 
-CSS = """\
-:root{color-scheme:light dark;--fg:#1d1d1f;--bg:#f6f6f4;--card:#fff;--line:#d9d9d4;--muted:#6b6b66;
---ok:#1f7a3a;--warn:#8a5a00;--bad:#b3261e;--accent:#2f5bd3}
-@media (prefers-color-scheme:dark){:root{--fg:#ececea;--bg:#151515;--card:#1f1f1f;--line:#353533;
---muted:#a3a39d;--ok:#6fcf8a;--warn:#e7b85a;--bad:#f28b82;--accent:#8fb0ff}}
-*{box-sizing:border-box}body{margin:0;font:16px/1.45 system-ui,sans-serif;color:var(--fg);background:var(--bg)}
-header{display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:baseline;padding:1rem;border-bottom:1px solid var(--line)}
-h1{font-size:1.25rem;margin:0}h2{font-size:1.05rem;margin:1.5rem 0 .75rem}h3{font-size:1rem;margin:1rem 0 .5rem}
-main{max-width:64rem;margin:0 auto;padding:0 1rem 2rem}a{color:var(--accent)}
-.host,.meta{color:var(--muted);font-size:.85rem;overflow-wrap:anywhere}
-.banner{padding:.75rem 1rem;border:1px solid var(--bad);border-radius:.5rem;color:var(--bad)}
-.empty{color:var(--muted)}
-.chips{display:flex;flex-wrap:wrap;gap:.5rem}
-.chip{padding:.4rem .9rem;border:1px solid var(--line);border-radius:999px;background:var(--card);text-decoration:none}
-.chip.current{border-color:var(--accent);font-weight:600}
-.tiles{list-style:none;padding:0;margin:0;display:grid;gap:.75rem;grid-template-columns:repeat(auto-fill,minmax(14rem,1fr))}
-.tile{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.75rem}
-.tile a{display:flex;flex-direction:column;text-decoration:none;min-height:2.75rem}
-.tile .meta{display:block;margin-top:.4rem}
-.notes{padding-left:1.2rem;color:var(--muted)}
-.badge{display:inline-block;padding:.05rem .45rem;border-radius:.35rem;border:1px solid currentColor;font-size:.8rem}
-.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.muted{color:var(--muted)}
-table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:.6rem}
-th,td{text-align:left;padding:.55rem .65rem;border-bottom:1px solid var(--line);vertical-align:top}
-tr.current th{border-left:3px solid var(--accent)}
-@media (max-width:40rem){thead{display:none}table,tbody,tr,th,td{display:block}
-tr{border-bottom:1px solid var(--line)}td{border:0;padding:.2rem .65rem}
-td::before{content:attr(data-label) ": ";color:var(--muted)}}
-h1 a{color:inherit;text-decoration:none}
-.panel{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.75rem;margin:0 0 .75rem}
-fieldset{border:1px solid var(--line);border-radius:.4rem;margin:.75rem 0;padding:.5rem .75rem}
-label{display:block;font-weight:600}.check{font-weight:400;padding:.35rem 0;min-height:2.25rem}
-input[type=text],input:not([type]){font:inherit;width:100%;max-width:20rem;padding:.45rem;border:1px solid var(--line);
-border-radius:.35rem;background:var(--bg);color:var(--fg)}
-input[type=checkbox],input[type=radio]{width:1.1rem;height:1.1rem;vertical-align:middle}
-button{font:inherit;padding:.5rem 1rem;border-radius:.4rem;border:1px solid var(--accent);background:var(--accent);
-color:var(--bg);min-height:2.75rem;cursor:pointer}
-.hint{color:var(--muted);font-size:.85rem}.hint.bad{color:var(--bad)}.hint.warn{color:var(--warn)}
-.steps{padding-left:1.2rem}.steps li{margin:.5rem 0}
-.actions{list-style:none;padding:0;margin:0}.actions li{padding:.35rem 0;border-bottom:1px solid var(--line)}
-.actions form{margin:0}
-a.button{display:inline-block;padding:.45rem .9rem;border-radius:.4rem;border:1px solid var(--accent);
-text-decoration:none;min-height:2.75rem;line-height:1.8}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);border:1px solid var(--line);padding:.5rem;
-font-size:.8rem;max-height:24rem;overflow:auto}
-"""
-
-# Live reachability: one no-cors request per routed app. It proves only that
-# the browser reaches the route; the container state comes from the agent.
-JS = """\
-"use strict";
-document.querySelectorAll("[data-probe]").forEach(function (tile) {
-  var out = tile.querySelector(".probe");
-  var ctl = new AbortController();
-  var timer = setTimeout(function () { ctl.abort(); }, 8000);
-  out.textContent = "checking";
-  fetch(tile.getAttribute("data-probe"), {mode: "no-cors", credentials: "include", cache: "no-store", signal: ctl.signal})
-    .then(function () { out.textContent = "answers"; out.className = "probe badge ok"; })
-    .catch(function () { out.textContent = "unreachable"; out.className = "probe badge bad"; })
-    .finally(function () { clearTimeout(timer); });
-});
-
-// Live name check with the provisioner's rules. The server and the agent
-// check again; this only explains a refusal before the form is sent.
-document.querySelectorAll("form[data-create]").forEach(function (form) {
-  var input = form.querySelector("input[name=persona]");
-  var hint = document.getElementById("new-persona-hint");
-  var reserved = (form.getAttribute("data-reserved") || "").split(" ");
-  var taken = (form.getAttribute("data-taken") || "").split(" ");
-  function check() {
-    var v = input.value, msg = "";
-    if (v && !/^[a-z][a-z0-9-]{0,25}$/.test(v)) { msg = "Not allowed. " + hint.getAttribute("data-rule"); }
-    else if (v && reserved.indexOf(v) >= 0) { msg = "That name is reserved for Haven."; }
-    else if (v && taken.indexOf(v) >= 0) { msg = "A persona with that name already exists."; }
-    input.setCustomValidity(msg);
-    hint.textContent = msg || hint.getAttribute("data-rule");
-    hint.className = msg ? "hint bad" : "hint";
-  }
-  input.addEventListener("input", check);
-  check();
-});
-
-// Hermes needs internet to reach a model provider. Ticking it turns internet
-// on and shows the warning, unless the owner already chose internet.
-document.querySelectorAll("form[data-create]").forEach(function (form) {
-  var hermes = form.querySelector("input[name=apps][value=hermes]");
-  var warning = form.querySelector("[data-hermes-warning]");
-  if (!hermes || !warning) { return; }
-  var chosen = false;
-  form.querySelectorAll("input[name=internet]").forEach(function (r) {
-    r.addEventListener("change", function () { chosen = true; });
-  });
-  hermes.addEventListener("change", function () {
-    warning.hidden = !hermes.checked;
-    if (hermes.checked && !chosen) { form.querySelector("input[name=internet][value=on]").checked = true; }
-  });
-});
-
-// At least one app: a persona with none is disabled, which is a separate step.
-document.querySelectorAll("form[data-need-app]").forEach(function (form) {
-  var boxes = form.querySelectorAll("input[name=apps]");
-  if (!boxes.length) { return; }
-  function check() {
-    var any = Array.prototype.some.call(boxes, function (b) { return b.checked; });
-    boxes[0].setCustomValidity(any ? "" : "Pick at least one app.");
-  }
-  boxes.forEach(function (b) { b.addEventListener("change", check); });
-  check();
-});
-"""
+# The console's CSS and JS are static files (#438), served from a fixed
+# allowlist: a request path is only ever looked up here, never joined to a path.
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC = {
+    "/static/console.css": ("console.css", "text/css; charset=utf-8"),
+    "/static/console.js": ("console.js", "text/javascript; charset=utf-8"),
+}
 
 
 # --------------------------------------------------------------------------
@@ -928,6 +896,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         token = secrets.token_urlsafe(32)
         return token, f"{CSRF_COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict"
 
+    def nav_names(self):
+        """Persona names for the sidebar, from the agent's list only. Any failure gives an empty menu."""
+        try:
+            result = self.agent({"op": "list"})
+            return persona_names([p for p in (result or {}).get("personas", []) if isinstance(p, dict)])
+        except (AgentError, AttributeError, TypeError):
+            return []
+
     def home(self, requested=None, error=None, status=200, preselect=None):
         personas, catalog = [], None
         try:
@@ -955,6 +931,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         ids = urllib.parse.parse_qs(query, max_num_fields=4).get("id") or []
         if len(ids) != 1 or not JOB_ID.fullmatch(ids[0]):
             return self.respond(404, "Unknown job.\n")
+        nav = self.nav_names()
         job, entry, error = None, None, None
         try:
             job = self.agent({"op": "job", "id": ids[0]})
@@ -971,11 +948,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 entry = entry if isinstance(entry, dict) else None
             except AgentError as failure:
                 error = f"The app links are not available: {failure}"
-        return self.respond(200 if job else 404, render_job(self.server.domain, job, entry, error),
+        return self.respond(200 if job else 404, render_job(self.server.domain, job, entry, error, nav),
                             "text/html; charset=utf-8")
 
     def system(self, error=None, status=200):
         """Deploy status, backup status and the doctor button. Reads only."""
+        nav = self.nav_names()
         deploy = backup = None
         for name in ("deploy_status", "backup_status"):
             try:
@@ -989,8 +967,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 backup = result
         token, csrf_cookie = self.csrf()
-        return self.respond(status, render_system(self.server.domain, deploy, backup, token, error),
+        return self.respond(status, render_system(self.server.domain, deploy, backup, token, error, nav),
                             "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
+
+    def static(self, path):
+        """One of the allowlisted files in STATIC_DIR; any other path is 404."""
+        entry = STATIC.get(path)
+        if entry is None:
+            return self.respond(404, "Not found.\n")
+        try:
+            body = (STATIC_DIR / entry[0]).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return self.respond(500, "Static file unavailable.\n")
+        return self.respond(200, body, entry[1])
 
     def current_apps(self, persona):
         """The persona's app list from the agent, names checked again."""
@@ -1019,17 +1008,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except AgentError as failure:
             return self.home(error=str(failure), status=failure.status)
         token, csrf_cookie = self.csrf()
-        return self.respond(200, render_confirm(self.server.domain, path, persona, app, token),
+        return self.respond(200, render_confirm(self.server.domain, path, persona, app, token, self.nav_names()),
                             "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
 
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/healthz":
             return self.respond(200, "ok\n")
-        if parsed.path == "/static/console.css":
-            return self.respond(200, CSS, "text/css; charset=utf-8")
-        if parsed.path == "/static/console.js":
-            return self.respond(200, JS, "text/javascript; charset=utf-8")
+        if parsed.path.startswith("/static/"):
+            return self.static(parsed.path)
         if parsed.path == "/job":
             return self.job(parsed.query)
         if parsed.path == "/system":

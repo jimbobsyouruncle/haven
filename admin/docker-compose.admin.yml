@@ -30,10 +30,10 @@ services:
     build: ./status
     container_name: haven-admin
     restart: unless-stopped
-    command: ["python", "-I", "-u", "/app/haven-admin-web"]
+    command: ["python", "-I", "-u", "/app/haven_admin_web.py"]
     expose:
       - "8090"
-    # Console source hash (#431), set by install.sh. A code change alters this
+    # Console source hash (#431), set by install.sh. A change to the source or a static file alters this
     # label, so `up -d` recreates the container (a fresh bind mount and a fresh
     # process). Required: no constant fallback, or deploys would go stale again.
     labels:
@@ -43,10 +43,10 @@ services:
     pids_limit: 64
     volumes:
       - type: bind
-        # Source is named .py for the code index (#372). The container path and
-        # the command above keep the old name, so the entry point is unchanged.
-        source: ./admin/web/haven_admin_web.py
-        target: /app/haven-admin-web
+        # The whole console directory, read-only: the Python source and static/
+        # (#438). The server serves only a fixed allowlist of files from it.
+        source: ./admin/web
+        target: /app
         read_only: true
         bind:
           create_host_path: false
