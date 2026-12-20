@@ -1099,7 +1099,15 @@ ensure_admin_identity() {
   return 0
 }
 ensure_admin_identity || true
+# Hash of the console source (#431): a code change alters the rendered Compose
+# config, so `up -d` recreates haven-admin. Unusable hash = console not deployed.
+HAVEN_ADMIN_CODE_SHA=""
+if [[ -n "${HAVEN_ADMIN_UID:-}" ]]; then
+  HAVEN_ADMIN_CODE_SHA="$(sha256sum "$APP_DIR/admin/web/haven-admin-web" 2>/dev/null | cut -d' ' -f1)"
+  [[ "$HAVEN_ADMIN_CODE_SHA" =~ ^[0-9a-f]{64}$ ]] || { warn "Cannot hash the console source; the console is not deployed."; HAVEN_ADMIN_CODE_SHA=""; HAVEN_ADMIN_UID=""; HAVEN_ADMIN_GID=""; }
+fi
 export HAVEN_ADMIN_UID HAVEN_ADMIN_GID
+export HAVEN_ADMIN_CODE_SHA
 
 # ---------------------------------------------------------------------------
 # STEP 8. Write .env
@@ -1232,6 +1240,7 @@ CANVAS_PASSWORD_HASH=$(tls_compose_escape "${CANVAS_PASSWORD_HASH:-}")
 # a secret). Empty keeps the console undeployed and the admin agent root-only.
 HAVEN_ADMIN_UID=${HAVEN_ADMIN_UID}
 HAVEN_ADMIN_GID=${HAVEN_ADMIN_GID}
+HAVEN_ADMIN_CODE_SHA=${HAVEN_ADMIN_CODE_SHA}
 
 # --- Docker build-cache cap ------------------------------------------------
 # haven-docker-prune.timer runs scripts/prune-docker-cache.sh daily at

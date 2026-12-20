@@ -22,7 +22,9 @@ in `auth/Dockerfile`. The same pin appears once on the test side, in
 | GET | `/healthz` | 200, no authentication. |
 | GET | `/auth/login` | Login form. `next` is carried in a hidden input. |
 | POST | `/auth/login` | Verifies credentials, sets the cookie, 302 to `next`. |
-| GET | `/verify` | 200 on a valid cookie, otherwise 302 to the login form. |
+| GET | `/verify` | 200 on a valid cookie, otherwise 302 to the login form. While the session is fresh (see below) the 200 also carries `X-Haven-Reauth-Until: <epoch seconds>`. |
+| GET | `/auth/reauth` | Password re-entry form (`next` as for login). A missing or invalid session is sent to the login form. |
+| POST | `/auth/reauth` | Checks the password again for the current session, opens the freshness window, 302 to `next`. |
 
 ## Environment
 
@@ -37,12 +39,38 @@ Names only. No value belongs in a tracked file.
 | `HAVEN_AUTH_COOKIE_MAX_AGE` | no | Cookie lifetime in seconds, default 86400. |
 | `HAVEN_AUTH_RATE_LIMIT` | no | Login attempts per source IP, default 5. |
 | `HAVEN_AUTH_RATE_WINDOW` | no | Window in seconds, default 60. |
+| `HAVEN_AUTH_REAUTH_WINDOW` | no | Seconds a password re-entry stays fresh, default 300. |
 | `PORT` | no | Default 8080. |
 | `HOST` | no | Default is the container wildcard interface. |
 
 Start-up is fail-closed: if any required variable is empty or whitespace the
 process exits non-zero and names the variable it is missing. There is no
 default credential and no development bypass.
+
+## Password re-entry (#411)
+
+Destructive or credential-revealing console actions (#410, #352, #425) need a
+recent second proof of the owner password. `POST /auth/reauth` takes the
+`password` and `next` form fields, no username.
+
+- The proof lives in the auth service's memory, keyed by the SHA-256 of the
+  caller's `haven_auth` value, so it is bound to that session and never given
+  to the browser. Another session, or a forged cookie, never sees it. It lasts
+  `HAVEN_AUTH_REAUTH_WINDOW` seconds, capped at the session cookie's expiry,
+  and a restart of the service clears it.
+- Order of checks: exact `Origin` (the apex or `admin.` host over https; a
+  missing or other value is 403), a valid session (401), then the login rate
+  limiter (429) and the bcrypt check (401). Forged or unauthenticated posts
+  therefore never spend the owner's attempt budget. The limiter is the login
+  limiter, so failures there count against login from the same address.
+- Logging is the login's: method, path and status. No password, cookie or
+  header value is written.
+- Caddy strips any client `X-Haven-Reauth-Until` before the gate and copies the
+  header from `/verify` onto requests to `admin.` only. A consumer treats a
+  numeric value later than now as fresh and anything else as not fresh.
+- Flow for the console: link the browser to
+  `https://$TLS_DOMAIN/auth/reauth?next=<admin URL>`; the form posts back
+  there, and the 302 returns to `next` with the window open. No CORS is needed.
 
 ## Rotating the password
 

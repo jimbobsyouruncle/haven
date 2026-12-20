@@ -316,6 +316,9 @@ https://*.{$TLS_DOMAIN} {
 
 	route {
 		#@auth
+		# #411: X-Haven-Reauth-Until is set only by the auth service. Drop any
+		# client copy before the gate, and again below, before it is re-added.
+		request_header -X-Haven-Reauth-Until
 		import auth
 		# ADR-0009 admin console (#378): after the LAN/tailnet allowlist and the
 		# login above. Persona hosts always contain a hyphen, so they cannot
@@ -323,6 +326,16 @@ https://*.{$TLS_DOMAIN} {
 		# Authorization are stripped as on persona routes.
 		@haven_admin host admin.{$TLS_DOMAIN}
 		handle @haven_admin {
+			# #411: the second verify call returns the re-entry freshness, and
+			# copy_headers puts it on the request to the console only.
+			# route keeps the strip ahead of the copy whatever Caddy's directive order.
+			route {
+				request_header -X-Haven-Reauth-Until
+				forward_auth auth:8080 {
+					uri /verify
+					copy_headers X-Haven-Reauth-Until
+				}
+			}
 			reverse_proxy haven-admin:8090 {
 				header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""
 				header_up -Authorization
