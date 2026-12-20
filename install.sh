@@ -277,7 +277,6 @@ ok "tailscale $(tailscale version 2>/dev/null | head -n1 || echo '?')"
 # --- Make our own helper scripts executable --------------------------------
 for _s in scripts/setup-agent-workspace.sh scripts/sync-agent-repos.sh \
           scripts/sandbox-firewall.sh \
-          openhands/scripts/openhands-control.sh \
           doctor.sh collect-diagnostics.sh backup/backup.sh backup/restore.sh \
           runpod/start.sh; do
   _f="${APP_DIR}/${_s}"

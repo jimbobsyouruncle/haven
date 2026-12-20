@@ -259,8 +259,7 @@ sub "Script permissions"
 {
   for s in install.sh doctor.sh collect-diagnostics.sh \
            backup/backup.sh backup/restore.sh runpod/start.sh \
-           scripts/setup-agent-workspace.sh \
-           openhands/scripts/openhands-control.sh; do
+           scripts/setup-agent-workspace.sh; do
     if [[ -f "$s" ]]; then
       if [[ -x "$s" ]]; then
         printf '  %-42s executable\n' "$s"

@@ -32,9 +32,6 @@
 ## .github/workflows/pr-update-train.yml
 - update-next
 
-## .github/workflows/sandbox-image.yml
-- build
-
 ## .github/workflows/sast-checks.yml
 - shellcheck
 - semgrep
@@ -331,15 +328,6 @@
 - install_backup_scheduler()
 - setup_backups()
 - run_backup()
-
-## openhands/agent-server/Dockerfile
-- FROM docker.openhands.dev/openhands/agent-server
-
-## openhands/docker-compose.openhands.yml
-- openhands
-
-## openhands/scripts/openhands-control.sh
-- workspace()
 
 ## openhands/scripts/test-canvas-offline.sh
 - cleanup()

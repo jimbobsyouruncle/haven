@@ -38,11 +38,10 @@ closed ("GitHub acceptance evidence unavailable"), which is the intended behavio
 only are documented here; see [`../SECURITY.md`](../SECURITY.md#github-credential-separation) and
 [`../docs/TROUBLESHOOTING.md`](../docs/TROUBLESHOOTING.md).
 
-The service is defined only in the overlay. Compose must always run with all three files —
-`docker-compose.yml`, `openhands/docker-compose.openhands.yml`,
-`hermes/docker-compose.hermes.yml` — because a run that omits an overlay treats its service
-as an orphan and `--remove-orphans` deletes it. `install.sh`, `doctor.sh` and
-`openhands/scripts/openhands-control.sh` all pass the full set.
+The service is defined only in the overlay. Compose must always run with both files —
+`docker-compose.yml` and `hermes/docker-compose.hermes.yml` — because a run that omits an
+overlay treats its service as an orphan and `--remove-orphans` deletes it. `install.sh` and
+`doctor.sh` pass the full set.
 
 ---
 
@@ -222,7 +221,7 @@ sudo mv "$STATE/facts.json" "$STATE/environments" "$Q/"
 # 5. Recreate Hermes from the current image (no rebuild), then check the guard and Doctor.
 cd "$APP_DIR"
 docker compose -p haven --env-file "$ENV_FILE" --project-directory "$APP_DIR" \
-  -f docker-compose.yml -f openhands/docker-compose.openhands.yml -f hermes/docker-compose.hermes.yml \
+  -f docker-compose.yml -f hermes/docker-compose.hermes.yml \
   up -d --no-build --force-recreate hermes
 docker logs hermes-agent 2>&1 | grep 'haven dependency guard' || echo 'guard: no findings'
 ./doctor.sh
@@ -654,7 +653,7 @@ Referenced by name only; values live in `.env`, which is gitignored.
 | `HERMES_DISABLE_LAZY_INSTALLS` | image `ENV` | `1` stops Hermes' PM from installing optional extras at runtime into a dependency generation on the data volume, which boot would then load as code (#331). |
 | `HAVEN_HERMES_DEPENDENCY_GUARD` | `hermes/docker-compose.hermes.yml` → `hermes/dependency-guard.py` (image `CMD`) | Default `enforce`: Hermes refuses to start when the committed dependency selection is outside `/opt/hermes-agent`. `warn` is a rollback-only override that logs and starts. Any other value enforces. |
 | `HERMES_HOME` | image `ENV` | Pins runtime dependency state (incl. the venv generation `.leases`) to the data volume `/root/.hermes`. Must never be `/opt/hermes-agent`, which is read-only to the runtime uid. |
-| `HAVEN_UID` | `docker-compose.hermes.yml`, `docker-compose.yml` (status `user:`), `openhands/docker-compose.openhands.yml` (`SANDBOX_USER_ID`), `hermes/Dockerfile`, `install.sh`, `doctor.sh` | Dedicated non-root uid. Drives the Hermes container uid, the status-container `user:`, and the OpenHands sandbox uid, so the whole stack runs as that account. Unset keeps today's behaviour: the login account's uid. Set by the account migration. |
+| `HAVEN_UID` | `docker-compose.hermes.yml`, `docker-compose.yml` (status `user:`), `hermes/Dockerfile`, `install.sh`, `doctor.sh` | Dedicated non-root uid. Drives the Hermes container uid, the status-container `user:`, and the OpenHands sandbox uid, so the whole stack runs as that account. Unset keeps today's behaviour: the login account's uid. Set by the account migration. |
 | `HAVEN_GID` | `docker-compose.hermes.yml`, `hermes/Dockerfile`, `install.sh` | Group id matching `HAVEN_UID`. Unset keeps the login account's gid. |
 | `HAVEN_DATA_DIR` | `docker-compose.yml`, `hermes/docker-compose.hermes.yml`, `scripts/lib/haven-env.sh` | Host data root. `hermes_data/`, `webui_data/` and `ollama_data/` live under it, names unchanged. The helper default is the repo directory; the compose bind source is fail-closed (`${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/hermes_data`), so compose refuses to parse unless the installer has exported it. |
 | `OPENROUTER_API_KEY` | container env, and each profile's own `.env` | Model provider for agent work. Each board-running profile (default, builder, reviewer) also needs `OPENROUTER_API_KEY` in its own profile `.env` under `hermes_data/` (e.g. `hermes_data/.env`, `hermes_data/profiles/builder/.env`, `hermes_data/profiles/reviewer/.env`); a profile without it stalls its board. |

@@ -719,7 +719,6 @@ run_migration() {
       log "Stopping the running stack (down, never -v)..."
       docker compose -p haven --env-file "$stop_env" --project-directory "$FROM" \
         -f "${FROM}/docker-compose.yml" \
-        -f "${FROM}/openhands/docker-compose.openhands.yml" \
         -f "${FROM}/hermes/docker-compose.hermes.yml" down \
         || die 1 "could not stop the stack; refusing to migrate while it runs"
     else
