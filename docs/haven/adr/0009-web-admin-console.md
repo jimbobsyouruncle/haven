@@ -147,7 +147,7 @@ theirs.
 
 | Control | Setting |
 | --- | --- |
-| Endpoint | `GET`/`POST /auth/reauth` on the auth service, reached through the existing `/auth*` route on the apex host |
+| Endpoint | `GET`/`POST /auth/reauth` on the auth service, reached through the existing `/auth*` route on the apex host, and on `admin.` through the `handle` that also serves `/auth/admin-*` (#472) |
 | Proof | Server-side: the session's freshness is held in the auth service's memory, keyed by a hash of the session cookie. The browser gets no new cookie |
 | Window | `HAVEN_AUTH_REAUTH_WINDOW` seconds, default 300, and never past the session cookie's own expiry |
 | Checks | A valid `haven_auth` session, an `Origin` of exactly the apex or `admin.` host (a missing or other origin is refused with 403), then the login rate limiter and the same bcrypt check as login |
@@ -176,6 +176,18 @@ console bug or a request that skipped the console's check, not against a
 compromised `haven-admin`, which can write any number. That residual is inside
 the existing trust consequence (control of `haven-admin`). Closing it needs a
 value signed by the auth service and verified by the agent, a separate decision.
+
+**In-page prompt (#472).** When the window is closed the console shows a password
+form instead of a text refusal: up front on the archive confirmation and set-password
+pages, and as the 403 answer to a refused action. The form posts to `/auth/reauth` on
+the admin host, which Caddy sends to the auth service after the `haven_auth` gate and
+before `/verify-admin`, as for `/auth/admin-*`. The console never receives, logs or
+stores the password. Its own `/auth/reauth` is a 404. The auth service's checks are
+unchanged (Origin, session, rate limit, bcrypt), and so are the console's Origin and
+CSRF checks, the freshness check on every `FRESH_PATHS` POST and the agent's check.
+With script the prompt posts with `fetch` and keeps what was typed; without it the
+form posts normally and the auth service redirects back. The refused action is not
+replayed: the owner repeats it once the window is open.
 
 ### App credentials: reveal and reset
 

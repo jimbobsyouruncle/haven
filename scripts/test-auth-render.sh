@@ -214,7 +214,7 @@ wildcard_block() {  # FILE -> the https://*.{$TLS_DOMAIN} site
 admin_route_expected="$(printf '%s\n' \
   '		@haven_admin host admin.{$TLS_DOMAIN}' \
   '		handle @haven_admin {' \
-  '			handle /auth/admin-* {' \
+  '			handle /auth/admin-* /auth/reauth {' \
   '				reverse_proxy auth:8080' \
   '			}' \
   '			handle {' \
@@ -275,8 +275,9 @@ if [[ "$(printf '%s\n' "$admin_handle" | grep -c 'uri /verify-admin')" == 1 ]] &
    ! grep -qE 'uri /verify$' <<<"$admin_handle" &&
    [[ "$(printf '%s\n' "$admin_handle" | grep -c 'handle /auth/admin-\*')" == 1 ]] &&
    [[ "$(grep -c 'uri /verify-admin' "$WORK/on")" == 1 ]] &&
-   [[ "$(grep -c 'handle /auth/admin-' "$WORK/on")" == 1 ]]; then
-  pass "the admin route requires /verify-admin; only /auth/admin-* skips it, and only on the admin host"
+   [[ "$(grep -c 'handle /auth/admin-' "$WORK/on")" == 1 ]] &&
+   [[ "$(grep -c '/auth/reauth' <<<"$(grep -v '^[[:space:]]*#' "$WORK/on")")" == 1 ]]; then
+  pass "the admin route requires /verify-admin; only /auth/admin-* and /auth/reauth skip it, and only on the admin host"
 else
   fail "the admin route is not gated by /verify-admin as designed"
   printf '%s\n' "$admin_handle" >&2
