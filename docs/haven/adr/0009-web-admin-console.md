@@ -331,6 +331,49 @@ the session to a device. The owner parked it in
 [#426](https://github.com/jimbobsyouruncle/haven/issues/426). It is not part of
 epic #345.
 
+### Status page data source
+
+Amendment of 2026-12-20 (#440, owner rescope: a Status page replaces the
+Dashboard). The console's Status page shows what `status.<TLS_DOMAIN>` shows. The
+console reads it from the status service over the network instead of through the
+agent.
+
+- **Network.** The `status` service joins `admin-net` in the admin overlay. The
+  console's only network peers become Caddy and the status service. The
+  console reads `GET http://status:8088/status/api` (the JSON the status
+  service has already redacted) and posts `POST /status/diagnostic`, nothing
+  else. No other route, method or service is added, there is still no Docker
+  socket in the console, and `admin-net` stays `internal`, so there is still no
+  route off the host.
+- **Console side.** One `GET` per page load with a 3 second timeout and a 1 MiB
+  cap, over a plain `http.client` connection (no redirects, no proxy
+  settings). The reply is untrusted: every value is type-checked, length-capped,
+  passed through the console's existing masking and HTML-escaped. A timeout,
+  refusal, bad status code, oversize or malformed reply shows a "Status
+  unavailable" section with a fixed reason and never the service's own text.
+- **Diagnostic download.** A console `POST /diagnostic` needs the exact
+  `Origin` and the CSRF token, like every other console `POST`. The console then
+  posts to the status service and returns the file with `Cache-Control:
+  no-store` and a filename it chooses. The bundle holds the same content the
+  status page shows (services, checks, jobs, recent errors and log tails) and is
+  masked again by the console. It needs no password re-entry because it changes
+  nothing and exposes nothing the page does not.
+- **What this adds to the trust boundary.** The status service is reachable from
+  the console, and the console's port is now reachable from the status service,
+  as it already is from Caddy. Docker network membership gives no per-port
+  control. The status service already holds a read-only Docker socket (itself
+  host-equivalent), so a compromised status service could already do more than
+  call the console. It could now also send requests to the console that skip
+  Caddy's login, admin-session and re-entry checks, because it can forge the
+  headers Caddy sets. The console's Origin and CSRF checks do not stop a caller
+  that controls both sides. This needs the owner's explicit decision before the
+  change merges. The status service holds no secrets, reads no user content and
+  runs only its reviewed source (read-only bind mount). A console-side secret
+  shared with Caddy would close the gap and is not part of this change.
+- **Rollback.** Remove the overlay's `status` network entry. The console's Status
+  page then shows "Status unavailable". `status.<TLS_DOMAIN>` is unchanged by
+  this amendment.
+
 ### Concurrency and audit
 
 One write operation runs at a time. The agent and `persona-reconcile.sh` share
