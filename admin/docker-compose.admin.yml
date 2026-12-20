@@ -20,7 +20,8 @@
 #     published port. The only bind mounts are the app source (read-only) and
 #     the agent's socket directory (read-only; connecting to a Unix socket
 #     needs no write access to the mount).
-#   - One internal network shared with Caddy only: no route off the host.
+#   - One internal network shared with Caddy and the status service only (the
+#     console reads its JSON and posts its diagnostic, #440): no route off the host.
 # ---------------------------------------------------------------------------
 services:
   haven-admin:
@@ -61,6 +62,7 @@ services:
       TLS_DOMAIN: ${TLS_DOMAIN:?TLS_DOMAIN must be set - the console is served only over HTTPS}
       HAVEN_ADMIN_PORT: "8090"
       HAVEN_ADMIN_SOCKET: /run/haven-admin/agent.sock
+      HAVEN_ADMIN_STATUS: status:8088
       PYTHONDONTWRITEBYTECODE: "1"
     user: "${HAVEN_ADMIN_UID:?HAVEN_ADMIN_UID must be set - run ./install.sh}:${HAVEN_ADMIN_GID:?HAVEN_ADMIN_GID must be set - run ./install.sh}"
     read_only: true
@@ -91,10 +93,15 @@ services:
       - default
       - admin-net
 
-  # The hub shows its System health link only when this overlay is in use.
+  # The hub shows its System health link only when this overlay is in use. The
+  # status service also joins the admin network so the console can read its JSON
+  # and post its diagnostic (#440, ADR-0009). It stays on its own network too.
   status:
     environment:
       HAVEN_ADMIN_CONSOLE: "1"
+    networks:
+      - default
+      - admin-net
 
 networks:
   # internal: no route off the host, no LAN, no internet.

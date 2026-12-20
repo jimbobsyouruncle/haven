@@ -139,8 +139,14 @@ assert all(v["read_only"] and not v["bind"]["create_host_path"] for v in mounts.
 assert mounts["/run/haven-admin"]["source"].endswith("/data/admin-agent")
 assert not any("docker.sock" in json.dumps(v) for v in admin["volumes"])
 assert "secrets" not in admin and admin["environment"]["TLS_DOMAIN"] == "example.test"
-assert {"default", "admin-net"} <= set(spec["services"]["proxy"]["networks"])'; then
-    pass "Compose runs haven-admin as its own UID/GID, read-only, no capabilities, no socket or ports, on the internal network shared with the proxy only"
+assert {"default", "admin-net"} <= set(spec["services"]["proxy"]["networks"])
+assert admin["environment"]["HAVEN_ADMIN_STATUS"] == "status:8088"
+# #440: the status service is the one new peer; nothing else is on admin-net.
+members = {n for n, v in spec["services"].items() if "admin-net" in (v.get("networks") or {})}
+assert members == {"haven-admin", "proxy", "status"}, members
+assert set(spec["services"]["status"]["networks"]) == {"default", "admin-net"}
+assert not spec["services"]["status"].get("ports")'; then
+    pass "Compose runs haven-admin as its own UID/GID, read-only, no capabilities, no socket or ports, on the internal network shared with the proxy and the status service only"
   else
     fail "Compose does not keep haven-admin inside the ADR-0009 boundary"
   fi

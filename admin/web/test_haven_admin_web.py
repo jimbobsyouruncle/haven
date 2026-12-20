@@ -7,6 +7,7 @@ a temporary directory. No root, Docker, Caddy or network beyond loopback.
     python3 -B admin/web/test_haven_admin_web.py
 """
 import http.client
+import http.server
 import importlib.machinery
 import importlib.util
 import json
@@ -77,13 +78,56 @@ class FakeAgent(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         super().__init__(path, Handler)
 
 
+FIXTURE = json.loads((HERE / "fixtures" / "status_api.json").read_text(encoding="utf-8"))
+DIAGNOSTIC = ("=" * 20 + "\n  haven DIAGNOSTIC BUNDLE\n" + "=" * 20 + "\ngenerated : 2026-12-20 09:30:12 UTC\n"
+              "  [WARN] Hermes Agent  slow\n  [hermes-agent] ERROR request_failed password=hunter2hunter2\n")
+
+
+class FakeStatus(http.server.ThreadingHTTPServer):
+    """The status service: records every request, answers from `api` and `diagnostic`."""
+    daemon_threads = True
+
+    def __init__(self):
+        self.requests = []
+        self.api = {"code": 200, "type": "application/json; charset=utf-8", "body": json.dumps(FIXTURE).encode(), "delay": 0}
+        self.diagnostic = {"code": 200, "type": "text/plain; charset=utf-8", "body": DIAGNOSTIC.encode(),
+                           "extra": {"Content-Disposition": 'attachment; filename="../../evil.sh"'}}
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def answer(self):
+                outer.requests.append((self.command, self.path))
+                spec = outer.api if self.path == "/status/api" else outer.diagnostic
+                time.sleep(spec.get("delay", 0))
+                self.send_response(spec["code"])
+                self.send_header("Content-Type", spec["type"])
+                self.send_header("Content-Length", str(len(spec["body"])))
+                for key, value in spec.get("extra", {}).items():
+                    self.send_header(key, value)
+                self.end_headers()
+                try:
+                    self.wfile.write(spec["body"])
+                except OSError:
+                    pass
+
+            do_GET = do_POST = answer
+
+        super().__init__(("127.0.0.1", 0), Handler)
+
+
 class ConsoleTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.socket_path = os.path.join(self.tmp.name, "agent.sock")
         self.agent = FakeAgent(self.socket_path)
         threading.Thread(target=self.agent.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-        self.server = web.Server(("127.0.0.1", 0), DOMAIN, self.socket_path)
+        self.status = FakeStatus()
+        threading.Thread(target=self.status.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.server = web.Server(("127.0.0.1", 0), DOMAIN, self.socket_path,
+                                 ("127.0.0.1", self.status.server_address[1]))
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
 
     def tearDown(self):
@@ -91,12 +135,14 @@ class ConsoleTests(unittest.TestCase):
         self.server.server_close()
         self.agent.shutdown()
         self.agent.server_close()
+        self.status.shutdown()
+        self.status.server_close()
         self.tmp.cleanup()
 
     def personas(self, *entries):
         self.agent.reply = {"ok": True, "result": {"personas": list(entries)}}
 
-    def get(self, path="/", method="GET", headers=None, body=None):
+    def get(self, path="/personas", method="GET", headers=None, body=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
         try:
             conn.request(method, path, body=body, headers=headers or {})
@@ -156,7 +202,7 @@ class ConsoleTests(unittest.TestCase):
                                                     last_apply={"op": "set_internet", "state": "failed",
                                                                 "finished": "2026-12-17T10:00:00Z"}),
                       persona("paused", apps=(), routes=()))
-        status, headers, body = self.get("/?persona=research")
+        status, headers, body = self.get("/personas?persona=research")
         self.assertEqual(status, 200)
         self.assertIn('href="https://research-hermes.example.test/"', body)
         self.assertNotIn("assistant-files.example.test", body)
@@ -167,16 +213,16 @@ class ConsoleTests(unittest.TestCase):
         for flag in ("Secure", "HttpOnly", "SameSite=Lax", "Path=/"):
             self.assertIn(flag, cookie)
         # The remembered persona is chosen on the next visit, without a new cookie.
-        _, headers, body = self.get("/", headers={"Cookie": "a=b; haven_admin_persona=research"})
+        _, headers, body = self.get("/personas", headers={"Cookie": "a=b; haven_admin_persona=research"})
         self.assertIn('href="https://research-hermes.example.test/"', body)
         self.assertEqual(self.persona_cookie(headers), [])
         # Unknown, reserved or malformed choices fall back to the first persona.
-        for path, cookie in (("/?persona=nobody", ""), ("/", "haven_admin_persona=../x"),
-                             ("/?persona=%3Cb%3E", "haven_admin_persona=nobody")):
+        for path, cookie in (("/personas?persona=nobody", ""), ("/personas", "haven_admin_persona=../x"),
+                             ("/personas?persona=%3Cb%3E", "haven_admin_persona=nobody")):
             _, headers, body = self.get(path, headers={"Cookie": cookie})
             self.assertIn("assistant-files.example.test", body)
             self.assertEqual(self.persona_cookie(headers), [])
-        _, _, body = self.get("/?persona=paused")
+        _, _, body = self.get("/personas?persona=paused")
         self.assertIn("This persona is disabled", body)
 
     def test_all_displayed_values_escaped(self):
@@ -186,7 +232,7 @@ class ConsoleTests(unittest.TestCase):
         hostile["routes"].append({"app": HOSTILE, "host": "assistant-x"})
         hostile["routes"].append({"app": "web", "host": '"><img src=x onerror=alert(1)>'})
         self.personas(hostile, {"persona": HOSTILE, "error": HOSTILE}, {"persona": None, "error": HOSTILE})
-        _, _, body = self.get("/?persona=assistant")
+        _, _, body = self.get("/personas?persona=assistant")
         self.assertNotIn("<script>alert", body)
         self.assertNotIn("<img", body)
         self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;", body)
@@ -219,16 +265,16 @@ class ConsoleTests(unittest.TestCase):
 
     def test_methods_and_paths(self):
         for method in ("PUT", "PATCH", "DELETE", "OPTIONS"):
-            status, headers, _ = self.get("/", method=method)
+            status, headers, _ = self.get("/personas", method=method)
             self.assertEqual((status, headers.get("Allow")), (405, "GET, HEAD, POST"), method)
         for path in ("/", "/job", "/create/", "/static/console.js"):
             self.assertEqual(self.post(path, [("persona", "research")])[0], 404, path)
         self.assertEqual(self.get("/static/../etc/passwd")[0], 404)
         self.assertEqual(self.get("/favicon.ico")[0], 404)
         self.assertEqual(self.agent.requests, [])
-        self.get("/", headers={"X-Forwarded-For": "192.0.2.7"})
-        self.get("/", headers={"X-Forwarded-For": "192.0.2.7, 198.51.100.1"})
-        self.get("/", method="HEAD")
+        self.get("/personas", headers={"X-Forwarded-For": "192.0.2.7"})
+        self.get("/personas", headers={"X-Forwarded-For": "192.0.2.7, 198.51.100.1"})
+        self.get("/personas", method="HEAD")
         self.assertEqual([r for r in self.agent.requests if r["op"] == "list"],
                          [{"op": "list", "client": "192.0.2.7"}, {"op": "list"}, {"op": "list"}])
 
@@ -246,7 +292,7 @@ class ConsoleTests(unittest.TestCase):
         # Caddy sets no-referrer, which makes browsers send "Origin: null" on
         # POST; the page's meta policy restores the real Origin for its own forms.
         self.assertEqual(headers["Referrer-Policy"], "same-origin")
-        _, _, body = self.get("/")
+        _, _, body = self.get("/personas")
         self.assertIn('name="viewport"', body)
         self.assertIn('<meta name="referrer" content="same-origin">', body)
         self.assertNotIn("<style", body)
@@ -288,7 +334,7 @@ class ConsoleTests(unittest.TestCase):
         self.agent.replies["job"] = {"ok": True, "result": {"op": "doctor", "state": "succeeded", "steps": [],
                                                            "persona": None, "result": DOCTOR_RESULT}}
         self.agent.replies["status"] = {"ok": True, "result": persona("research")}
-        pages = ["/", "/?persona=lab", "/system", f"/job?id={JOB}", "/disable?persona=research",
+        pages = ["/", "/status", "/personas", "/personas?persona=lab", "/system", f"/job?id={JOB}", "/disable?persona=research",
                  "/app-disable?persona=research&app=files", "/archive?persona=lab"]
         for path in pages:
             _, _, body = self.get(path)
@@ -312,9 +358,9 @@ class ConsoleTests(unittest.TestCase):
         return re.findall(r'<a class="nav-link[^"]*" href="([^"]*)" aria-current="page"', body)
 
     def test_every_page_renders_in_the_shell_with_one_current_item(self):
-        expected = {"/": "/", "/?persona=lab": "/", "/system": "/system",
-                    f"/job?id={JOB}": "/?persona=research", "/disable?persona=research": "/?persona=research",
-                    "/archive?persona=lab": "/?persona=lab"}
+        expected = {"/": "/status", "/status": "/status", "/personas": "/personas", "/personas?persona=lab": "/personas", "/system": "/system",
+                    f"/job?id={JOB}": "/personas?persona=research", "/disable?persona=research": "/personas?persona=research",
+                    "/archive?persona=lab": "/personas?persona=lab"}
         self.shell_pages()
         for path, want in expected.items():
             self.agent.replies["status"] = {"ok": True, "result": persona("lab", apps=()) if "lab" in path
@@ -324,29 +370,33 @@ class ConsoleTests(unittest.TestCase):
             for part in ('<nav id="nav" class="sidebar" aria-label="Console">', '<main id="content" tabindex="-1">',
                          'class="topbar"', 'class="page-header"', "admin.example.test"):
                 self.assertIn(part, body, (path, part))
-            for label in ("Dashboard", "Personas", "Create persona", "Shared services", "System health"):
+            for label in ("Status", "Personas", "Create persona", "Shared services", "System health"):
                 self.assertIn(f"<span>{label}</span>", body, (path, label))
             current = self.current_items(body)
             # A persona's pages mark that persona item (aria-current="true"), never a second "page" item.
-            self.assertEqual(current, [want] if want in ("/", "/system") else [], path)
+            self.assertEqual(current, [want] if want in ("/status", "/personas", "/system") else [], path)
         _, _, body = self.get("/system")
         self.assertEqual(self.current_items(body), ["/system"])
-        _, _, body = self.get("/")
-        self.assertEqual(self.current_items(body), ["/"])
+        _, _, body = self.get("/personas")
+        self.assertEqual(self.current_items(body), ["/personas"])
+        _, _, body = self.get("/status")
+        self.assertEqual(self.current_items(body), ["/status"])
+        self.assertLess(body.index('href="/status"'), body.index('href="/personas"'))
+        self.assertNotIn("<span>Dashboard</span>", body)
         self.agent.replies["status"] = {"ok": True, "result": persona("lab", apps=())}
         _, _, body = self.get("/archive?persona=lab")
-        self.assertIn('href="/?persona=lab" aria-current="true"', body)
+        self.assertIn('href="/personas?persona=lab" aria-current="true"', body)
         _, _, body = self.get(f"/job?id={JOB}")
-        self.assertIn('href="/?persona=research" aria-current="true"', body)
+        self.assertIn('href="/personas?persona=research" aria-current="true"', body)
 
     def test_sidebar_has_one_item_per_persona_and_a_skip_link_first(self):
         self.shell_pages()
-        for path in ("/", "/system", f"/job?id={JOB}", "/disable?persona=research"):
+        for path in ("/", "/personas", "/system", f"/job?id={JOB}", "/disable?persona=research"):
             _, _, body = self.get(path)
             self.assertIn('class="nav-link sub', body)
             self.assertEqual(body.count('class="nav-link sub'), 2, path)
-            self.assertIn('href="/?persona=research"', body)
-            self.assertIn('href="/?persona=lab"', body)
+            self.assertIn('href="/personas?persona=research"', body)
+            self.assertIn('href="/personas?persona=lab"', body)
             first_link = body.index("<a ")
             self.assertTrue(body[first_link:].startswith('<a class="skip" href="#content">Skip to content</a>'), path)
             self.assertEqual(body.index('id="content"') > body.index('class="skip"'), True)
@@ -358,7 +408,7 @@ class ConsoleTests(unittest.TestCase):
         self.agent.reply = {"ok": True, "result": {"personas": [
             persona("research"), persona(HOSTILE), persona("bad<b>", error="x"), {"persona": "x" * 40}]}}
         self.agent.replies["status"] = {"ok": True, "result": persona("research")}
-        for path in ("/", "/system", "/disable?persona=research"):
+        for path in ("/", "/personas", "/system", "/disable?persona=research"):
             _, _, body = self.get(path)
             self.assertEqual(body.count('class="nav-link sub'), 1, path)
             self.assertNotIn("<script>alert", body)
@@ -370,7 +420,7 @@ class ConsoleTests(unittest.TestCase):
         _, _, body = self.get(f"/job?id={JOB}")
         self.assertEqual(body.count('class="nav-link sub'), 1)
         self.assertNotIn('class="nav-link sub is-selected', body)
-        self.assertEqual(self.current_items(body), ["/"])
+        self.assertEqual(self.current_items(body), ["/personas"])
         self.agent.shutdown()
         self.agent.server_close()
         os.unlink(self.socket_path)
@@ -397,7 +447,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_forms_render_with_csrf_and_catalog(self):
         self.personas(persona("assistant"), persona("paused", apps=(), routes=()))
-        _, headers, body = self.get("/")
+        _, headers, body = self.get("/personas")
         [csrf] = [c for c in headers["cookies"] if c.startswith("__Host-haven_admin_csrf=")]
         token = csrf.split(";")[0].split("=", 1)[1]
         for flag in ("Path=/", "Secure", "HttpOnly", "SameSite=Strict"):
@@ -420,11 +470,11 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('name="internet" value="on"', body)
         self.assertIn("Turn internet on", body)
         # A valid token cookie is reused, not replaced.
-        _, headers, body = self.get("/", headers={"Cookie": f"__Host-haven_admin_csrf={TOKEN}"})
+        _, headers, body = self.get("/personas", headers={"Cookie": f"__Host-haven_admin_csrf={TOKEN}"})
         self.assertEqual([c for c in headers["cookies"] if "csrf" in c], [])
         self.assertEqual(self.token_from(body), TOKEN)
         # A disabled persona gets only the re-enable form, with no app ticked.
-        _, _, body = self.get("/?persona=paused")
+        _, _, body = self.get("/personas?persona=paused")
         self.assertNotIn("<h3>Change paused</h3>", body)
         self.assertIn("<h3>Re-enable paused</h3>", body)
         self.assertIn('action="/enable"', body)
@@ -432,7 +482,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn('href="/disable?', body)
         # Without the catalog there is no form to send.
         self.agent.replies["catalog"] = {"ok": False, "error": "internal", "message": "no catalog"}
-        _, _, body = self.get("/")
+        _, _, body = self.get("/personas")
         self.assertNotIn('action="/create"', body)
         self.assertNotIn('action="/apps"', body)
         self.assertIn("catalog is not available", body)
@@ -549,7 +599,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_lifecycle_controls_render(self):
         self.lifecycle_agent()
-        _, _, body = self.get("/?persona=assistant")
+        _, _, body = self.get("/personas?persona=assistant")
         self.assertIn('href="/disable?persona=assistant"', body)
         self.assertIn('href="/app-disable?persona=assistant&amp;app=files"', body)
         self.assertIn('href="/app-disable?persona=assistant&amp;app=hermes"', body)
@@ -715,7 +765,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("<h1>Archived personas</h1>", body)
         self.assertEqual(self.writes(), [])
         # The dashboard sidebar offers the page too.
-        _, _, home = self.get("/")
+        _, _, home = self.get("/personas")
         self.assertIn('href="/archives"', home)
 
     def test_archives_page_lists_rows_with_rehydrate_and_a_disabled_delete(self):
@@ -840,7 +890,7 @@ class ConsoleTests(unittest.TestCase):
         self.personas(persona("test", apps=()))
         _, _, body = self.get(f"/job?id={JOB}")
         self.assertIn("test is back and <strong>disabled</strong>", body)
-        self.assertIn('href="/?persona=test"', body)
+        self.assertIn('href="/personas?persona=test"', body)
         self.assertIn("Re-enable", body)
         self.assertIn("Move the archive&#x27;s data and declaration back", body)
         self.assertNotIn("status", [r["op"] for r in self.agent.requests])
@@ -856,10 +906,10 @@ class ConsoleTests(unittest.TestCase):
 
     def test_archive_offered_only_for_a_disabled_persona(self):
         self.lifecycle_agent()
-        _, _, body = self.get("/?persona=assistant")
+        _, _, body = self.get("/personas?persona=assistant")
         self.assertNotIn("/archive?", body)
         self.lifecycle_agent(apps=())
-        _, _, body = self.get("/?persona=assistant")
+        _, _, body = self.get("/personas?persona=assistant")
         self.assertIn('href="/archive?persona=assistant"', body)
         # The page links to the confirmation; it never posts an archive itself.
         self.assertNotIn('action="/archive"', body)
@@ -936,17 +986,17 @@ class ConsoleTests(unittest.TestCase):
 
     def test_credential_buttons_only_for_a_persona_with_files(self):
         self.credential_agent()
-        _, _, body = self.get("/?persona=assistant")
+        _, _, body = self.get("/personas?persona=assistant")
         self.assertIn('action="/credential-reveal"', body)
         self.assertIn('action="/credential-reset"', body)
         self.assertIn("Reveal password", body)
         self.assertIn("Reset password", body)
         self.assertNotIn(self.PW, body)
         self.credential_agent(apps=("hermes",))
-        _, _, body = self.get("/?persona=assistant")
+        _, _, body = self.get("/personas?persona=assistant")
         self.assertNotIn("/credential-", body)
         self.credential_agent(apps=())
-        _, _, body = self.get("/?persona=assistant")
+        _, _, body = self.get("/personas?persona=assistant")
         self.assertNotIn("/credential-", body)
 
     def test_credential_csrf_and_origin_refused_before_the_agent(self):
@@ -1010,7 +1060,7 @@ class ConsoleTests(unittest.TestCase):
             self.assertNotIn("<script", body.split("</head>")[1])
             self.assertNotIn(self.PW, "".join(headers.get("cookies", [])) + str(headers))
         # The password is in the response to the POST only: not in a later page or in the job view.
-        for later in ("/", "/?persona=assistant", "/system", f"/job?id={JOB}"):
+        for later in ("/", "/personas?persona=assistant", "/system", f"/job?id={JOB}"):
             self.assertNotIn(self.PW, self.get(later)[2])
 
     def test_credential_value_is_escaped_and_checked(self):
@@ -1067,7 +1117,7 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(self.get("/credential-set?" + query)[0], 400, query)
         # Offered on the persona page and after an apply that left files enabled.
         self.credential_agent()
-        self.assertIn("/credential-set?persona=assistant", self.get("/?persona=assistant")[2])
+        self.assertIn("/credential-set?persona=assistant", self.get("/personas?persona=assistant")[2])
         self.agent.replies["job"] = {"ok": True, "result": {"id": JOB, "op": "set_apps", "persona": "assistant",
                                      "state": "succeeded", "steps": [], "message": "Completed."}}
         self.assertIn("Set FileBrowser password", self.get(f"/job?id={JOB}")[2])
@@ -1182,7 +1232,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("about six months", body)
         self.assertIn(f'href="{web.ARCHIVE_GUIDE}"', body)
         self.assertNotIn("The declaration is saved only after", body)
-        self.assertIn('<a href="/">Back to the console</a>', body)
+        self.assertIn('<a href="/personas">Back to the console</a>', body)
         # The archived persona has no status to fetch.
         self.assertNotIn("status", [r.get("op") for r in self.agent.requests])
         self.job("failed", [("archive", "failed", ["could not"])], message="A step failed.",
@@ -1194,7 +1244,7 @@ class ConsoleTests(unittest.TestCase):
     def test_archived_persona_leaves_the_dashboard(self):
         # After the job the agent no longer lists it; the old link falls back.
         self.personas(persona("other"))
-        _, _, body = self.get("/?persona=assistant")
+        _, _, body = self.get("/personas?persona=assistant")
         self.assertNotIn(">assistant<", body)
 
     # Hermes and internet (#386) -----------------------------------------------
@@ -1207,7 +1257,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_hermes_preselected_defaults_internet_on_with_warning(self):
         self.personas(persona("assistant"))
-        _, _, body = self.get("/?with=hermes")
+        _, _, body = self.get("/personas?with=hermes")
         form = self.create_section(body)
         self.assertIn('name="apps" value="hermes" checked', form)
         self.assertIn('name="internet" value="on" checked', form)
@@ -1218,7 +1268,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_other_creates_keep_internet_off(self):
         self.personas(persona("assistant"))
-        for path in ("/", "/?with=files", "/?with=nope", f"/?with={urllib.parse.quote(HOSTILE)}"):
+        for path in ("/personas", "/personas?with=files", "/personas?with=nope", f"/personas?with={urllib.parse.quote(HOSTILE)}"):
             _, _, body = self.get(path)
             form = self.create_section(body)
             self.assertIn('name="internet" value="off" checked', form, path)
@@ -1226,11 +1276,11 @@ class ConsoleTests(unittest.TestCase):
             self.assertNotIn('value="hermes" checked', form, path)
             self.assertIn("<p hidden", form, path)  # warning present for JavaScript, but hidden
             self.assertNotIn("<script>alert", body)
-        _, _, body = self.get("/?with=files")
+        _, _, body = self.get("/personas?with=files")
         self.assertIn('name="apps" value="files" checked', self.create_section(body))
         # The no-JavaScript fallback names the warning for a ticked Hermes.
         self.assertIn(f"<noscript><p class=\"hint warn\">If you pick Hermes: {self.WARNING}", self.create_section(body))
-        self.assertIn('href="/?with=hermes#create"', body)
+        self.assertIn('href="/personas?with=hermes#create"', body)
 
     def test_hermes_with_internet_off_is_accepted_and_warned_on_result(self):
         self.personas(persona("assistant"))
@@ -1254,13 +1304,13 @@ class ConsoleTests(unittest.TestCase):
 
     def test_persona_page_warns_beside_internet_button_only_with_hermes(self):
         self.personas(persona("assistant", internet=True))
-        _, _, body = self.get("/?persona=assistant")
+        _, _, body = self.get("/personas?persona=assistant")
         form = body.split('action="/internet"')[1].split("</form>")[0]
         self.assertIn(self.WARNING, form)
         self.assertIn("Turn internet off", form)
         self.assertIn('name="internet" value="off"', form)
         self.personas(persona("assistant", apps=("files",), internet=True))
-        _, _, body = self.get("/?persona=assistant")
+        _, _, body = self.get("/personas?persona=assistant")
         self.assertNotIn(self.WARNING, body.split('action="/internet"')[1].split("</form>")[0])
         # Turning internet off for Hermes is still allowed: the agent gets the unchanged request.
         self.agent.replies["set_internet"] = {"ok": True, "result": {"job": JOB}}
@@ -1299,7 +1349,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("<details open><summary>Output</summary><pre>&lt;script&gt;", body)
         self.assertNotIn("<script>alert", body)
         self.assertNotIn('http-equiv="refresh"', body)
-        self.assertIn('href="/?persona=research"', body)
+        self.assertIn('href="/personas?persona=research"', body)
 
     def test_job_success_shows_app_links(self):
         self.job("succeeded", [("provision", "succeeded", []), ("reconcile", "succeeded", []),
@@ -1440,9 +1490,255 @@ class ConsoleTests(unittest.TestCase):
     def test_dashboard_links_last_apply(self):
         self.personas(persona("assistant", last_apply={"id": JOB, "op": "set_apps", "state": "succeeded"}),
                       persona("other", last_apply={"id": "../x", "op": "set_apps", "state": "failed"}))
-        _, _, body = self.get("/")
+        _, _, body = self.get("/personas")
         self.assertIn(f'<a href="/job?id={JOB}">', body)
         self.assertNotIn("/job?id=../x", body)
+
+    # status page (#440) -----------------------------------------------------
+
+    def status_calls(self):
+        return [r for r in self.status.requests]
+
+    def agent_ops(self):
+        return [r.get("op") for r in self.agent.requests]
+
+    def test_status_page_renders_every_section_from_the_recorded_fixture(self):
+        self.personas(persona("assistant"), persona("paused", apps=(), routes=()))
+        self.agent.replies["deploy_status"] = {"ok": True, "result": {"state": "succeeded", "commit": "a" * 40,
+                                                                      "time": "2026-12-20T08:00:00Z"}}
+        self.agent.replies["backup_status"] = {"ok": True, "result": {"state": "ok", "age_hours": 5,
+                                                                      "last_success": "2026-12-20T04:00:00Z"}}
+        for path in ("/", "/status"):
+            status, headers, body = self.get(path)
+            self.assertEqual(status, 200, path)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.assertIn("<h1>Status</h1>", body)
+            self.assertIn("Running, but some checks need attention", body)
+            self.assertIn('class="banner status-warn"', body)
+            self.assertIn("Generated 2026-12-20 09:30:12 UTC", body)
+            for section in ("Services", "System checks", "Scheduled jobs: last run", "Recent errors", "Log tails",
+                            "Diagnostics"):
+                self.assertIn(f">{section}</h2>", body, (path, section))
+            for item in FIXTURE["services"] + FIXTURE["checks"] + FIXTURE["jobs"]:
+                self.assertIn(f"<strong>{web.e(item['name'])}</strong>", body, item["name"])
+                self.assertIn(web.e(item["detail"]), body, item["detail"])
+                if item["hint"]:
+                    self.assertIn(web.e(item["hint"]), body)
+            # The same states, as badges.
+            self.assertEqual(body.count('<span class="badge ok">ok</span>'), 6)
+            self.assertEqual(body.count('<span class="badge warn">warn</span>'), 4)
+            self.assertEqual(body.count('<span class="badge bad">fail</span>'), 1)
+            self.assertIn("[hermes-agent] ERROR request_failed: connection refused", body)
+            for name in FIXTURE["logs"]:
+                self.assertIn(f"{name}: last 40 lines</summary>", body)
+            self.assertIn("WARN slow response from provider", body)
+            self.assertIn('<form method="post" action="/diagnostic">', body)
+            self.assertIn('name="csrf" value="', body)
+            # Widgets at the top, each linking to its detail page.
+            self.assertLess(body.index("At a glance"), body.index("Services</h2>"))
+            self.assertIn('<a href="/personas"><strong>Personas</strong><span class="badge ok">1 enabled</span>'
+                          '<span class="meta">1 disabled</span>', body)
+            self.assertIn('<strong>Apps</strong><span class="badge ok">2 running</span><span class="meta">0 stopped</span>', body)
+            self.assertIn('<a href="/system"><strong>Last backup</strong><span class="badge ok">ok</span>'
+                          '<span class="meta">5 h ago</span>', body)
+            self.assertIn('<a href="/system"><strong>Last deploy</strong><span class="badge ok">succeeded</span>'
+                          f'<span class="meta">commit {"a" * 12}</span>', body)
+
+    def test_status_fixture_matches_what_the_status_service_renders(self):
+        spec = importlib.util.spec_from_file_location("status_app", HERE.parent.parent / "status" / "app.py")
+        status_app = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(status_app)
+        old = status_app.render_html(FIXTURE)
+        self.personas()
+        _, _, body = self.get("/status")
+        for item in FIXTURE["services"] + FIXTURE["checks"] + FIXTURE["jobs"]:
+            self.assertIn(status_app.html.escape(item["name"]), old)
+            self.assertIn(web.e(item["name"]), body)
+        self.assertIn(status_app._BANNER[FIXTURE["overall"]].split(" —")[0], old)
+        for key in ("generated", "overall", "services", "checks", "jobs", "logs", "errors"):
+            self.assertIn(key, FIXTURE)
+
+    def test_one_status_call_and_one_call_per_agent_read(self):
+        self.personas(persona("assistant"))
+        for path in ("/", "/status"):
+            self.agent.requests.clear()
+            self.status.requests.clear()
+            self.get(path)
+            self.assertEqual(self.status_calls(), [("GET", "/status/api")], path)
+            self.assertEqual(sorted(self.agent_ops()), ["backup_status", "deploy_status", "list"], path)
+
+    def test_status_page_when_the_status_service_is_down(self):
+        self.personas(persona("assistant"))
+        self.status.shutdown()
+        self.status.server_close()
+        status, _, body = self.get("/status")
+        self.assertEqual(status, 200)
+        self.assertIn("Status unavailable</h2>", body)
+        self.assertIn("The status service could not be reached.", body)
+        self.assertIn("<strong>Personas</strong>", body)
+        self.assertNotIn(">Services</h2>", body)
+        self.assertNotIn("/diagnostic", body)
+        self.assertEqual(self.current_items(body), ["/status"])
+
+    def test_status_page_when_the_status_service_is_slow_or_wrong(self):
+        self.personas(persona("assistant"))
+        cases = [
+            ({"delay": 1.5}, "did not answer in time"),
+            ({"code": 500, "body": b"Traceback password=hunter2hunter2"}, "answered HTTP 500"),
+            ({"code": 302, "body": b""}, "answered HTTP 302"),
+            ({"body": b"x" * (web.MAX_STATUS + 1)}, "sent too much data"),
+            ({"body": b"not json"}, "invalid response"),
+            ({"body": b"[1, 2]"}, "invalid response"),
+            ({"body": json.dumps({"overall": "great"}).encode()}, "invalid response"),
+            ({"type": "text/html", "body": json.dumps(FIXTURE).encode()}, "invalid response"),
+            ({"body": b"[" * 100000}, "invalid response"),
+        ]
+        old = web.STATUS_TIMEOUT
+        web.STATUS_TIMEOUT = 0.3
+        try:
+            for change, reason in cases:
+                self.status.api = dict({"code": 200, "type": "application/json", "body": b"{}", "delay": 0}, **change)
+                started = time.monotonic()
+                status, _, body = self.get("/")
+                self.assertLess(time.monotonic() - started, 1.4, reason)
+                self.assertEqual(status, 200, reason)
+                self.assertIn("Status unavailable</h2>", body, reason)
+                self.assertIn(reason, body)
+                self.assertNotIn("hunter2", body)
+                self.assertNotIn("Traceback", body)
+                self.assertIn("<strong>Apps</strong>", body, reason)
+        finally:
+            web.STATUS_TIMEOUT = old
+
+    def test_status_page_widgets_say_unknown_when_an_agent_read_fails(self):
+        self.personas(persona("assistant"))
+        self.agent.replies["deploy_status"] = {"ok": False, "error": "x", "message": "deploy read failed"}
+        self.agent.replies["backup_status"] = b"not json"
+        status, _, body = self.get("/status")
+        self.assertEqual(status, 200)
+        self.assertEqual(body.count('<span class="badge muted">unknown</span>'), 2)
+        self.assertIn(">Services</h2>", body)
+        self.agent.replies["list"] = {"ok": False, "error": "x", "message": "list failed"}
+        self.agent.reply = {"ok": False, "error": "x", "message": "list failed"}
+        _, _, body = self.get("/status")
+        self.assertEqual(body.count('<span class="badge muted">unknown</span>'), 4)
+        self.assertIn(">Services</h2>", body)
+        self.assertEqual(body.count('class="nav-link sub'), 0)
+        self.agent.shutdown()
+        self.agent.server_close()
+        os.unlink(self.socket_path)
+        status, _, body = self.get("/status")
+        self.assertEqual(status, 200)
+        self.assertIn(">Services</h2>", body)
+        self.assertEqual(body.count('<span class="badge muted">unknown</span>'), 4)
+
+    def test_status_json_is_untrusted_escaped_masked_and_capped(self):
+        self.personas()
+        hostile = {"generated": HOSTILE, "overall": "fail",
+                   "services": [{"name": HOSTILE, "state": HOSTILE, "detail": f"{HOSTILE} password=hunter2hunter2",
+                                 "hint": "Authorization: Bearer abcdefghijklmnop0123"}, "junk", 7, None]
+                               + [{"name": f"svc{i}", "state": "ok", "detail": "d"} for i in range(500)],
+                   "checks": {"not": "a list"}, "jobs": [{"name": ["x"], "state": 5, "detail": {"a": 1}}],
+                   "logs": {HOSTILE: [f"{HOSTILE} API_TOKEN=supersecretvalue123", 5, None] + ["l" * 5000] * 200,
+                            **{f"log{i}": ["x"] for i in range(40)}},
+                   "errors": [{"source": HOSTILE, "line": "A1" * 20 + HOSTILE}] * 100 + ["junk", 3]}
+        self.status.api["body"] = json.dumps(hostile).encode()
+        status, _, body = self.get("/status")
+        self.assertEqual(status, 200)
+        self.assertNotIn("<script>alert", body)
+        self.assertNotIn("<img", body)
+        self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;", body)
+        for secret in SECRETS:
+            self.assertNotIn(secret, body)
+        self.assertEqual(body.count('<li class="row">'), web.MAX_ROWS - 2)  # first MAX_ROWS entries, 3 of them junk, plus the jobs row
+        self.assertEqual(body.count("</details>"), web.MAX_LOGS)
+        self.assertLessEqual(body.count("[<script"), 0)
+        self.assertEqual(body.count("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;]"), web.MAX_ERRORS)
+        self.assertNotIn("l" * 401, body)
+        self.assertIn('<span class="badge muted">unknown</span>', body)
+        self.assertIn('class="banner status-fail"', body)
+        self.assertNotIn("junk", body)
+        self.assertLess(len(body), 300_000)
+
+    def test_status_page_nothing_new_reaches_the_audit_log_or_agent(self):
+        self.personas(persona("assistant"))
+        self.get("/status")
+        self.assertEqual(self.writes(), [])
+        self.assertTrue(set(self.agent_ops()) <= {"list", "deploy_status", "backup_status"})
+
+    def test_old_dashboard_bookmarks_and_the_personas_page(self):
+        self.personas(persona("assistant"))
+        status, headers, _ = self.get("/?persona=assistant&with=hermes")
+        self.assertEqual((status, headers["Location"]), (303, "/personas?persona=assistant&with=hermes"))
+        self.assertEqual(self.status.requests, [])
+        status, _, body = self.get("/personas")
+        self.assertEqual(status, 200)
+        for part in ("Open a persona's apps", ">Personas</h2>", ">Create a persona</h2>", ">Shared Haven services</h2>"):
+            self.assertIn(part, body)
+        self.assertEqual(self.status.requests, [])
+        self.assertEqual(self.get("/dashboard")[0], 404)
+        self.assertEqual(self.get("/status/api")[0], 404)  # the console never proxies the service's own paths
+
+    # diagnostic download (#440) ------------------------------------------------
+
+    def test_diagnostic_post_downloads_a_masked_no_store_file(self):
+        status, headers, body = self.post("/diagnostic", [])
+        self.assertEqual(status, 200)
+        self.assertEqual(self.status.requests, [("POST", "/status/diagnostic")])
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertTrue(headers["Content-Type"].startswith("text/plain"))
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        import re
+        self.assertRegex(headers["Content-Disposition"], r'^attachment; filename="haven-diagnostic-\d{8}-\d{6}\.txt"$')
+        self.assertNotIn("evil", headers["Content-Disposition"])
+        self.assertIn("haven DIAGNOSTIC BUNDLE", body)
+        self.assertIn("ERROR request_failed", body)
+        self.assertNotIn("hunter2hunter2", body)
+        self.assertEqual(self.agent.requests, [])
+
+    def test_diagnostic_post_needs_the_origin_and_the_csrf_token_before_any_call(self):
+        for kwargs in ({"origin": None}, {"origin": "https://evil.example"}, {"origin": "null"},
+                       {"token": None}, {"token": "x" * 43}, {"cookie": ""},
+                       {"extra": {"Sec-Fetch-Site": "cross-site"}}):
+            status, headers, body = self.post("/diagnostic", [], **kwargs)
+            self.assertEqual(status, 403, kwargs)
+            self.assertNotIn("DIAGNOSTIC", body)
+        self.assertEqual(self.status.requests, [])
+        self.assertEqual(self.agent.requests, [])
+        status, _, _ = self.post("/diagnostic", [("extra", "1")])
+        self.assertEqual(status, 400)
+        self.assertEqual(self.get("/diagnostic")[0], 404)
+        self.assertEqual(self.get("/diagnostic", "HEAD")[0], 404)
+        self.assertEqual(self.status.requests, [])
+
+    def test_diagnostic_failures_show_the_status_page_with_a_fixed_reason(self):
+        self.personas(persona("assistant"))
+        for change, reason in (({"code": 500, "body": b"boom password=hunter2hunter2"}, "answered HTTP 500"),
+                               ({"type": "text/html", "body": b"<script>x</script>"}, "invalid response"),
+                               ({"body": b"x" * (web.MAX_STATUS + 1)}, "too much data")):
+            self.status.diagnostic = dict({"code": 200, "type": "text/plain", "body": b"x"}, **change)
+            status, headers, body = self.post("/diagnostic", [])
+            self.assertEqual(status, 502, reason)
+            self.assertIn(reason, body)
+            self.assertNotIn("hunter2", body)
+            self.assertNotIn("<script>x", body)
+            self.assertNotIn("Content-Disposition", headers)
+
+    def test_status_target_config(self):
+        self.assertEqual(web.status_target({}), ("status", 8088))
+        self.assertEqual(web.status_target({"HAVEN_ADMIN_STATUS": "status.internal:9000"}), ("status.internal", 9000))
+        for bad in ("", "status", "status:0", "status:70000", "http://status:8088", "st atus:1", "status:8088/x",
+                    "-x:80", "STATUS:80", "status:8088\n"):
+            with self.assertRaises(SystemExit, msg=bad):
+                web.status_target({"HAVEN_ADMIN_STATUS": bad})
+
+    def test_status_service_is_the_only_new_peer_and_calls_are_fixed(self):
+        # The console builds its status requests from fixed method/path pairs and one configured host.
+        source = (HERE / "haven_admin_web.py").read_text(encoding="utf-8")
+        self.assertEqual(sorted(set(__import__("re").findall(r'status_call\(\w+(?:\.\w+)*, "(\w+)", "([^"]+)"\)', source))),
+                         [("GET", "/status/api"), ("POST", "/status/diagnostic")])
+        for forbidden in ("urllib.request", "urlopen", "docker.sock", "requests."):
+            self.assertNotIn(forbidden, source)
 
 
 class ConfigTests(unittest.TestCase):

@@ -6,7 +6,7 @@ The owner's browser console from
 [#349](https://github.com/jimbobsyouruncle/haven/issues/349),
 [#350](https://github.com/jimbobsyouruncle/haven/issues/350) and
 [#388](https://github.com/jimbobsyouruncle/haven/issues/388): a persona
-dashboard and switcher, forms to create a persona, change its apps or
+status page, persona switcher, forms to create a persona, change its apps or
 internet setting, disable and re-enable it or one of its apps, archive a
 disabled persona, and a job view. The #350 and #388 changes are not deployed
 or verified on a host yet.
@@ -30,7 +30,8 @@ or verified on a host yet.
 - Runs as a dedicated non-root UID/GID with a read-only root filesystem, no
   capabilities, `no-new-privileges`, no Docker socket, no secrets and no
   persona storage. It refuses to start as root. Its only network is the
-  internal `haven-admin` network, which only Caddy also joins.
+  internal `haven-admin` network, which only Caddy and the status service also
+  join (#440): it reads the status JSON and posts the diagnostic, nothing else.
 - Its only backend is the agent socket (`/run/haven-admin/agent.sock`, the
   read-only bind of `${HAVEN_DATA_DIR}/admin-agent`). It sends the reads
   `list`, `catalog`, `status`, `job`, `deploy_status` and `backup_status`, the
@@ -81,11 +82,11 @@ or verified on a host yet.
 ## Pages
 
 Every page sits in one shell (#438): a skip-to-content link first, a dark
-sidebar (Haven brand, Dashboard, Personas with one item per persona, Create
-persona, Shared services, System health), a top bar with the page title and
+sidebar (Haven brand, Status, Personas with one item per persona, Create
+persona, Archived personas, Shared services, System health), a top bar with the page title and
 the `admin.<TLS_DOMAIN>` host, and a content area with a page header. The
-sidebar item for the current page has `aria-current="page"`: Dashboard on
-`/`, System health on `/system` and doctor jobs. Pages about one persona
+sidebar item for the current page has `aria-current="page"`: Status on `/` and
+`/status`, Personas on `/personas`, System health on `/system` and doctor jobs. Pages about one persona
 (its job, confirmation pages) mark that persona's item `aria-current="true"`.
 Persona names in the sidebar come only from the agent's `list` (validated
 names, HTML-escaped); each page makes one extra read-only `list` call for it,
@@ -105,14 +106,47 @@ style attribute is used.
   browser route get a note. The last choice is remembered in the
   `haven_admin_persona` cookie (`Secure`, `HttpOnly`, `SameSite=Lax`). It
   holds only a persona name and is ignored unless the agent lists that persona.
-- **Dashboard.** Every persona with its apps, internet setting, container
-  state, backup coverage and last apply result. The last apply result is the
-  agent's newest in-memory job, so it is empty after an agent restart.
+- **Status (#440).** `GET /` and `GET /status` show what `status.<TLS_DOMAIN>`
+  shows, in the console's own look: the overall banner, services with their
+  response times, system checks, scheduled jobs with staleness, recent errors,
+  collapsible log tails, the generated time and the diagnostic button. States
+  and thresholds are the status service's own; the console adds none. At the
+  top, four widgets from existing agent reads, each a link: **Personas**
+  (enabled and disabled, from `list`, to `/personas`), **Apps** (running and
+  stopped containers, from `list`, to `/personas`), **Last backup** (result and
+  age, from `backup_status`, to `/system`) and **Last deploy** (result and
+  commit, from `deploy_status`, to `/system`). A failed agent read shows
+  "unknown" in its widget and the rest still renders. A page load makes one
+  call to the status service and one per agent read; the sidebar reuses the
+  `list` result.
+  - *Data source.* `GET http://status:8088/status/api` (`HAVEN_ADMIN_STATUS`,
+    default `status:8088`), read server-side with a 3 second timeout and a 1 MiB
+    cap, no redirects and no proxy. The status container joins `admin-net` in the
+    overlay (ADR-0009, "Status page data source"). The JSON is untrusted: each
+    value is type-checked, length-capped (50 rows a section, 25 errors, 10 log
+    tails of 40 lines), passed through the console's masking and HTML-escaped.
+    If the service is down, slow, answers another status, sends too much or sends
+    something invalid, the page shows **Status unavailable** with a fixed
+    reason (never the service's own text) and the widgets still render.
+  - *Diagnostic.* **Download diagnostic bundle** is a console form `POST
+    /diagnostic` with the exact `Origin` and the CSRF token (and no other
+    field). The console posts to the status service's `/status/diagnostic` and
+    returns the text as `attachment`, `Cache-Control: no-store`, with a filename
+    it chooses, masked line by line again. The bundle holds the same sections
+    the page shows, nothing else. If the service fails, the Status page shows the reason
+    (HTTP 502). The status service's own page at `status.<TLS_DOMAIN>` is unchanged
+    (#479 reduces it to an API afterwards). `GET /?persona=...` from old
+    bookmarks redirects to `/personas?persona=...`.
+- **Personas.** `/personas` is the old dashboard, unchanged (until #477 splits
+  it): the switcher, every persona with its apps, internet setting, container
+  state, backup coverage and last apply result, the create form and shared
+  links. The last apply result is the agent's newest in-memory job, so it is
+  empty after an agent restart.
 - **Shared services.** Open WebUI, Hermes, Canvas, Status and the hub.
 - **Create a persona.** Name, apps from the reviewed catalog and internet on
   or off. The browser checks the name as you type (format, reserved and
   existing names). The server checks it again.
-  **Start with Hermes** (`/?with=hermes`) preselects Hermes with internet on;
+  **Start with Hermes** (`/personas?with=hermes`) preselects Hermes with internet on;
   ticking Hermes in the browser does the same. Hermes with internet off is
   allowed, but the console warns on the form, the result page and the
   persona page's internet button, because it then cannot reach any model
@@ -138,7 +172,7 @@ style attribute is used.
   [`persona-apps/GUIDE.md`](../../persona-apps/GUIDE.md#8-archive-or-restore-a-persona).
   The owner types the persona name to confirm. The agent runs only
   `persona-archive.sh <persona>`. When the job succeeds the persona is gone
-  from the dashboard and appears under Archived personas. There is no backup
+  from the Personas page and appears under Archived personas. There is no backup
   removal in the console. Delete and secure delete are
   [#410](https://github.com/jimbobsyouruncle/haven/issues/410).
 - **Archived personas (#445).** The sidebar item opens `/archives`: one row per

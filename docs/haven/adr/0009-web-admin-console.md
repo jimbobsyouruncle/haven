@@ -39,7 +39,7 @@ narrow exception for the console. Every other ADR-0008 guardrail still applies.
   a read-only root filesystem, drops every capability and sets
   `no-new-privileges`. It has no Docker socket, host secrets, persona storage,
   `/etc/haven` access or published ports. It joins one internal network that
-  Caddy also joins and has no internet egress. It serves the web UI and keeps no
+  Caddy also joins (and, from the [status page amendment](#status-page-data-source), the status service) and has no internet egress. It serves the web UI and keeps no
   state of its own.
 - **`haven-admin-agent`** is a root systemd service on the host. It listens only
   on a Unix socket and never on TCP. Its source
