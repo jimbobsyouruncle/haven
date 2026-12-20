@@ -245,16 +245,147 @@ class ConsoleTests(unittest.TestCase):
         # Caddy sets no-referrer, which makes browsers send "Origin: null" on
         # POST; the page's meta policy restores the real Origin for its own forms.
         self.assertEqual(headers["Referrer-Policy"], "same-origin")
-        status, headers, body = self.get("/static/console.js")
-        self.assertEqual((status, headers["Content-Type"]), (200, "text/javascript; charset=utf-8"))
-        self.assertIn('mode: "no-cors"', body)
-        status, headers, _ = self.get("/static/console.css")
-        self.assertEqual((status, headers["Content-Type"]), (200, "text/css; charset=utf-8"))
         _, _, body = self.get("/")
         self.assertIn('name="viewport"', body)
         self.assertIn('<meta name="referrer" content="same-origin">', body)
         self.assertNotIn("<style", body)
         self.assertNotIn("<script>", body)
+
+    def test_static_files_are_a_fixed_allowlist(self):
+        static = HERE / "static"
+        for path, kind in (("/static/console.js", "text/javascript; charset=utf-8"),
+                           ("/static/console.css", "text/css; charset=utf-8")):
+            status, headers, body = self.get(path)
+            self.assertEqual((status, headers["Content-Type"]), (200, kind), path)
+            self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+            self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
+            self.assertEqual(body, (static / path.rsplit("/", 1)[1]).read_text(encoding="utf-8"))
+            self.assertEqual(self.get(path, method="HEAD")[:2][0], 200)
+        self.assertIn('mode: "no-cors"', self.get("/static/console.js")[2])
+        # The server serves nothing else from the directory, nor outside it.
+        self.assertEqual(sorted(p.name for p in static.iterdir()), ["console.css", "console.js"])
+        for path in ("/static/", "/static", "/static/console.css/", "/static/Console.css", "/static/console.css%00",
+                     "/static/%63onsole.css", "/static/../haven_admin_web.py", "/static/../static/console.css",
+                     "/static/%2e%2e/haven_admin_web.py", "/static/..%2fhaven_admin_web.py",
+                     "/static/%2e%2e%2f%2e%2e%2fetc/passwd", "/static//etc/passwd", "/static/.%2e/README.md",
+                     "/static/..\\README.md", "/static/README.md", "/static/console.map"):
+            self.assertEqual(self.get(path)[0], 404, path)
+        self.assertEqual(self.agent.requests, [])
+
+    def test_static_assets_have_no_external_urls_and_stay_small(self):
+        total = 0
+        for name in ("console.css", "console.js"):
+            text = (HERE / "static" / name).read_text(encoding="utf-8")
+            total += len(text.encode("utf-8"))
+            self.assertNotIn("http://", text)
+            self.assertNotIn("https://", text)
+            self.assertNotIn("@import", text)
+        self.assertLess(total, 24 * 1024)
+
+    def test_pages_have_no_inline_script_style_or_style_attribute(self):
+        self.agent.reply = {"ok": True, "result": {"personas": [persona("research"), persona("lab", apps=())]}}
+        self.agent.replies["job"] = {"ok": True, "result": {"op": "doctor", "state": "succeeded", "steps": [],
+                                                           "persona": None, "result": DOCTOR_RESULT}}
+        self.agent.replies["status"] = {"ok": True, "result": persona("research")}
+        pages = ["/", "/?persona=lab", "/system", f"/job?id={JOB}", "/disable?persona=research",
+                 "/app-disable?persona=research&app=files", "/archive?persona=lab"]
+        for path in pages:
+            _, _, body = self.get(path)
+            lowered = body.lower()
+            self.assertIn('<meta name="referrer" content="same-origin">', body, path)
+            self.assertIn('<link rel="stylesheet" href="/static/console.css">', body, path)
+            self.assertNotIn("<style", lowered, path)
+            self.assertNotRegex(lowered, r"<script(?![^>]*\bsrc=)", path)
+            self.assertNotRegex(lowered, r"\sstyle\s*=", path)
+
+    # sidebar shell (#438) ---------------------------------------------------
+
+    def shell_pages(self):
+        self.agent.reply = {"ok": True, "result": {"personas": [persona("research"), persona("lab", apps=())]}}
+        self.agent.replies["job"] = {"ok": True, "result": {"op": "set_apps", "state": "succeeded", "steps": [],
+                                                           "persona": "research"}}
+        self.agent.replies["status"] = {"ok": True, "result": persona("research")}
+
+    def current_items(self, body):
+        import re
+        return re.findall(r'<a class="nav-link[^"]*" href="([^"]*)" aria-current="page"', body)
+
+    def test_every_page_renders_in_the_shell_with_one_current_item(self):
+        expected = {"/": "/", "/?persona=lab": "/", "/system": "/system",
+                    f"/job?id={JOB}": "/?persona=research", "/disable?persona=research": "/?persona=research",
+                    "/archive?persona=lab": "/?persona=lab"}
+        self.shell_pages()
+        for path, want in expected.items():
+            self.agent.replies["status"] = {"ok": True, "result": persona("lab", apps=()) if "lab" in path
+                                            else persona("research")}
+            status, _, body = self.get(path)
+            self.assertEqual(status, 200, path)
+            for part in ('<nav id="nav" class="sidebar" aria-label="Console">', '<main id="content" tabindex="-1">',
+                         'class="topbar"', 'class="page-header"', "admin.example.test"):
+                self.assertIn(part, body, (path, part))
+            for label in ("Dashboard", "Personas", "Create persona", "Shared services", "System health"):
+                self.assertIn(f"<span>{label}</span>", body, (path, label))
+            current = self.current_items(body)
+            # A persona's pages mark that persona item (aria-current="true"), never a second "page" item.
+            self.assertEqual(current, [want] if want in ("/", "/system") else [], path)
+        _, _, body = self.get("/system")
+        self.assertEqual(self.current_items(body), ["/system"])
+        _, _, body = self.get("/")
+        self.assertEqual(self.current_items(body), ["/"])
+        self.agent.replies["status"] = {"ok": True, "result": persona("lab", apps=())}
+        _, _, body = self.get("/archive?persona=lab")
+        self.assertIn('href="/?persona=lab" aria-current="true"', body)
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn('href="/?persona=research" aria-current="true"', body)
+
+    def test_sidebar_has_one_item_per_persona_and_a_skip_link_first(self):
+        self.shell_pages()
+        for path in ("/", "/system", f"/job?id={JOB}", "/disable?persona=research"):
+            _, _, body = self.get(path)
+            self.assertIn('class="nav-link sub', body)
+            self.assertEqual(body.count('class="nav-link sub'), 2, path)
+            self.assertIn('href="/?persona=research"', body)
+            self.assertIn('href="/?persona=lab"', body)
+            first_link = body.index("<a ")
+            self.assertTrue(body[first_link:].startswith('<a class="skip" href="#content">Skip to content</a>'), path)
+            self.assertEqual(body.index('id="content"') > body.index('class="skip"'), True)
+            # Reachable without JavaScript: the menu link goes to the nav anchor.
+            self.assertIn('<a class="menu-link" href="#nav"', body)
+            self.assertIn('<nav id="nav"', body)
+
+    def test_sidebar_names_come_only_from_the_agents_list(self):
+        self.agent.reply = {"ok": True, "result": {"personas": [
+            persona("research"), persona(HOSTILE), persona("bad<b>", error="x"), {"persona": "x" * 40}]}}
+        self.agent.replies["status"] = {"ok": True, "result": persona("research")}
+        for path in ("/", "/system", "/disable?persona=research"):
+            _, _, body = self.get(path)
+            self.assertEqual(body.count('class="nav-link sub'), 1, path)
+            self.assertNotIn("<script>alert", body)
+            self.assertNotIn("<b>", body)
+        # A name in the query or a job that is not in the list never reaches the menu.
+        self.agent.reply = {"ok": True, "result": {"personas": [persona("research")]}}
+        self.agent.replies["job"] = {"ok": True, "result": {"op": "set_apps", "state": "failed", "steps": [],
+                                                           "persona": "ghost"}}
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertEqual(body.count('class="nav-link sub'), 1)
+        self.assertNotIn('class="nav-link sub is-selected', body)
+        self.assertEqual(self.current_items(body), ["/"])
+        self.agent.shutdown()
+        self.agent.server_close()
+        os.unlink(self.socket_path)
+        status, _, body = self.get("/system")
+        self.assertEqual((status, body.count('class="nav-link sub')), (200, 0))
+
+    def test_shell_assets_stay_within_the_rules(self):
+        css = (HERE / "static" / "console.css").read_text(encoding="utf-8")
+        for token in ("--side-bg", "--space-2", "--radius", "prefers-color-scheme:dark", "focus-visible", ":target",
+                      "max-width:48rem"):
+            self.assertIn(token, css)
+        icons = web.ICONS
+        self.assertGreaterEqual(len(icons), 10)
+        for name, markup in icons.items():
+            self.assertNotIn("http", markup, name)
+            self.assertNotIn("<script", markup, name)
 
     # forms (#349) ---------------------------------------------------------
 
@@ -846,7 +977,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('<form method="post" action="/doctor">', body)
         self.assertIn(f'name="csrf" value="', body)
         self.assertTrue(any(c.startswith("__Host-haven_admin_csrf=") for c in headers["cookies"]))
-        self.assertEqual([r["op"] for r in self.agent.requests], ["deploy_status", "backup_status"])
+        self.assertEqual([r["op"] for r in self.agent.requests], ["list", "deploy_status", "backup_status"])
         self.assertNotIn("Start a backup", body)
 
     def test_system_page_escapes_and_masks_agent_values(self):
@@ -914,7 +1045,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("&lt;img src=x onerror=alert(1)&gt;", body)
         for secret in SECRETS:
             self.assertNotIn(secret, body)
-        self.assertEqual([r["op"] for r in self.agent.requests], ["job"])
+        self.assertEqual([r["op"] for r in self.agent.requests], ["list", "job"])
 
     def test_doctor_job_running_and_failed(self):
         self.doctor_job(state="running", result=None, message=None,

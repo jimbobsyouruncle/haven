@@ -53,6 +53,10 @@
 - admin/web/README.md - haven-admin web console
 - admin/web/haven_admin_web.py - haven-admin: the owner's web console (ADR-0009, issues #348, #349, #350 and #388).
 - admin/web/test_haven_admin_web.py - Offline tests for the haven-admin web console (issues #348, #349, #350 and #388).
+## admin/web/static
+
+- admin/web/static/console.css
+- admin/web/static/console.js
 ## auth
 
 - auth/Dockerfile
