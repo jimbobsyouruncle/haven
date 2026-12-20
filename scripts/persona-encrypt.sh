@@ -160,7 +160,8 @@ if [[ "$state_word" == encrypted || "$state_word" == locked ]]; then
   exists "$aside" ||
     die "${persona}_data is already encrypted. Nothing to migrate."
   if [[ "$state_word" == locked ]]; then
-    keys unlock "$data" | grep -qxF "persona $persona: unlocked" ||
+    unlocked="$(keys unlock "$data" || true)"
+    grep -qxF "persona $persona: unlocked" <<< "$unlocked" ||
       die "Could not unlock the persona's data."
   fi
   step "already migrated; repeating the check"
@@ -177,7 +178,8 @@ if ! exists "$state"; then
   rename "$stage" "$state"
   sync -f -- "$data"
   if [[ "$(dir_state "$state")" == locked ]]; then
-    keys unlock "$data" | grep -qxF "persona $persona: unlocked" ||
+    unlocked="$(keys unlock "$data" || true)"
+    grep -qxF "persona $persona: unlocked" <<< "$unlocked" ||
       die "Could not unlock the persona's data."
   fi
   finish
