@@ -20,7 +20,8 @@
 #     published port. The only bind mounts are the app source (read-only) and
 #     the agent's socket directory (read-only; connecting to a Unix socket
 #     needs no write access to the mount).
-#   - One internal network shared with Caddy only: no route off the host.
+#   - One internal network shared with Caddy and the status service only (the
+#     console reads its JSON and posts its diagnostic, #440): no route off the host.
 # ---------------------------------------------------------------------------
 services:
   haven-admin:
@@ -61,6 +62,10 @@ services:
       TLS_DOMAIN: ${TLS_DOMAIN:?TLS_DOMAIN must be set - the console is served only over HTTPS}
       HAVEN_ADMIN_PORT: "8090"
       HAVEN_ADMIN_SOCKET: /run/haven-admin/agent.sock
+      HAVEN_ADMIN_STATUS: status:8088
+      # Source pin (#440, ADR-0009): the console answers only this address,
+      # Caddy's fixed address on admin-net below. It refuses to start without it.
+      HAVEN_ADMIN_PROXY_ADDR: 172.28.250.2
       PYTHONDONTWRITEBYTECODE: "1"
     user: "${HAVEN_ADMIN_UID:?HAVEN_ADMIN_UID must be set - run ./install.sh}:${HAVEN_ADMIN_GID:?HAVEN_ADMIN_GID must be set - run ./install.sh}"
     read_only: true
@@ -71,7 +76,10 @@ services:
     cap_drop:
       - ALL
     networks:
-      - admin-net
+      admin-net:
+        # Fixed so no dynamic address can ever land on Caddy's .2 (#484). All
+        # three members are pinned inside the subnet below.
+        ipv4_address: 172.28.250.3
     healthcheck:
       test: ["CMD", "python", "-I", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8090/healthz',timeout=5)"]
       interval: 60s
@@ -88,16 +96,33 @@ services:
   # the only other member.
   proxy:
     networks:
-      - default
-      - admin-net
+      default: {}
+      admin-net:
+        # Fixed so the console can pin its only allowed peer (#440). Keep it in
+        # step with HAVEN_ADMIN_PROXY_ADDR above and the subnet below. The console
+        # (.3) and status (.4) are pinned too, so none can take .2 (#484).
+        ipv4_address: 172.28.250.2
 
-  # The hub shows its System health link only when this overlay is in use.
+  # The hub shows its System health link only when this overlay is in use. The
+  # status service also joins the admin network so the console can read its JSON
+  # and post its diagnostic (#440, ADR-0009). It stays on its own network too.
   status:
     environment:
       HAVEN_ADMIN_CONSOLE: "1"
+    networks:
+      default: {}
+      admin-net:
+        ipv4_address: 172.28.250.4
 
 networks:
   # internal: no route off the host, no LAN, no internet.
   admin-net:
     name: haven-admin
     internal: true
+    # A fixed subnet so Caddy can have a fixed address (#440). No IPv6, so the
+    # pinned IPv4 address is the only way in. The status service holds neither
+    # NET_RAW nor NET_ADMIN (cap_drop ALL), so it cannot forge Caddy's address.
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: 172.28.250.0/28

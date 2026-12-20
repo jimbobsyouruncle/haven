@@ -1,0 +1,83 @@
+{
+  "generated": "2026-12-20 09:30:12 UTC",
+  "overall": "warn",
+  "services": [
+    {
+      "name": "Open WebUI",
+      "state": "ok",
+      "detail": "healthy (HTTP 200, 41 ms)",
+      "hint": ""
+    },
+    {
+      "name": "Ollama",
+      "state": "ok",
+      "detail": "healthy (HTTP 200, 12 ms)",
+      "hint": ""
+    },
+    {
+      "name": "Hermes Agent",
+      "state": "warn",
+      "detail": "slow (HTTP 200, 2210 ms)",
+      "hint": "docker compose --env-file .env logs --tail 50 hermes-agent"
+    },
+    {
+      "name": "GPU pod",
+      "state": "fail",
+      "detail": "unreachable: timed out",
+      "hint": "Check the RunPod pod is running."
+    }
+  ],
+  "checks": [
+    {
+      "name": "Container haven-proxy",
+      "state": "ok",
+      "detail": "running, healthy",
+      "hint": ""
+    },
+    {
+      "name": "Disk /",
+      "state": "warn",
+      "detail": "82% used",
+      "hint": "Free some space or prune images."
+    },
+    {
+      "name": "Backups",
+      "state": "ok",
+      "detail": "last success 5h ago",
+      "hint": ""
+    }
+  ],
+  "jobs": [
+    {
+      "name": "backup",
+      "state": "ok",
+      "detail": "succeeded 5h ago",
+      "hint": ""
+    },
+    {
+      "name": "install",
+      "state": "warn",
+      "detail": "last run 9 days ago (stale)",
+      "hint": "Run ./install.sh after pulling."
+    }
+  ],
+  "logs": {
+    "open-webui": [
+      "INFO started",
+      "INFO GET /health 200"
+    ],
+    "ollama": [
+      "time=2026-12-20 msg=\"loaded model\""
+    ],
+    "hermes-agent": [
+      "WARN slow response from provider",
+      "ERROR request_failed: connection refused"
+    ]
+  },
+  "errors": [
+    {
+      "source": "hermes-agent",
+      "line": "ERROR request_failed: connection refused"
+    }
+  ]
+}

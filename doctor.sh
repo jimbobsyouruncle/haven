@@ -1703,12 +1703,24 @@ if (( ${#PERSONA_FILES[@]} )); then
       fi
     done
   fi
+  PE_ANY_ENC=0
   for PF in "${PERSONA_FILES[@]}"; do
     PN="$(basename "$PF" .env)"
     PE_DIR="${HAVEN_DATA_DIR}/${PN}_data"
     if [[ ! "$PN" =~ ^[a-z][a-z0-9-]{0,25}$ ]]; then
       continue
-    elif [[ ! -d "$PE_DIR" ]]; then
+    fi
+    # A leftover from persona-encrypt.sh. Diagnostic only: nothing is read from
+    # inside it, followed or removed, so no file name or content can be printed.
+    PE_ASIDE="${HAVEN_DATA_DIR}/${PN}_data.plaintext"
+    if [[ -L "$PE_ASIDE" || ( -e "$PE_ASIDE" && ! -d "$PE_ASIDE" ) ]]; then
+      warn "Persona ${PN} has a leftover plaintext path that is not a plain directory" \
+           "Review it as the owner. Doctor does not read or remove it."
+    elif [[ -d "$PE_ASIDE" ]]; then
+      warn "Persona ${PN} has a leftover plaintext directory from its encryption migration" \
+           "After confirming the persona works, remove it as root: sudo rm -rf --one-file-system -- $(printf '%q' "$PE_ASIDE")"
+    fi
+    if [[ ! -d "$PE_DIR" ]]; then
       info "Persona ${PN}: no data directory yet; encryption state not checked."
     elif (( ! PE_ROOT )); then
       info "Persona ${PN}: run doctor as root to check encryption."
@@ -1722,8 +1734,9 @@ if (( ${#PERSONA_FILES[@]} )); then
           else
             info "Persona ${PN} is unencrypted."
           fi ;;
-        0:encrypted) pass "Persona ${PN} is encrypted and its key is present" ;;
+        0:encrypted) pass "Persona ${PN} is encrypted and its key is present"; PE_ANY_ENC=1 ;;
         3:locked)
+          PE_ANY_ENC=1
           fail "Persona ${PN} is encrypted and locked: its key is not present" \
                "Its apps are refused until it unlocks. Check: systemctl status haven-persona-keys" ;;
         *)
@@ -1732,7 +1745,10 @@ if (( ${#PERSONA_FILES[@]} )); then
       esac
     fi
   done
-  unset PE_OWNER PE_MARKER PE_TOOL PE_ROOT PE_MARKED PE_UNIT PE_DIR PE_RC PE_STATE
+  if (( PE_ANY_ENC )); then
+    info "Encrypted personas: plaintext written before a migration may survive in flash storage (wear levelling). Only the key protects data written after it."
+  fi
+  unset PE_ANY_ENC PE_ASIDE PE_OWNER PE_MARKER PE_TOOL PE_ROOT PE_MARKED PE_UNIT PE_DIR PE_RC PE_STATE
   unset PERSONA_CAPTURE PC_TS PC_STATUS PC_LIST PC_EPOCH PF PN PAPPS PRUNNING PMISSING PAPP_LIST PA PDECL_EPOCH
 fi
 unset PERSONA_DECLARATIONS PERSONA_FILES

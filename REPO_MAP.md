@@ -53,6 +53,9 @@
 - admin/web/README.md - haven-admin web console
 - admin/web/haven_admin_web.py - haven-admin: the owner's web console (ADR-0009, issues #348, #349, #350 and #388).
 - admin/web/test_haven_admin_web.py - Offline tests for the haven-admin web console (issues #348, #349, #350 and #388).
+## admin/web/fixtures
+
+- admin/web/fixtures/status_api.json
 ## admin/web/static
 
 - admin/web/static/console.css
@@ -339,6 +342,7 @@
 - scripts/uninstall.sh - FILE: scripts/uninstall.sh
 ## scripts/lib
 
+- scripts/lib/admin-network.sh - FILE: scripts/lib/admin-network.sh
 - scripts/lib/build-gate.sh - FILE: scripts/lib/build-gate.sh
 - scripts/lib/canvas.sh - Shared by installer preflight and the boot supervisor.
 - scripts/lib/git-reason.sh - FILE: scripts/lib/git-reason.sh
