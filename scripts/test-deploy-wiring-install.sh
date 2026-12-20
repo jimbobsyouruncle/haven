@@ -41,7 +41,8 @@
 #       install.sh installs exists and equals a pinned list; a rename is an
 #       owner decision
 #
-#   (l) the haven-admin network reconcile (#484): absent, correct, old config
+#   (l) the haven-admin network reconcile (#484): absent, correct, old config,
+#       members off their pinned addresses, an ip_range,
 #       with attached containers, and a removal failure (fake docker)
 #
 #   Against an install.sh without the wiring (the base commit) cases (a)-(c)
@@ -947,7 +948,7 @@ OVERLAY="$REPO/admin/docker-compose.admin.yml"
 ADMIN_LIB="$REPO/scripts/lib/admin-network.sh"
 PINNED="$(bash -c 'source "$1"; admin_network_pinned_subnet "$2"' _ "$ADMIN_LIB" "$OVERLAY")"
 PROXY_ADDR="$(sed -n 's/^ *HAVEN_ADMIN_PROXY_ADDR: *\([0-9.]*\).*/\1/p' "$OVERLAY")"
-IPV4_PIN="$(sed -n 's/^ *ipv4_address: *\([0-9.]*\).*/\1/p' "$OVERLAY")"
+IPV4_PIN="$(bash -c 'source "$1"; admin_network_pinned_addrs "$2"' _ "$ADMIN_LIB" "$OVERLAY" | awk '$1 == "haven-proxy" { print $2 }')"
 if python3 - "$PINNED" "$PROXY_ADDR" "$IPV4_PIN" <<'PY'
 import ipaddress, sys
 net = ipaddress.ip_network(sys.argv[1])
@@ -956,6 +957,9 @@ assert sys.argv[2] == sys.argv[3]
 PY
 then ok "(l) pinned subnet ${PINNED} is read from the overlay and holds HAVEN_ADMIN_PROXY_ADDR ${PROXY_ADDR}"
 else bad "(l) overlay subnet '${PINNED}', proxy addr '${PROXY_ADDR}' and Caddy ipv4_address '${IPV4_PIN}' drifted"; fi
+PIN_ADDRS="$(bash -c 'source "$1"; admin_network_pinned_addrs "$2"' _ "$ADMIN_LIB" "$OVERLAY" | tr '\n' ';')"
+check "(l) overlay pins each admin-net member (proxy .2, console .3, status .4)" \
+  "haven-admin 172.28.250.3;haven-proxy 172.28.250.2;haven-status 172.28.250.4;" "$(printf '%s' "$PIN_ADDRS" | tr ';' '\n' | sort | tr '\n' ';')"
 if awk '/admin_network_reconcile "\$APP_DIR/{r=NR} /"\$\{COMPOSE\[@\]\}" up "\$\{UP_ARGS/{u=NR} END{exit !(r && u && r<u)}' "$REPO/install.sh"; then
   ok "(l) install.sh reconciles the network before the compose up"
 else bad "(l) install.sh does not call admin_network_reconcile before compose up"; fi
@@ -970,6 +974,7 @@ case "$1 $2" in
   "network inspect")
     [[ "$3" == haven-admin && -f "$S/net" ]] || exit 1
     case "$*" in
+      *IPv4Address*) [[ -f "$S/members" ]] && cat "$S/members" ;;
       *EnableIPv6*) echo "$(cat "$S/ipv6") $(cat "$S/subnet") " ;;
       *) tr '\n' ' ' < "$S/ctrs" ;;
     esac; exit 0 ;;
@@ -1007,7 +1012,9 @@ net_case absent absent; net_run; rc=$?
 if (( rc == 0 )) && ! grep -qE '^(network rm|network disconnect|stop)' "$NET_STATE/calls"; then ok "(l) network absent: no action"
 else bad "(l) network absent: rc=$rc calls: $(cat "$NET_STATE/calls")"; fi
 
-net_case right "$PINNED" false aaa111; net_run; rc=$?
+net_case right "$PINNED" false aaa111
+printf 'haven-proxy 172.28.250.2/28\nhaven-admin 172.28.250.3/28\nhaven-status 172.28.250.4/28\n' > "$NET_STATE/members"
+net_run; rc=$?
 if (( rc == 0 )) && ! grep -qE '^(network rm|network disconnect|stop)' "$NET_STATE/calls" && [[ -f "$NET_STATE/net" ]]; then
   ok "(l) network already correct: not removed, no container touched"
 else bad "(l) network correct: rc=$rc calls: $(cat "$NET_STATE/calls")"; fi
@@ -1027,6 +1034,27 @@ net_run; rc=$?
 if (( rc == 0 )) && (( $(grep -c '^network rm' "$NET_STATE/calls") == 1 )); then
   ok "(l) rerun after removal (network absent) is a no-op"
 else bad "(l) rerun after removal rc=$rc"; fi
+
+# #484 recovery: the host's network has the right subnet but haven-admin took
+# Caddy's .2 and status is on a dynamic address. Stale -> recreated cleanly, with
+# only the attached containers disconnected (haven-status is attached here too, so
+# the disconnect list comes from the network, never from the compose file).
+net_case members "$PINNED" false cad000proxy cad111admin cad222status
+printf 'haven-admin 172.28.250.2/28\nhaven-proxy 172.28.250.9/28\nhaven-status 172.28.250.5/28\n' > "$NET_STATE/members"
+: > "$NET_STATE/console_running"; net_run; rc=$?
+if (( rc == 0 )) && [[ ! -f "$NET_STATE/net" ]] && (( $(wc -l < "$NET_STATE/disconnected") == 3 )) && only_admin; then
+  ok "(l) right subnet but a member off its pinned address: network recreated"
+else bad "(l) member off pinned address rc=$rc calls: $(cat "$NET_STATE/calls")"; fi
+# A container that is not pinned holding .2 is stale on its own.
+net_case stranger "$PINNED" false cad999x
+printf 'haven-proxy 172.28.250.2/28\nsome-other 172.28.250.4/28\n' > "$NET_STATE/members"
+net_run; rc=$?
+if (( rc == 0 )) && [[ ! -f "$NET_STATE/net" ]]; then ok "(l) an unpinned container holding a pinned address: network recreated"
+else bad "(l) stranger on a pinned address rc=$rc"; fi
+# An ip_range in the live ipam (a different config) is stale.
+net_case iprange "${PINNED}+172.28.250.8/29" false; net_run; rc=$?
+if (( rc == 0 )) && [[ ! -f "$NET_STATE/net" ]]; then ok "(l) a live ip_range that the overlay lacks: network recreated"
+else bad "(l) ip_range rc=$rc"; fi
 
 net_case oldv6 "$PINNED" true; net_run; rc=$?
 if (( rc == 0 )) && [[ ! -f "$NET_STATE/net" && ! -f "$NET_STATE/stopped" && ! -f "$NET_STATE/disconnected" ]]; then

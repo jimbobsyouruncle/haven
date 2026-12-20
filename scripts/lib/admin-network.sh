@@ -28,10 +28,23 @@ admin_network_pinned_subnet() {
   ' "$1"
 }
 
+# admin_network_pinned_addrs OVERLAY: print "<container> <ip>" for each service
+# the overlay pins on admin-net (#484). Service keys map to container names.
+admin_network_pinned_addrs() {
+  awk '
+    /^services:/ { s = 1; next }
+    /^[a-z]/ { s = 0 }
+    s && /^  [a-z][a-z-]*:/ { svc = $1; sub(/:$/, "", svc); next }
+    s && /^ +ipv4_address:/ { ip = $2; gsub(/["'"'"']/, "", ip)
+      c = (svc == "proxy") ? "haven-proxy" : (svc == "status") ? "haven-status" : svc
+      print c, ip }
+  ' "$1"
+}
+
 # admin_network_reconcile OVERLAY: return 0 when the network is absent, already
 # correct, or removed; return 1 (after a warn) when it could not be removed.
 admin_network_reconcile() {
-  local overlay="$1" net=haven-admin want found have id
+  local overlay="$1" net=haven-admin want found have id members pinned stale cname cip expect
   local -a attached=()
   want="$(admin_network_pinned_subnet "$overlay")"
   [[ "$want" =~ ^[0-9.]+/[0-9]+$ ]] || { warn "Cannot read the pinned haven-admin subnet from ${overlay}."; return 1; }
@@ -47,17 +60,34 @@ admin_network_reconcile() {
   # One line: the IPv6 flag, then every IPAM subnet. Correct = IPv4-only and
   # exactly the pinned subnet.
   have="$(docker network inspect "$net" \
-    --format '{{.EnableIPv6}} {{range .IPAM.Config}}{{.Subnet}} {{end}}')" || {
+    --format '{{.EnableIPv6}} {{range .IPAM.Config}}{{.Subnet}}{{if .IPRange}}+{{.IPRange}}{{end}} {{end}}')" || {
     warn "Could not inspect the ${net} network."; return 1; }
   have="${have%"${have##*[![:space:]]}"}"
-  if [[ "$have" == "false ${want}" ]]; then
-    ok "haven-admin network already uses ${want}"
+  # Members must also sit on their pinned addresses, and no other container may
+  # hold one: a recreated network once handed Caddy's .2 to haven-admin (#484).
+  members="$(docker network inspect "$net" \
+    --format '{{range .Containers}}{{.Name}} {{.IPv4Address}}{{"\n"}}{{end}}')" || {
+    warn "Could not list the members of ${net}."; return 1; }
+  pinned="$(admin_network_pinned_addrs "$overlay")"
+  stale=""
+  while read -r cname cip; do
+    [[ -n "$cname" ]] || continue
+    cip="${cip%%/*}"
+    expect="$(awk -v n="$cname" '$1 == n { print $2 }' <<< "$pinned")"
+    if [[ -n "$expect" && "$expect" != "$cip" ]]; then stale="${cname} on ${cip}, expected ${expect}"
+    elif [[ -z "$expect" ]] && awk -v i="$cip" '$2 == i { f = 1 } END { exit !f }' <<< "$pinned"; then
+      stale="${cname} holds pinned address ${cip}"
+    fi
+  done <<< "$members"
+
+  if [[ "$have" == "false ${want}" && -z "$stale" ]]; then
+    ok "haven-admin network already uses ${want} with its members on their pinned addresses"
     event "admin_network_ok"
     return 0
   fi
 
-  warn "haven-admin network has '${have}', not ${want}: recreating it before compose up (#484)."
-  event "admin_network_mismatch" "have=${have// /_}" "want=${want}"
+  warn "haven-admin network is stale (ipam '${have}', want ${want}; ${stale:-members ok}): recreating it before compose up (#484)."
+  event "admin_network_mismatch" "have=${have// /_}" "want=${want}" "member=${stale// /_}"
 
   if [[ "$(docker inspect --format '{{.State.Running}}' haven-admin 2>/dev/null || true)" == true ]]; then
     docker stop haven-admin >/dev/null || { warn "Could not stop haven-admin."; return 1; }

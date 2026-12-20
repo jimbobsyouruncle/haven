@@ -806,6 +806,7 @@
 
 ## scripts/lib/admin-network.sh
 - admin_network_pinned_subnet()
+- admin_network_pinned_addrs()
 - admin_network_reconcile()
 
 ## scripts/lib/build-gate.sh

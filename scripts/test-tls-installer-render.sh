@@ -152,8 +152,16 @@ net = spec["networks"]["admin-net"]
 assert not net.get("enable_ipv6") and [c["subnet"] for c in net["ipam"]["config"]] == ["172.28.250.0/28"], net
 assert spec["services"]["proxy"]["networks"]["admin-net"]["ipv4_address"] == "172.28.250.2"
 assert admin["environment"]["HAVEN_ADMIN_PROXY_ADDR"] == "172.28.250.2"
-others = [n for n, v in spec["services"].items() if n != "proxy" and "ipv4_address" in json.dumps(v.get("networks") or {})]
-assert not others, others
+# #484: every member is pinned, distinct and inside the subnet, so no dynamic
+# address can take Caddy'"'"'s .2 (a recreated network once gave it to haven-admin).
+import ipaddress
+sub = ipaddress.ip_network("172.28.250.0/28")
+addr = {n: spec["services"][n]["networks"]["admin-net"].get("ipv4_address") for n in members}
+assert all(addr.values()), addr
+assert len(set(addr.values())) == 3 and all(ipaddress.ip_address(a) in sub for a in addr.values()), addr
+assert addr["proxy"] == "172.28.250.2" and all(a != "172.28.250.2" for n, a in addr.items() if n != "proxy"), addr
+assert ipaddress.ip_address("172.28.250.1") not in {ipaddress.ip_address(a) for a in addr.values()}, addr
+assert not [c for c in net["ipam"]["config"] if c.get("ip_range")], net
 status = spec["services"]["status"]
 assert status["cap_drop"] == ["ALL"] and not status.get("cap_add") and not status.get("privileged"), status
 assert not status.get("network_mode") and not status.get("sysctls")'; then

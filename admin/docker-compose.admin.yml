@@ -76,7 +76,10 @@ services:
     cap_drop:
       - ALL
     networks:
-      - admin-net
+      admin-net:
+        # Fixed so no dynamic address can ever land on Caddy's .2 (#484). All
+        # three members are pinned inside the subnet below.
+        ipv4_address: 172.28.250.3
     healthcheck:
       test: ["CMD", "python", "-I", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8090/healthz',timeout=5)"]
       interval: 60s
@@ -96,7 +99,8 @@ services:
       default: {}
       admin-net:
         # Fixed so the console can pin its only allowed peer (#440). Keep it in
-        # step with HAVEN_ADMIN_PROXY_ADDR above and the subnet below.
+        # step with HAVEN_ADMIN_PROXY_ADDR above and the subnet below. The console
+        # (.3) and status (.4) are pinned too, so none can take .2 (#484).
         ipv4_address: 172.28.250.2
 
   # The hub shows its System health link only when this overlay is in use. The
@@ -106,8 +110,9 @@ services:
     environment:
       HAVEN_ADMIN_CONSOLE: "1"
     networks:
-      - default
-      - admin-net
+      default: {}
+      admin-net:
+        ipv4_address: 172.28.250.4
 
 networks:
   # internal: no route off the host, no LAN, no internet.
