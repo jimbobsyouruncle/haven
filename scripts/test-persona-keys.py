@@ -3,7 +3,9 @@
 
 Needs python3-cryptography. Runs without root and touches no keyring.
 """
+import contextlib
 import importlib.util
+import io
 import os
 import shutil
 import struct
@@ -252,6 +254,227 @@ class Store(unittest.TestCase):
                 keys.read_key_file('alpha')
         finally:
             keys.STORE = old
+
+
+class CryptoErase(unittest.TestCase):
+    """erase and erase-archive (ADR-0011 Delete). Ownership checks need root, so
+    the full-flow tests skip without it; the root fixture is in
+    test-persona-encryption.sh."""
+    SECRET = b'KEYMATERIAL-MUST-NOT-APPEAR'
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tmp = os.path.realpath(self.tmp)
+        self.old_store = keys.STORE
+        keys.STORE = os.path.join(self.tmp, 'store')
+        os.mkdir(keys.STORE, 0o700)
+        self.addCleanup(setattr, keys, 'STORE', self.old_store)
+        self.data = os.path.join(self.tmp, 'alpha_data')
+
+    def run_erase(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = keys.erase(*args)
+            except keys.KeyError_ as error:
+                return 'refused', out.getvalue(), str(error)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_bad_names_are_refused(self):
+        for name in ('', 'Alpha', '../alpha', 'a/b', 'hermes', 'backup', 'a' * 27):
+            with self.subTest(name=name):
+                self.assertEqual(self.run_erase(name, os.path.join(self.tmp, f'{name}_data'))[0], 'refused')
+        for name in ('alpha', 'alpha-2020', 'alpha-20201220T101010', '../alpha-20201220T101010Z',
+                     'hermes-20201220T101010Z', 'ALPHA-20201220T101010Z', 'alpha-20201220T101010Z/'):
+            with self.subTest(archive=name), self.assertRaises(keys.KeyError_):
+                keys.erase_archive(name, os.path.join(self.tmp, name, 'alpha_data'))
+
+    def test_wrong_directory_names_are_refused(self):
+        for path in ('alpha_data', self.tmp + '/beta_data', self.tmp + '/alpha_data/',
+                     self.tmp + '/x/../alpha_data'):
+            with self.subTest(path=path):
+                self.assertEqual(self.run_erase('alpha', path)[0], 'refused')
+        name = 'alpha-20201220T101010Z'
+        with self.assertRaises(keys.KeyError_):
+            keys.erase_archive(name, os.path.join(self.tmp, 'other', 'alpha_data'))
+
+    def test_symlink_in_the_path_is_refused_and_not_followed(self):
+        real = os.path.join(self.tmp, 'real')
+        os.mkdir(real)
+        victim = os.path.join(real, 'alpha_data')
+        os.mkdir(victim)
+        link = os.path.join(self.tmp, 'link')
+        os.symlink(real, link)
+        self.assertEqual(self.run_erase('alpha', os.path.join(link, 'alpha_data'))[0], 'refused')
+        self.assertTrue(os.path.isdir(victim))
+        os.symlink(real, self.data)
+        with mock.patch.object(keys, 'get_policy', side_effect=AssertionError('followed')):
+            self.assertEqual(self.run_erase('alpha', self.data)[0], 'refused')
+        self.assertTrue(os.path.isdir(victim))
+
+    def test_unfinished_archive_is_refused(self):
+        name = 'alpha-20201220T101010Z'
+        archive = os.path.join(self.tmp, name)
+        os.mkdir(archive)
+        open(os.path.join(archive, '.archiving'), 'w').close()
+        with self.assertRaises(keys.KeyError_):
+            keys.erase_archive(name, os.path.join(archive, 'alpha_data'))
+
+    def test_remove_tree_does_not_follow_symlinks(self):
+        outside = os.path.join(self.tmp, 'outside')
+        os.mkdir(outside)
+        open(os.path.join(outside, 'keep'), 'w').close()
+        tree = os.path.join(self.tmp, 'tree')
+        os.makedirs(os.path.join(tree, 'a', 'b'))
+        open(os.path.join(tree, 'a', 'b', 'f'), 'w').close()
+        os.symlink(outside, os.path.join(tree, 'a', 'link'))
+        os.symlink('/etc/passwd', os.path.join(tree, 'file-link'))
+        fd = os.open(self.tmp, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            keys.remove_tree(fd, 'tree', os.fstat(fd).st_dev)
+            self.assertFalse(os.path.lexists(tree))
+            os.symlink(outside, os.path.join(self.tmp, 'toplink'))
+            with self.assertRaises(keys.KeyError_):
+                keys.remove_tree(fd, 'toplink', os.fstat(fd).st_dev)
+        finally:
+            os.close(fd)
+        self.assertTrue(os.path.exists(os.path.join(outside, 'keep')))
+
+    def test_remove_tree_stops_at_another_device(self):
+        os.mkdir(self.data)
+        fd = os.open(self.tmp, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with self.assertRaises(keys.KeyError_):
+                keys.remove_tree(fd, 'alpha_data', os.fstat(fd).st_dev + 1)
+        finally:
+            os.close(fd)
+        self.assertTrue(os.path.isdir(self.data))
+
+    # Full flows. They need root because the key store and directory must be root-owned.
+    def make_persona(self, present=True, record=True):
+        if os.geteuid() != 0:
+            self.skipTest('ownership checks need root; see test-persona-encryption.sh')
+        os.mkdir(self.data, 0o700)
+        with open(os.path.join(self.data, 'ct'), 'wb') as handle:
+            handle.write(self.SECRET)
+        if record:
+            kek = keys.wrapping_key(DEVICE)
+            blob = keys.wrap(kek, 'alpha', IDENTIFIER, os.urandom(64))
+            with open(keys.key_path('alpha'), 'wb') as handle:
+                handle.write(blob)
+            os.chmod(keys.key_path('alpha'), 0o600)
+        state = {'status': keys.KEY_STATUS_PRESENT if present else keys.KEY_STATUS_ABSENT,
+                 'removed': 0, 'trimmed': 0}
+
+        def status(identifier, mount):
+            return state['status']
+
+        def remove(identifier, mount):
+            state['removed'] += 1
+            state['status'] = keys.KEY_STATUS_ABSENT
+
+        patches = [mock.patch.object(keys, 'get_policy', lambda path: IDENTIFIER),
+                   mock.patch.object(keys, 'key_status', status),
+                   mock.patch.object(keys, 'remove_key', remove),
+                   mock.patch.object(keys, 'mount_root', lambda path: self.tmp),
+                   mock.patch.object(keys, 'trim', lambda mount: state.__setitem__('trimmed', 1) or True)]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return state
+
+    def test_erase_removes_key_file_and_tree_and_prints_no_key(self):
+        state = self.make_persona()
+        code, out, err = self.run_erase('alpha', self.data)
+        self.assertEqual(code, 0)
+        self.assertEqual((state['removed'], state['trimmed']), (1, 1))
+        self.assertFalse(os.path.lexists(self.data))
+        self.assertFalse(os.path.lexists(keys.key_path('alpha')))
+        self.assertEqual(out.strip(), 'persona=alpha erased trimmed=yes')
+        for text in (out, err):
+            self.assertNotIn(self.SECRET.decode(), text)
+            self.assertNotIn(IDENTIFIER, text)
+
+    def test_locked_persona_is_erased_without_a_removal_call(self):
+        state = self.make_persona(present=False)
+        self.assertEqual(self.run_erase('alpha', self.data)[0], 0)
+        self.assertEqual(state['removed'], 0)
+        self.assertFalse(os.path.lexists(self.data))
+
+    def test_erase_is_repeatable(self):
+        self.make_persona()
+        self.run_erase('alpha', self.data)
+        code, out, _ = self.run_erase('alpha', self.data)
+        self.assertEqual((code, out.strip()), (0, 'persona=alpha already-erased'))
+
+    def test_resume_after_the_key_file_was_deleted(self):
+        self.make_persona(present=False, record=False)
+        self.assertEqual(self.run_erase('alpha', self.data)[0], 0)
+        self.assertFalse(os.path.lexists(self.data))
+
+    def test_busy_key_deletes_nothing(self):
+        state = self.make_persona()
+
+        def busy(identifier, mount):
+            keys.fail('The persona key is still in use. Stop its users and retry.')
+
+        with mock.patch.object(keys, 'remove_key', busy):
+            code, _, err = self.run_erase('alpha', self.data)
+        self.assertEqual(code, 'refused')
+        self.assertTrue(os.path.exists(os.path.join(self.data, 'ct')))
+        self.assertTrue(os.path.exists(keys.key_path('alpha')))
+        self.assertEqual(state['trimmed'], 0)
+
+    def test_key_not_absent_after_removal_deletes_nothing(self):
+        self.make_persona()
+        with mock.patch.object(keys, 'remove_key', lambda identifier, mount: None):
+            code, _, _ = self.run_erase('alpha', self.data)
+        self.assertEqual(code, 'refused')
+        self.assertTrue(os.path.exists(keys.key_path('alpha')))
+        self.assertTrue(os.path.isdir(self.data))
+
+    def test_unencrypted_persona_is_left_alone(self):
+        self.make_persona(record=False)
+        with mock.patch.object(keys, 'get_policy', lambda path: None):
+            code, out, _ = self.run_erase('alpha', self.data)
+        self.assertEqual((code, out.strip()), (4, 'persona=alpha unencrypted'))
+        self.assertTrue(os.path.exists(os.path.join(self.data, 'ct')))
+
+    def test_policy_mismatch_deletes_nothing(self):
+        self.make_persona()
+        with mock.patch.object(keys, 'get_policy', lambda path: 'f' * 32):
+            self.assertEqual(self.run_erase('alpha', self.data)[0], 'refused')
+        self.assertTrue(os.path.exists(keys.key_path('alpha')))
+
+    def test_tree_failure_reports_what_is_left(self):
+        self.make_persona()
+        with mock.patch.object(keys, 'remove_tree', side_effect=OSError(5, 'io')):
+            code, _, err = self.run_erase('alpha', self.data)
+        self.assertEqual(code, 'refused')
+        self.assertIn('Left:', err)
+        self.assertFalse(os.path.lexists(keys.key_path('alpha')))
+        self.assertTrue(os.path.isdir(self.data))
+
+    def test_archive_uses_the_archived_key(self):
+        state = self.make_persona(record=False)
+        name = 'alpha-20201220T101010Z'
+        archive = os.path.join(self.tmp, name)
+        os.mkdir(archive, 0o700)
+        os.rename(self.data, os.path.join(archive, 'alpha_data'))
+        os.mkdir(os.path.join(keys.STORE, 'archived'), 0o700)
+        record = keys.wrap(keys.wrapping_key(DEVICE), 'alpha', IDENTIFIER, os.urandom(64))
+        target = os.path.join(keys.STORE, 'archived', f'{name}.key')
+        with open(target, 'wb') as handle:
+            handle.write(record)
+        os.chmod(target, 0o600)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(keys.erase_archive(name, os.path.join(archive, 'alpha_data')), 0)
+        self.assertFalse(os.path.lexists(target))
+        self.assertFalse(os.path.lexists(os.path.join(archive, 'alpha_data')))
+        self.assertTrue(os.path.isdir(archive))
+        self.assertEqual(state['removed'], 1)
 
 
 if __name__ == '__main__':

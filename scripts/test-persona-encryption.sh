@@ -245,4 +245,33 @@ mv -T -- "$HAVEN_PERSONA_KEYS/archived/$stamp.key" "$HAVEN_PERSONA_KEYS/gamma.ke
 [[ "$(cat "$data/gamma_data/persona/kept")" == "$marker_text" ]]
 provision gamma --check >/dev/null
 
+# Crypto-erase (#418). Busy files stop it before anything is deleted; then the
+# key leaves the kernel and the store, the tree goes, and nothing prints a key.
+id_gamma="$(key_id gamma)"
+exec 9< "$data/gamma_data/persona/kept"
+reject 'still in use' keys erase gamma "$data/gamma_data"
+[[ -e "$HAVEN_PERSONA_KEYS/gamma.key" && -e "$data/gamma_data/persona/kept" ]]
+exec 9<&-
+erase_out="$(keys erase gamma "$data/gamma_data" 2>&1)"
+[[ "$erase_out" == persona=gamma\ erased* ]]
+[[ "$erase_out" != *"$id_gamma"* ]]
+[[ ! -e "$HAVEN_PERSONA_KEYS/gamma.key" && ! -e "$data/gamma_data" ]]
+[[ "$(raw_key_status "$id_gamma" "$data")" == Absent ]]
+[[ "$(keys erase gamma "$data/gamma_data")" == 'persona=gamma already-erased' ]]
+ln -s -- "$data" "$scratch/lnk"
+reject 'symlink' keys erase gamma "$scratch/lnk/gamma_data"
+# Archived persona: the key is archived/NAME.key and the tree is in the archive.
+provision epsilon >/dev/null
+printf '%s\n' "$marker_text" > "$data/epsilon_data/persona/kept"
+id_epsilon="$(key_id epsilon)"
+stamp=epsilon-20261220T120000Z
+mkdir -m 0700 "$data/persona-archive/$stamp"
+keys archive epsilon "$stamp" >/dev/null
+mv -T -- "$data/epsilon_data" "$data/persona-archive/$stamp/epsilon_data"
+keys erase-archive "$stamp" "$data/persona-archive/$stamp/epsilon_data" >/dev/null
+[[ ! -e "$HAVEN_PERSONA_KEYS/archived/$stamp.key" && ! -e "$data/persona-archive/$stamp/epsilon_data" ]]
+[[ -d "$data/persona-archive/$stamp" ]]
+[[ "$(raw_key_status "$id_epsilon" "$data")" == Absent ]]
+reject 'archive name' keys erase-archive epsilon "$data/epsilon_data"
+
 printf 'Persona encryption fixtures passed.\n'

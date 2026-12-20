@@ -1006,7 +1006,7 @@
 - def read_record(path)
 - def sync_store()
 - def write_key_file(persona, record)
-- def delete_key_file(persona)
+- def delete_key_file(persona, path)
 - def mount_root(path)
 - def open_directory(path)
 - def get_policy(path)
@@ -1026,6 +1026,12 @@
 - def discard(persona, path)
 - def archive(persona, name)
 - def restore(persona, name)
+- def remove_tree(parent_fd, name, device, depth)
+- def trim(mount)
+- def check_erase_path(path, parent_name, leaf)
+- def crypto_erase(label, persona, path, key_file)
+- def erase(persona, path)
+- def erase_archive(name, path)
 - def main(argv)
 
 ## scripts/persona-reconcile.sh
@@ -1542,6 +1548,10 @@
 - class KernelInterface(TestCase)
 - class TestOnlyOverrides(TestCase)
 - class Store(TestCase)
+- class CryptoErase(TestCase)
+  - def setUp()
+  - def run_erase(*args)
+  - def make_persona(present, record)
 
 ## scripts/test-persona-launcher.sh
 - launch()
