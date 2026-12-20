@@ -146,7 +146,7 @@ admin_network_reconcile() {
 # haven-admin network and those named containers are ever touched.
 admin_network_verify() {
   local overlay="$1" net=haven-admin pinned members name ip cur bad=0 n
-  local -a names=() seen=()
+  local -a names=()
   pinned="$(admin_network_pinned_addrs "$overlay")"
   while read -r name ip; do [[ -n "$name" ]] && names+=("$name"); done <<< "$pinned"
   for n in "${ADMIN_NETWORK_DETACHED[@]:-}"; do
