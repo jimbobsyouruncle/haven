@@ -36,13 +36,13 @@ or verified on a host yet.
   `list`, `catalog`, `status`, `job`, `deploy_status` and `backup_status`, the
   `doctor` read job, and the writes `create_persona`,
   `set_apps`, `set_internet`, `disable_persona`, `enable_persona` and
-  `archive_persona`, and the secret operations `app_credential_reveal` and
+  `archive_persona` and `restore_persona`, the read `list_archives`, and the secret operations `app_credential_reveal` and
   `app_credential_reset` (FileBrowser's admin password, behind the password
   re-entry window), each
   with the browser address Caddy forwarded as `client` for the audit log.
 - `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps`,
   `/internet`, `/enable`, `/disable`, `/app-enable`, `/app-disable` and
-  `/archive`, `/credential-reveal`, `/credential-reset`, `/credential-set` (typed password; a form on `GET /credential-set`, linked after an apply that leaves `files` enabled; these four need an open
+  `/archive`, `/restore` (rehydrate an archive; no re-entry window, by the owner's decision), `/credential-reveal`, `/credential-reset`, `/credential-set` (typed password; a form on `GET /credential-set`, linked after an apply that leaves `files` enabled; these four need an open
   re-entry window and answer with the password page, never a redirect), and `/doctor` (a read job, with only the CSRF field). Every
   other method gets `405`. Before anything reaches the agent, a `POST` must
   have:
@@ -57,7 +57,7 @@ or verified on a host yet.
     (`persona_valid_name`), apps from the agent's reviewed `catalog`, each
     once, and `internet` exactly `on` or `off`. Unknown or repeated fields
     are refused. The agent validates everything again;
-  - for `/disable`, `/app-disable` and `/archive`, `confirm=yes`, which only
+  - for `/disable`, `/app-disable`, `/archive` and `/restore`, `confirm=yes`, which only
     their confirmation page sends;
   - for `/archive`, a `typed` field exactly equal to the persona name. It is
     sent to the agent as `confirm`, and the agent checks the match again.
@@ -138,9 +138,20 @@ style attribute is used.
   [`persona-apps/GUIDE.md`](../../persona-apps/GUIDE.md#8-archive-or-restore-a-persona).
   The owner types the persona name to confirm. The agent runs only
   `persona-archive.sh <persona>`. When the job succeeds the persona is gone
-  from the dashboard. There is no backup removal and no restore button in the
-  console. Delete and secure delete are
+  from the dashboard and appears under Archived personas. There is no backup
+  removal in the console. Delete and secure delete are
   [#410](https://github.com/jimbobsyouruncle/haven/issues/410).
+- **Archived personas (#445).** The sidebar item opens `/archives`: one row per
+  archive from `list_archives` with the persona, archived time (UTC), size and an
+  encrypted badge, or a designed empty state. **Rehydrate** links to a
+  confirmation page (`GET /restore?archive=NAME`, which changes nothing) and its
+  `POST /restore` becomes the job `restore_persona`, which runs only
+  `persona-restore.sh ARCHIVE_NAME`. The persona returns **disabled**; its job
+  page links to it, where **Re-enable** starts its apps. Rehydrate is disabled,
+  with the reason, when a persona of that name exists. The console refuses a
+  name that is not in the agent's list, and the agent refuses it again. Restore
+  deletes nothing, so the owner decided it needs no password re-entry. **Delete
+  permanently** is shown disabled with "Coming with #410".
 - **Job view.** Each change becomes one agent job (provision, reconcile, then
   routes and Caddy reload) at `/job?id=<id>`. The page refreshes while the
   job runs, shows each step's state and redacted output, names the step that

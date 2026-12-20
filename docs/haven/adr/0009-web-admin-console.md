@@ -13,7 +13,10 @@ Nothing here is implemented, deployed or verified. Amended on 2026-12-18 to add
 [Archiving a persona](#archiving-a-persona). Amended on 2026-12-20 to add
 `app_credential_reveal` and `app_credential_reset`
 ([#352](https://github.com/jimbobsyouruncle/haven/issues/352)); see
-[App credentials](#app-credentials-reveal-and-reset).
+[App credentials](#app-credentials-reveal-and-reset). Amended on 2026-12-20 to add
+`list_archives` and `restore_persona`
+([#445](https://github.com/jimbobsyouruncle/haven/issues/445), on the owner's request
+of 2026-12-19); see [Restoring an archive](#restoring-an-archive).
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0006](0006-installation-root.md),
 [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294) and the
@@ -74,6 +77,8 @@ scripts.
 | `enable_persona` | write | `set_apps` with an app list the owner confirms |
 | `app_credential_reveal`, `app_credential_reset` | secret | FileBrowser's admin password only; see [App credentials](#app-credentials-reveal-and-reset) |
 | `archive_persona` | write | `persona-archive.sh PERSONA` for a disabled persona whose name the owner typed; see [Archiving a persona](#archiving-a-persona) |
+| `list_archives` | read | `persona-restore.sh --list`; see [Restoring an archive](#restoring-an-archive) |
+| `restore_persona` | write | `persona-restore.sh ARCHIVE_NAME` for a validated archive name; see [Restoring an archive](#restoring-an-archive) |
 | `reapply_routes` | write | `persona-routes.sh [PERSONA]` |
 | `doctor` | read | `doctor.sh` |
 | `deploy_status`, `backup_status` | read | The last deployment unit result and the backup state that `doctor.sh` already reads |
@@ -255,9 +260,10 @@ persona's declaration has an empty `PERSONA_APPS`. It then runs only
 - It deletes no persona data. A rerun after a partial failure resumes the same
   archive and reports each step.
 
-Restoring an archive is `scripts/persona-restore.sh`, an owner CLI step
-documented in the [persona guide](../../../persona-apps/GUIDE.md). It reverses
-the archive with renames only and brings the persona back disabled.
+Restoring an archive is `scripts/persona-restore.sh`, documented in the
+[persona guide](../../../persona-apps/GUIDE.md). It reverses the archive with
+renames only and brings the persona back disabled. The console reaches it
+through the operations in [Restoring an archive](#restoring-an-archive).
 
 Deleting data stays out of scope. Delete, secure delete and crypto-erase on
 delete need re-authentication
@@ -267,6 +273,33 @@ amendment. Removing a persona from backups is an owner-run CLI step
 never holds the restic password or R2 credentials, and the console offers no
 backup removal. The console says that backups still hold an archived persona's
 data until retention expires.
+
+### Restoring an archive
+
+Amendment of 2026-12-20 (owner request on #445, 2026-12-19; built in #445).
+
+- `list_archives` is a read with no fields. It runs only
+  `persona-restore.sh --list`, which reads the archive directory and prints one
+  line per archive: name, persona, archived time, size and whether a key was
+  archived. The agent parses those lines strictly and returns nothing else. No
+  file contents, paths or secrets are read or returned.
+- `restore_persona` is a write with one field, `archive`, which must match
+  `<persona>-<UTC timestamp>` (`^[a-z][a-z0-9-]{0,25}-\d{8}T\d{6}Z$`) with a
+  valid, non-reserved persona name. The agent refuses a name with any other
+  character, an archive that is not a directory under
+  `${HAVEN_DATA_DIR}/persona-archive/` (`not_found`) and a persona that
+  already has a declaration (`conflict`). It then runs only
+  `persona-restore.sh ARCHIVE_NAME` as a job under the apply lock. The script
+  repeats its own checks, renames data back (never copies), runs
+  `provision-persona.sh` and `--check`, and brings the persona back disabled.
+  The owner re-enables it from the console.
+- Restoring deletes nothing, so the owner decided that it needs the console's
+  confirmation page and the usual Origin and CSRF checks, but **no password
+  re-entry**. `restore_persona` is therefore not in `FRESH_OPS`. The residual
+  risk is that a compromised console container could bring an archived
+  persona back (disabled, with no app running) without the owner's password.
+  It cannot read or change the data, and an archive is only moved.
+- Deleting an archive stays out of scope until #410.
 
 ### Admin session and cookie impersonation
 
@@ -347,7 +380,9 @@ issue proves its own part before merge, with offline tests at least:
 - a held lock returns `busy`;
 - audit lines contain no secret-shaped values;
 - `archive_persona` refuses an enabled persona, a mistyped confirmation and a
-  name with path characters, and runs only `persona-archive.sh PERSONA`.
+  name with path characters, and runs only `persona-archive.sh PERSONA`;
+- `restore_persona` refuses a name with path characters, an unknown archive and
+  a persona name already in use, and runs only `persona-restore.sh ARCHIVE_NAME`.
 
 Runtime verification after deployment must show the following:
 `haven-admin` runs without the Docker socket, secrets or capabilities; a
