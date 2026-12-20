@@ -34,7 +34,7 @@ CATALOG = {"apps": [{"app": "files", "browser_route": True}, {"app": "hermes", "
                     {"app": "sample-web", "browser_route": False}]}
 JOB = "0123456789abcdef0123456789abcdef"
 WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disable_persona", "enable_persona",
-          "archive_persona", "doctor", "app_credential_reveal", "app_credential_reset",
+          "archive_persona", "restore_persona", "doctor", "app_credential_reveal", "app_credential_reset",
           "app_credential_set"}
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
@@ -691,6 +691,165 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("assistant is disabled. Its data is kept.", body)
         self.assertIn("The declaration is saved only after provision and reconcile succeed", body)
 
+    # archived personas, rehydrate (#445) -----------------------------------------
+
+    RESTORE_NAME = "test-20261219T120000Z"
+
+    def archives_agent(self, *archives, personas=()):
+        self.personas(*personas)
+        self.agent.replies["list_archives"] = {"ok": True, "result": {"archives": list(archives)}}
+        self.agent.replies["restore_persona"] = {"ok": True, "result": {"job": JOB}}
+
+    def listed(self, name=RESTORE_NAME, persona="test", **more):
+        entry = {"archive": name, "persona": persona, "archived": "2026-12-19T12:00:00Z", "size": 4096,
+                 "encrypted": True}
+        entry.update(more)
+        return entry
+
+    def test_archives_page_empty_state_and_sidebar(self):
+        self.archives_agent()
+        status, headers, body = self.get("/archives")
+        self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
+        self.assertIn("No archived personas.", body)
+        self.assertIn('<a class="nav-link" href="/archives" aria-current="page">', body)
+        self.assertIn("<h1>Archived personas</h1>", body)
+        self.assertEqual(self.writes(), [])
+        # The dashboard sidebar offers the page too.
+        _, _, home = self.get("/")
+        self.assertIn('href="/archives"', home)
+
+    def test_archives_page_lists_rows_with_rehydrate_and_a_disabled_delete(self):
+        self.archives_agent(self.listed(), self.listed("work-20261101T010203Z", "work", size=3 * 1024 * 1024,
+                                                       encrypted=False, archived="2026-11-01T01:02:03Z"))
+        _, _, body = self.get("/archives")
+        self.assertIn(f'href="/restore?archive={self.RESTORE_NAME}"', body)
+        self.assertIn("2026-12-19 12:00:00 UTC", body)
+        self.assertIn("4.0 KiB", body)
+        self.assertIn("3.0 MiB", body)
+        self.assertIn(">encrypted<", body)
+        self.assertIn(">not encrypted<", body)
+        self.assertEqual(body.count("Delete permanently"), 2)
+        self.assertEqual(body.count("Coming with #410"), 2)
+        self.assertNotIn("action=", body.split("<main", 1)[1])
+        for op in ("delete", "purge"):
+            self.assertNotIn(op + "_", body)
+        self.assertEqual(self.writes(), [])
+
+    def test_archives_page_disables_rehydrate_when_the_name_is_in_use(self):
+        self.archives_agent(self.listed(), personas=[persona("test", apps=())])
+        _, _, body = self.get("/archives")
+        self.assertNotIn("/restore?archive=", body)
+        self.assertIn("A persona named test already exists.", body)
+        self.assertIn('<button type="button" disabled aria-describedby="why-test-20261219T120000Z">Rehydrate', body)
+
+    def test_archives_page_escapes_and_drops_hostile_agent_values(self):
+        self.archives_agent(self.listed(HOSTILE, HOSTILE), self.listed("../x-20261219T120000Z", "x"),
+                            self.listed(persona="other"), self.listed(archived=HOSTILE), self.listed(size="9"),
+                            self.listed("hermes-20261219T120000Z", "hermes"), "junk",
+                            self.listed("ok-20261219T120000Z", "ok"))
+        _, _, body = self.get("/archives")
+        self.assertNotIn(HOSTILE, body)
+        self.assertNotIn("<script>alert", body)
+        self.assertEqual(body.count("/restore?archive="), 1)
+        self.assertIn("/restore?archive=ok-20261219T120000Z", body)
+
+    def test_archives_page_reports_an_agent_failure(self):
+        self.agent.replies["list_archives"] = {"ok": False, "error": "failed", "message": "The archive list could not be read."}
+        status, _, body = self.get("/archives")
+        self.assertEqual(status, 200)
+        self.assertIn("The archive list could not be read.", body)
+        self.assertIn("No archived personas.", body)
+
+    def test_restore_confirmation_says_disabled_and_posts_nothing(self):
+        self.archives_agent(self.listed())
+        status, headers, body = self.get(f"/restore?archive={self.RESTORE_NAME}",
+                                         headers={"Cookie": f"__Host-haven_admin_csrf={TOKEN}"})
+        self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
+        self.assertIn("Rehydrate test?", body)
+        self.assertIn("<strong>disabled</strong>", body)
+        self.assertIn("Nothing is deleted", body)
+        self.assertIn('action="/restore"', body)
+        self.assertIn(f'name="archive" value="{self.RESTORE_NAME}"', body)
+        self.assertIn(f'name="csrf" value="{TOKEN}"', body)
+        self.assertIn('name="confirm" value="yes"', body)
+        self.assertEqual(self.writes(), [])
+
+    def test_restore_confirmation_refuses_bad_unknown_and_taken_names(self):
+        self.archives_agent(self.listed(), personas=[persona("test", apps=())])
+        for query in (f"archive={self.RESTORE_NAME}",                                   # name in use
+                      "archive=ghost-20261219T120000Z", "archive=../test-20261219T120000Z",
+                      "archive=", "", "archive=a&archive=b", "archive=hermes-20261219T120000Z",
+                      f"archive={urllib.parse.quote(HOSTILE)}"):
+            with self.subTest(query=query):
+                status, _, body = self.get(f"/restore?{query}")
+                self.assertEqual(status, 400)
+                self.assertNotIn('action="/restore"', body)
+                self.assertNotIn(HOSTILE, body)
+        self.assertEqual(self.writes(), [])
+
+    def test_restore_post_sends_only_the_validated_archive(self):
+        self.archives_agent(self.listed())
+        status, headers, _ = self.post("/restore", [("archive", self.RESTORE_NAME), ("confirm", "yes")])
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        self.assertEqual(self.writes(), [{"op": "restore_persona", "archive": self.RESTORE_NAME,
+                                          "client": "192.0.2.7"}])
+
+    def test_restore_post_needs_no_reauth_header(self):
+        self.archives_agent(self.listed())
+        self.assertNotIn("/restore", web.FRESH_PATHS)
+        self.assertEqual(self.post("/restore", [("archive", self.RESTORE_NAME), ("confirm", "yes")])[0], 303)
+        self.assertNotIn("reauth_until", self.writes()[0])
+
+    def test_restore_post_refusals_reach_no_agent_write(self):
+        self.archives_agent(self.listed())
+        good = [("archive", self.RESTORE_NAME), ("confirm", "yes")]
+        cases = [
+            ("no confirm", [("archive", self.RESTORE_NAME)], {}, 400),
+            ("confirm no", [("archive", self.RESTORE_NAME), ("confirm", "no")], {}, 400),
+            ("path chars", [("archive", "../test-20261219T120000Z"), ("confirm", "yes")], {}, 400),
+            ("slash", [("archive", "a/test-20261219T120000Z"), ("confirm", "yes")], {}, 400),
+            ("reserved", [("archive", "hermes-20261219T120000Z"), ("confirm", "yes")], {}, 400),
+            ("empty", [("archive", ""), ("confirm", "yes")], {}, 400),
+            ("repeated", good + [("archive", self.RESTORE_NAME)], {}, 400),
+            ("extra field", good + [("persona", "test")], {}, 400),
+            ("no archive", [("confirm", "yes")], {}, 400),
+            ("no csrf", good, {"token": None}, 403),
+            ("wrong csrf", good, {"token": "u" * 43}, 403),
+            ("no origin", good, {"origin": None}, 403),
+            ("other origin", good, {"origin": "https://evil.example"}, 403),
+            ("cross-site", good, {"extra": {"Sec-Fetch-Site": "cross-site"}}, 403),
+        ]
+        for label, fields, options, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(self.post("/restore", fields, **options)[0], expected)
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.get("/restore", "PUT")[0], 405)
+
+    def test_restore_post_shows_an_agent_refusal_on_the_archives_page(self):
+        self.archives_agent(self.listed())
+        self.agent.replies["restore_persona"] = {"ok": False, "error": "conflict", "message": "A persona with that name already exists."}
+        status, _, body = self.post("/restore", [("archive", self.RESTORE_NAME), ("confirm", "yes")])
+        self.assertGreaterEqual(status, 400)
+        self.assertIn("A persona with that name already exists.", body)
+        self.assertIn("<h1>Archived personas</h1>", body)
+
+    def test_restore_job_page_links_to_the_persona_and_says_it_is_disabled(self):
+        job = {"id": JOB, "op": "restore_persona", "persona": "test", "state": "succeeded", "message": "Completed.",
+               "steps": [{"name": "restore", "state": "succeeded", "output": ["persona test: restored"]}]}
+        self.agent.replies["job"] = {"ok": True, "result": job}
+        self.personas(persona("test", apps=()))
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn("test is back and <strong>disabled</strong>", body)
+        self.assertIn('href="/?persona=test"', body)
+        self.assertIn("Re-enable", body)
+        self.assertIn("Move the archive&#x27;s data and declaration back", body)
+        self.assertNotIn("status", [r["op"] for r in self.agent.requests])
+        job.update(state="failed", message="A step failed.")
+        job["steps"][0]["state"] = "failed"
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn("The archive was left in place.", body)
+        self.assertNotIn("is back", body)
+
     # archive (#388) ---------------------------------------------------------
 
     ARCHIVE = [("persona", "assistant"), ("confirm", "yes"), ("typed", "assistant")]
@@ -698,7 +857,7 @@ class ConsoleTests(unittest.TestCase):
     def test_archive_offered_only_for_a_disabled_persona(self):
         self.lifecycle_agent()
         _, _, body = self.get("/?persona=assistant")
-        self.assertNotIn("/archive", body)
+        self.assertNotIn("/archive?", body)
         self.lifecycle_agent(apps=())
         _, _, body = self.get("/?persona=assistant")
         self.assertIn('href="/archive?persona=assistant"', body)

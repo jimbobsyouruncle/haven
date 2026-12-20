@@ -56,6 +56,13 @@ RESERVED_PERSONAS = frozenset({"backup", "deploy", "hermes", "ollama", "webui", 
 APP_NAME = re.compile(r"[a-z][a-z0-9-]{0,15}")
 RESERVED_APPS = frozenset({"persona", "projects"})
 JOB_ID = re.compile(r"[0-9a-f]{32}")
+# Archive directory names, as persona-archive.sh creates them (#445): <persona>-<UTC time>.
+ARCHIVE_NAME = re.compile(r"([a-z][a-z0-9-]{0,25})-([0-9]{8})T([0-9]{6})Z")
+# One line of persona-restore.sh --list: name, persona, UTC time, bytes, encrypted.
+ARCHIVE_LINE = re.compile(
+    r"([a-z][a-z0-9-]{0,25}-[0-9]{8}T[0-9]{6}Z)\t([a-z][a-z0-9-]{0,25})\t"
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)\t([0-9]{1,15})\t(yes|no)")
+MAX_ARCHIVES = 500
 # App credentials (#352): FileBrowser's admin password only, as provision-persona.sh
 # records it. The record is 32 URL-safe characters; the bound is wider for safety.
 CREDENTIAL_APPS = frozenset({"files"})
@@ -246,6 +253,12 @@ def make_validators(cfg):
             raise Refused("invalid_field", "Only the files app has a credential to show or reset.")
         return value
 
+    def archive(value):
+        match = ARCHIVE_NAME.fullmatch(value) if isinstance(value, str) else None
+        if not match or match.group(1) in RESERVED_PERSONAS:
+            raise Refused("invalid_field", "Use an archive name of the form <persona>-<UTC timestamp>.")
+        return value
+
     def password(value):
         # Never echoes the value, and the request is never logged with it.
         if not isinstance(value, str) or not TYPED_PASSWORD.fullmatch(value):
@@ -253,7 +266,7 @@ def make_validators(cfg):
         return value
 
     return {"password": password, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
-            "app": credential_app}
+            "app": credential_app, "archive": archive}
 
 
 # op -> (kind, allowed fields, required fields)
@@ -279,6 +292,10 @@ OPERATIONS = {
     # the owner typed. Runs only persona-archive.sh PERSONA, which repeats
     # every check and moves data without deleting it.
     "archive_persona": ("write", frozenset({"persona", "confirm"}), frozenset({"persona", "confirm"})),
+    # ADR-0009 "Restoring an archive" (#445). The list runs persona-restore.sh --list;
+    # restore runs persona-restore.sh ARCHIVE_NAME. Neither deletes anything.
+    "list_archives": ("read", frozenset(), frozenset()),
+    "restore_persona": ("write", frozenset({"archive"}), frozenset({"archive"})),
     # ADR-0009 "App credentials" (#352). Kind "secret": answered in the response,
     # never as a job, and audited without the value.
     "app_credential_reveal": ("secret", frozenset({"persona", "app"}), frozenset({"persona", "app"})),
@@ -424,6 +441,26 @@ def run(cfg, argv, stdin_path=None, timeout=STEP_TIMEOUT):
     finally:
         if stdin_path:
             stdin.close()
+
+
+# --------------------------------------------------------------------------
+# Archives (#445)
+# --------------------------------------------------------------------------
+
+def list_archives(cfg):
+    """The archives persona-restore.sh --list reports, each line checked again."""
+    rc, out = run(cfg, [str(cfg.scripts / "persona-restore.sh"), "--list"], timeout=READ_TIMEOUT)
+    if rc != 0 or len(out) > MAX_ARCHIVES * 200:
+        raise Refused("failed", "The archive list could not be read.")
+    archives = []
+    for line in out.decode("utf-8", errors="replace").splitlines():
+        match = ARCHIVE_LINE.fullmatch(line)
+        if not match or ARCHIVE_NAME.fullmatch(match.group(1)).group(1) != match.group(2) \
+                or match.group(2) in RESERVED_PERSONAS or len(archives) >= MAX_ARCHIVES:
+            continue
+        archives.append({"archive": match.group(1), "persona": match.group(2), "archived": match.group(3),
+                         "size": int(match.group(4)), "encrypted": match.group(5) == "yes"})
+    return archives
 
 
 # --------------------------------------------------------------------------
@@ -873,6 +910,8 @@ class Agent:
             return {"personas": personas}
         if op == "status":
             return dict(persona_summary(self.cfg, args["persona"]), last_apply=self.jobs.latest(args["persona"]))
+        if op == "list_archives":
+            return {"archives": list_archives(self.cfg)}
         if op == "catalog":
             return {"apps": list(reviewed_apps(self.cfg).values())}
         if op == "deploy_status":
@@ -943,7 +982,8 @@ class Agent:
         plan = None
         try:
             plan = self.plan(op, args)
-            job = self.jobs.create(op, args, [name for name, _, _ in plan["steps"]])
+            job = self.jobs.create(op, dict(args, persona=plan.get("persona", args.get("persona"))),
+                                   [name for name, _, _ in plan["steps"]])
             record["result"] = f"accepted job={job['id']}"
             # Fail closed: nothing runs unless the request is on record.
             self.audit(record)
@@ -1007,6 +1047,8 @@ class Agent:
             if persona and read_declaration(cfg, persona) is None:
                 raise Refused("not_found", "No declaration for that persona.")
             return {"steps": [("routes", routes, False)], "stage": None, "live": None}
+        if op == "restore_persona":
+            return self.plan_restore(args["archive"])
         current = read_declaration(cfg, persona)
         if op == "archive_persona":
             if current is None:
@@ -1043,6 +1085,24 @@ class Agent:
             "stage": stage,
             "live": declarations_dir(cfg, persona),
         }
+
+    def plan_restore(self, archive):
+        """Refuse an unknown archive or a persona name in use, then plan the one restore step."""
+        cfg = self.cfg
+        persona = ARCHIVE_NAME.fullmatch(archive).group(1)
+        if cfg.data_dir is None:
+            raise Refused("unavailable", "The Haven data directory is not configured.")
+        try:
+            st = os.lstat(cfg.data_dir / "persona-archive" / archive)
+        except OSError:
+            raise Refused("not_found", "No such archive.") from None
+        if not stat.S_ISDIR(st.st_mode):
+            raise Refused("not_found", "No such archive.")
+        if read_declaration(cfg, persona) is not None:
+            raise Refused("conflict", "A persona with that name already exists. Archive or rename it first.")
+        # Fixed argv: the script, then the validated archive name. No other input.
+        return {"steps": [("restore", [str(cfg.scripts / "persona-restore.sh"), archive], False)],
+                "stage": None, "live": None, "persona": persona}
 
     def run_job(self, job, plan, lock, record):
         stage, live = plan["stage"], plan["live"]
