@@ -1192,6 +1192,21 @@ printf 'synthetic: config\n' > "$PERSONA_FIXTURE_ROOT/.secrets/files-config.yaml
 chmod 400 "$PERSONA_FIXTURE_ROOT/.secrets/files-config.yaml"
 touch "$CONTROL_DRY/persona-paused"
 chmod 600 "$PERSONA_FIXTURE_RECORD"
+# ADR-0011: a stub key tool answers by persona from a state file (fixed state
+# words only; no key material exists in this fixture). A stub path, not the
+# real fscrypt tool, because CI has no encrypted filesystem.
+export HAVEN_PERSONA_ENCRYPTION_TEST=1 HAVEN_PERSONA_KEYS_TOOL="$TMPROOT/persona-keys-stub.py"
+export PERSONA_STATE_FILE="$TMPROOT/persona-state"
+printf 'alpha=unencrypted\n' > "$PERSONA_STATE_FILE"
+cat > "$HAVEN_PERSONA_KEYS_TOOL" <<'PYEOF'
+import os, sys
+state = dict(l.strip().split('=', 1) for l in open(os.environ['PERSONA_STATE_FILE']) if '=' in l)
+word = state.get(sys.argv[2], 'error')
+if word == 'error':
+    sys.exit(1)
+print(word)
+sys.exit(3 if word == 'locked' else 0)
+PYEOF
 cat > "$STUB/stat" <<'EOF'
 #!/usr/bin/env bash
 case "${*: -1}" in
@@ -1256,6 +1271,27 @@ run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only
 check "Unexpected persona storage ownership makes the snapshot incomplete" 3 "$RUN_RC"
 assert "Incomplete persona capture is recorded" grep -Eq '^persona_capture +: incomplete ' "$STAGE/MANIFEST.txt"
 rmdir "$PERSONA_FIXTURE_ROOT/stray"
+
+# ADR-0011: an unlocked encrypted persona is captured as plaintext with no key
+# material; a locked or unverifiable one is skipped and recorded, never silent.
+printf 'alpha=encrypted\n' > "$PERSONA_STATE_FILE"
+run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only
+check "Unlocked encrypted persona is captured" 0 "$RUN_RC"
+assert "Unlocked encrypted persona files are readable in the snapshot" cmp -s \
+  "$PERSONA_FIXTURE_ROOT/projects/shared.txt" "$STAGE/files/personas/alpha/projects/shared.txt"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "Snapshot holds no persona-keys directory or key files (host scripts are code)" bash -c '! find "$1" \( -type d -name persona-keys -o -path "*/persona-keys/*" -o -name "*.key" \) -print | grep -q .' _ "$STAGE"
+for locked_state in locked error; do
+  printf 'alpha=%s\n' "$locked_state" > "$PERSONA_STATE_FILE"
+  run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only
+  check "Persona in state $locked_state makes the snapshot incomplete" 3 "$RUN_RC"
+  assert "Persona in state $locked_state: nothing under its data is captured" test ! -e "$STAGE/files/personas/alpha"
+  assert "Persona in state $locked_state: manifest records the skip" \
+    grep -Eq "^persona_skipped +: alpha:(locked|unverified) " "$STAGE/MANIFEST.txt"
+  assert "Persona in state $locked_state: capture event is incomplete" \
+    grep -Eq 'event=persona_capture status=incomplete .*skipped=alpha:' "$LOG"
+done
+printf 'alpha=unencrypted\n' > "$PERSONA_STATE_FILE"
 run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only
 check "Canvas cold capture succeeds again without backup credentials" 0 "$RUN_RC"
 

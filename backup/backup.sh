@@ -142,6 +142,11 @@ set -Eeuo pipefail
 HAVEN_LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../scripts/lib" && pwd)"
 # shellcheck source=scripts/lib/haven-env.sh
 source "${HAVEN_LIB_DIR}/haven-env.sh"
+# Root key tool (ADR-0011). Only the test flag may swap it for a stub.
+PERSONA_KEYS_TOOL="${HAVEN_LIB_DIR}/../persona-keys.py"
+if [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 && -n "${HAVEN_PERSONA_KEYS_TOOL:-}" ]]; then
+  PERSONA_KEYS_TOOL="$HAVEN_PERSONA_KEYS_TOOL"
+fi
 cd "$HAVEN_APP_DIR" || exit 1
 
 # Credentials live OUTSIDE the git repository so that no git operation and no
@@ -1238,6 +1243,7 @@ fi
 # record restores it. The root helper pauses running persona containers.
 local persona_capture=absent persona_list="" persona_consistency=online
 local persona_name persona_uid persona_gid persona_root persona_child persona_owner
+local persona_state persona_state_out persona_skipped=""
 if [[ "$identity_capture" == incomplete ]]; then
   persona_capture=incomplete
 elif [[ "$identity_capture" == complete ]]; then
@@ -1253,6 +1259,22 @@ elif [[ "$identity_capture" == complete ]]; then
     if [[ -L "$persona_root" || ! -d "$persona_root" ||
           "$(stat -c '%u:%g:%a' -- "$persona_root" 2>/dev/null)" != 0:0:700 ]]; then
       persona_capture=incomplete
+      continue
+    fi
+    # ADR-0011: read the encryption state before touching the tree. A locked
+    # persona (key absent) or one whose state cannot be verified shows encoded
+    # names and ciphertext, so it is skipped and the capture is marked
+    # incomplete. Only fixed state words are logged, never tool output.
+    persona_state=unverified
+    if persona_state_out="$(python3 -IB "$PERSONA_KEYS_TOOL" status "$persona_name" "$persona_root" 2>/dev/null)"; then
+      case "$persona_state_out" in unencrypted|encrypted) persona_state="$persona_state_out" ;; esac
+    elif [[ "$persona_state_out" == locked ]]; then
+      persona_state=locked
+    fi
+    if [[ "$persona_state" != unencrypted && "$persona_state" != encrypted ]]; then
+      persona_capture=incomplete
+      persona_skipped+="${persona_skipped:+,}$persona_name:$persona_state"
+      warn "Persona $persona_name is $persona_state and was not captured."
       continue
     fi
     while IFS= read -r -d '' persona_child; do
@@ -1278,7 +1300,7 @@ if [[ "$persona_capture" == incomplete ]]; then
   warn "Declared persona capture was unavailable or incomplete."
 fi
 [[ "$persona_capture" == absent ]] ||
-  event "persona_capture" "status=$persona_capture" "personas=${persona_list:-none}" "consistency=$persona_consistency"
+  event "persona_capture" "status=$persona_capture" "personas=${persona_list:-none}" "consistency=$persona_consistency" "skipped=${persona_skipped:-none}"
 
 unpause_webui || die "Could not resume app containers after capture."
 [[ "$MODE" == "dryrun" ]] || ok "Capture complete; application services resumed."
@@ -1526,6 +1548,7 @@ persona_identities : ${identity_capture}
 canvas_capture     : ${canvas_state}
 canvas_owner       : $( [[ "$canvas_state" == complete ]] && printf '%s' "$canvas_ids" || printf '%s' n/a )
 persona_capture    : ${persona_capture} (${persona_list:-none}; ${persona_consistency})
+persona_skipped    : ${persona_skipped:-none} (locked or unverified encrypted personas; not captured)
 ollama_models      : ${OLLAMA_MODEL_COUNT:-0} (names only; weights not backed up)
 restic_version     : $(restic version 2>/dev/null | head -n1)
 layout             : repo-relative (v2)
