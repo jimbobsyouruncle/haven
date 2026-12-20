@@ -34,7 +34,7 @@ CATALOG = {"apps": [{"app": "files", "browser_route": True}, {"app": "hermes", "
                     {"app": "sample-web", "browser_route": False}]}
 JOB = "0123456789abcdef0123456789abcdef"
 WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disable_persona", "enable_persona",
-          "archive_persona", "doctor"}
+          "archive_persona", "doctor", "app_credential_reveal", "app_credential_reset"}
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
     "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
@@ -113,7 +113,7 @@ class ConsoleTests(unittest.TestCase):
         headers["Cookie"] = cookie if cookie is not None else f"__Host-haven_admin_csrf={TOKEN}"
         if token is not None:
             fields = [("csrf", token)] + list(fields)
-        if path == "/archive":  # #425: an open re-entry window unless the test says otherwise
+        if path in ("/archive", "/credential-reveal", "/credential-reset"):  # #425: an open re-entry window unless the test says otherwise
             headers["X-Haven-Reauth-Until"] = str(int(time.time()) + 300)
         headers.update(extra or {})
         headers = {k: v for k, v in headers.items() if v is not None}
@@ -405,7 +405,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertRegex(token, r"^[A-Za-z0-9_-]{43}$")
         self.assertEqual(self.token_from(body), token)
         # create, apps, internet, and "Enable sample-web" (the one app assistant lacks)
-        self.assertEqual(body.count(f'value="{token}"'), 4)
+        self.assertEqual(body.count(f'value="{token}"'), 6)
         self.assertIn('action="/create"', body)
         self.assertIn('pattern="[a-z][a-z0-9\\-]{0,25}"', body)
         self.assertIn('data-reserved="backup canvas deploy hermes ollama webui"', body)
@@ -761,6 +761,137 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.post("/archive", self.ARCHIVE, origin=None)[0], 403)
         # Reads and other changes do not need it.
         self.assertEqual(self.post("/disable", [("persona", "assistant"), ("confirm", "yes")])[0], 303)
+
+    # FileBrowser password reveal and reset (#352) ------------------------------
+    PW = "Synthetic_password_0123456789abcdef"
+    REVEAL = [("persona", "assistant")]
+    RESET = [("persona", "assistant")]
+
+    def credential_agent(self, apps=("hermes", "files")):
+        entry = persona("assistant", apps=apps)
+        self.personas(entry)
+        self.agent.replies["status"] = {"ok": True, "result": entry}
+        for op in ("app_credential_reveal", "app_credential_reset"):
+            self.agent.replies[op] = {"ok": True, "result": {"password": self.PW, "config": True}}
+
+    def test_credential_buttons_only_for_a_persona_with_files(self):
+        self.credential_agent()
+        _, _, body = self.get("/?persona=assistant")
+        self.assertIn('action="/credential-reveal"', body)
+        self.assertIn('action="/credential-reset"', body)
+        self.assertIn("Reveal password", body)
+        self.assertIn("Reset password", body)
+        self.assertNotIn(self.PW, body)
+        self.credential_agent(apps=("hermes",))
+        _, _, body = self.get("/?persona=assistant")
+        self.assertNotIn("/credential-", body)
+        self.credential_agent(apps=())
+        _, _, body = self.get("/?persona=assistant")
+        self.assertNotIn("/credential-", body)
+
+    def test_credential_csrf_and_origin_refused_before_the_agent(self):
+        self.credential_agent()
+        for path, fields in (("/credential-reveal", self.REVEAL), ("/credential-reset", self.RESET)):
+            for kwargs in (dict(origin=None), dict(origin="https://assistant-files.example.test"), dict(origin="null"),
+                           dict(token="u" * 43), dict(token=None), dict(cookie=""),
+                           dict(extra={"Sec-Fetch-Site": "same-site"})):
+                status, _, body = self.post(path, fields, **kwargs)
+                self.assertEqual(status, 403, (path, kwargs))
+                self.assertNotIn(self.PW, body)
+        self.assertEqual(self.agent.requests, [])
+
+    def test_credential_needs_a_fresh_reauth_window(self):
+        self.credential_agent()
+        now = int(time.time())
+        for path, fields in (("/credential-reveal", self.REVEAL), ("/credential-reset", self.RESET)):
+            for value in (None, "", "0", str(now - 1), "abc", "-5", "1e12", f"{now + 60} ", "9" * 40):
+                status, _, body = self.post(path, fields, extra={"X-Haven-Reauth-Until": value})
+                self.assertEqual(status, 403, (path, value))
+                self.assertIn("/auth/reauth", body)
+                self.assertNotIn(self.PW, body)
+        self.assertEqual(self.agent.requests, [])
+        # An open window is passed to the agent, which checks it again.
+        status, _, _ = self.post("/credential-reveal", self.REVEAL, extra={"X-Haven-Reauth-Until": str(now + 120)})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.writes()[0]["reauth_until"], now + 120)
+        # Once the window has closed the same value is refused again.
+        self.assertEqual(self.post("/credential-reveal", self.REVEAL,
+                                   extra={"X-Haven-Reauth-Until": str(int(time.time()) - 1)})[0], 403)
+
+    def test_credential_form_validation(self):
+        self.credential_agent()
+        for path, fields in (
+                ("/credential-reveal", []), ("/credential-reveal", [("persona", "../x")]),
+                ("/credential-reveal", [("persona", "hermes")]), ("/credential-reveal", self.REVEAL + [("app", "hermes")]),
+                ("/credential-reveal", self.REVEAL + [("password", "x")]),
+                ("/credential-reset", self.RESET + [("confirm", "yes")]),
+                ("/credential-reset", self.RESET + [("app", "files")])):
+            status, _, body = self.post(path, fields)
+            self.assertEqual(status, 400, (path, fields))
+            self.assertNotIn(self.PW, body)
+        self.assertEqual(self.writes(), [])
+
+    def test_reveal_and_reset_send_only_the_validated_request_and_show_the_value_once(self):
+        self.credential_agent()
+        for path, fields, op, reset in (("/credential-reveal", self.REVEAL, "app_credential_reveal", False),
+                                        ("/credential-reset", self.RESET, "app_credential_reset", True)):
+            self.agent.requests.clear()
+            status, headers, body = self.post(path, fields)
+            self.assertEqual(status, 200)
+            self.assertNotIn("Location", headers)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.assertIn(f"<code class=\"secret\" data-secret>{self.PW}</code>", body)
+            self.assertIn("New password" if reset else "Current password", body)
+            self.assertEqual(body.count(self.PW), 1)
+            request = self.writes()[0]
+            self.assertGreater(request.pop("reauth_until"), time.time())
+            self.assertEqual(request, {"op": op, "persona": "assistant", "app": "files", "client": "192.0.2.7"})
+            # No script, link or form on the page can carry the value elsewhere.
+            self.assertNotIn("<script", body.split("</head>")[1])
+            self.assertNotIn(self.PW, "".join(headers.get("cookies", [])) + str(headers))
+        # The password is in the response to the POST only: not in a later page or in the job view.
+        for later in ("/", "/?persona=assistant", "/system", f"/job?id={JOB}"):
+            self.assertNotIn(self.PW, self.get(later)[2])
+
+    def test_credential_value_is_escaped_and_checked(self):
+        self.credential_agent()
+        for bad in (HOSTILE, "short", "a" * 65, "has space " * 4, "x" * 30 + "\n", None, 7):
+            self.agent.replies["app_credential_reveal"] = {"ok": True, "result": {"password": bad}}
+            status, _, body = self.post("/credential-reveal", self.REVEAL)
+            self.assertEqual(status, 502, bad)
+            self.assertNotIn("<script>alert", body)
+            self.assertIn("invalid response", body)
+
+    def test_credential_refusals_from_the_agent_are_shown_without_a_value(self):
+        self.credential_agent()
+        for error, message in (("reauth_required", "Confirm your password again, then retry."),
+                               ("not_found", "No FileBrowser password is recorded for this persona. Reset it to create one."),
+                               ("conflict", "FileBrowser is not running for this persona. Start it, then retry."),
+                               ("busy", "Another persona change is running. Try again later.")):
+            self.agent.replies["app_credential_reset"] = {"ok": False, "error": error, "message": message}
+            status, _, body = self.post("/credential-reset", self.RESET)
+            self.assertEqual(status, 409)
+            self.assertIn(message, body)
+            self.assertNotIn(self.PW, body)
+
+    def test_credential_value_never_reaches_the_console_log(self):
+        import contextlib
+        import io
+        self.credential_agent()
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            self.assertEqual(self.post("/credential-reveal", self.REVEAL)[0], 200)
+            self.assertEqual(self.post("/credential-reset", self.RESET)[0], 200)
+            self.assertEqual(self.get("/job?id=" + JOB)[0], 200)
+        self.assertIn("POST /credential-reveal 200", log.getvalue())
+        self.assertNotIn(self.PW, log.getvalue())
+
+    def test_failed_config_refresh_is_reported(self):
+        self.credential_agent()
+        self.agent.replies["app_credential_reset"] = {"ok": True, "result": {"password": self.PW, "config": False}}
+        _, _, body = self.post("/credential-reset", self.RESET)
+        self.assertIn("was not refreshed", body)
+        self.assertEqual(body.count(self.PW), 1)
 
     def test_archive_needs_confirm_and_the_typed_name(self):
         self.lifecycle_agent(apps=())
