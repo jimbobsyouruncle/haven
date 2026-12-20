@@ -255,8 +255,9 @@ persona's declaration has an empty `PERSONA_APPS`. It then runs only
 - It deletes no persona data. A rerun after a partial failure resumes the same
   archive and reports each step.
 
-Restoring an archive is a documented owner CLI procedure in the
-[persona guide](../../../persona-apps/GUIDE.md).
+Restoring an archive is `scripts/persona-restore.sh`, an owner CLI step
+documented in the [persona guide](../../../persona-apps/GUIDE.md). It reverses
+the archive with renames only and brings the persona back disabled.
 
 Deleting data stays out of scope. Delete, secure delete and crypto-erase on
 delete need re-authentication
