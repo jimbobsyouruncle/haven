@@ -906,6 +906,22 @@
 - lookup()
 - remove_identity()
 
+## scripts/persona-encrypt.sh
+- die()
+- exists()
+- metadata()
+- trusted()
+- require_unmounted()
+- rename()
+- step()
+- keys()
+- check_data()
+- clean_stage()
+- dir_state()
+- finish()
+- stage_ours()
+- cleanup()
+
 ## scripts/persona-firewall.py
 - def network(name, bridge)
 - def policy(bridge, uplink, blocked, backends)
@@ -1446,6 +1462,22 @@
 - fail()
 - expect_state()
 - leak()
+
+## scripts/test-persona-encrypt.sh
+- finish()
+- set_device()
+- provision()
+- keys()
+- encrypt()
+- raw_policy()
+- expected_policy()
+- reject()
+- declare_persona()
+- listing()
+- listing_files()
+- fixture_persona()
+- no_stage()
+- shape()
 
 ## scripts/test-persona-encryption.sh
 - finish()

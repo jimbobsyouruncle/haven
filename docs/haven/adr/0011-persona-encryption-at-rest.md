@@ -149,8 +149,13 @@ Opt-in, one persona at a time, by an owner-run command:
 4. Rename the old directory aside and the staging directory into place. Both
    are on the same filesystem, and renaming an encrypted directory into an
    unencrypted parent is allowed.
-5. Run `--check` and reconcile. Remove the old plaintext with #388's secure
-   delete (`shred` plus `fstrim`).
+5. Run `--check` and reconcile. Leave the old plaintext directory in place
+   (renamed `<persona>_data.plaintext`) and print the owner command to remove
+   it. The command never deletes data; secure delete of plaintext is #388/#410.
+
+`scripts/persona-encrypt.sh PERSONA` implements this (step 3, issue #417). It
+refuses without the host marker, takes the persona apply lock, and on a failed
+run removes only its own staging directory and key; a rerun resumes.
 
 Data written in plaintext before the migration may still survive in flash
 cells. Migration protects everything written afterwards. It cannot crypto-erase
