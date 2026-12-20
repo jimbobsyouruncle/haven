@@ -1774,8 +1774,9 @@ if [[ ! -e "$RD_MARKER" && ! -L "$RD_MARKER" ]]; then
   if (( RD_ROOT )); then
     RD_FS="$(findmnt -no SOURCE,FSTYPE -T "${HAVEN_DATA_DIR}" 2>/dev/null | head -1 || true)"
     RD_SRC="${RD_FS%% *}"; RD_TYPE="${RD_FS##* }"
-    if [[ "$RD_TYPE" == ext4 && -n "$RD_SRC" ]] &&
-       dumpe2fs -h "$RD_SRC" 2>/dev/null | grep -i '^Filesystem features:' | grep -qw encrypt; then
+    RD_FEAT=""
+    [[ "$RD_TYPE" == ext4 && -n "$RD_SRC" ]] && RD_FEAT="$(dumpe2fs -h "$RD_SRC" 2>/dev/null | grep -i '^Filesystem features:' || true)"
+    if grep -qw encrypt <<< "$RD_FEAT"; then
       info "2. Data filesystem: ext4 with the encrypt feature (done)"
     else
       info "2. Data filesystem: not ext4 with the encrypt feature. Owner host step: tune2fs -O encrypt on the unmounted data filesystem (ADR-0011). No script runs it."
@@ -1787,7 +1788,7 @@ if [[ ! -e "$RD_MARKER" && ! -L "$RD_MARKER" ]]; then
       info "3. Device key: not programmed or not readable. Owner host step: program the Pi 5 OTP key (ADR-0011). It cannot be undone. No script runs it."
       RD_TODO=1
     fi
-    unset RD_FS RD_SRC RD_TYPE
+    unset RD_FS RD_SRC RD_TYPE RD_FEAT
   else
     info "2. Data filesystem: run doctor as root to check it."
     info "3. Device key: run doctor as root to check it."
