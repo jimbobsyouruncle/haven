@@ -430,6 +430,28 @@ console (**Re-enable persona**, then choose its apps): that starts its apps and 
 routes. Without the console, restore its app list in the declaration, run
 [step 2](#2-deploy-it) and then `sudo ./scripts/persona-routes.sh research`.
 
+**Encrypt an existing persona (opt-in).** Once the host marker
+`/etc/haven/persona-encryption` exists, new personas are encrypted. An older
+plaintext persona stays as it is until you migrate it, one at a time:
+
+```bash
+sudo ./scripts/persona-encrypt.sh research
+```
+
+It refuses without the marker, without a declaration, for a symlinked or
+mounted data directory, for a staging directory it did not make, and while the
+persona still has containers. It stops the persona's apps, copies
+`research_data` into `research_data.encrypting` (a new key, owners, modes and
+timestamps kept, `.secrets` included, no symlinks followed, no mount points
+crossed), compares the two trees, renames the plaintext directory to
+`research_data.plaintext` and the copy into place, then runs the provisioning
+check and reconciles the apps. It never deletes the plaintext: it prints the
+command to remove it once you have checked the persona works. Plaintext written
+before the migration may still survive in flash cells; migration protects what
+is written afterwards. If a run fails before the renames, the same command
+removes its own staging directory and key and starts again. After the renames,
+the same command repeats the check and reconcile. It prints no secrets or keys.
+
 **Remove an archived persona from backups.** Only the owner can do this, from
 the command line. The console and the admin agent never hold the backup
 password or the R2 keys. Pause the backup timers, load the restic repository
