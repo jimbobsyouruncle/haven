@@ -421,13 +421,13 @@ def stage_declaration(cfg, persona, apps, internet, mode):
 # Script execution
 # --------------------------------------------------------------------------
 
-def run(cfg, argv, stdin_path=None, timeout=STEP_TIMEOUT):
+def run(cfg, argv, stdin_path=None, timeout=STEP_TIMEOUT, env=None):
     """Run a fixed argv, never through a shell. Return (rc, raw output)."""
     stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
     try:
         proc = subprocess.Popen(
             argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env={"PATH": CLEAN_PATH, "LC_ALL": "C"}, cwd=str(cfg.app_dir), close_fds=True, start_new_session=True,
+            env=env or {"PATH": CLEAN_PATH, "LC_ALL": "C"}, cwd=str(cfg.app_dir), close_fds=True, start_new_session=True,
         )
         try:
             out, _ = proc.communicate(timeout=timeout)
@@ -739,6 +739,7 @@ def deploy_status(cfg):
     return status
 
 
+DOCTOR_ENV = {"PATH": CLEAN_PATH, "LC_ALL": "C", "HOME": "/root"}
 DOCTOR_ITEM = re.compile(r"  ([✓!✗]) (\S.*)")
 DOCTOR_COUNTS = re.compile(r"\s+(\d+) passed\s+(\d+) warning\(s\)\s+(\d+) failure\(s\)")
 DOCTOR_LEVEL = {"✓": "pass", "!": "warn", "✗": "fail"}
@@ -752,25 +753,27 @@ def parse_doctor(raw, rc):
     reaches the audit log.
     """
     groups = {"pass": [], "warn": [], "fail": []}
-    remedies, counts, section, bars, truncated = [], None, "", 0, False
-    for line in redact(raw, DOCTOR_MAX_BYTES, DOCTOR_MAX_LINES):
-        if line.startswith("====="):
-            bars += 1
+    remedies, section, truncated = [], "", False
+    lines = list(redact(raw, DOCTOR_MAX_BYTES, DOCTOR_MAX_LINES))
+    # The summary is the last "N passed N warning(s) N failure(s)" line. doctor.sh
+    # also prints a banner framed by bars at the top, so bars are never counted.
+    # Results come before the summary and remedies after it.
+    at = next((i for i in range(len(lines) - 1, -1, -1) if DOCTOR_COUNTS.fullmatch(lines[i])), None)
+    counts = [int(n) for n in DOCTOR_COUNTS.fullmatch(lines[at]).groups()] if at is not None else None
+    for i, line in enumerate(lines):
+        if line.startswith("=====") or i == at:
             continue
         item = DOCTOR_ITEM.fullmatch(line)
-        if bars == 1:
-            found = DOCTOR_COUNTS.fullmatch(line)
-            counts = counts or (found and [int(n) for n in found.groups()])
-        elif item and bars >= 2:
+        if item and at is not None and i > at:
             if len(remedies) < DOCTOR_MAX_ITEMS:
                 remedies.append({"level": DOCTOR_LEVEL[item.group(1)], "text": item.group(2)[:DOCTOR_MAX_TEXT]})
-        elif item and bars == 0:
+        elif item and (at is None or i < at):
             bucket = groups[DOCTOR_LEVEL[item.group(1)]]
             if len(bucket) < DOCTOR_MAX_ITEMS:
                 bucket.append({"section": section, "text": item.group(2)[:DOCTOR_MAX_TEXT]})
             else:
                 truncated = True
-        elif line and not line[0].isspace() and bars == 0:
+        elif line and not line[0].isspace() and (at is None or i < at):
             section = line[:80]
     summary = dict(zip(("pass", "warn", "fail"), counts)) if counts else {k: len(v) for k, v in groups.items()}
     return {"exit": rc, "overall": DOCTOR_OVERALL.get(rc, "error"), "summary": summary,
@@ -1018,7 +1021,9 @@ class Agent:
         rc = 1
         try:
             self.jobs.set(job["steps"][0], state="running")
-            rc, out = run(self.cfg, argv, timeout=DOCTOR_TIMEOUT)
+            # HOME is root's home, as under sudo, so doctor resolves its default paths.
+            # Nothing else comes from the caller.
+            rc, out = run(self.cfg, argv, timeout=DOCTOR_TIMEOUT, env=DOCTOR_ENV)
             ran = rc in DOCTOR_OVERALL
             result = parse_doctor(out, rc) if ran else None
             self.jobs.set(job["steps"][0], state="succeeded" if ran else "failed")

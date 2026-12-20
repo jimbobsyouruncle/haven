@@ -91,6 +91,11 @@ services:
       - default
       - admin-net
 
+  # The hub shows its System health link only when this overlay is in use.
+  status:
+    environment:
+      HAVEN_ADMIN_CONSOLE: "1"
+
 networks:
   # internal: no route off the host, no LAN, no internet.
   admin-net:

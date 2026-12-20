@@ -61,7 +61,7 @@
 - def declarations_dir(cfg, persona)
 - def read_declaration(cfg, persona)
 - def stage_declaration(cfg, persona, apps, internet, mode)
-- def run(cfg, argv, stdin_path, timeout)
+- def run(cfg, argv, stdin_path, timeout, env)
 - def list_archives(cfg)
 - def _private_dir(cfg, name, parent_fd, create)
 - def secrets_dir(cfg, persona, create)
@@ -124,6 +124,7 @@
 ## admin/docker-compose.admin.yml
 - haven-admin
 - proxy
+- status
 
 ## admin/web/haven_admin_web.py
 - class AgentError(Exception)
@@ -1916,7 +1917,7 @@
 - def ok(msg)
 - def bad(msg)
 - def check(label, got, want)
-- def render(tls_enabled, tls_domain)
+- def render(tls_enabled, tls_domain, console)
 
 ## status/test_pod_probe.py
 - def ok(msg)
