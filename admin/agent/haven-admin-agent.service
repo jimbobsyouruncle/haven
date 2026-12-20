@@ -15,7 +15,7 @@ Group=root
 UMask=0077
 Environment=HAVEN_ADMIN_APP_DIR=@HAVEN_APP_DIR@
 EnvironmentFile=-/etc/haven/admin-agent.env
-ExecStart=/usr/bin/python3 -IB @HAVEN_APP_DIR@/admin/agent/haven-admin-agent
+ExecStart=/usr/bin/python3 -IB @HAVEN_APP_DIR@/admin/agent/haven_admin_agent.py
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes

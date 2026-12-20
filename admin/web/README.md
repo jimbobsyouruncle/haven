@@ -13,8 +13,8 @@ or verified on a host yet.
 
 | File | Purpose |
 | --- | --- |
-| `haven-admin-web` | Stateless HTTP service, Python standard library only. |
-| `test-haven-admin-web` | Offline tests: real HTTP server, fake agent on a real Unix socket. |
+| `haven_admin_web.py` | Stateless HTTP service, Python standard library only. |
+| `test_haven_admin_web.py` | Offline tests: real HTTP server, fake agent on a real Unix socket. |
 | `../docker-compose.admin.yml` | Compose overlay for the `haven-admin` service. Wired by #378. |
 
 ## Boundary
@@ -131,5 +131,5 @@ or verified on a host yet.
 ## Tests
 
 ```bash
-python3 -B admin/web/test-haven-admin-web
+python3 -B admin/web/test_haven_admin_web.py
 ```

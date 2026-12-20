@@ -20,7 +20,7 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-_loader = importlib.machinery.SourceFileLoader("haven_admin_agent", str(HERE / "haven-admin-agent"))
+_loader = importlib.machinery.SourceFileLoader("haven_admin_agent", str(HERE / "haven_admin_agent.py"))
 agent = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
 _loader.exec_module(agent)
 

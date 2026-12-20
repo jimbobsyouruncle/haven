@@ -33,8 +33,10 @@ narrow exception for the console. Every other ADR-0008 guardrail still applies.
   Caddy also joins and has no internet egress. It serves the web UI and keeps no
   state of its own.
 - **`haven-admin-agent`** is a root systemd service on the host. It listens only
-  on a Unix socket and never on TCP. Its source is reviewed in this repository
-  and installed by the existing deployment, like the other units.
+  on a Unix socket and never on TCP. Its source
+  (`admin/agent/haven_admin_agent.py`, named `.py` so the code index covers it,
+  #372) is reviewed in this repository and installed by the existing
+  deployment, like the other units. The unit name stays `haven-admin-agent.service`.
 - **Socket exposure.** The installer creates `${HAVEN_DATA_DIR}/admin-agent`
   owned by `root:<admin GID>` with mode `0750`. The agent creates its socket
   there with mode `0660`. Compose bind-mounts only that directory into

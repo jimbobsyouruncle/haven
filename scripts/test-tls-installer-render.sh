@@ -118,7 +118,7 @@ if [[ ${1:-} == --compose ]]; then
              BACKUP_LOG="$WORK/backup.log" BACKUP_GROUP_GID=1234
              LOCAL_DOMAIN=jarvis.lan TLS_DOMAIN=example.test
              HAVEN_ADMIN_UID=990 HAVEN_ADMIN_GID=990)
-  admin_env+=("HAVEN_ADMIN_CODE_SHA=$(sha256sum "${HAVEN_APP_DIR}/admin/web/haven-admin-web" | cut -d" " -f1)")
+  admin_env+=("HAVEN_ADMIN_CODE_SHA=$(sha256sum "${HAVEN_APP_DIR}/admin/web/haven_admin_web.py" | cut -d" " -f1)")
   admin_base=(docker compose --project-directory "$APP_DIR" -f "$WORK/admin/docker-compose.yml")
   admin_with=("${admin_base[@]}" -f "$APP_DIR/admin/docker-compose.admin.yml")
   if env "${admin_env[@]}" "${admin_with[@]}" config --format json |
@@ -154,7 +154,7 @@ assert "admin-net" not in spec["services"]["proxy"].get("networks", {})'; then
   # #431: a console source change alters the rendered config (so `up -d`
   # recreates haven-admin); an unchanged source renders identically.
   admin_src="$WORK/admin-src"
-  cp "${HAVEN_APP_DIR}/admin/web/haven-admin-web" "$admin_src"
+  cp "${HAVEN_APP_DIR}/admin/web/haven_admin_web.py" "$admin_src"
   admin_render() {  # SOURCE-FILE: render haven-admin with that file's hash
     local sha
     sha=$(sha256sum "$1" | cut -d" " -f1)

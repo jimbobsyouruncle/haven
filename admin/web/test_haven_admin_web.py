@@ -4,7 +4,7 @@
 A real HTTP server on loopback talks to a fake agent on a real Unix socket in
 a temporary directory. No root, Docker, Caddy or network beyond loopback.
 
-    python3 -B admin/web/test-haven-admin-web
+    python3 -B admin/web/test_haven_admin_web.py
 """
 import http.client
 import importlib.machinery
@@ -21,7 +21,7 @@ import urllib.parse
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-_loader = importlib.machinery.SourceFileLoader("haven_admin_web", str(HERE / "haven-admin-web"))
+_loader = importlib.machinery.SourceFileLoader("haven_admin_web", str(HERE / "haven_admin_web.py"))
 web = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
 _loader.exec_module(web)
 
