@@ -73,6 +73,11 @@
 (persona_app) {
 	@app_{args[0]}_{args[1]} host {args[0]}-{args[1]}.{$TLS_DOMAIN}
 	handle @app_{args[0]}_{args[1]} {
+		# #412: also checked here, so a route imported anywhere else is still
+		# guarded. The wildcard route below runs the same check before login.
+		route {
+			import same_origin_guard
+		}
 		reverse_proxy {args[2]}:{args[3]} {
 			header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""
 			header_up -Authorization
@@ -191,6 +196,23 @@ http://status.{$LOCAL_DOMAIN} {
 %TLS_SOLVER_BLOCK%
 }
 
+# #412 same-origin guard (ADR-0008). haven_auth is Domain=<TLS_DOMAIN>, so every
+# <persona>-<app> host and hermes.<TLS_DOMAIN> are same-site: a page on one can
+# make the signed-in owner's browser send requests to another. Refuse with 403
+# any request that changes state, or opens a stream, unless it is same-origin:
+#   - the method is not GET, HEAD or OPTIONS, or the request carries any
+#     Upgrade header (WebSocket; a CONNECT-based upgrade is not a safe method);
+#   - and Sec-Fetch-Site is not exactly `same-origin`;
+#   - and Sec-Fetch-Site is not absent with an Origin that equals
+#     https://<this request's Host> exactly. Both absent is refused.
+# Plain GET, HEAD and OPTIONS pass. Imported before the login gate, so a
+# refused request reaches neither auth nor the app. Named matchers are
+# per-block, so every import site gets its own copy.
+(same_origin_guard) {
+	@cross_site_write expression `!(({http.request.method} in ['GET', 'HEAD', 'OPTIONS'] && {http.request.header.Upgrade} == '') || {http.request.header.Sec-Fetch-Site} == 'same-origin' || ({http.request.header.Sec-Fetch-Site} == '' && {http.request.header.Origin} == 'https://' + {http.request.hostport}))`
+	respond @cross_site_write "Forbidden" 403
+}
+
 # --- HTTPS: {$TLS_DOMAIN} ------------------------------------------------
 https://{$TLS_DOMAIN} {
 	# Same route map as the http:// site, so the snippets are placed the same way.
@@ -276,14 +298,18 @@ https://{$TLS_DOMAIN} {
 
 https://hermes.{$TLS_DOMAIN} {
 	import trusted_only
-	#@auth
-	import auth
-	#@on
 	import secure_headers
 	import hsts
 	import tls_dns
 
-	reverse_proxy hermes:8501
+	# #412: guard first, then login, then the app, whatever Caddy's directive order.
+	route {
+		import same_origin_guard
+		#@auth
+		import auth
+		#@on
+		reverse_proxy hermes:8501
+	}
 }
 
 #@canvas
@@ -316,6 +342,12 @@ https://*.{$TLS_DOMAIN} {
 
 	route {
 		#@auth
+		# #412: before the login gate, so a refused request never reaches auth.
+		# Every host here except the admin console, which keeps its own handling.
+		@persona_hosts not host admin.{$TLS_DOMAIN}
+		route @persona_hosts {
+			import same_origin_guard
+		}
 		# #411: X-Haven-Reauth-Until is set only by the auth service. Drop any
 		# client copy before the gate, and again below, before it is re-added.
 		request_header -X-Haven-Reauth-Until

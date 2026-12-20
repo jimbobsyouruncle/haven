@@ -113,7 +113,36 @@ Hermes WebUI has no login of its own. For now, one Haven login gives access to
 every persona's apps. The owner accepted the resulting risk: the Haven cookie
 is shared across `*.<TLS_DOMAIN>` with `SameSite=Lax`, so a page served by one
 persona's app can send same-site requests that reach another persona's Hermes
-WebUI. Separate per-persona logins are deferred to later work.
+WebUI.
+
+#### Same-origin guard replaces the accepted risk — #412, #413
+
+On 2026-12-19 the owner decided (#413) to keep one Haven login for all
+personas and to control the cross-persona browser risk with a same-origin
+guard, which replaces the risk accepted above once it is deployed. Separate
+per-persona logins or passwords are deferred to #424 (parked).
+
+The guard is the `same_origin_guard` snippet in `status/Caddyfile.tmpl`. It
+runs on every `<persona>-<app>` host (before the Haven login gate, and again
+inside `persona_app`) and on the shared `hermes.<TLS_DOMAIN>` site. It
+refuses with 403 any request whose method is not GET, HEAD or OPTIONS, and any
+request carrying an `Upgrade` header (Hermes WebUI live streams use
+WebSocket), unless `Sec-Fetch-Site` is exactly `same-origin`. When
+`Sec-Fetch-Site` is absent it requires `Origin` to equal `https://` plus the
+request's own `Host` exactly, and it refuses when both are absent. A refused
+request reaches neither the auth service nor the app. The admin console keeps
+its own handling and is outside the guard. Offline Caddy fixtures
+(`scripts/test-same-origin-guard.sh`) cover cross-site, same-origin, Origin
+fallback, case and suffix variants, and WebSocket upgrades.
+
+Residual risk, not removed by this guard: it stops a browser from being used
+as a confused deputy across persona subdomains. It does not stop a request
+that is genuinely same-origin (script injected into a persona's own origin),
+side effects behind a plain GET, or a non-browser client that forges the
+headers and already holds a valid Haven session. A peer persona's code that
+runs on the host and uses the owner's cookie directly is the persona
+isolation boundary above, not this guard. One Haven login still opens every
+persona's apps for a signed-in owner.
 
 FileBrowser Quantum v2.1.0-stable is the selected replacement. The pinned
 image index includes Linux ARM64. The optional `PERSONA_APPS=hermes,files`

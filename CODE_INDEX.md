@@ -1370,6 +1370,18 @@
 - yaml_value()
 - mode_of()
 
+## scripts/test-same-origin-guard.sh
+- pass()
+- fail()
+- render()
+- block()
+- ok_if()
+- order_ok()
+- free_port()
+- send()
+- refused()
+- passes()
+
 ## scripts/test-sandbox-firewall.sh
 - have()
 - absent()
