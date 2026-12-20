@@ -887,6 +887,19 @@ jobs:
           fi
           echo "case (d) render is byte-identical to case (a)"
 
+      - name: Same-origin guard request tests (real Caddy)
+        if: steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true' || steps.components.outputs.hermes == 'true'
+        # #412 / ADR-0008. Renders the managed Caddyfile (TLS + auth), runs the
+        # pinned stock Caddy image on loopback with stub auth and app backends,
+        # and sends cross-site, same-origin, Origin-fallback and WebSocket
+        # requests to a persona route and to shared Hermes. Proves a refused
+        # request is a 403 that reaches neither auth nor the app, and that GET,
+        # the admin console and the other sites are unaffected. Placeholder
+        # values only; nothing leaves the runner.
+        env:
+          REQUIRE_CADDY: "1"
+        run: bash scripts/test-same-origin-guard.sh
+
       - name: Compose schema check
         if: steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true' || steps.components.outputs.hermes == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.backup == 'true'
         # Dummy values just so the file can be parsed. "config --quiet"

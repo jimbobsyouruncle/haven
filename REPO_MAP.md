@@ -319,6 +319,7 @@
 - scripts/test-read-probe.sh - FILE: scripts/test-read-probe.sh
 - scripts/test-repository-identity.sh - Offline selector tests, including refusals before any consumer side effects.
 - scripts/test-reset-passwords.sh - FILE: scripts/test-reset-passwords.sh
+- scripts/test-same-origin-guard.sh - FILE: scripts/test-same-origin-guard.sh
 - scripts/test-sandbox-firewall.sh
 - scripts/test-secret-guard.sh - FILE: scripts/test-secret-guard.sh
 - scripts/test-status-backup-log-env.sh - FILE: scripts/test-status-backup-log-env.sh
