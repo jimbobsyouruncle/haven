@@ -82,9 +82,13 @@ _LOGIN_PAGE = """<!DOCTYPE html>
 </html>
 """
 
+# The meta referrer policy overrides Caddy's no-referrer header for this page
+# only. Under no-referrer a browser sends "Origin: null" on a same-origin form
+# POST, and /auth/reauth requires the exact apex or admin Origin, so every
+# real re-entry was refused with 403. Same fix as the admin console's pages.
 _REAUTH_PAGE = """<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Confirm password</title></head>
+<head><meta charset="utf-8"><meta name="referrer" content="same-origin"><title>Confirm password</title></head>
 <body>
 <h1>Confirm your password</h1>
 <form method="post" action="/auth/reauth">
