@@ -272,7 +272,7 @@ fi
 # mentions the admin cookie or its endpoints.
 admin_handle="$(printf '%s\n' "$wc" | awk '/@haven_admin host/{f=1} f{print} f&&/import \/data\/persona-files/{exit}')"
 if [[ "$(printf '%s\n' "$admin_handle" | grep -c 'uri /verify-admin')" == 1 ]] &&
-   ! printf '%s\n' "$admin_handle" | grep -qE 'uri /verify$' &&
+   ! grep -qE 'uri /verify$' <<<"$admin_handle" &&
    [[ "$(printf '%s\n' "$admin_handle" | grep -c 'handle /auth/admin-\*')" == 1 ]] &&
    [[ "$(grep -c 'uri /verify-admin' "$WORK/on")" == 1 ]] &&
    [[ "$(grep -c 'handle /auth/admin-' "$WORK/on")" == 1 ]]; then
