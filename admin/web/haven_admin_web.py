@@ -50,8 +50,6 @@ DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a
 RESERVED_PERSONAS = ("backup", "canvas", "deploy", "hermes", "ollama", "webui")
 MAX_APPS = 16
 JOB_ID = re.compile(r"[0-9a-f]{32}")
-COOKIE = "haven_admin_persona"
-COOKIE_AGE = 365 * 24 * 3600
 # Double-submit CSRF token. __Host- means only admin.<TLS_DOMAIN> itself can
 # set it (Secure, Path=/, no Domain), so a persona app on a sibling subdomain
 # cannot plant one. The Origin check is the other half.
@@ -116,9 +114,9 @@ SHARED = (
     ("Open WebUI", "", "/", "Chat with the local and RunPod models."),
     ("Hermes", "hermes.", "/", "The shared Hermes agent."),
     ("Canvas", "canvas.", "/", "Shared Canvas, when it is enabled."),
-    ("Status", "status.", "/status", "Health and diagnostics."),
-    ("Hub", "", "/hub", "Every Haven service on one page."),
 )
+# The console's own Status page, shown on the Hub beside the shared services (#477).
+STATUS_TILE = ("Status", "/status", "Health and diagnostics.")
 
 
 class AgentError(Exception):
@@ -337,15 +335,15 @@ def badge(text, tone):
     return f'<span class="badge {e(tone)}">{e(text)}</span>'
 
 
-def dashboard_rows(personas, selected):
+def dashboard_rows(personas):
     if not personas:
-        return '<p class="empty">No personas are declared yet. Create one below.</p>'
+        return '<p class="empty">No personas are declared yet. <a href="/create">Create persona</a>.</p>'
     rows = []
     for entry in personas:
         name = entry.get("persona")
         if entry.get("error"):
-            rows.append(f'<tr><th scope="row">{e(name or "(invalid)")}</th>'
-                        f'<td colspan="5">{badge("error", "bad")} {e(entry["error"])}</td></tr>')
+            rows.append(f'<tr><td class="select"></td><th scope="row">{e(name or "(invalid)")}</th>'
+                        f'<td colspan="6">{badge("error", "bad")} {e(entry["error"])}</td></tr>')
             continue
         apps = ", ".join(entry.get("apps") or []) or "none"
         internet = "on" if entry.get("internet") else "off"
@@ -354,15 +352,15 @@ def dashboard_rows(personas, selected):
         apply_cell = badge(apply_text, apply_tone)
         if job_id:
             apply_cell = f'<a href="/job?id={e(job_id)}">{apply_cell}</a>'
-        link = f'<a href="/personas?persona={e(urllib.parse.quote(name))}">{e(name)}</a>' if name else e("(invalid)")
-        current = ' aria-current="true" class="current"' if name == selected else ""
+        link = f'<a href="{e(persona_href(name))}">{e(name)}</a>' if name else e("(invalid)")
         rows.append(
-            f'<tr{current}><th scope="row">{link}</th><td data-label="Apps">{e(apps)}</td>'
+            f'<tr><td class="select"></td><th scope="row">{link}</th><td data-label="Apps">{e(apps)}</td>'
             f'<td data-label="Internet">{badge(internet, "ok" if internet == "off" else "warn")}</td>'
             f'<td data-label="State">{badge(state, tone)}</td>'
             f'<td data-label="Backup">{badge(entry.get("backup", "unknown"), "ok" if entry.get("backup") == "covered" else "warn")}</td>'
             f'<td data-label="Last apply">{apply_cell}</td></tr>')
-    return ('<table class="personas"><thead><tr><th scope="col">Persona</th><th scope="col">Apps</th>'
+    return ('<table class="personas"><thead><tr><th scope="col"><span class="sr">Select</span></th>'
+            '<th scope="col">Persona</th><th scope="col">Apps</th>'
             '<th scope="col">Internet</th><th scope="col">State</th><th scope="col">Backup</th>'
             '<th scope="col">Last apply</th></tr></thead><tbody>' + "".join(rows) + "</tbody></table>")
 
@@ -373,9 +371,9 @@ def persona_names(personas):
             if isinstance(p.get("persona"), str) and PERSONA_NAME.fullmatch(p["persona"]) and not p.get("error")]
 
 
-def chip(name, selected):
-    attrs = 'class="chip current" aria-current="page"' if name == selected else 'class="chip"'
-    return f'<a {attrs} href="/personas?persona={e(urllib.parse.quote(name))}">{e(name)}</a>'
+def persona_href(name):
+    """The persona page for a name already validated by PERSONA_NAME."""
+    return f"/persona?name={urllib.parse.quote(name)}"
 
 
 def app_tiles(entry, domain):
@@ -397,14 +395,8 @@ def app_tiles(entry, domain):
     return tiles, routed
 
 
-def switcher(personas, selected, domain, catalog=None, csrf=None):
-    names = persona_names(personas)
-    if not names:
-        return ""
-    choices = "".join(chip(name, selected) for name in names)
-    entry = next((p for p in personas if p.get("persona") == selected and not p.get("error")), None)
-    if entry is None:
-        return f'<nav class="chips" aria-label="Personas">{choices}</nav>'
+def persona_body(entry, domain, catalog=None, csrf=None):
+    """One persona's app tiles, notes and change forms (the persona page body)."""
     tiles, routed = app_tiles(entry, domain)
     notes = [f'<li><strong>{e(app)}</strong>: no browser route. It runs in the background for this persona.</li>'
              for app in entry.get("apps") or [] if app not in routed]
@@ -416,9 +408,8 @@ def switcher(personas, selected, domain, catalog=None, csrf=None):
         notes.append("<li>This persona is disabled: it has no apps.</li>")
     elif entry.get("identity") != "verified":
         notes.append(f'<li>Identity check: {e(entry.get("identity"))}. Routes are listed only for a verified identity.</li>')
-    return (f'<nav class="chips" aria-label="Personas">{choices}</nav>'
-            f'<h3>{e(selected)}</h3>'
-            + (f'<ul class="tiles">{"".join(tiles)}</ul>' if tiles else "")
+    return (
+            (f'<ul class="tiles">{"".join(tiles)}</ul>' if tiles else "")
             + (f'<ul class="notes">{"".join(notes)}</ul>' if notes else "")
             + edit_forms(entry, catalog, csrf))
 
@@ -513,7 +504,7 @@ def render_credential_set(domain, persona, csrf, fresh, nav=()):
                 '<button type="submit">Set password</button></form>')
     return page(domain, "Haven admin: set FileBrowser password",
                 f'<h2>{e(persona)}: set the FileBrowser admin password</h2>' + body +
-                f'<p><a href="/personas?persona={urllib.parse.quote(persona)}">Cancel</a></p>',
+                f'<p><a href="{e(persona_href(persona))}">Cancel</a></p>',
                 heading="FileBrowser password", active="persona", personas=nav, selected=persona)
 
 
@@ -544,7 +535,7 @@ def render_credential(domain, persona, password, reset, config_ok, nav=()):
         '<p class="hint">Shown once. Copy it now; leaving this page removes it, and showing it again needs '
         'a fresh password confirmation. After you sign in, change it in FileBrowser if you want your own; '
         'it returns to this one when FileBrowser restarts.</p>'
-        f'<p><a href="/personas?persona={urllib.parse.quote(persona)}">Back to {e(persona)}</a></p>'),
+        f'<p><a href="{e(persona_href(persona))}">Back to {e(persona)}</a></p>'),
         heading="FileBrowser password", active="persona", personas=nav, selected=persona)
 
 
@@ -582,7 +573,7 @@ def render_confirm(domain, path, persona, app, csrf, nav=(), fresh=True):
     """The confirmation step for a disable or archive action, worded to say data is kept."""
     if path == "/archive":
         fields = hidden("csrf", csrf) + hidden("persona", persona) + hidden("confirm", "yes")
-        back = f"/personas?persona={urllib.parse.quote(persona)}"
+        back = persona_href(persona)
         return page(domain, "Haven admin: confirm", (
             f'<h2>{e(f"Archive {persona}?")}</h2>'
             "<p>The persona's stopped containers, browser route, network and firewall rules are removed, and "
@@ -614,7 +605,7 @@ def render_confirm(domain, path, persona, app, csrf, nav=(), fresh=True):
                 "persona's <code>projects</code> files are kept, and enabling the app again reuses them.")
         button = f"Disable {app}"
     fields = hidden("csrf", csrf) + hidden("persona", persona) + (hidden("app", app) if app else "")
-    back = f"/personas?persona={urllib.parse.quote(persona)}"
+    back = persona_href(persona)
     return page(domain, "Haven admin: confirm", f'<h2>{e(title)}</h2><p>{text}</p>'
                 f'<p><strong>Nothing is deleted.</strong></p>'
                 f'<form method="post" action="{e(path)}" class="panel">{fields}{hidden("confirm", "yes")}'
@@ -634,7 +625,7 @@ def create_form(personas, catalog, csrf, preselect=None):
     chosen = (preselect,) if preselect in catalog else ()
     hermes = "hermes" in chosen
     start = ("" if "hermes" not in catalog else
-             '<p class="hint"><a href="/personas?with=hermes#create">Start with Hermes</a> '
+             '<p class="hint"><a href="/create?with=hermes">Start with Hermes</a> '
              '(internet defaults to on).</p>')
     rule = "1 to 26 lowercase letters, digits or hyphens, starting with a letter."
     return (f'<form method="post" action="/create" class="panel" data-create data-need-app '
@@ -658,6 +649,9 @@ def shared_links(domain):
         f'<li class="tile"><a href="{e(url(domain, sub, path))}" target="_blank" rel="noopener noreferrer">'
         f'<strong>{e(name)}</strong><span class="host">{e(sub)}{e(domain)}{e(path if path != "/" else "")}</span></a>'
         f'<span class="meta">{e(note)}</span></li>' for name, sub, path, note in SHARED)
+    name, path, note = STATUS_TILE
+    items += (f'<li class="tile"><a href="{e(path)}"><strong>{e(name)}</strong>'
+              f'<span class="host">this console</span></a><span class="meta">{e(note)}</span></li>')
     return f'<ul class="tiles">{items}</ul>'
 
 
@@ -698,7 +692,7 @@ def sidebar(personas, active, selected):
         chosen = name == selected
         current = ' aria-current="true"' if chosen and active == "persona" else ""
         return (f'<li><a class="nav-link sub{" is-selected" if chosen else ""}" '
-                f'href="/personas?persona={e(urllib.parse.quote(name))}"{current}>{icon("persona")}<span>{e(name)}</span></a></li>')
+                f'href="{e(persona_href(name))}"{current}>{icon("persona")}<span>{e(name)}</span></a></li>')
 
     subs = "".join(sub(name) for name in personas)
     return (
@@ -709,9 +703,9 @@ def sidebar(personas, active, selected):
         + item("status", "/status", "Status", "dashboard")
         + item("personas", "/personas", "Personas", "personas")
         + (f'<li><ul class="nav-sub" aria-label="Personas">{subs}</ul></li>' if subs else "")
-        + item("create", "/personas#create", "Create persona", "create")
+        + item("create", "/create", "Create persona", "create")
         + item("archives", "/archives", "Archived personas", "archive")
-        + item("shared", "/personas#shared", "Shared services", "shared")
+        + item("hub", "/hub", "Hub", "shared")
         + item("system", "/system", "System health", "health")
         + "</ul></nav>")
 
@@ -721,7 +715,7 @@ def page(domain, title, body, refresh=False, heading=None, active="personas", pe
     # page only, so the browser sends the real Origin on the console's own
     # POSTs (no-referrer makes it "null"). Cross-origin links still send none.
     # `active` is the sidebar item shown as the current page: status, personas, system
-    # or persona (the persona named by `selected`).
+    # persona (the persona named by `selected`), create, archives, hub or system.
     heading = heading or "Personas"
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -824,21 +818,72 @@ def render_restore_confirm(domain, archive, csrf, nav=()):
         heading="Confirm", active="archives", personas=nav)
 
 
-def render_page(domain, personas, selected, error=None, catalog=None, csrf=None, preselect=None):
-    banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
-    return page(domain, "Haven admin", f"""{banner}
-<section aria-labelledby="switch"><h2 id="switch">Open a persona's apps</h2>
-{switcher(personas, selected, domain, catalog, csrf) or '<p class="empty">No persona to open yet.</p>'}
-</section>
-<section aria-labelledby="personas"><h2 id="personas">Personas</h2>
-{dashboard_rows(personas, selected)}
-</section>
-<section aria-labelledby="create"><h2 id="create">Create a persona</h2>
-{create_form(personas, catalog, csrf, preselect)}
-</section>
-<section aria-labelledby="shared"><h2 id="shared">Shared Haven services</h2>
+def banner_html(error):
+    return f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
+
+
+def listed(personas):
+    """The agent's list entries that are dicts, each once."""
+    return [p for p in personas if isinstance(p, dict)] if isinstance(personas, list) else []
+
+
+def render_personas(domain, personas, error=None):
+    """GET /personas: the table. Each name opens that persona's page."""
+    return page(domain, "Haven admin: personas", f"{banner_html(error)}{dashboard_rows(personas)}",
+                heading="Personas", active="personas", personas=persona_names(personas))
+
+
+def render_persona(domain, name, personas, error=None, catalog=None, csrf=None, status=200):
+    """GET /persona?name=...: only that persona. `name` is None when the request named none validly."""
+    nav = persona_names(personas)
+    entry = next((p for p in personas if p.get("persona") == name), None) if name else None
+    if entry is None:
+        # Never echo the requested name: it may be hostile, or no longer exist.
+        text = "That persona was not found. It may have been archived." if name else "Name a persona to open."
+        body = (f'{banner_html(error)}<p class="empty">{e(text)}</p>'
+                '<p><a href="/personas">Back to Personas</a></p>')
+        return page(domain, "Haven admin: persona not found", body, heading="Persona not found",
+                    active="personas", personas=nav)
+    if entry.get("error"):
+        body = (f'{banner_html(error)}<p>{badge("error", "bad")} {e(entry["error"])}</p>'
+                '<p><a href="/personas">Back to Personas</a></p>')
+    else:
+        body = banner_html(error) + persona_body(entry, domain, catalog, csrf)
+    return page(domain, f"Haven admin: {name}", body, heading=name, active="persona", personas=nav, selected=name)
+
+
+def render_create(domain, personas, error=None, catalog=None, csrf=None, preselect=None):
+    """GET /create: the create form and nothing else."""
+    return page(domain, "Haven admin: create persona",
+                f"{banner_html(error)}{create_form(personas, catalog, csrf, preselect)}",
+                heading="Create persona", active="create", personas=persona_names(personas))
+
+
+def hub_persona(entry, domain):
+    name = entry["persona"]
+    link = f'<a href="{e(persona_href(name))}">{e(name)}</a>'
+    if not entry.get("apps"):
+        return (f'<section aria-labelledby="hub-{e(name)}"><h3 id="hub-{e(name)}">{link}</h3>'
+                f'<p class="empty">disabled, no apps running. <a href="{e(persona_href(name))}">Open {e(name)}</a></p></section>')
+    tiles, _ = app_tiles(entry, domain)
+    body = (f'<ul class="tiles">{"".join(tiles)}</ul>' if tiles else
+            '<p class="empty">No browser routes for this persona.</p>')
+    return f'<section aria-labelledby="hub-{e(name)}"><h3 id="hub-{e(name)}">{link}</h3>{body}</section>'
+
+
+def render_hub(domain, personas, error=None):
+    """GET /hub: the shared services and each persona's apps. Names come only from the agent's validated list."""
+    names = persona_names(personas)
+    good = [p for p in personas if p.get("persona") in names and not p.get("error")]
+    mine = ("".join(hub_persona(p, domain) for p in good) if good else
+            '<p class="empty">No personas yet. <a href="/create">Create persona</a>.</p>')
+    return page(domain, "Haven admin: hub", f"""{banner_html(error)}
+<section aria-labelledby="hub-shared"><h2 id="hub-shared">Shared services</h2>
 {shared_links(domain)}
-</section>""", heading="Personas", personas=persona_names(personas), selected=selected)
+</section>
+<section aria-labelledby="hub-personas"><h2 id="hub-personas">Personas</h2>
+{mine}
+</section>""", heading="Hub", active="hub", personas=names)
 
 
 def render_job(domain, job, entry=None, error=None, nav=()):
@@ -891,7 +936,7 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         if state == "succeeded" and persona:
             parts.append(f'<p>{e(persona)} is back and <strong>disabled</strong>. Open its page and choose '
                          f'<strong>Re-enable</strong> to start its apps.</p>'
-                         f'<p><a class="button" href="/personas?persona={urllib.parse.quote(persona)}">Open {e(persona)}</a></p>')
+                         f'<p><a class="button" href="{e(persona_href(persona))}">Open {e(persona)}</a></p>')
         else:
             parts.append('<p>The archive was left in place. Fix the cause and rehydrate it again: the restore '
                          'resumes where it stopped.</p>')
@@ -908,10 +953,13 @@ def render_job(domain, job, entry=None, error=None, nav=()):
                      '<p class="empty">This persona has no browser routes.</p>'))
     elif error:
         parts.append(f'<p class="banner" role="alert">{e(error)}</p>')
-    back = f"/personas?persona={urllib.parse.quote(persona)}" if persona and not (archived and state == "succeeded") else "/personas"
+    back = persona_href(persona) if persona and not (archived and state == "succeeded") else "/personas"
+    label = f"Open the {persona} page" if back.startswith("/persona?") else "Back to the console"
+    if job.get("op") == "create_persona" and state != "succeeded":
+        back, label = "/create", "Back to Create persona"  # a failed create has no persona page yet
     if job.get("op") == "restore_persona":
-        back = "/archives"
-    parts.append(f'<p><a href="{e(back)}">Back to the console</a></p>')
+        back, label = "/archives", "Back to the console"
+    parts.append(f'<p><a href="{e(back)}">{e(label)}</a></p>')
     # A persona's job belongs to that persona's sidebar item while it is listed.
     listed = persona in nav
     return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
@@ -1213,17 +1261,7 @@ STATIC = {
 # HTTP
 # --------------------------------------------------------------------------
 
-def choose_persona(personas, query_value, cookie_value):
-    """Return (selected, remember): the query wins, then the cookie, then the first."""
-    names = persona_names(personas)
-    if query_value in names:
-        return query_value, True
-    if cookie_value in names:
-        return cookie_value, False
-    return (names[0] if names else None), False
-
-
-def read_cookie(header, name=COOKIE, pattern=PERSONA_NAME):
+def read_cookie(header, name, pattern):
     """The cookie's value if it appears exactly once and matches pattern."""
     values = []
     for part in (header or "").split(";"):
@@ -1319,28 +1357,63 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (AgentError, AttributeError, TypeError):
             return []
 
-    def home(self, requested=None, error=None, status=200, preselect=None):
-        personas, catalog = [], None
+    def read_list(self, error=None):
+        """One agent `list` call: (entries, error). A failure gives no entries and a message."""
         try:
             result = self.agent({"op": "list"})
-            personas = [p for p in (result or {}).get("personas", []) if isinstance(p, dict)]
+            return listed((result or {}).get("personas")), error
         except AgentError as failure:
-            error = error or str(failure)
+            return [], error or str(failure)
         except (AttributeError, TypeError):
-            error = error or "The admin agent sent an invalid response."
-        if not error or personas:
-            try:
-                catalog = catalog_apps(self.agent({"op": "catalog"}))
-            except AgentError as failure:
-                error = error or str(failure)
-        selected, remember = choose_persona(personas, requested, read_cookie(self.headers.get("Cookie")))
+            return [], error or "The admin agent sent an invalid response."
+
+    def read_catalog(self, error):
+        try:
+            return catalog_apps(self.agent({"op": "catalog"})), error
+        except AgentError as failure:
+            return None, error or str(failure)
+
+    def html(self, status, body):
         token, csrf_cookie = self.csrf()
-        extra = [("Set-Cookie", csrf_cookie)] if csrf_cookie else []
-        if remember:
-            extra.append(("Set-Cookie", f"{COOKIE}={selected}; Path=/; Max-Age={COOKIE_AGE}; "
-                                        "Secure; HttpOnly; SameSite=Lax"))
-        return self.respond(status, render_page(self.server.domain, personas, selected, error, catalog, token, preselect),
-                            "text/html; charset=utf-8", extra)
+        return self.respond(status, body(token), "text/html; charset=utf-8",
+                            [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
+
+    def home(self, requested=None, error=None, status=200):
+        """Where a failed action lands: the persona's page when it names one, else the table."""
+        if requested:
+            return self.persona_page(requested, error, status)
+        return self.personas_page(error, status)
+
+    def personas_page(self, error=None, status=200):
+        personas, error = self.read_list(error)
+        return self.html(status, lambda token: render_personas(self.server.domain, personas, error))
+
+    def persona_page(self, name, error=None, status=200):
+        """GET /persona?name=...: an invalid name is 400 and an unknown one 404; neither is echoed."""
+        personas, error = self.read_list(error)
+        valid = name if isinstance(name, str) and PERSONA_NAME.fullmatch(name) else None
+        entry = next((p for p in personas if p.get("persona") == valid), None) if valid else None
+        catalog = None
+        if entry is None and status == 200:
+            status = 404 if valid else 400
+        elif entry is not None and not entry.get("error"):
+            catalog, error = self.read_catalog(error)
+        return self.html(status, lambda token: render_persona(self.server.domain, valid, personas, error, catalog, token))
+
+    def create_page(self, error=None, status=200, preselect=None):
+        personas, error = self.read_list(error)
+        catalog, error = self.read_catalog(error) if (not error or personas) else (None, error)
+        return self.html(status, lambda token: render_create(self.server.domain, personas, error, catalog, token,
+                                                             preselect))
+
+    def hub_page(self, error=None, status=200):
+        personas, error = self.read_list(error)
+        return self.html(status, lambda token: render_hub(self.server.domain, personas, error))
+
+    def single(self, query, name):
+        """The one value of query parameter `name`, or None when absent or repeated."""
+        values = urllib.parse.parse_qs(query, max_num_fields=8).get(name) or []
+        return values[0] if len(values) == 1 else None
 
     def status_page(self, error=None, status=200):
         """GET /status and /: the status service's sections under the agent widgets.
@@ -1519,12 +1592,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.confirm(parsed.path, parsed.query)
         if parsed.path in ("/", "/status") and not parsed.query:
             return self.status_page()
-        if parsed.path == "/" and parsed.query:  # an old bookmark of the dashboard's switcher
-            return self.respond(303, "See the personas page.\n", extra=[("Location", f"/personas?{parsed.query}")])
-        if parsed.path != "/personas":
-            return self.respond(404, "Not found.\n")
-        query = urllib.parse.parse_qs(parsed.query, max_num_fields=4)
-        return self.home((query.get("persona") or [None])[0], preselect=(query.get("with") or [None])[0])
+        if parsed.path == "/persona":
+            return self.persona_page(self.single(parsed.query, "name"))
+        if parsed.path == "/create":
+            with_app = self.single(parsed.query, "with")
+            return self.create_page(preselect=with_app if with_app and APP_NAME.fullmatch(with_app) else None)
+        if parsed.path == "/hub":
+            return self.hub_page()
+        if parsed.path in ("/", "/personas"):
+            # Old bookmarks: /?persona=<name>, /?with=hermes and the same on /personas (#477).
+            return self.legacy_redirect(parsed.query) if parsed.query else self.personas_page()
+        return self.respond(404, "Not found.\n")
+
+    def legacy_redirect(self, query):
+        """303 from an old dashboard link to the page that replaced it. Only validated values are carried."""
+        name, with_app = self.single(query, "persona"), self.single(query, "with")
+        if name and PERSONA_NAME.fullmatch(name):
+            target = persona_href(name)
+        elif with_app and APP_NAME.fullmatch(with_app):
+            target = query_link("/create", **{"with": with_app})
+        else:
+            target = "/personas"
+        return self.respond(303, "Moved.\n", extra=[("Location", target)])
 
     do_HEAD = do_GET
 
@@ -1603,8 +1692,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except FormError as error:
             if path == "/restore":
                 return self.archives(error=str(error), status=400)
+            if path == "/create":
+                return self.create_page(error=str(error), status=400)
             return self.home(error=str(error), status=400)
         except AgentError as failure:
+            if path == "/create":
+                return self.create_page(error=str(failure), status=failure.status)
             if path == "/restore":
                 return self.archives(error=str(failure), status=failure.status)
             if path == "/doctor":
@@ -1616,6 +1709,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.system(error="The admin agent sent an invalid response.", status=502)
             if path == "/restore":
                 return self.archives(error="The admin agent sent an invalid response.", status=502)
+            if path == "/create":
+                return self.create_page(error="The admin agent sent an invalid response.", status=502)
             return self.home(requested, error="The admin agent sent an invalid response.", status=502)
         return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
 
@@ -1637,7 +1732,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path in ("/archive", "/credential-set"):
             back = query_link(path, persona=persona)
         else:
-            back = query_link("/personas", persona=persona)
+            back = persona_href(persona)
         return self.respond(403, page(self.server.domain, "Haven admin: confirm password", (
             "<h2>Confirm your password</h2><p>This action needs your Haven password again. "
             "<strong>Nothing was changed.</strong> Confirm it here, then repeat the action.</p>"
@@ -1671,7 +1766,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             f'{note}<h2>{e(persona)}: FileBrowser password set</h2>'
             '<p>Sign in to FileBrowser as <code>admin</code> with the password you typed. You can reveal it '
             'here later, or reset it to a random one.</p>'
-            f'<p><a href="/personas?persona={urllib.parse.quote(persona)}">Back to {e(persona)}</a></p>'),
+            f'<p><a href="{e(persona_href(persona))}">Back to {e(persona)}</a></p>'),
             heading="FileBrowser password", active="persona", personas=self.nav_names(), selected=persona),
             "text/html; charset=utf-8")
 
