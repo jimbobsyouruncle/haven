@@ -245,16 +245,58 @@ class ConsoleTests(unittest.TestCase):
         # Caddy sets no-referrer, which makes browsers send "Origin: null" on
         # POST; the page's meta policy restores the real Origin for its own forms.
         self.assertEqual(headers["Referrer-Policy"], "same-origin")
-        status, headers, body = self.get("/static/console.js")
-        self.assertEqual((status, headers["Content-Type"]), (200, "text/javascript; charset=utf-8"))
-        self.assertIn('mode: "no-cors"', body)
-        status, headers, _ = self.get("/static/console.css")
-        self.assertEqual((status, headers["Content-Type"]), (200, "text/css; charset=utf-8"))
         _, _, body = self.get("/")
         self.assertIn('name="viewport"', body)
         self.assertIn('<meta name="referrer" content="same-origin">', body)
         self.assertNotIn("<style", body)
         self.assertNotIn("<script>", body)
+
+    def test_static_files_are_a_fixed_allowlist(self):
+        static = HERE / "static"
+        for path, kind in (("/static/console.js", "text/javascript; charset=utf-8"),
+                           ("/static/console.css", "text/css; charset=utf-8")):
+            status, headers, body = self.get(path)
+            self.assertEqual((status, headers["Content-Type"]), (200, kind), path)
+            self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+            self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
+            self.assertEqual(body, (static / path.rsplit("/", 1)[1]).read_text(encoding="utf-8"))
+            self.assertEqual(self.get(path, method="HEAD")[:2][0], 200)
+        self.assertIn('mode: "no-cors"', self.get("/static/console.js")[2])
+        # The server serves nothing else from the directory, nor outside it.
+        self.assertEqual(sorted(p.name for p in static.iterdir()), ["console.css", "console.js"])
+        for path in ("/static/", "/static", "/static/console.css/", "/static/Console.css", "/static/console.css%00",
+                     "/static/%63onsole.css", "/static/../haven_admin_web.py", "/static/../static/console.css",
+                     "/static/%2e%2e/haven_admin_web.py", "/static/..%2fhaven_admin_web.py",
+                     "/static/%2e%2e%2f%2e%2e%2fetc/passwd", "/static//etc/passwd", "/static/.%2e/README.md",
+                     "/static/..\\README.md", "/static/README.md", "/static/console.map"):
+            self.assertEqual(self.get(path)[0], 404, path)
+        self.assertEqual(self.agent.requests, [])
+
+    def test_static_assets_have_no_external_urls_and_stay_small(self):
+        total = 0
+        for name in ("console.css", "console.js"):
+            text = (HERE / "static" / name).read_text(encoding="utf-8")
+            total += len(text.encode("utf-8"))
+            self.assertNotIn("http://", text)
+            self.assertNotIn("https://", text)
+            self.assertNotIn("@import", text)
+        self.assertLess(total, 24 * 1024)
+
+    def test_pages_have_no_inline_script_style_or_style_attribute(self):
+        self.agent.reply = {"ok": True, "result": {"personas": [persona("research"), persona("lab", apps=())]}}
+        self.agent.replies["job"] = {"ok": True, "result": {"op": "doctor", "state": "succeeded", "steps": [],
+                                                           "persona": None, "result": DOCTOR_RESULT}}
+        self.agent.replies["status"] = {"ok": True, "result": persona("research")}
+        pages = ["/", "/?persona=lab", "/system", f"/job?id={JOB}", "/disable?persona=research",
+                 "/app-disable?persona=research&app=files", "/archive?persona=lab"]
+        for path in pages:
+            _, _, body = self.get(path)
+            lowered = body.lower()
+            self.assertIn('<meta name="referrer" content="same-origin">', body, path)
+            self.assertIn('<link rel="stylesheet" href="/static/console.css">', body, path)
+            self.assertNotIn("<style", lowered, path)
+            self.assertNotRegex(lowered, r"<script(?![^>]*\bsrc=)", path)
+            self.assertNotRegex(lowered, r"\sstyle\s*=", path)
 
     # forms (#349) ---------------------------------------------------------
 

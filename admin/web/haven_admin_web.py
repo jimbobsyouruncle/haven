@@ -27,6 +27,7 @@ import socket
 import sys
 import time
 import urllib.parse
+from pathlib import Path
 
 MAX_RESPONSE = 4 * 1024 * 1024
 AGENT_TIMEOUT = 300
@@ -734,116 +735,13 @@ def render_system(domain, deploy, backup, csrf, error=None):
 <p class="hint">Runs doctor.sh on the host, one run at a time. It can take a minute.</p></section>""")
 
 
-CSS = """\
-:root{color-scheme:light dark;--fg:#1d1d1f;--bg:#f6f6f4;--card:#fff;--line:#d9d9d4;--muted:#6b6b66;
---ok:#1f7a3a;--warn:#8a5a00;--bad:#b3261e;--accent:#2f5bd3}
-@media (prefers-color-scheme:dark){:root{--fg:#ececea;--bg:#151515;--card:#1f1f1f;--line:#353533;
---muted:#a3a39d;--ok:#6fcf8a;--warn:#e7b85a;--bad:#f28b82;--accent:#8fb0ff}}
-*{box-sizing:border-box}body{margin:0;font:16px/1.45 system-ui,sans-serif;color:var(--fg);background:var(--bg)}
-header{display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:baseline;padding:1rem;border-bottom:1px solid var(--line)}
-h1{font-size:1.25rem;margin:0}h2{font-size:1.05rem;margin:1.5rem 0 .75rem}h3{font-size:1rem;margin:1rem 0 .5rem}
-main{max-width:64rem;margin:0 auto;padding:0 1rem 2rem}a{color:var(--accent)}
-.host,.meta{color:var(--muted);font-size:.85rem;overflow-wrap:anywhere}
-.banner{padding:.75rem 1rem;border:1px solid var(--bad);border-radius:.5rem;color:var(--bad)}
-.empty{color:var(--muted)}
-.chips{display:flex;flex-wrap:wrap;gap:.5rem}
-.chip{padding:.4rem .9rem;border:1px solid var(--line);border-radius:999px;background:var(--card);text-decoration:none}
-.chip.current{border-color:var(--accent);font-weight:600}
-.tiles{list-style:none;padding:0;margin:0;display:grid;gap:.75rem;grid-template-columns:repeat(auto-fill,minmax(14rem,1fr))}
-.tile{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.75rem}
-.tile a{display:flex;flex-direction:column;text-decoration:none;min-height:2.75rem}
-.tile .meta{display:block;margin-top:.4rem}
-.notes{padding-left:1.2rem;color:var(--muted)}
-.badge{display:inline-block;padding:.05rem .45rem;border-radius:.35rem;border:1px solid currentColor;font-size:.8rem}
-.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.muted{color:var(--muted)}
-table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:.6rem}
-th,td{text-align:left;padding:.55rem .65rem;border-bottom:1px solid var(--line);vertical-align:top}
-tr.current th{border-left:3px solid var(--accent)}
-@media (max-width:40rem){thead{display:none}table,tbody,tr,th,td{display:block}
-tr{border-bottom:1px solid var(--line)}td{border:0;padding:.2rem .65rem}
-td::before{content:attr(data-label) ": ";color:var(--muted)}}
-h1 a{color:inherit;text-decoration:none}
-.panel{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.75rem;margin:0 0 .75rem}
-fieldset{border:1px solid var(--line);border-radius:.4rem;margin:.75rem 0;padding:.5rem .75rem}
-label{display:block;font-weight:600}.check{font-weight:400;padding:.35rem 0;min-height:2.25rem}
-input[type=text],input:not([type]){font:inherit;width:100%;max-width:20rem;padding:.45rem;border:1px solid var(--line);
-border-radius:.35rem;background:var(--bg);color:var(--fg)}
-input[type=checkbox],input[type=radio]{width:1.1rem;height:1.1rem;vertical-align:middle}
-button{font:inherit;padding:.5rem 1rem;border-radius:.4rem;border:1px solid var(--accent);background:var(--accent);
-color:var(--bg);min-height:2.75rem;cursor:pointer}
-.hint{color:var(--muted);font-size:.85rem}.hint.bad{color:var(--bad)}.hint.warn{color:var(--warn)}
-.steps{padding-left:1.2rem}.steps li{margin:.5rem 0}
-.actions{list-style:none;padding:0;margin:0}.actions li{padding:.35rem 0;border-bottom:1px solid var(--line)}
-.actions form{margin:0}
-a.button{display:inline-block;padding:.45rem .9rem;border-radius:.4rem;border:1px solid var(--accent);
-text-decoration:none;min-height:2.75rem;line-height:1.8}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);border:1px solid var(--line);padding:.5rem;
-font-size:.8rem;max-height:24rem;overflow:auto}
-"""
-
-# Live reachability: one no-cors request per routed app. It proves only that
-# the browser reaches the route; the container state comes from the agent.
-JS = """\
-"use strict";
-document.querySelectorAll("[data-probe]").forEach(function (tile) {
-  var out = tile.querySelector(".probe");
-  var ctl = new AbortController();
-  var timer = setTimeout(function () { ctl.abort(); }, 8000);
-  out.textContent = "checking";
-  fetch(tile.getAttribute("data-probe"), {mode: "no-cors", credentials: "include", cache: "no-store", signal: ctl.signal})
-    .then(function () { out.textContent = "answers"; out.className = "probe badge ok"; })
-    .catch(function () { out.textContent = "unreachable"; out.className = "probe badge bad"; })
-    .finally(function () { clearTimeout(timer); });
-});
-
-// Live name check with the provisioner's rules. The server and the agent
-// check again; this only explains a refusal before the form is sent.
-document.querySelectorAll("form[data-create]").forEach(function (form) {
-  var input = form.querySelector("input[name=persona]");
-  var hint = document.getElementById("new-persona-hint");
-  var reserved = (form.getAttribute("data-reserved") || "").split(" ");
-  var taken = (form.getAttribute("data-taken") || "").split(" ");
-  function check() {
-    var v = input.value, msg = "";
-    if (v && !/^[a-z][a-z0-9-]{0,25}$/.test(v)) { msg = "Not allowed. " + hint.getAttribute("data-rule"); }
-    else if (v && reserved.indexOf(v) >= 0) { msg = "That name is reserved for Haven."; }
-    else if (v && taken.indexOf(v) >= 0) { msg = "A persona with that name already exists."; }
-    input.setCustomValidity(msg);
-    hint.textContent = msg || hint.getAttribute("data-rule");
-    hint.className = msg ? "hint bad" : "hint";
-  }
-  input.addEventListener("input", check);
-  check();
-});
-
-// Hermes needs internet to reach a model provider. Ticking it turns internet
-// on and shows the warning, unless the owner already chose internet.
-document.querySelectorAll("form[data-create]").forEach(function (form) {
-  var hermes = form.querySelector("input[name=apps][value=hermes]");
-  var warning = form.querySelector("[data-hermes-warning]");
-  if (!hermes || !warning) { return; }
-  var chosen = false;
-  form.querySelectorAll("input[name=internet]").forEach(function (r) {
-    r.addEventListener("change", function () { chosen = true; });
-  });
-  hermes.addEventListener("change", function () {
-    warning.hidden = !hermes.checked;
-    if (hermes.checked && !chosen) { form.querySelector("input[name=internet][value=on]").checked = true; }
-  });
-});
-
-// At least one app: a persona with none is disabled, which is a separate step.
-document.querySelectorAll("form[data-need-app]").forEach(function (form) {
-  var boxes = form.querySelectorAll("input[name=apps]");
-  if (!boxes.length) { return; }
-  function check() {
-    var any = Array.prototype.some.call(boxes, function (b) { return b.checked; });
-    boxes[0].setCustomValidity(any ? "" : "Pick at least one app.");
-  }
-  boxes.forEach(function (b) { b.addEventListener("change", check); });
-  check();
-});
-"""
+# The console's CSS and JS are static files (#438), served from a fixed
+# allowlist: a request path is only ever looked up here, never joined to a path.
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC = {
+    "/static/console.css": ("console.css", "text/css; charset=utf-8"),
+    "/static/console.js": ("console.js", "text/javascript; charset=utf-8"),
+}
 
 
 # --------------------------------------------------------------------------
@@ -992,6 +890,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.respond(status, render_system(self.server.domain, deploy, backup, token, error),
                             "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
 
+    def static(self, path):
+        """One of the allowlisted files in STATIC_DIR; any other path is 404."""
+        entry = STATIC.get(path)
+        if entry is None:
+            return self.respond(404, "Not found.\n")
+        try:
+            body = (STATIC_DIR / entry[0]).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return self.respond(500, "Static file unavailable.\n")
+        return self.respond(200, body, entry[1])
+
     def current_apps(self, persona):
         """The persona's app list from the agent, names checked again."""
         status = self.agent({"op": "status", "persona": persona})
@@ -1026,10 +935,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/healthz":
             return self.respond(200, "ok\n")
-        if parsed.path == "/static/console.css":
-            return self.respond(200, CSS, "text/css; charset=utf-8")
-        if parsed.path == "/static/console.js":
-            return self.respond(200, JS, "text/javascript; charset=utf-8")
+        if parsed.path.startswith("/static/"):
+            return self.static(parsed.path)
         if parsed.path == "/job":
             return self.job(parsed.query)
         if parsed.path == "/system":

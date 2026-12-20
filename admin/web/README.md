@@ -14,6 +14,7 @@ or verified on a host yet.
 | File | Purpose |
 | --- | --- |
 | `haven_admin_web.py` | Stateless HTTP service, Python standard library only. |
+| `static/console.css`, `static/console.js` | The console's stylesheet and script (#438). |
 | `test_haven_admin_web.py` | Offline tests: real HTTP server, fake agent on a real Unix socket. |
 | `../docker-compose.admin.yml` | Compose overlay for the `haven-admin` service. Wired by #378. |
 
@@ -65,6 +66,14 @@ or verified on a host yet.
   they become links. A strict Content-Security-Policy allows only the
   console's own script and style, and `connect-src` only to
   `https://*.<TLS_DOMAIN>` for the reachability check.
+- Static files (#438). The server serves only `/static/console.css` and
+  `/static/console.js`, looked up by exact path in a fixed allowlist and read
+  from the `static/` directory beside the source. Any other `/static/` path,
+  including `..` and encoded traversal, is `404`. Both carry the page
+  headers (CSP, `nosniff`, `no-store`). The Compose overlay mounts the whole
+  `admin/web/` directory read-only at `/app`, and `install.sh` hashes the
+  source and both static files into `HAVEN_ADMIN_CODE_SHA`, so a deploy
+  recreates the container when any of them changes.
 
 ## Pages
 

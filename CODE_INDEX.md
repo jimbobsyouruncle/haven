@@ -168,6 +168,7 @@
   - def home(self, requested, error, status, preselect)
   - def job(self, query)
   - def system(self, error, status)
+  - def static(self, path)
   - def current_apps(self, persona)
   - def confirm(self, path, query)
   - def do_GET(self)
@@ -1249,6 +1250,7 @@
 - key_left()
 
 ## scripts/test-deploy-wiring-install.sh
+- admin_code_sha()
 - reset_nss()
 - run_install()
 - reset_state()

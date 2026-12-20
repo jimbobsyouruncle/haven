@@ -1116,12 +1116,17 @@ ensure_admin_identity() {
   return 0
 }
 ensure_admin_identity || true
-# Hash of the console source (#431): a code change alters the rendered Compose
-# config, so `up -d` recreates haven-admin. Unusable hash = console not deployed.
+# Hash of the console source and its static files (#431, #438): a change to any
+# of them alters the rendered Compose config, so `up -d` recreates haven-admin.
+# The file list is fixed and matches the console's static allowlist. An
+# unusable hash = console not deployed.
 HAVEN_ADMIN_CODE_SHA=""
 if [[ -n "${HAVEN_ADMIN_UID:-}" ]]; then
-  HAVEN_ADMIN_CODE_SHA="$(sha256sum "$APP_DIR/admin/web/haven_admin_web.py" 2>/dev/null | cut -d' ' -f1)"
-  [[ "$HAVEN_ADMIN_CODE_SHA" =~ ^[0-9a-f]{64}$ ]] || { warn "Cannot hash the console source; the console is not deployed."; HAVEN_ADMIN_CODE_SHA=""; HAVEN_ADMIN_UID=""; HAVEN_ADMIN_GID=""; }
+  admin_sums="$(cd "$APP_DIR/admin/web" 2>/dev/null && sha256sum haven_admin_web.py static/console.css static/console.js 2>/dev/null)" || admin_sums=""
+  HAVEN_ADMIN_CODE_SHA="$(printf '%s\n' "$admin_sums" | sha256sum | cut -d' ' -f1)"
+  if [[ "$(printf '%s\n' "$admin_sums" | wc -l)" -ne 3 || ! "$HAVEN_ADMIN_CODE_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+    warn "Cannot hash the console source; the console is not deployed."; HAVEN_ADMIN_CODE_SHA=""; HAVEN_ADMIN_UID=""; HAVEN_ADMIN_GID=""
+  fi
 fi
 export HAVEN_ADMIN_UID HAVEN_ADMIN_GID
 export HAVEN_ADMIN_CODE_SHA
