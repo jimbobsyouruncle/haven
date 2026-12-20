@@ -480,6 +480,10 @@ class ReauthTests(ServerCase):
         self.assertEqual(status, 200)
         self.assertIn(b'action="/auth/reauth"', body)
         self.assertIn(('value="%s/"' % ADMIN).encode(), body)
+        # Caddy sends Referrer-Policy: no-referrer, under which browsers post
+        # "Origin: null". The page must override it so the exact Origin check
+        # below can pass for a real browser.
+        self.assertIn(b'<meta name="referrer" content="same-origin">', body)
         status, headers, _ = self.request("GET", "/auth/reauth")
         self.assertEqual(status, 302)
         self.assertIn("auth/login", headers["Location"])
