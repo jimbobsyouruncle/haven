@@ -1,6 +1,6 @@
-# OpenHands Maintenance Agent Instructions
+# Agent Canvas Maintenance Agent Instructions
 
-OpenHands clones the job's repository into `/workspace/project/<repo-name>`. Work only inside
+The harness clones the job's repository into `/workspace/project/<repo-name>`. Work only inside
 that clone, and only on the repository the task names.
 
 The `/workspace` root is a **separate clone of hybrid-ai** that holds these instructions. It
@@ -88,7 +88,7 @@ For Haven tasks, the [root AGENTS.md](../AGENTS.md#standard-development-workflow
    traversal, excess privilege, and sensitive logging.
 9. Commit with a concise message. Continue through draft PR creation, CI remediation and
    review readiness when authorized capabilities support it, following root policy and its
-   pre-PR security escalation. The documented OpenHands GitHub credential is read-only:
+   pre-PR security escalation. The documented agent GitHub credential is read-only:
    preserve that restriction and report any push/PR limitation, supported work completed,
    validation evidence and remaining handoff. A local commit alone is not completed PR
    readiness. Never merge, enable auto-merge, bypass branch protection or delegate merge
@@ -135,7 +135,7 @@ Never relax the following to make a test pass or a task easier:
 - backup encryption or credential separation
 - container hardening flags
 - sandbox isolation
-- the read-only GitHub credential held by OpenHands
+- the read-only GitHub credential held by the agent
 
 If a change genuinely requires modifying one of these, stop and explain why.
 

@@ -50,7 +50,7 @@ the existing stack. Keep the external network disabled for this probe while thos
 paths are qualified separately.
 
 Before cutover, retain verified immutable legacy controller and sandbox images
-and a consistent backup of legacy OpenHands state. Rehearse restoring the legacy
+and a consistent backup of legacy 1.10 state. Rehearse restoring the legacy
 state with those images. Canvas starts with fresh state for qualification. Settings,
 provider secrets and conversation history require a separately verified export or
 import path before reuse. Rollback should restore the legacy wiring and its own
@@ -92,7 +92,7 @@ The snippet is inactive in Haven's installed Caddy configuration. Before
 enabling it for public work, qualify the effective deployment with the required
 GitHub and inference routes enabled. For side-by-side
 activation, give Canvas a fresh persona state directory. Keep the legacy
-OpenHands state and Hermes setup available for rollback. Rehearse withdrawing
+1.10 state and Hermes setup available for rollback. Rehearse withdrawing
 the Canvas route and stopping its runtime while retaining its state for
 recovery. Any later import of legacy data needs a supported export/import path
 and separate approval for destructive changes.
@@ -200,8 +200,8 @@ After deploy:
    delegation separately if the installed integration supports it.
 5. On the Raspberry Pi 5, record idle and sustained-workload Canvas CPU and
    memory, alongside host memory headroom and Hermes responsiveness. Rehearse
-   withdrawing the Canvas route and stopping its runtime. Confirm legacy
-   OpenHands and Hermes are still usable and Canvas state is retained.
+   withdrawing the Canvas route and stopping its runtime. Confirm the legacy
+   1.10 state and Hermes are still usable and Canvas state is retained.
 
 Use `systemctl stop haven-canvas.service` to stop Canvas immediately. To
 withdraw the hostname and disable startup on subsequent boots, set

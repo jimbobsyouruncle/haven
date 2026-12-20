@@ -2,8 +2,8 @@
 
 Hermes Agent is a persistent memory and skill orchestration engine. It sits alongside Open
 WebUI, stores long-term user context and acquired skills in `hermes_data/`, and provides a
-framework for custom tool skills. It runs as its own container, `hermes-agent`, and reaches
-the OpenHands API by service name over a private network.
+framework for custom tool skills. It runs as its own container, `hermes-agent`, on the shared
+`haven` network. It does not call Agent Canvas.
 
 | File | Purpose |
 |---|---|
@@ -620,7 +620,7 @@ profiles**, using the running container's configured non-root identity and pinne
    allowlist and logs private. Any skipped/missing/failed control remains open under runtime
    acceptance; successful CI does not convert it to PASS.
 
-As part of that operator verification, confirm OpenHands workspace maintenance
+As part of that operator verification, confirm agent workspace maintenance
 uses the configured Haven uid for Git while deployment remains root-run. A dirty workspace
 must report refresh skipped, retain tracked edits and untracked entries byte-for-byte, and
 retain ownership. Verify Git still rejects an unrelated foreign-owned repository, with no
@@ -668,8 +668,8 @@ Referenced by name only; values live in `.env`, which is gitignored.
 open pull requests. It is supplied to the builder/Hermes agent by name through the builder
 agent environment only. It is not read from the deployment `.env` and not set by
 `docker-compose.hermes.yml`. Its value is never placed in the deployment `.env`, in
-`.env.example`, in the OpenHands sandbox, on the command line (argv), in a URL, in a commit, or
-in any tracked file. It is separate from the read-only OpenHands token (see
+`.env.example`, in an Agent Canvas workspace, on the command line (argv), in a URL, in a commit, or
+in any tracked file. It is separate from the read-only agent token (see
 [`../SECURITY.md`](../SECURITY.md#github-credential-separation)).
 
 Create it as a fine-grained personal access token with:
