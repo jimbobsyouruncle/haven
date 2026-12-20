@@ -60,6 +60,9 @@ JOB_ID = re.compile(r"[0-9a-f]{32}")
 # records it. The record is 32 URL-safe characters; the bound is wider for safety.
 CREDENTIAL_APPS = frozenset({"files"})
 PASSWORD_RECORD = re.compile(rb"[A-Za-z0-9_-]{24,64}\n?")
+# A password the owner types (#352): the same shape the provisioner accepts for the
+# record, so provision-persona.sh renders the config for it. 24 to 64 characters.
+TYPED_PASSWORD = re.compile(r"[A-Za-z0-9_-]{24,64}")
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 FILEBROWSER = "/home/filebrowser/filebrowser"
 # The literal declaration format provision-persona.sh --declaration accepts.
@@ -243,7 +246,13 @@ def make_validators(cfg):
             raise Refused("invalid_field", "Only the files app has a credential to show or reset.")
         return value
 
-    return {"persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
+    def password(value):
+        # Never echoes the value, and the request is never logged with it.
+        if not isinstance(value, str) or not TYPED_PASSWORD.fullmatch(value):
+            raise Refused("invalid_field", "Use 24 to 64 letters, digits, hyphens or underscores.")
+        return value
+
+    return {"password": password, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
             "app": credential_app}
 
 
@@ -274,12 +283,17 @@ OPERATIONS = {
     # never as a job, and audited without the value.
     "app_credential_reveal": ("secret", frozenset({"persona", "app"}), frozenset({"persona", "app"})),
     "app_credential_reset": ("secret", frozenset({"persona", "app"}), frozenset({"persona", "app"})),
+    # The owner types the password; the agent sets it as reset does and returns no value.
+    "app_credential_set": ("secret", frozenset({"persona", "app", "password"}),
+                           frozenset({"persona", "app", "password"})),
 }
 # Metadata any caller may add: the browser address Caddy forwarded.
 META_FIELDS = frozenset({"op", "client", "reauth_until"})
 # #425: web callers need an open password re-entry window for these. The agent
 # cannot verify the console's copy of the value; it checks shape and recency only.
-FRESH_OPS = frozenset({"archive_persona", "app_credential_reveal", "app_credential_reset"})
+FRESH_OPS = frozenset({"archive_persona", "app_credential_reveal", "app_credential_reset", "app_credential_set"})
+# Request fields that hold a secret: validated, used, and never put in the audit record.
+SECRET_FIELDS = frozenset({"password"})
 
 
 def parse_request(cfg, raw, need_fresh=False):
@@ -821,7 +835,7 @@ class Agent:
         else:
             try:
                 op, kind, args, client = parse_request(self.cfg, raw, need_fresh=peer_uid != 0)
-                record.update(op=op, args=args, client=client)
+                record.update(op=op, args={k: v for k, v in args.items() if k not in SECRET_FIELDS}, client=client)
                 if kind == "read":
                     response = {"ok": True, "result": self.read(op, args)}
                 elif kind == "secret":
@@ -889,7 +903,8 @@ class Agent:
         try:
             container = files_container(cfg, persona)
             directory = secrets_dir(cfg, persona, create=True)
-            password = secrets.token_urlsafe(24)
+            typed = op == "app_credential_set"
+            password = args["password"] if typed else secrets.token_urlsafe(24)
             # Stage the new record first, so a failure never loses the only copy.
             stage = f".new.{secrets.token_hex(8)}"
             fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
@@ -909,7 +924,8 @@ class Agent:
             # Re-render the persona-owned config from the new record, or a restart would revert it.
             rc, _ = run(cfg, [str(cfg.scripts / "provision-persona.sh"), "--declaration"],
                         stdin_path=declarations_dir(cfg, persona))
-            return {"password": password, "config": rc == 0}
+            # A typed value is never sent back.
+            return {"config": rc == 0} if typed else {"password": password, "config": rc == 0}
         finally:
             if stage is not None:
                 try:

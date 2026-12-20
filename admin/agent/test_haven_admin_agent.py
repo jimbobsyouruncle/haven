@@ -181,7 +181,8 @@ class AgentTests(unittest.TestCase):
         return json.loads(data)
 
     def call(self, **request):
-        if request.get("op") in ("archive_persona", "app_credential_reveal", "app_credential_reset"):  # #425: an open re-entry window unless the test says otherwise
+        if request.get("op") in ("archive_persona", "app_credential_reveal", "app_credential_reset",
+                                   "app_credential_set"):  # #425: an open re-entry window unless the test says otherwise
             request.setdefault("reauth_until", int(time.time()) + 300)
         return self.raw(json.dumps(request).encode() + b"\n")
 
@@ -730,6 +731,72 @@ class AgentTests(unittest.TestCase):
         self.assertIn("conflict", results)
         self.assertIn("busy", results)
         self.assertNotIn(self.OLD, self.everything_written())
+
+    TYPED = "Synthetic-typed-passphrase-0123456789"
+
+    def test_set_uses_the_typed_value_on_stdin_and_never_returns_or_logs_it(self):
+        directory = self.credential_persona(record=None)
+        response = self.call(op="app_credential_set", persona="test", app="files", password=self.TYPED,
+                             client="192.0.2.9")
+        self.assertEqual(response, {"ok": True, "result": {"config": True}})
+        self.assertEqual((self.root / "exec.stdin").read_text(), self.TYPED + "\n")
+        calls = self.docker_calls()
+        self.assertEqual(calls[1], f"exec -i {'0' * 63}7 /home/filebrowser/filebrowser user set admin --admin --password ")
+        record = directory / "files-admin-password"
+        self.assertEqual((record.read_text(), stat.S_IMODE(record.stat().st_mode)), (self.TYPED + "\n", 0o600))
+        self.assertEqual(self.calls(), ["provision-persona.sh --declaration"])
+        for text in ("\n".join(calls), (self.root / "exec.env").read_text(), self.everything_written()):
+            self.assertNotIn(self.TYPED, text)
+        lines = [l for l in self.audit_lines() if l["op"] == "app_credential_set"]
+        self.assertEqual([l["result"] for l in lines], ["accepted", "ok"])
+        self.assertEqual(lines[0]["args"], {"persona": "test", "app": "files"})
+        # Reveal now returns the typed value, and reset still works afterwards.
+        self.assertEqual(self.call(op="app_credential_reveal", persona="test", app="files")["result"],
+                         {"password": self.TYPED})
+        self.assertNotEqual(self.call(op="app_credential_reset", persona="test", app="files")["result"]["password"],
+                            self.TYPED)
+
+    def test_set_refuses_invalid_values_and_runs_nothing(self):
+        directory = self.credential_persona()
+        for bad in ("a" * 23, "a" * 65, "", "short", "has space in it " * 3, "a" * 24 + "\n", "a" * 23 + "!",
+                    "a" * 23 + "\u00e9", "../" * 10, None, 7, ["a" * 30], {"a": 1}):
+            with self.subTest(bad=bad):
+                response = self.call(op="app_credential_set", persona="test", app="files", password=bad)
+                self.assertEqual((response["ok"], response["error"]), (False, "invalid_field"))
+                self.assertNotIn("aaaaaaaaaaaa", json.dumps(response))
+        for fields in ({"persona": "test", "app": "files"}, {"persona": "test", "app": "hermes", "password": self.TYPED},
+                       {"persona": "Bad", "app": "files", "password": self.TYPED}):
+            self.assertFalse(self.call(op="app_credential_set", **fields)["ok"])
+        self.assertFalse((self.root / "docker.log").exists())
+        self.assertEqual(self.calls(), [])
+        self.assertEqual((directory / "files-admin-password").read_text(), self.OLD + "\n")
+        self.assertNotIn("aaaaaaaaaaaa", self.cfg.audit_log.read_text())
+
+    def test_set_needs_a_fresh_window_and_audit(self):
+        self.credential_persona()
+        now = int(time.time())
+        for until in (None, 0, now - 1, now + 901, True, "9999999999"):
+            response = self.call(op="app_credential_set", persona="test", app="files", password=self.TYPED,
+                                 reauth_until=until)
+            self.assertEqual(response["error"], "reauth_required")
+            self.assertNotIn(self.TYPED, json.dumps(response))
+        self.assertFalse((self.root / "docker.log").exists())
+        self.assertNotIn(self.TYPED, self.cfg.audit_log.read_text() if self.cfg.audit_log.exists() else "")
+        self.assertTrue(self.call(op="list")["ok"])
+        self.cfg.audit_log.chmod(0o644)
+        self.assertEqual(self.call(op="app_credential_set", persona="test", app="files",
+                                   password=self.TYPED)["error"], "audit")
+        self.assertFalse(any(c.startswith("exec") for c in self.docker_calls()))
+
+    def test_set_failure_keeps_the_old_record(self):
+        directory = self.credential_persona()
+        (self.root / "fail-exec").touch()
+        response = self.call(op="app_credential_set", persona="test", app="files", password=self.TYPED)
+        self.assertEqual(response["error"], "failed")
+        self.assertNotIn(self.TYPED, json.dumps(response))
+        self.assertEqual([p.name for p in directory.iterdir()], ["files-admin-password"])
+        self.assertEqual((directory / "files-admin-password").read_text(), self.OLD + "\n")
+        self.assertNotIn(self.TYPED, self.everything_written())
 
     def test_reset_refuses_a_persona_without_files(self):
         self.credential_persona(apps="hermes")

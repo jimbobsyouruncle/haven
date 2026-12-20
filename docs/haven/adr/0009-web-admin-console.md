@@ -175,10 +175,11 @@ value signed by the auth service and verified by the agent, a separate decision.
 ### App credentials: reveal and reset
 
 Amendment of 2026-12-20 (owner decisions on #352, 2026-12-19 and 2026-12-20).
-The transport below is confirmed by the owner at the pre-PR security stop; until
-then this section is a proposal.
+The owner confirmed the transport below at the pre-PR security stop on
+2026-12-20 and accepted the limit of the agent's freshness check. No signed
+freshness value is a prerequisite.
 
-Two operations expose a secret, so both are in `FRESH_OPS`. They take a persona
+Three operations expose or set a secret, so all are in `FRESH_OPS`. They take a persona
 name and the literal app `files`. Any other app is refused. Each needs an open
 [password re-entry window](#password-re-entry) for a web caller, checked by the
 console and again by the agent. The root CLI is exempt, as for archive.
@@ -186,9 +187,10 @@ console and again by the agent. The root CLI is exempt, as for archive.
 | Operation | What it does |
 | --- | --- |
 | `app_credential_reveal` | Reads `<persona>_data/.secrets/files-admin-password` and returns its value in the response. Refused unless the path is a root-owned `0600` regular file with one link, in a root-owned `0700` directory, with no symlink on the way, and its content is the expected password shape |
+| `app_credential_set` | The owner types the password when FileBrowser is added (the console links to the form after the apply). Same steps as reset, with the typed value in place of a generated one, and the response holds no password. The value is 24 to 64 characters of `A-Za-z0-9_-`, the shape `provision-persona.sh` accepts for the record, and it is validated by the console and again by the agent. It travels in the request to the agent only, never in the declaration, the environment, an apply job or argv, and the audit line leaves it out |
 | `app_credential_reset` | Generates a new password from the system CSPRNG, applies it, then replaces the root-only record. A persona created before #428 has no record yet, and this creates it |
 
-**Reset.** The agent takes the apply lock, finds the persona's one running
+**Reset and set.** The agent takes the apply lock, finds the persona's one running
 `files` container by Compose labels, stages the new record beside the old one,
 and runs `docker exec -i CONTAINER /home/filebrowser/filebrowser user set admin
 --admin --password` with the password on the container process's standard input.

@@ -68,6 +68,8 @@ FORMS = {
     # The answer is the page itself, never a job or a redirect.
     "/credential-reveal": ("app_credential_reveal", frozenset({"csrf", "persona"})),
     "/credential-reset": ("app_credential_reset", frozenset({"csrf", "persona"})),
+    # The owner types the password (#352). The agent sets it like a reset and returns no value.
+    "/credential-set": ("app_credential_set", frozenset({"csrf", "persona", "password", "again"})),
     # A read: starts one doctor.sh run as a job. No persona, no field but the token.
     "/doctor": ("doctor", frozenset({"csrf"})),
 }
@@ -75,8 +77,11 @@ FORMS = {
 # (GET on the same path), which says what is kept. The POST needs confirm=yes.
 CONFIRM = ("/disable", "/app-disable", "/archive")
 # Paths that need an open password re-entry window (#425; the agent checks again).
-FRESH_PATHS = ("/archive", "/credential-reveal", "/credential-reset")
-CREDENTIAL_PATHS = ("/credential-reveal", "/credential-reset")
+FRESH_PATHS = ("/archive", "/credential-reveal", "/credential-reset", "/credential-set")
+CREDENTIAL_PATHS = ("/credential-reveal", "/credential-reset", "/credential-set")
+# The typed FileBrowser password: the provisioner's record shape, 24 to 64 characters.
+TYPED_PASSWORD = re.compile(r"[A-Za-z0-9_-]{24,64}")
+PASSWORD_RULE = "24 to 64 letters, digits, hyphens or underscores"
 APPLY_OPS = ("create_persona", "set_apps", "set_internet", "disable_persona", "enable_persona")
 STEP_LABELS = {
     "provision": "Provision identity and storage",
@@ -237,6 +242,14 @@ def build_request(path, fields, catalog, current=None):
         request["persona"] = valid_persona(one(fields, "persona"))
     if path in CREDENTIAL_PATHS:
         request["app"] = "files"
+    if "password" in allowed:
+        # Never echo what was typed.
+        typed = one(fields, "password")
+        if typed != one(fields, "again"):
+            raise FormError("The two passwords do not match.")
+        if not TYPED_PASSWORD.fullmatch(typed):
+            raise FormError(f"Use {PASSWORD_RULE}.")
+        request["password"] = typed
     if "typed" in allowed:
         # Never echo what was typed.
         if one(fields, "typed") != request["persona"]:
@@ -436,6 +449,35 @@ def enable_form(name, catalog, csrf):
             f'<a class="button" href="{e(query_link("/archive", persona=name))}">Archive persona</a></div>')
 
 
+def password_link(name):
+    return (f'<a class="button" href="{e(query_link("/credential-set", persona=name))}">'
+            'Set FileBrowser password</a>')
+
+
+def render_credential_set(domain, persona, csrf, fresh, nav=()):
+    """The form where the owner types FileBrowser's admin password. Nothing here holds a value."""
+    if not fresh:
+        body = ('<p>Confirm your Haven password first, then come back to this page: '
+                f'<a href="https://{e(domain)}/auth/reauth?next=https://admin.{e(domain)}/">confirm password</a>.</p>')
+    else:
+        body = (f'<form method="post" action="/credential-set" class="panel" autocomplete="off">'
+                f'{hidden("csrf", csrf)}{hidden("persona", persona)}'
+                '<label for="pw">New password for <code>admin</code></label>'
+                '<input id="pw" name="password" type="password" required minlength="24" maxlength="64" '
+                'pattern="[A-Za-z0-9_\\-]{24,64}" autocomplete="new-password" autocapitalize="none" spellcheck="false">'
+                '<label for="pw2">Type it again</label>'
+                '<input id="pw2" name="again" type="password" required minlength="24" maxlength="64" '
+                'autocomplete="new-password" autocapitalize="none" spellcheck="false">'
+                f'<p class="hint">{e(PASSWORD_RULE)}, so 24 or more. A passphrase of words joined by hyphens works. '
+                'It is sent to FileBrowser and kept in a root-only file, so you can reveal it here later. '
+                'This page never shows it.</p>'
+                '<button type="submit">Set password</button></form>')
+    return page(domain, "Haven admin: set FileBrowser password",
+                f'<h2>{e(persona)}: set the FileBrowser admin password</h2>' + body +
+                f'<p><a href="/?persona={urllib.parse.quote(persona)}">Cancel</a></p>',
+                heading="FileBrowser password", active="persona", personas=nav, selected=persona)
+
+
 def credential_forms(name, csrf):
     """Reveal and reset FileBrowser's admin password; each needs a fresh password re-entry."""
     fields = hidden("csrf", csrf) + hidden("persona", name)
@@ -444,6 +486,7 @@ def credential_forms(name, csrf):
             '<button type="submit">Reveal password</button></form>'
             f'<form method="post" action="/credential-reset">{fields}'
             '<button type="submit">Reset password</button></form>'
+            f'<p>{password_link(name)}</p>'
             '<p class="hint">Both ask you to confirm your Haven password first. Reset sets a new random '
             'password at once and the old one stops working. The password is shown once on the next page '
             'and is not kept by this console.</p></div>')
@@ -736,6 +779,9 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         tiles, _ = app_tiles(entry, domain)
         if "hermes" in (entry.get("apps") or []) and not entry.get("internet"):
             parts.append(HERMES_NOTE)
+        if "files" in (entry.get("apps") or []) and job.get("op") in APPLY_OPS and persona:
+            parts.append('<p><strong>FileBrowser:</strong> choose its admin password now. '
+                         f'{password_link(persona)}</p>')
         parts.append(f'<h3>Open {e(persona)}</h3>' + (f'<ul class="tiles">{"".join(tiles)}</ul>' if tiles else
                      '<p class="empty">This persona has no browser routes.</p>'))
     elif error:
@@ -1065,6 +1111,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.job(parsed.query)
         if parsed.path == "/system":
             return self.system()
+        if parsed.path == "/credential-set":
+            return self.credential_set(parsed.query)
         if parsed.path in CONFIRM:
             return self.confirm(parsed.path, parsed.query)
         if parsed.path != "/":
@@ -1136,6 +1184,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             requested = request.get("persona") if path != "/create" else None
             result = self.agent(request)
             if path in CREDENTIAL_PATHS:
+                if path == "/credential-set":
+                    return self.credential_saved(request["persona"], result)
                 return self.credential(request["persona"], result, path == "/credential-reset")
         except FormError as error:
             return self.home(error=str(error), status=400)
@@ -1149,6 +1199,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.system(error="The admin agent sent an invalid response.", status=502)
             return self.home(requested, error="The admin agent sent an invalid response.", status=502)
         return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
+
+    def credential_set(self, query):
+        """GET: the form to type FileBrowser's password. Changes nothing."""
+        params = urllib.parse.parse_qs(query, max_num_fields=4)
+        persona = (params.get("persona") or [""])[0]
+        try:
+            valid_persona(persona)
+            if "files" not in self.current_apps(persona):
+                raise FormError("FileBrowser is not enabled for that persona.")
+        except FormError as error:
+            return self.home(persona if PERSONA_NAME.fullmatch(persona) else None, error=str(error), status=400)
+        except AgentError as failure:
+            return self.home(error=str(failure), status=failure.status)
+        token, csrf_cookie = self.csrf()
+        return self.respond(200, render_credential_set(self.server.domain, persona, token,
+                                                       bool(self.reauth_until()), self.nav_names()),
+                            "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
+
+    def credential_saved(self, persona, result):
+        """Confirm a typed password was set. The page never holds the value."""
+        note = ("" if not isinstance(result, dict) or result.get("config") is not False else
+                '<p class="banner" role="alert">The password was set, but the saved FileBrowser config was not '
+                "refreshed. The next apply or deployment refreshes it. Until then a restart of FileBrowser may "
+                "bring the old password back.</p>")
+        return self.respond(200, page(self.server.domain, "Haven admin: FileBrowser password set", (
+            f'{note}<h2>{e(persona)}: FileBrowser password set</h2>'
+            '<p>Sign in to FileBrowser as <code>admin</code> with the password you typed. You can reveal it '
+            'here later, or reset it to a random one.</p>'
+            f'<p><a href="/?persona={urllib.parse.quote(persona)}">Back to {e(persona)}</a></p>'),
+            heading="FileBrowser password", active="persona", personas=self.nav_names(), selected=persona),
+            "text/html; charset=utf-8")
 
     def credential(self, persona, result, reset):
         """Answer a reveal or reset with the page that shows the password. Nothing else keeps it."""

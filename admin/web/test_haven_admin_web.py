@@ -34,7 +34,8 @@ CATALOG = {"apps": [{"app": "files", "browser_route": True}, {"app": "hermes", "
                     {"app": "sample-web", "browser_route": False}]}
 JOB = "0123456789abcdef0123456789abcdef"
 WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disable_persona", "enable_persona",
-          "archive_persona", "doctor", "app_credential_reveal", "app_credential_reset"}
+          "archive_persona", "doctor", "app_credential_reveal", "app_credential_reset",
+          "app_credential_set"}
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
     "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
@@ -113,7 +114,7 @@ class ConsoleTests(unittest.TestCase):
         headers["Cookie"] = cookie if cookie is not None else f"__Host-haven_admin_csrf={TOKEN}"
         if token is not None:
             fields = [("csrf", token)] + list(fields)
-        if path in ("/archive", "/credential-reveal", "/credential-reset"):  # #425: an open re-entry window unless the test says otherwise
+        if path in ("/archive", "/credential-reveal", "/credential-reset", "/credential-set"):  # #425: an open re-entry window unless the test says otherwise
             headers["X-Haven-Reauth-Until"] = str(int(time.time()) + 300)
         headers.update(extra or {})
         headers = {k: v for k, v in headers.items() if v is not None}
@@ -885,6 +886,84 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(self.get("/job?id=" + JOB)[0], 200)
         self.assertIn("POST /credential-reveal 200", log.getvalue())
         self.assertNotIn(self.PW, log.getvalue())
+
+    TYPED = "Synthetic-typed-passphrase-0123456789"
+    SET = [("persona", "assistant"), ("password", TYPED), ("again", TYPED)]
+
+    def test_set_form_and_links(self):
+        self.credential_agent()
+        status, _, body = self.get("/credential-set?persona=assistant", headers={"X-Haven-Reauth-Until": str(int(time.time()) + 300)})
+        self.assertEqual(status, 200)
+        self.assertIn('action="/credential-set"', body)
+        self.assertEqual(body.count('type="password"'), 2)
+        self.assertIn('minlength="24"', body)
+        self.assertIn("24 to 64 letters, digits, hyphens or underscores", body)
+        # Without an open window the page sends the owner to re-entry instead of a form.
+        _, _, body = self.get("/credential-set?persona=assistant")
+        self.assertNotIn("<form", body.split("</nav>")[1])
+        self.assertIn("/auth/reauth", body)
+        # Refused for a persona without files, a bad name or none.
+        self.credential_agent(apps=("hermes",))
+        for query in ("persona=assistant", "persona=../x", ""):
+            self.assertEqual(self.get("/credential-set?" + query)[0], 400, query)
+        # Offered on the persona page and after an apply that left files enabled.
+        self.credential_agent()
+        self.assertIn("/credential-set?persona=assistant", self.get("/?persona=assistant")[2])
+        self.agent.replies["job"] = {"ok": True, "result": {"id": JOB, "op": "set_apps", "persona": "assistant",
+                                     "state": "succeeded", "steps": [], "message": "Completed."}}
+        self.assertIn("Set FileBrowser password", self.get(f"/job?id={JOB}")[2])
+
+    def test_set_refusals_before_the_agent(self):
+        self.credential_agent()
+        for kwargs in (dict(origin=None), dict(origin="null"), dict(token="u" * 43), dict(token=None),
+                       dict(extra={"Sec-Fetch-Site": "same-site"})):
+            self.assertEqual(self.post("/credential-set", self.SET, **kwargs)[0], 403, kwargs)
+        for value in (None, "", "0", str(int(time.time()) - 1), "abc"):
+            status, _, body = self.post("/credential-set", self.SET, extra={"X-Haven-Reauth-Until": value})
+            self.assertEqual(status, 403)
+            self.assertNotIn(self.TYPED, body)
+        self.assertEqual(self.agent.requests, [])
+
+    def test_set_validation_never_echoes_the_value(self):
+        self.credential_agent()
+        bad = ("a" * 23, "a" * 65, "has space " * 4, HOSTILE * 3, "a" * 23 + "!", "")
+        for value in bad:
+            status, _, body = self.post("/credential-set", [("persona", "assistant"), ("password", value),
+                                                            ("again", value)])
+            self.assertEqual(status, 400, value)
+            self.assertIn("24 to 64", body)
+            self.assertNotIn("aaaaaaaaaaaa", body)
+            self.assertNotIn("<script>alert", body)
+        status, _, body = self.post("/credential-set", [("persona", "assistant"), ("password", self.TYPED),
+                                                        ("again", self.TYPED + "x")])
+        self.assertEqual(status, 400)
+        self.assertIn("do not match", body)
+        self.assertNotIn(self.TYPED, body)
+        for fields in (self.SET[:2], self.SET + [("app", "files")], [("persona", "assistant"), ("again", self.TYPED)]):
+            self.assertEqual(self.post("/credential-set", fields)[0], 400)
+        self.assertEqual(self.writes(), [])
+
+    def test_set_sends_the_value_to_the_agent_only_and_shows_none(self):
+        import contextlib
+        import io
+        self.credential_agent()
+        self.agent.replies["app_credential_set"] = {"ok": True, "result": {"config": True}}
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            status, headers, body = self.post("/credential-set", self.SET)
+        self.assertEqual(status, 200)
+        self.assertIn("password set", body)
+        self.assertNotIn(self.TYPED, body + str(headers) + log.getvalue())
+        request = self.writes()[0]
+        self.assertGreater(request.pop("reauth_until"), time.time())
+        self.assertEqual(request, {"op": "app_credential_set", "persona": "assistant", "app": "files",
+                                   "password": self.TYPED, "client": "192.0.2.7"})
+        # An agent refusal shows its fixed message, never the value.
+        self.agent.replies["app_credential_set"] = {"ok": False, "error": "failed",
+                                                    "message": "FileBrowser did not accept the new password. Nothing was changed."}
+        status, _, body = self.post("/credential-set", self.SET)
+        self.assertEqual(status, 409)
+        self.assertNotIn(self.TYPED, body)
 
     def test_failed_config_refresh_is_reported(self):
         self.credential_agent()

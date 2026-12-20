@@ -42,7 +42,7 @@ or verified on a host yet.
   with the browser address Caddy forwarded as `client` for the audit log.
 - `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps`,
   `/internet`, `/enable`, `/disable`, `/app-enable`, `/app-disable` and
-  `/archive`, `/credential-reveal`, `/credential-reset` (these three need an open
+  `/archive`, `/credential-reveal`, `/credential-reset`, `/credential-set` (typed password; a form on `GET /credential-set`, linked after an apply that leaves `files` enabled; these four need an open
   re-entry window and answer with the password page, never a redirect), and `/doctor` (a read job, with only the CSRF field). Every
   other method gets `405`. Before anything reaches the agent, a `POST` must
   have:
