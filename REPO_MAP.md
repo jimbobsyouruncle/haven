@@ -185,7 +185,7 @@
 - hermes/patches/webui/0001-haven-agent-guard.patch
 ## openhands
 
-- openhands/AGENTS.md - OpenHands Maintenance Agent Instructions
+- openhands/AGENTS.md - Agent Canvas Maintenance Agent Instructions
 - openhands/README.md - openhands/ — Agent Canvas runbook and retired-service notes
 - openhands/canvas-ingress.caddyfile
 ## openhands/scripts

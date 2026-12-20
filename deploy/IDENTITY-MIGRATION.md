@@ -24,7 +24,7 @@ volumes, nested host mounts and cross-filesystem moves refuse. Host mount replay
 needs a separately reviewed fstab/mount-unit mapping; a live rename is insufficient. A refusal requires a concrete reviewed
 mapping; do not bypass it, create replacement data, or copy filesystem trees.
 
-The sole bind-path alias exception is the existing status/OpenHands Docker API
+The sole bind-path alias exception is the existing status Docker API
 mount at destination `/var/run/docker.sock`. Its source must be exactly
 `/var/run/docker.sock` (with root-owned `/var/run` pointing directly to `/run`)
 or `/run/docker.sock`. Trusted parents and a root-owned Unix socket with no
@@ -86,7 +86,7 @@ canonical bridges are covered; no unrelated rule or legacy network is removed.
 Long-form Compose binds set `create_host_path: false`. Only the original stopped
 owned container IDs are removed to allow Compose label/name recreation; data,
 volumes and old images are never deleted. Application service identities remain
-Ollama, Open WebUI, Hermes and OpenHands; published sandbox artifacts stay pinned.
+Ollama, Open WebUI, Hermes and Agent Canvas; published sandbox artifacts stay pinned.
 
 ## Durable recovery boundary
 

@@ -433,7 +433,7 @@ now 300 s (raised from 120 s), because the first start on a Pi builds and import
 the agent tree and can take several minutes on a cold cache. A failed wait sets
 `HEALTH_FAILED`, so `install.sh` exits non-zero, logs `install_failed
 reason=healthcheck`, and does NOT log `install_success`. The bootstrap then stops
-with exit `7` instead of cutting over an unhealthy Hermes. `OpenHands` and the
+with exit `7` instead of cutting over an unhealthy Hermes. Agent Canvas and the
 status page still only warn. If the wait keeps failing, run `./doctor.sh`, then
 check the Hermes container logs.
 
@@ -570,7 +570,7 @@ with `--env-file` naming the stack env file; the commands below run from the rep
 root. (The code passes `--project-directory` explicitly; compose otherwise uses
 the current directory.) A command that omits either overlay does not see those
 services, so an
-`up -d --remove-orphans` run DELETES the OpenHands and Hermes containers:
+`up -d --remove-orphans` run DELETES the Agent Canvas and Hermes containers:
 compose treats them as orphans.
 
 ```bash
@@ -935,7 +935,7 @@ sets conservatively and deliberately. Use a smaller model rather than raising it
 
 ---
 
-## OpenHands maintenance agent (retired)
+## Legacy maintenance agent (retired)
 
 The legacy OpenHands 1.10 service, its compose overlay, control script and derived
 agent-server image are retired ([ADR-0012](haven/adr/0012-retire-legacy-openhands.md)).
@@ -1084,7 +1084,7 @@ defect rather than a tolerable legacy artefact: `doctor.sh` exits `2` and the
 deploy step exits `4` (red). An unreadable `.git/config` or a missing check
 script is still only a warning — neither proves a credential is present.
 
-**What the failure means.** OpenHands' app-server clones with a URL of the form
+**What the failure means.** A coding agent that clones with a URL of the form
 `https://<token>@github.com/<owner>/<repo>.git`. Git writes that URL verbatim
 into `project/<repo>/.git/config` as `remote.<name>.url` (and sometimes
 `pushurl`, or a `url.<base>.insteadOf` shim). The token is therefore sitting on
@@ -1092,21 +1092,21 @@ disk in plain text. Anyone who can read that file can read the token.
 
 **Rotate the token in GitHub.** The credential is already on disk, so treat it
 as exposed. In GitHub, open **Settings → Developer settings → Personal access
-tokens** and revoke the OpenHands token, then create its replacement with the
-same read-only scope (see the OpenHands token column in
+tokens** and revoke the read-only agent token, then create its replacement with the
+same read-only scope (see the read-only agent token column in
 [`SECURITY.md`](../SECURITY.md#github-credential-separation)). Put the new value
 in `OPENHANDS_GITHUB_TOKEN` (or wherever the deploy supplies it) and restart
-OpenHands. Because the token is read-only, the blast radius of the leak is
+the agent. Because the token is read-only, the blast radius of the leak is
 read access to the repositories it can see, not write access.
 
 **Why hand-stripping does not hold.** Editing the URL out of `.git/config` by
-hand fixes the file that exists right now. The next time OpenHands clones or
-re-clones that project — which the agent-server does on demand — it writes the
+hand fixes the file that exists right now. The next time the agent clones or
+re-clones that project, it writes the
 `https://<token>@...` URL straight back. The strip looks like a fix for a few
 minutes and then silently regresses. That is why detection, not removal, is the
 control until the upgrade.
 
-**The legacy fix is retired.** The OpenHands agent-server that embedded the credential, and
+**The legacy fix is retired.** The legacy agent-server that embedded the credential, and
 the derived image that carried it, are no longer deployed ([ADR-0012](haven/adr/0012-retire-legacy-openhands.md)).
 Detection by `./doctor.sh` stays: rotate the token for any clone that still shows the
 embedded value, then re-check.
@@ -1620,9 +1620,9 @@ curl -s -X POST "https://api.runpod.io/graphql" \
 
 ## The disk keeps filling with conversation directories
 
-Every OpenHands conversation leaves its own directory under
+Every legacy conversation leaves its own directory under
 `${OPENHANDS_WORKSPACE}/conversations/`, each with an `owner_lease.json` lease
-file. Those directories are **invisible to the OpenHands conversation API**: a live
+file. Those directories are **invisible to the legacy conversation API**: a live
 host reported 0 conversations while 29 directories, about 8.3 GB, sat on disk. So
 neither the UI nor an API call will free the space, and `doctor.sh` only warns when
 the tree passes about 1 GiB or 10 directories.

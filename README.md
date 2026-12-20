@@ -30,7 +30,7 @@ Your RunPod prompts travel over an encrypted private network. The cloud server k
   LAN and the tailnet: port 80 always, plus port 443 when TLS is on. Nothing is
   published to the internet unless you forward it yourself.
 - Push to `main` and your Pi updates itself, without ever touching your data.
-- Streamlined local DNS: `yourdomain.com` for chat, `hermes.` for orchestration, and `status.` for health. OpenHands stays off the proxy — you reach it through an SSH tunnel.
+- Streamlined local DNS: `yourdomain.com` for chat, `hermes.` for orchestration, and `status.` for health. Agent Canvas is not on these hostnames; it has its own authenticated ingress ([openhands/README.md](openhands/README.md)).
 - Nightly (03:15) encrypted backups to Cloudflare R2 covering chats, documents, vectors, memories, connections, pipes, and settings — a failed disk is an inconvenience, not a catastrophe. The Haven recovery targets are [not yet met](#inference-and-recovery-current-and-target-guarantees).
 
 ---
@@ -182,20 +182,20 @@ The project includes **Hermes Agent**, a persistent memory and skill orchestrati
 
 Hermes reads repository code from the reference tree at `/agent-repos` (mounted read-only). See [hermes/README.md](hermes/README.md).
 
-## OpenHands code-maintenance agent (retired)
+## Legacy code-maintenance service (retired)
 
-**Retired ([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)).** The legacy OpenHands 1.10 service below is no longer deployed; Agent Canvas is the coding path. Its workspace clone, conversations and state directory stay on the host as retained data, the conversation prune no longer runs, and deleting that data is a separate owner-approved step. The rest of this section describes the retired service.
+**Retired ([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)).** The legacy 1.10 service below (the upstream OpenHands app, before Agent Canvas) is no longer deployed; Agent Canvas is the coding path. Its workspace clone, conversations and state directory stay on the host as retained data, the conversation prune no longer runs, and deleting that data is a separate owner-approved step. The rest of this section describes the retired service.
 
-The project included a separate OpenHands service for natural-language code maintenance. It works in a separate clone at `~/haven-agent` (on a bootstrapped host, `/var/lib/haven-agent`); the deployment directory is not visible to the agent, creates isolated agent-server containers, and supports an inspect, branch, edit, test, and commit workflow.
+The project included a separate legacy service for natural-language code maintenance. It works in a separate clone at `~/haven-agent` (on a bootstrapped host, `/var/lib/haven-agent`); the deployment directory is not visible to the agent, creates isolated agent-server containers, and supports an inspect, branch, edit, test, and commit workflow.
 
-The legacy OpenHands controller, which used the Docker socket, is retired ([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)). See [openhands/README.md](openhands/README.md) for Agent Canvas.
+The legacy controller, which used the Docker socket, is retired ([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)). See [openhands/README.md](openhands/README.md) for Agent Canvas.
 
 
 ### Conversation directories and the quarantine sweep
 
-Every OpenHands conversation leaves its own directory under
+Every legacy conversation leaves its own directory under
 `${OPENHANDS_WORKSPACE}/conversations/<conversation-id>/` on the host, carrying an
-`owner_lease.json` lease file. The OpenHands conversation API does not see these
+`owner_lease.json` lease file. The legacy conversation API does not see these
 directories once it has forgotten them — a live host has reported 0 conversations
 while 29 directories, about 8.3 GB, sat on disk — so the sweep walks the
 filesystem instead of the API.
@@ -504,7 +504,7 @@ Follow [`runpod/README.md`](runpod/README.md). At the end you will have a pod ID
 ./install.sh
 ```
 
-It prompts for your local domain, OpenRouter API key, RunPod API key, and pod ID. It will generate your `.env` and start the stack — Ollama, Open WebUI, Hermes Agent, the status proxy, and OpenHands.
+It prompts for your local domain, OpenRouter API key, RunPod API key, and pod ID. It will generate your `.env` and start the stack — Ollama, Open WebUI, Hermes Agent, the status proxy, and Agent Canvas.
 
 The installer only *looks* for the GPU pod on your tailnet (a read-only `tailscale status`). It does **not** start the paid pod, and neither does the CI deploy, which runs `./install.sh --non-interactive` after an owner merge with application changes. The pod starts on demand when you pick the cloud model in Open WebUI. To make the installer start an offline pod too, set `RUNPOD_AUTO_WAKE=1` (or `true`) in `.env`, or run `./install.sh --wake-runpod` for a single run. The default is `RUNPOD_AUTO_WAKE=0`.
 
@@ -532,7 +532,7 @@ Open `http://yourhostname.com/hub` in a browser to see everything at once, or fr
 ./doctor.sh
 ```
 
-Everything should report healthy. Ensure you can access `http://hermes.yourhostname.com` to manage long-term agent memory, and reach OpenHands over the SSH tunnel to verify workspace isolation.
+Everything should report healthy. Ensure you can access `http://hermes.yourhostname.com` to manage long-term agent memory, and open Agent Canvas through its ingress to verify workspace isolation.
 
 #### What `./doctor.sh` fails on, and what it only warns about
 
@@ -761,7 +761,7 @@ It then removes:
 
 * the containers `ollama`, `open-webui`, `haven-status`, `haven-proxy`,
   `hermes-agent` and `haven-openhands`; on a remnants-only re-run it also
-  sweeps the OpenHands sandboxes named `oh-agent-server*`,
+  sweeps the legacy sandboxes named `oh-agent-server*`,
 * the Docker networks `haven` and `coder-net`,
 * the `haven-*` systemd units, and the login user's backup and check units,
 * the polkit rule `50-haven-deploy.rules`,

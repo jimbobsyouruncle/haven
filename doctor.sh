@@ -391,7 +391,7 @@ for bin in docker jq curl; do
   fi
 done
 
-# These are needed for backups, the mesh network and the OpenHands workspace
+# These are needed for backups, the mesh network and the agent workspace
 # ACLs, but the core chat stack still works without them -- so they are
 # warnings, not failures.
 for bin in sqlite3 rsync restic tailscale getfacl; do
@@ -627,9 +627,9 @@ if [[ -f "$ENV_FILE" ]]; then
   fi
   unset RUNPOD_KEY RUNPOD_POD
 
-  # --- OpenHands credential store -----------------------------------------
-  # Holds the LLM provider key you enter in the OpenHands UI. Outside the repo
-  # so it is never committed and never visible to the agent sandbox.
+  # --- Legacy agent state directory (retained, ADR-0012) -------------------
+  # Holds the provider key entered in the retired 1.10 UI. Outside the repo
+  # so it is never committed and never visible to an agent workspace.
   if [[ -d "$OPENHANDS_STATE_DIR" ]]; then
     OH_PERMS="$(stat -c '%a' "$OPENHANDS_STATE_DIR" 2>/dev/null)"
     if [[ "$OH_PERMS" == "700" ]]; then
@@ -641,7 +641,7 @@ if [[ -f "$ENV_FILE" ]]; then
   fi
 
   # --- Agent workspace isolation ------------------------------------------
-  # THE control that keeps the OpenHands sandbox away from .env. The sandbox
+  # THE control that keeps an agent workspace away from .env. The agent
   # has write access to its workspace (via an ACL for its own uid), so the
   # only thing that keeps it away from .env and the logs is the workspace
   # being a separate clone entirely.
@@ -667,7 +667,7 @@ if [[ -f "$ENV_FILE" ]]; then
       pass "Agent workspace isolated from the deployment directory"
     else
       warn "Agent workspace ${OH_WS} is not a git clone" \
-           "OpenHands will start with an empty workspace. Fix: ./scripts/setup-agent-workspace.sh"
+           "The agent will start with an empty workspace. Fix: ./scripts/setup-agent-workspace.sh"
     fi
   fi
 else
