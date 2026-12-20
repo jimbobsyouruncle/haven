@@ -362,7 +362,10 @@ https://*.{$TLS_DOMAIN} {
 			# the host-only __Host-haven_admin cookie, checked by /verify-admin.
 			# These two paths issue and revoke it, so they skip that check (they
 			# still passed the haven_auth gate above) and go to the auth service.
-			handle /auth/admin-* {
+			# /auth/reauth (#472) is the in-page password prompt: the console never
+			# sees the password. The auth service checks the session and Origin.
+			@admin_auth path /auth/admin-* /auth/reauth
+			handle @admin_auth {
 				reverse_proxy auth:8080
 			}
 			handle {

@@ -972,6 +972,142 @@ class ConsoleTests(unittest.TestCase):
         # Reads and other changes do not need it.
         self.assertEqual(self.post("/disable", [("persona", "assistant"), ("confirm", "yes")])[0], 303)
 
+    # In-page password prompt (#472) -------------------------------------------
+    PROMPT_PW = "Synthetic-haven-login-password-9876"
+
+    def assert_page_safe(self, headers, body):
+        """No inline script or style, the same CSP and no-store, and no password in the page."""
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertIn("script-src 'self'; style-src 'self'", headers["Content-Security-Policy"])
+        self.assertIn("form-action 'self'", headers["Content-Security-Policy"])
+        self.assertNotRegex(body, r"(?is)<script(?![^>]*\bsrc=)")
+        self.assertNotRegex(body, r"(?is)<style")
+        self.assertNotRegex(body, r"(?i)\sstyle=")
+        self.assertNotRegex(body, r"(?i)\son[a-z]+=")
+        self.assertNotIn(self.PROMPT_PW, body)
+        self.assertNotIn(self.TYPED, body)
+
+    def test_refusal_is_a_prompt_that_posts_to_the_auth_service(self):
+        """A closed window shows the password form in the page, not the old text refusal."""
+        self.credential_agent()
+        self.lifecycle_agent(apps=())
+        cases = (("/archive", self.ARCHIVE, "/archive?persona=assistant"),
+                 ("/credential-reveal", self.REVEAL, "/personas?persona=assistant"),
+                 ("/credential-reset", self.RESET, "/personas?persona=assistant"),
+                 ("/credential-set", self.SET, "/credential-set?persona=assistant"))
+        for path, fields, back in cases:
+            status, headers, body = self.post(path, fields, extra={"X-Haven-Reauth-Until": None})
+            self.assertEqual(status, 403, path)
+            self.assertTrue(headers["Content-Type"].startswith("text/html"), path)
+            self.assertIn('<form method="post" action="/auth/reauth"', body, path)
+            self.assertIn('type="password"', body)
+            self.assertIn('name="password"', body)
+            self.assertIn(f'name="next" value="{ORIGIN}{back.replace("&", "&amp;")}"', body, path)
+            self.assertNotIn("Refused: confirm your password at", body)
+            self.assertIn("Nothing was changed", body)
+            self.assertNotIn("password=", body)
+            self.assert_page_safe(headers, body)
+        self.assertEqual(self.writes(), [])
+
+    def test_prompt_next_is_safe_for_a_missing_or_hostile_persona(self):
+        for fields in ([], [("persona", HOSTILE)], [("persona", "../x")], [("persona", "a"), ("persona", "b")]):
+            status, headers, body = self.post("/credential-reveal", fields, extra={"X-Haven-Reauth-Until": None})
+            self.assertEqual(status, 403)
+            self.assertIn(f'name="next" value="{ORIGIN}/personas"', body)
+            self.assertNotIn(HOSTILE, body)
+            self.assert_page_safe(headers, body)
+        self.assertEqual(self.agent.requests, [])
+
+    def test_prompt_after_the_window_expires(self):
+        """A window open at page load but closed at submit gives the prompt, and the agent is not called."""
+        self.credential_agent()
+        status, _, _ = self.post("/credential-reveal", self.REVEAL)
+        self.assertEqual(status, 200)
+        self.agent.requests.clear()
+        status, _, body = self.post("/credential-reveal", self.REVEAL,
+                                    extra={"X-Haven-Reauth-Until": str(int(time.time()) - 1)})
+        self.assertEqual(status, 403)
+        self.assertIn('action="/auth/reauth"', body)
+        self.assertNotIn(self.PW, body)
+        self.assertEqual(self.agent.requests, [])
+
+    def test_prompt_never_replaces_origin_or_csrf_refusals(self):
+        """A cross-origin POST gets the plain refusal, not a prompt, and nothing is read or sent."""
+        self.credential_agent()
+        for kwargs in (dict(origin=None), dict(origin="https://evil.example"), dict(origin="null"),
+                       dict(origin="https://example.test"), dict(extra={"Sec-Fetch-Site": "cross-site"})):
+            kwargs.setdefault("extra", {})["X-Haven-Reauth-Until"] = None
+            status, _, body = self.post("/credential-reveal", self.REVEAL, **kwargs)
+            self.assertEqual(status, 403, kwargs)
+            self.assertIn("did not come from the admin console page", body)
+            self.assertNotIn("/auth/reauth", body)
+        # With a window open, a bad CSRF token is still refused and the agent never sees it.
+        self.assertEqual(self.post("/credential-reveal", self.REVEAL, token="u" * 43)[0], 403)
+        self.assertEqual(self.agent.requests, [])
+
+    def test_open_window_runs_the_action_with_no_prompt(self):
+        """The prompt is for a closed window only: after a correct password the action runs in one step."""
+        self.credential_agent()
+        status, _, body = self.post("/credential-reveal", self.REVEAL)
+        self.assertEqual(status, 200)
+        self.assertNotIn("/auth/reauth", body)
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_archive_confirmation_page_prompts_only_without_a_window(self):
+        self.lifecycle_agent(apps=())
+        status, headers, body = self.get("/archive?persona=assistant")
+        self.assertEqual(status, 200)
+        self.assertIn('<form method="post" action="/auth/reauth"', body)
+        self.assertIn(f'name="next" value="{ORIGIN}/archive?persona=assistant"', body)
+        self.assertIn('data-reauth="stay"', body)
+        self.assertIn('action="/archive"', body)  # the archive form is still there, with what was typed kept
+        self.assert_page_safe(headers, body)
+        status, headers, body = self.get("/archive?persona=assistant",
+                                         headers={"X-Haven-Reauth-Until": str(int(time.time()) + 60)})
+        self.assertEqual(status, 200)
+        self.assertNotIn("/auth/reauth", body)
+        # A forged header value in the past does not count as an open window.
+        _, _, body = self.get("/archive?persona=assistant", headers={"X-Haven-Reauth-Until": "1"})
+        self.assertIn('action="/auth/reauth"', body)
+
+    def test_console_never_handles_the_password(self):
+        """/auth/reauth is not a console path: Caddy sends it to the auth service. If a body
+        with a password ever reached the console it is refused unread, not logged, not echoed."""
+        import contextlib
+        import io
+        self.credential_agent()
+        log = io.StringIO()
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": ORIGIN,
+                   "Cookie": f"__Host-haven_admin_csrf={TOKEN}"}
+        body = urllib.parse.urlencode({"password": self.PROMPT_PW, "next": ORIGIN + "/", "csrf": TOKEN})
+        with contextlib.redirect_stderr(log):
+            for method in ("POST", "GET"):
+                path = "/auth/reauth" + ("?password=" + self.PROMPT_PW if method == "GET" else "")
+                status, _, text = self.get(path, method, headers, body if method == "POST" else None)
+                self.assertEqual(status, 404, method)
+                self.assertNotIn(self.PROMPT_PW, text)
+            # A typed FileBrowser password in a refused POST is not echoed or logged either.
+            status, _, text = self.post("/credential-set", self.SET, extra={"X-Haven-Reauth-Until": None})
+            self.assertEqual(status, 403)
+            self.assertNotIn(self.TYPED, text)
+            # A page that carries the prompt does not carry a password back.
+            self.get("/archive?persona=assistant&password=" + self.PROMPT_PW)
+        self.assertNotIn(self.PROMPT_PW, log.getvalue())
+        self.assertNotIn(self.TYPED, log.getvalue())
+        self.assertIn("POST /auth/reauth 404", log.getvalue())
+        self.assertEqual(self.writes(), [])
+        self.assertNotIn(self.PROMPT_PW, json.dumps(self.agent.requests))
+
+    def test_script_prompt_has_no_password_storage(self):
+        """The static script posts to the form's action, clears the field, and keeps the value nowhere."""
+        script = (HERE / "static" / "console.js").read_text()
+        block = script[script.index("form[data-reauth]"):]
+        self.assertIn('input.value = ""', block)
+        for banned in ("localStorage", "sessionStorage", "document.cookie", "console.log", "eval(", "innerHTML"):
+            self.assertNotIn(banned, block)
+        self.assertIn('redirect: "manual"', block)
+        self.assertIn('form.getAttribute("action")', block)
+
     # FileBrowser password reveal and reset (#352) ------------------------------
     PW = "Synthetic_password_0123456789abcdef"
     REVEAL = [("persona", "assistant")]
@@ -1109,8 +1245,8 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("24 to 64 letters, digits, hyphens or underscores", body)
         # Without an open window the page sends the owner to re-entry instead of a form.
         _, _, body = self.get("/credential-set?persona=assistant")
-        self.assertNotIn("<form", body.split("</nav>")[1])
-        self.assertIn("/auth/reauth", body)
+        self.assertNotIn('action="/credential-set"', body)
+        self.assertIn('action="/auth/reauth"', body)  # the in-page prompt (#472)
         # Refused for a persona without files, a bad name or none.
         self.credential_agent(apps=("hermes",))
         for query in ("persona=assistant", "persona=../x", ""):

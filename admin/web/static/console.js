@@ -78,3 +78,32 @@ document.querySelectorAll("form[data-need-app]").forEach(function (form) {
     });
   }
 })();
+
+// Password prompt for an action that needs re-entry (#472). The form posts to the auth
+// service's /auth/reauth, which Caddy routes there, so this page never receives the
+// password. Without script the same form posts normally and the auth service sends the
+// browser back to "next". With script, "stay" hides the prompt once confirmed, so the
+// action form below keeps what was typed, and "go" returns to "next".
+document.querySelectorAll("form[data-reauth]").forEach(function (form) {
+  var input = form.querySelector("input[name=password]");
+  var note = form.querySelector("[data-reauth-error]");
+  function fail(text) { note.textContent = text; note.hidden = false; }
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    note.hidden = true;
+    var body = new URLSearchParams(new FormData(form));
+    input.value = "";
+    fetch(form.getAttribute("action"), {method: "POST", body: body, credentials: "same-origin",
+                                        cache: "no-store", redirect: "manual"})
+      .then(function (res) {
+        if (res.type === "opaqueredirect") {  // the auth service answers 302 when the password is right
+          if (form.getAttribute("data-reauth") === "go") {
+            window.location.assign(form.querySelector("input[name=next]").value);
+          } else { form.hidden = true; }
+        } else if (res.status === 401) { fail("That password was not accepted."); }
+        else if (res.status === 429) { fail("Too many attempts. Wait a minute and try again."); }
+        else { fail("Could not confirm the password. Reload the page and try again."); }
+      })
+      .catch(function () { fail("Could not reach the sign-in service."); });
+  });
+});
