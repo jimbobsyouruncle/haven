@@ -82,10 +82,13 @@ block() {  # FILE HEADER_RE CLOSE
   H="$2" C="$3" awk '$0 ~ ENVIRON["H"] {f=1} f {print} f && $0 == ENVIRON["C"] {exit}' "$1"
 }
 guard_def="$(grep -c '^(same_origin_guard) {' "$WORK/auth.Caddyfile" || true)"
-[[ "$guard_def" == 1 ]] && pass "the guard snippet is defined once" || fail "guard snippet defined ${guard_def} times"
-grep -q '^(same_origin_guard) {' "$WORK/noauth.Caddyfile" &&
-  pass "the guard is defined with auth off (shared Hermes is guarded too)" ||
-  fail "the guard is missing from the auth-off TLS render"
+ok_if() {  # DESC COMMAND...
+  local desc="$1"; shift
+  if "$@"; then pass "$desc"; else fail "$desc"; fi
+}
+ok_if "the guard snippet is defined once" test "$guard_def" = 1
+ok_if "the guard is defined with auth off (shared Hermes is guarded too)" \
+  grep -q '^(same_origin_guard) {' "$WORK/noauth.Caddyfile"
 
 # Offline guard-before-auth ordering in each block that has both.
 order_ok() {  # NAME TEXT
@@ -97,13 +100,12 @@ order_ok() {  # NAME TEXT
 }
 order_ok "shared Hermes site" "$(block "$WORK/auth.Caddyfile" '^https://hermes\.' '}')"
 order_ok "wildcard persona route" "$(block "$WORK/auth.Caddyfile" '^https://\*\.' '}')"
-grep -q 'import same_origin_guard' <<<"$(block "$WORK/noauth.Caddyfile" '^https://hermes\.' '}')" &&
-  ! grep -q 'import auth' "$WORK/noauth.Caddyfile" &&
-  pass "auth-off render guards shared Hermes and has no auth import" ||
-  fail "auth-off render lost the Hermes guard or gained an auth import"
+noauth_hermes="$(block "$WORK/noauth.Caddyfile" '^https://hermes\.' '}')"
+ok_if "auth-off render guards shared Hermes" grep -q 'import same_origin_guard' <<<"$noauth_hermes"
+auth_imports="$(grep -c 'import auth' "$WORK/noauth.Caddyfile" || true)"
+ok_if "auth-off render has no auth import" test "$auth_imports" = 0
 persona_app="$(block "$WORK/auth.Caddyfile" '^\(persona_app\) \{' '}')"
-grep -q 'import same_origin_guard' <<<"$persona_app" &&
-  pass "persona_app imports the guard" || fail "persona_app does not import the guard"
+ok_if "persona_app imports the guard" grep -q 'import same_origin_guard' <<<"$persona_app"
 other_sites=0
 for host in status canvas; do
   if grep -q 'import same_origin_guard' <<<"$(block "$WORK/auth.Caddyfile" "^https://${host}\\." '}')"; then
@@ -220,7 +222,7 @@ for host in "alpha-hermes.${TLS_DOMAIN}" "beta-files.${TLS_DOMAIN}" "hermes.${TL
   refused "$t same-site Sec-Fetch-Site wins over a matching Origin" "$host" POST -H 'Sec-Fetch-Site: same-site' -H "Origin: ${own}"
   for m in PUT PATCH DELETE; do refused "$t cross-site $m" "$host" "$m" -H 'Sec-Fetch-Site: same-site'; done
   passes "$t same-origin POST" "$host" POST -H 'Sec-Fetch-Site: same-origin' -H "Origin: ${own}" -d x=1
-  [[ "$AUTH_HITS" == 1 ]] && pass "$t same-origin POST still went through auth once" || fail "$t same-origin POST auth hits: $AUTH_HITS"
+  ok_if "$t same-origin POST still went through auth once" test "$AUTH_HITS" = 1
   passes "$t same-origin DELETE" "$host" DELETE -H 'Sec-Fetch-Site: same-origin'
 
   passes "$t GET with no headers is unaffected" "$host" GET
@@ -260,11 +262,11 @@ done
 # Unknown persona host under the wildcard: guarded before login, GET still 404s.
 refused "[gamma-app] cross-site POST to an unrouted persona host" "gamma-app.${TLS_DOMAIN}" POST -H 'Sec-Fetch-Site: same-site'
 send "gamma-app.${TLS_DOMAIN}" GET
-[[ "$CODE" == 404 ]] && pass "unrouted persona host GET still falls through to 404" || fail "unrouted GET gave $CODE"
+ok_if "unrouted persona host GET still falls through to 404" test "$CODE" = 404
 
 # Everything else is unchanged: no Sec-Fetch-Site or Origin needed.
 passes "admin console POST is outside the guard (#411 handling kept)" "admin.${TLS_DOMAIN}" POST
-[[ "$AUTH_HITS" == 2 ]] && pass "admin still makes both forward_auth calls (#411)" || fail "admin auth hits: $AUTH_HITS (want 2)"
+ok_if "admin still makes both forward_auth calls (#411)" test "$AUTH_HITS" = 2
 passes "status site POST is unaffected" "status.${TLS_DOMAIN}" POST
 passes "apex POST is unaffected" "${TLS_DOMAIN}" POST
 
