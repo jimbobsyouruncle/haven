@@ -317,7 +317,6 @@ allowlisted_path() { # path
 # --- The explicit inventories ----------------------------------------------
 COMPOSE_FILES=(
   "${APP_DIR}/docker-compose.yml"
-  "${APP_DIR}/openhands/docker-compose.openhands.yml"
   "${APP_DIR}/hermes/docker-compose.hermes.yml"
 )
 CONTAINER_NAMES=( ollama open-webui haven-status haven-proxy hermes-agent haven-openhands )
@@ -548,10 +547,9 @@ step_containers() {
   hr; log "Removing the containers"; hr
   if [[ "$STATE" == "existing" ]]; then
     # The SAME compose shape install.sh uses: one env file, the project
-    # directory, and the three files in the same order.
+    # directory, and the two files in the same order.
     local -a compose=( docker compose -p haven --env-file "$STACK_ENV" --project-directory "$APP_DIR" \
       -f "$APP_DIR/docker-compose.yml" \
-      -f "$APP_DIR/openhands/docker-compose.openhands.yml" \
       -f "$APP_DIR/hermes/docker-compose.hermes.yml" )
     if (( DRY_RUN )); then
       printf '      [plan] %s down --remove-orphans\n' "${compose[*]}"

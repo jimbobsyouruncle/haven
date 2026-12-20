@@ -48,7 +48,6 @@ updates:
   - package-ecosystem: "docker"
     directories:
       - "/caddy"
-      - "/openhands/agent-server"
     schedule:
       interval: "weekly"
     cooldown:

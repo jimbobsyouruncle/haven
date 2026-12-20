@@ -4,7 +4,6 @@
 |---|---|
 | `workflows/deploy.yml` | Validates and deploys the exact current main commit from an owner-merged PR. |
 | `workflows/validate.yml` | Reusable source validation (`workflow_call` only). Called by `sast-checks.yml` for source checks. Holds no secrets. |
-| `workflows/sandbox-image.yml` | Builds and publishes the derived agent-server image to GHCR. Auto-publishes on a push to `main` that changes `openhands/agent-server/Dockerfile` (tag read from the `image_tag` default, guarded against overwriting an existing tag); `workflow_dispatch` is the manual rebuild path. |
 | `workflows/agent-context.yml` | Checks the checked-in `REPO_MAP.md` and `CODE_INDEX.md` are fresh on every pull request. Read-only; never commits. |
 | `workflows/sast-checks.yml` | The pull-request gate, with ShellCheck, Semgrep, source validation, CodeQL and the Hermes non-root smoke test. |
 | `workflows/pr-update-train.yml` | After each push to `main`, updates the oldest auto-merge PR that is behind, one at a time. Holds no repository permissions; uses an owner PAT only from a main-only environment. |
@@ -48,7 +47,7 @@ The PR gate calls `validate.yml`.
 | `pip install httpx==0.28.1` | Installs the pinned dependency the behavioural tests import (`runpod_core.py` imports `httpx`, which the job does not otherwise install) |
 | `test_refactor.py` | Regressions in mesh enforcement, credential scrubbing, truncation detection |
 | `scripts/test-bootstrap.sh` | Regressions in the one-time host bootstrap: account/layout creation, the layout/stack env split, migration moves, refusal exit codes, and no-secret-in-output |
-| `docker compose config`, all three files | Malformed compose file, OpenHands overlay, or Hermes overlay |
+| `docker compose config`, both files | Malformed compose file or Hermes overlay |
 | **Caddy allowlist assertion** | A sensitive route losing its `trusted_only` IP allowlist |
 | **Hermes gateway pin assertion** | The `hermes -p default gateway run --replace` CMD being dropped from `hermes/Dockerfile` |
 | **WebUI pin assertion** | The WebUI agent dir, interpreter, server cwd, local-venv disable, WebUI commit pin, or `--skip-agent-install` being dropped from `hermes/Dockerfile` |
