@@ -7,7 +7,8 @@ request arrives here, and strips the haven_auth cookie. This service holds no
 secrets, no Docker socket and no persona storage. Its only backend is the
 haven-admin-agent Unix socket.
 
-Pages: the persona dashboard and switcher, the create and change forms, the
+Pages: the status page (the status service's redacted JSON and a diagnostic download,
+#440), the personas page with its switcher, the create and change forms, the
 disable and archive confirmations and a job view. Every displayed value is HTML-escaped.
 The only state-changing requests are the form POSTs in FORMS. Each needs the
 exact console Origin and a CSRF
@@ -17,6 +18,7 @@ checks them again. Python standard library only.
 """
 import hmac
 import html
+import http.client
 import http.server
 import ipaddress
 import json
@@ -31,6 +33,11 @@ from pathlib import Path
 
 MAX_RESPONSE = 4 * 1024 * 1024
 AGENT_TIMEOUT = 300
+# The status service (ADR-0009, status page amendment, #440): the only network peer besides Caddy.
+STATUS_TARGET = ("status", 8088)
+STATUS_TIMEOUT = 3
+MAX_STATUS = 1024 * 1024
+STATUS_HOSTPORT = re.compile(r"([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{1,63})*):([1-9][0-9]{0,4})")
 
 # The agent's own name rules; values from the agent are checked again here
 # before they reach a URL.
@@ -347,7 +354,7 @@ def dashboard_rows(personas, selected):
         apply_cell = badge(apply_text, apply_tone)
         if job_id:
             apply_cell = f'<a href="/job?id={e(job_id)}">{apply_cell}</a>'
-        link = f'<a href="/?persona={e(urllib.parse.quote(name))}">{e(name)}</a>' if name else e("(invalid)")
+        link = f'<a href="/personas?persona={e(urllib.parse.quote(name))}">{e(name)}</a>' if name else e("(invalid)")
         current = ' aria-current="true" class="current"' if name == selected else ""
         rows.append(
             f'<tr{current}><th scope="row">{link}</th><td data-label="Apps">{e(apps)}</td>'
@@ -368,7 +375,7 @@ def persona_names(personas):
 
 def chip(name, selected):
     attrs = 'class="chip current" aria-current="page"' if name == selected else 'class="chip"'
-    return f'<a {attrs} href="/?persona={e(urllib.parse.quote(name))}">{e(name)}</a>'
+    return f'<a {attrs} href="/personas?persona={e(urllib.parse.quote(name))}">{e(name)}</a>'
 
 
 def app_tiles(entry, domain):
@@ -489,7 +496,7 @@ def render_credential_set(domain, persona, csrf, fresh, nav=()):
                 '<button type="submit">Set password</button></form>')
     return page(domain, "Haven admin: set FileBrowser password",
                 f'<h2>{e(persona)}: set the FileBrowser admin password</h2>' + body +
-                f'<p><a href="/?persona={urllib.parse.quote(persona)}">Cancel</a></p>',
+                f'<p><a href="/personas?persona={urllib.parse.quote(persona)}">Cancel</a></p>',
                 heading="FileBrowser password", active="persona", personas=nav, selected=persona)
 
 
@@ -520,7 +527,7 @@ def render_credential(domain, persona, password, reset, config_ok, nav=()):
         '<p class="hint">Shown once. Copy it now; leaving this page removes it, and showing it again needs '
         'a fresh password confirmation. After you sign in, change it in FileBrowser if you want your own; '
         'it returns to this one when FileBrowser restarts.</p>'
-        f'<p><a href="/?persona={urllib.parse.quote(persona)}">Back to {e(persona)}</a></p>'),
+        f'<p><a href="/personas?persona={urllib.parse.quote(persona)}">Back to {e(persona)}</a></p>'),
         heading="FileBrowser password", active="persona", personas=nav, selected=persona)
 
 
@@ -558,7 +565,7 @@ def render_confirm(domain, path, persona, app, csrf, nav=()):
     """The confirmation step for a disable or archive action, worded to say data is kept."""
     if path == "/archive":
         fields = hidden("csrf", csrf) + hidden("persona", persona) + hidden("confirm", "yes")
-        back = f"/?persona={urllib.parse.quote(persona)}"
+        back = f"/personas?persona={urllib.parse.quote(persona)}"
         return page(domain, "Haven admin: confirm", (
             f'<h2>{e(f"Archive {persona}?")}</h2>'
             "<p>The persona's stopped containers, browser route, network and firewall rules are removed, and "
@@ -589,7 +596,7 @@ def render_confirm(domain, path, persona, app, csrf, nav=()):
                 "persona's <code>projects</code> files are kept, and enabling the app again reuses them.")
         button = f"Disable {app}"
     fields = hidden("csrf", csrf) + hidden("persona", persona) + (hidden("app", app) if app else "")
-    back = f"/?persona={urllib.parse.quote(persona)}"
+    back = f"/personas?persona={urllib.parse.quote(persona)}"
     return page(domain, "Haven admin: confirm", f'<h2>{e(title)}</h2><p>{text}</p>'
                 f'<p><strong>Nothing is deleted.</strong></p>'
                 f'<form method="post" action="{e(path)}" class="panel">{fields}{hidden("confirm", "yes")}'
@@ -609,7 +616,7 @@ def create_form(personas, catalog, csrf, preselect=None):
     chosen = (preselect,) if preselect in catalog else ()
     hermes = "hermes" in chosen
     start = ("" if "hermes" not in catalog else
-             '<p class="hint"><a href="/?with=hermes#create">Start with Hermes</a> '
+             '<p class="hint"><a href="/personas?with=hermes#create">Start with Hermes</a> '
              '(internet defaults to on).</p>')
     rule = "1 to 26 lowercase letters, digits or hyphens, starting with a letter."
     return (f'<form method="post" action="/create" class="panel" data-create data-need-app '
@@ -673,7 +680,7 @@ def sidebar(personas, active, selected):
         chosen = name == selected
         current = ' aria-current="true"' if chosen and active == "persona" else ""
         return (f'<li><a class="nav-link sub{" is-selected" if chosen else ""}" '
-                f'href="/?persona={e(urllib.parse.quote(name))}"{current}>{icon("persona")}<span>{e(name)}</span></a></li>')
+                f'href="/personas?persona={e(urllib.parse.quote(name))}"{current}>{icon("persona")}<span>{e(name)}</span></a></li>')
 
     subs = "".join(sub(name) for name in personas)
     return (
@@ -681,23 +688,23 @@ def sidebar(personas, active, selected):
         f'<div class="side-head"><a class="brand" href="/">{icon("brand")}<span>Haven</span></a>'
         f'<a class="nav-close" href="#content" data-nav-close>{icon("close")}<span class="sr">Close menu</span></a></div>'
         '<ul class="nav-list">'
-        + item("dashboard", "/", "Dashboard", "dashboard")
-        + item("personas", "/#personas", "Personas", "personas")
+        + item("status", "/status", "Status", "dashboard")
+        + item("personas", "/personas", "Personas", "personas")
         + (f'<li><ul class="nav-sub" aria-label="Personas">{subs}</ul></li>' if subs else "")
-        + item("create", "/#create", "Create persona", "create")
+        + item("create", "/personas#create", "Create persona", "create")
         + item("archives", "/archives", "Archived personas", "archive")
-        + item("shared", "/#shared", "Shared services", "shared")
+        + item("shared", "/personas#shared", "Shared services", "shared")
         + item("system", "/system", "System health", "health")
         + "</ul></nav>")
 
 
-def page(domain, title, body, refresh=False, heading=None, active="dashboard", personas=(), selected=None):
+def page(domain, title, body, refresh=False, heading=None, active="personas", personas=(), selected=None):
     # The meta referrer policy overrides Caddy's no-referrer header for this
     # page only, so the browser sends the real Origin on the console's own
     # POSTs (no-referrer makes it "null"). Cross-origin links still send none.
-    # `active` is the sidebar item shown as the current page: dashboard, system
+    # `active` is the sidebar item shown as the current page: status, personas, system
     # or persona (the persona named by `selected`).
-    heading = heading or "Dashboard"
+    heading = heading or "Personas"
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -813,14 +820,14 @@ def render_page(domain, personas, selected, error=None, catalog=None, csrf=None,
 </section>
 <section aria-labelledby="shared"><h2 id="shared">Shared Haven services</h2>
 {shared_links(domain)}
-</section>""", heading="Dashboard", personas=persona_names(personas), selected=selected)
+</section>""", heading="Personas", personas=persona_names(personas), selected=selected)
 
 
 def render_job(domain, job, entry=None, error=None, nav=()):
     """One job: each step's state and redacted output, and app links once done."""
     if not isinstance(job, dict):
         return page(domain, "Haven admin: job", f'<p class="banner" role="alert">{e(error or "Unknown job.")}</p>'
-                    '<p><a href="/">Back to the console</a></p>', heading="Job", personas=nav)
+                    '<p><a href="/personas">Back to the console</a></p>', heading="Job", personas=nav)
     state = job.get("state")
     persona = job.get("persona") if isinstance(job.get("persona"), str) and PERSONA_NAME.fullmatch(job["persona"]) else None
     tone = {"succeeded": "ok", "running": "warn"}.get(state, "bad")
@@ -866,7 +873,7 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         if state == "succeeded" and persona:
             parts.append(f'<p>{e(persona)} is back and <strong>disabled</strong>. Open its page and choose '
                          f'<strong>Re-enable</strong> to start its apps.</p>'
-                         f'<p><a class="button" href="/?persona={urllib.parse.quote(persona)}">Open {e(persona)}</a></p>')
+                         f'<p><a class="button" href="/personas?persona={urllib.parse.quote(persona)}">Open {e(persona)}</a></p>')
         else:
             parts.append('<p>The archive was left in place. Fix the cause and rehydrate it again: the restore '
                          'resumes where it stopped.</p>')
@@ -883,14 +890,14 @@ def render_job(domain, job, entry=None, error=None, nav=()):
                      '<p class="empty">This persona has no browser routes.</p>'))
     elif error:
         parts.append(f'<p class="banner" role="alert">{e(error)}</p>')
-    back = f"/?persona={urllib.parse.quote(persona)}" if persona and not (archived and state == "succeeded") else "/"
+    back = f"/personas?persona={urllib.parse.quote(persona)}" if persona and not (archived and state == "succeeded") else "/personas"
     if job.get("op") == "restore_persona":
         back = "/archives"
     parts.append(f'<p><a href="{e(back)}">Back to the console</a></p>')
     # A persona's job belongs to that persona's sidebar item while it is listed.
     listed = persona in nav
     return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
-                active="persona" if listed else "dashboard", personas=nav, selected=persona if listed else None)
+                active="persona" if listed else "personas", personas=nav, selected=persona if listed else None)
 
 
 # The agent already masks secret-shaped values in doctor output. This is the
@@ -994,6 +1001,187 @@ def render_system(domain, deploy, backup, csrf, error=None, nav=()):
                 heading="System health", active="system", personas=nav)
 
 
+# --------------------------------------------------------------------------
+# Status page (#440). The data is the status service's own redacted JSON, read
+# once per page load. It is untrusted input: every value is type-checked,
+# capped, masked by mask() and escaped.
+# --------------------------------------------------------------------------
+STATUS_BANNER = {
+    "ok": "All systems operational",
+    "warn": "Running, but some checks need attention",
+    "fail": "Something is broken: see the failures below",
+}
+MAX_ROWS = 50
+MAX_LINES = 40
+MAX_LOGS = 10
+MAX_ERRORS = 25
+STATUS_UNAVAILABLE = "Status unavailable"
+
+
+class StatusError(Exception):
+    """The status service could not give a usable answer. The message is a fixed reason."""
+
+
+def status_call(target, method, path):
+    """One request to the status service. Returns (HTTP status, content type, body bytes) or raises StatusError."""
+    try:
+        conn = http.client.HTTPConnection(target[0], target[1], timeout=STATUS_TIMEOUT)
+        try:
+            conn.request(method, path, body=b"" if method == "POST" else None,
+                         headers={"Accept": "application/json, text/plain", "Connection": "close"})
+            response = conn.getresponse()
+            body = response.read(MAX_STATUS + 1)
+            kind = (response.getheader("Content-Type") or "").split(";")[0].strip().lower()
+            code = response.status
+        finally:
+            conn.close()
+    except (TimeoutError, socket.timeout):
+        raise StatusError("The status service did not answer in time.") from None
+    except (OSError, http.client.HTTPException):
+        raise StatusError("The status service could not be reached.") from None
+    if len(body) > MAX_STATUS:
+        raise StatusError("The status service sent too much data.")
+    if code != 200:
+        raise StatusError(f"The status service answered HTTP {code if 100 <= code <= 599 else 0}.")
+    return code, kind, body
+
+
+def status_rows(items):
+    """Service, check or job rows: a state, a name and its detail. Only dicts count, and only the first MAX_ROWS."""
+    rows = []
+    for item in (items if isinstance(items, list) else [])[:MAX_ROWS]:
+        if not isinstance(item, dict):
+            continue
+        state = item.get("state") if item.get("state") in ("ok", "warn", "fail") else "unknown"
+        hint = shown(item.get("hint"), 300) if isinstance(item.get("hint"), str) and item["hint"] else ""
+        rows.append(f'<li class="row">{badge(state, STATE_TONES[state])} <strong>{shown(item.get("name"), 80)}</strong> '
+                    f'<span class="detail">{shown(item.get("detail"), 300)}</span>'
+                    + (f' <span class="hint">{hint}</span>' if hint else "") + "</li>")
+    return rows
+
+
+def read_status(target):
+    """Fetch /status/api and return (clean dict, None) or (None, reason). Never raises."""
+    try:
+        _, kind, body = status_call(target, "GET", "/status/api")
+        if kind != "application/json":
+            raise StatusError("The status service sent an invalid response.")
+        data = json.loads(body.decode("utf-8"))
+    except StatusError as failure:
+        return None, str(failure)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None, "The status service sent an invalid response."
+    if not isinstance(data, dict) or data.get("overall") not in ("ok", "warn", "fail"):
+        return None, "The status service sent an invalid response."
+    return data, None
+
+
+def render_status_data(data, csrf):
+    """The status service's sections, in the order the old status page shows them."""
+    overall = data["overall"]
+    out = [f'<p class="banner status-{overall}" role="status">{badge(overall, STATE_TONES[overall])} '
+           f'{e(STATUS_BANNER[overall])}</p>',
+           f'<p class="hint">Generated {shown(data.get("generated"), 40)}. '
+           '<a href="/status">Refresh</a></p>']
+    for key, title in (("services", "Services"), ("checks", "System checks"), ("jobs", "Scheduled jobs: last run")):
+        rows = status_rows(data.get(key))
+        out.append(f'<section aria-labelledby="s-{key}"><h2 id="s-{key}">{e(title)}</h2>'
+                   + (f'<ul class="rows">{"".join(rows)}</ul>' if rows else '<p class="empty">None reported.</p>')
+                   + ("<p class=\"hint\">Parsed from the structured event logs written by backup.sh and install.sh.</p>"
+                      if key == "jobs" else "") + "</section>")
+    errors = [x for x in (data.get("errors") if isinstance(data.get("errors"), list) else [])
+              if isinstance(x, dict)][-MAX_ERRORS:]
+    lines = "".join(f'[{shown(x.get("source"), 40)}] {shown(x.get("line"), 400)}\n' for x in errors)
+    out.append('<section aria-labelledby="s-errors"><h2 id="s-errors">Recent errors</h2>'
+               + (f"<pre>{lines}</pre>" if lines else '<p class="empty">No errors detected in recent logs.</p>')
+               + '<p class="hint">Filtered from recent log lines of each service.</p></section>')
+    logs = data.get("logs") if isinstance(data.get("logs"), dict) else {}
+    tails = []
+    for name, entries in list(logs.items())[:MAX_LOGS]:
+        entries = [x for x in (entries if isinstance(entries, list) else [])][-MAX_LINES:]
+        text = "\n".join(mask(x)[:400] for x in entries if isinstance(x, str))
+        tails.append(f'<details><summary>{shown(name, 40)}: last {MAX_LINES} lines</summary>'
+                     f'<pre>{e(text) or "(no output)"}</pre></details>')
+    out.append('<section aria-labelledby="s-logs"><h2 id="s-logs">Log tails</h2>'
+               + ("".join(tails) or '<p class="empty">No log tails reported.</p>') + "</section>")
+    out.append('<section aria-labelledby="s-diag"><h2 id="s-diag">Diagnostics</h2>'
+               '<p>Download a shareable bundle of the status above, recent errors and log tails. '
+               'It contains no credentials or chat content.</p>'
+               f'<form method="post" action="/diagnostic">{hidden("csrf", csrf)}'
+               '<button type="submit">Download diagnostic bundle</button></form></section>')
+    return "".join(out)
+
+
+def widget(title, href, badge_html, text):
+    return (f'<li class="tile"><a href="{e(href)}"><strong>{e(title)}</strong>{badge_html}'
+            f'<span class="meta">{e(text)}</span></a></li>')
+
+
+def personas_widget(result):
+    entries = result.get("personas") if isinstance(result, dict) else None
+    if not isinstance(entries, list):
+        return widget("Personas", "/personas", badge("unknown", "muted"), "The agent did not answer.")
+    entries = [p for p in entries if isinstance(p, dict) and not p.get("error")]
+    enabled = sum(1 for p in entries if p.get("enabled") is True)
+    return widget("Personas", "/personas", badge(f"{enabled} enabled", "ok" if enabled else "muted"),
+                  f"{len(entries) - enabled} disabled")
+
+
+def apps_widget(result):
+    entries = result.get("personas") if isinstance(result, dict) else None
+    if not isinstance(entries, list):
+        return widget("Apps", "/personas", badge("unknown", "muted"), "The agent did not answer.")
+    states = [state for p in entries if isinstance(p, dict) and isinstance(p.get("containers"), dict)
+              for state in p["containers"].values()]
+    running = sum(1 for s in states if s == "running")
+    stopped = len(states) - running
+    return widget("Apps", "/personas", badge(f"{running} running", "ok" if running and not stopped else "warn" if stopped else "muted"),
+                  f"{stopped} stopped")
+
+
+def backup_widget(backup):
+    if not isinstance(backup, dict):
+        return widget("Last backup", "/system", badge("unknown", "muted"), "The agent did not answer.")
+    state = backup.get("state") if backup.get("state") in ("ok", "warn", "fail") else "unknown"
+    age = backup.get("age_hours")
+    text = f"{count(age)} h ago" if isinstance(age, int) and not isinstance(age, bool) else "no result recorded"
+    return widget("Last backup", "/system", badge(state, STATE_TONES[state]), mask(text))
+
+
+def deploy_widget(deploy):
+    if not isinstance(deploy, dict):
+        return widget("Last deploy", "/system", badge("unknown", "muted"), "The agent did not answer.")
+    state = deploy.get("state") if deploy.get("state") in ("succeeded", "failed") else "unknown"
+    commit = deploy.get("commit") if isinstance(deploy.get("commit"), str) and COMMIT.fullmatch(deploy["commit"]) else None
+    return widget("Last deploy", "/system", badge(state, STATE_TONES[state]), f"commit {(commit or 'unknown')[:12]}")
+
+
+def render_status(domain, widgets, data, reason, csrf, error=None, nav=()):
+    banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
+    if data is None:
+        body = (f'<section aria-labelledby="s-down"><h2 id="s-down">{e(STATUS_UNAVAILABLE)}</h2>'
+                f'<p class="banner" role="alert">{e(reason)}</p>'
+                '<p class="hint">The widgets above still come from the admin agent. '
+                '<a href="/status">Try again</a>.</p></section>')
+    else:
+        body = render_status_data(data, csrf)
+    return page(domain, "Haven admin: status",
+                f'{banner}<ul class="tiles widgets" aria-label="At a glance">{"".join(widgets)}</ul>{body}',
+                heading="Status", active="status", personas=nav)
+
+
+def diagnostic_bundle(target):
+    """The status service's diagnostic text, masked line by line again, or raises StatusError."""
+    _, kind, body = status_call(target, "POST", "/status/diagnostic")
+    if kind != "text/plain":
+        raise StatusError("The status service sent an invalid response.")
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise StatusError("The status service sent an invalid response.") from None
+    return "\n".join(mask(line) for line in text.splitlines()) + "\n"
+
+
 # The console's CSS and JS are static files (#438), served from a fixed
 # allowlist: a request path is only ever looked up here, never joined to a path.
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -1039,6 +1227,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "haven-admin"
     sys_version = ""
     timeout = 30  # a slow or idle client cannot hold a thread
+
+    def parse_request(self):
+        """Source pin (ADR-0009, #440): only Caddy's pinned address may send a request.
+
+        Any other peer, such as the status container that shares the admin
+        network, gets a fixed 403 before the request is looked at. The only
+        exception is the container's own healthcheck on loopback, GET /healthz.
+        With no pinned address configured nothing passes.
+        """
+        if not super().parse_request():
+            return False
+        peer = self.client_address[0]
+        pinned = self.server.proxy_addr
+        if pinned is not None and peer == pinned:
+            return True
+        if peer == "127.0.0.1" and self.command in ("GET", "HEAD") and self.path == "/healthz":
+            return True
+        self.close_connection = True
+        self.respond(403, "Forbidden.\n")
+        return False
 
     def headers_common(self, content_type, length):
         domain = self.server.domain
@@ -1115,6 +1323,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                         "Secure; HttpOnly; SameSite=Lax"))
         return self.respond(status, render_page(self.server.domain, personas, selected, error, catalog, token, preselect),
                             "text/html; charset=utf-8", extra)
+
+    def status_page(self, error=None, status=200):
+        """GET /status and /: the status service's sections under the agent widgets.
+
+        One status call and one call per agent read. A failed read only turns
+        its own widget to "unknown"; the sidebar names reuse the same list.
+        """
+        reads = {}
+        for name in ("list", "deploy_status", "backup_status"):
+            try:
+                result = self.agent({"op": name})
+                reads[name] = result if isinstance(result, dict) else None
+            except AgentError:
+                reads[name] = None
+        listing = reads["list"]
+        entries = listing.get("personas") if listing else None
+        nav = persona_names([p for p in entries if isinstance(p, dict)]) if isinstance(entries, list) else []
+        widgets = [personas_widget(listing), apps_widget(listing), backup_widget(reads["backup_status"]),
+                   deploy_widget(reads["deploy_status"])]
+        data, reason = read_status(self.server.status_target)
+        token, csrf_cookie = self.csrf()
+        return self.respond(status, render_status(self.server.domain, widgets, data, reason, token, error, nav),
+                            "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
+
+    def diagnostic(self):
+        """POST /diagnostic: Origin and CSRF are already checked. Relay the bundle as a no-store download."""
+        try:
+            text = diagnostic_bundle(self.server.status_target)
+        except StatusError as failure:
+            return self.status_page(error=str(failure), status=502)
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        return self.respond(200, text, "text/plain; charset=utf-8",
+                            [("Content-Disposition", f'attachment; filename="haven-diagnostic-{stamp}.txt"')])
 
     def job(self, query):
         ids = urllib.parse.parse_qs(query, max_num_fields=4).get("id") or []
@@ -1257,7 +1498,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.credential_set(parsed.query)
         if parsed.path in CONFIRM:
             return self.confirm(parsed.path, parsed.query)
-        if parsed.path != "/":
+        if parsed.path in ("/", "/status") and not parsed.query:
+            return self.status_page()
+        if parsed.path == "/" and parsed.query:  # an old bookmark of the dashboard's switcher
+            return self.respond(303, "See the personas page.\n", extra=[("Location", f"/personas?{parsed.query}")])
+        if parsed.path != "/personas":
             return self.respond(404, "Not found.\n")
         query = urllib.parse.parse_qs(parsed.query, max_num_fields=4)
         return self.home((query.get("persona") or [None])[0], preselect=(query.get("with") or [None])[0])
@@ -1293,9 +1538,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return None, (400, "The form could not be read.\n")
         return body, None
 
+    def csrf_valid(self, fields):
+        cookie = read_cookie(self.headers.get("Cookie"), CSRF_COOKIE, TOKEN)
+        sent = fields.get("csrf") or []
+        return bool(cookie) and len(sent) == 1 and hmac.compare_digest(cookie.encode(), sent[0].encode())
+
     def do_POST(self):
         path = urllib.parse.urlsplit(self.path).path
-        if path not in FORMS:
+        if path not in FORMS and path != "/diagnostic":
             return self.respond(404, "Not found.\n")
         # Origin first, then the CSRF token: nothing reaches the agent before both pass.
         refusal = self.cross_site()
@@ -1310,10 +1560,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             fields = parse_form(body)
         except FormError as error:
             return self.respond(400, f"{error}\n")
-        cookie = read_cookie(self.headers.get("Cookie"), CSRF_COOKIE, TOKEN)
-        sent = fields.get("csrf") or []
-        if not cookie or len(sent) != 1 or not hmac.compare_digest(cookie.encode(), sent[0].encode()):
+        if not self.csrf_valid(fields):
             return self.respond(403, "Refused: the form is out of date. Reload the console and try again.\n")
+        if path == "/diagnostic":
+            if set(fields) != {"csrf"}:
+                return self.respond(400, "The form has an unexpected field.\n")
+            return self.diagnostic()
         requested = None
         try:
             catalog, current = {}, None
@@ -1375,7 +1627,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             f'{note}<h2>{e(persona)}: FileBrowser password set</h2>'
             '<p>Sign in to FileBrowser as <code>admin</code> with the password you typed. You can reveal it '
             'here later, or reset it to a random one.</p>'
-            f'<p><a href="/?persona={urllib.parse.quote(persona)}">Back to {e(persona)}</a></p>'),
+            f'<p><a href="/personas?persona={urllib.parse.quote(persona)}">Back to {e(persona)}</a></p>'),
             heading="FileBrowser password", active="persona", personas=self.nav_names(), selected=persona),
             "text/html; charset=utf-8")
 
@@ -1403,9 +1655,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, domain, agent_socket):
+    def __init__(self, address, domain, agent_socket, status_target=STATUS_TARGET, proxy_addr=None):
+        self.proxy_addr = proxy_addr  # None: refuse every peer (fail closed)
         self.domain = domain
         self.agent_socket = agent_socket
+        self.status_target = status_target
         super().__init__(address, Handler)
 
 
@@ -1422,12 +1676,32 @@ def config(environ):
     return domain, int(port), agent_socket
 
 
+def status_target(environ):
+    """(host, port) of the status service from HAVEN_ADMIN_STATUS, default status:8088."""
+    match = STATUS_HOSTPORT.fullmatch(environ.get("HAVEN_ADMIN_STATUS", "status:8088"))
+    if not match or int(match.group(2)) > 65535:
+        raise SystemExit("haven-admin: HAVEN_ADMIN_STATUS must be host:port.")
+    return match.group(1), int(match.group(2))
+
+
+def proxy_addr(environ):
+    """Caddy's pinned IPv4 address on the admin network. Missing or invalid is fatal (fail closed)."""
+    raw = environ.get("HAVEN_ADMIN_PROXY_ADDR", "")
+    try:
+        address = ipaddress.IPv4Address(raw)
+    except ValueError:
+        raise SystemExit("haven-admin: HAVEN_ADMIN_PROXY_ADDR must be Caddy's pinned IPv4 address.") from None
+    if str(address) != raw or address.is_unspecified or address.is_loopback or address.is_multicast:
+        raise SystemExit("haven-admin: HAVEN_ADMIN_PROXY_ADDR must be Caddy's pinned IPv4 address.")
+    return raw
+
+
 def main():
     if os.geteuid() == 0:
         print("haven-admin: refusing to run as root.", file=sys.stderr)
         return 1
     domain, port, agent_socket = config(os.environ)
-    server = Server(("0.0.0.0", port), domain, agent_socket)  # internal network, reached only through Caddy
+    server = Server(("0.0.0.0", port), domain, agent_socket, status_target(os.environ), proxy_addr(os.environ))  # internal network, reached only through Caddy
     print(f"haven-admin: listening on {port}", file=sys.stderr, flush=True)
     server.serve_forever()
     return 0

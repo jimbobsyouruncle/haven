@@ -139,8 +139,33 @@ assert all(v["read_only"] and not v["bind"]["create_host_path"] for v in mounts.
 assert mounts["/run/haven-admin"]["source"].endswith("/data/admin-agent")
 assert not any("docker.sock" in json.dumps(v) for v in admin["volumes"])
 assert "secrets" not in admin and admin["environment"]["TLS_DOMAIN"] == "example.test"
-assert {"default", "admin-net"} <= set(spec["services"]["proxy"]["networks"])'; then
-    pass "Compose runs haven-admin as its own UID/GID, read-only, no capabilities, no socket or ports, on the internal network shared with the proxy only"
+assert {"default", "admin-net"} <= set(spec["services"]["proxy"]["networks"])
+assert admin["environment"]["HAVEN_ADMIN_STATUS"] == "status:8088"
+# #440: the status service is the one new peer; nothing else is on admin-net.
+members = {n for n, v in spec["services"].items() if "admin-net" in (v.get("networks") or {})}
+assert members == {"haven-admin", "proxy", "status"}, members
+assert set(spec["services"]["status"]["networks"]) == {"default", "admin-net"}
+assert not spec["services"]["status"].get("ports")
+# #440 source pin: Caddy has a fixed address in the admin subnet, the console is told it,
+# no IPv6, and the status service cannot forge it (all capabilities dropped).
+net = spec["networks"]["admin-net"]
+assert not net.get("enable_ipv6") and [c["subnet"] for c in net["ipam"]["config"]] == ["172.28.250.0/28"], net
+assert spec["services"]["proxy"]["networks"]["admin-net"]["ipv4_address"] == "172.28.250.2"
+assert admin["environment"]["HAVEN_ADMIN_PROXY_ADDR"] == "172.28.250.2"
+# #484: every member is pinned, distinct and inside the subnet, so no dynamic
+# address can take Caddy'"'"'s .2 (a recreated network once gave it to haven-admin).
+import ipaddress
+sub = ipaddress.ip_network("172.28.250.0/28")
+addr = {n: spec["services"][n]["networks"]["admin-net"].get("ipv4_address") for n in members}
+assert all(addr.values()), addr
+assert len(set(addr.values())) == 3 and all(ipaddress.ip_address(a) in sub for a in addr.values()), addr
+assert addr["proxy"] == "172.28.250.2" and all(a != "172.28.250.2" for n, a in addr.items() if n != "proxy"), addr
+assert ipaddress.ip_address("172.28.250.1") not in {ipaddress.ip_address(a) for a in addr.values()}, addr
+assert not [c for c in net["ipam"]["config"] if c.get("ip_range")], net
+status = spec["services"]["status"]
+assert status["cap_drop"] == ["ALL"] and not status.get("cap_add") and not status.get("privileged"), status
+assert not status.get("network_mode") and not status.get("sysctls")'; then
+    pass "Compose runs haven-admin as its own UID/GID, read-only, no capabilities, no socket or ports, on the internal network shared with the proxy and the status service only"
   else
     fail "Compose does not keep haven-admin inside the ADR-0009 boundary"
   fi
