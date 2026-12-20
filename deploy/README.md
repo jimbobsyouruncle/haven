@@ -132,6 +132,11 @@ retaining their addresses, state, projects and identity reservations. The
 first start after upgrading from an internal bridge replaces that bridge.
 Teardown also retains the persona's data. Persona apps stay stopped after a
 host restart until the next deployment or `reconcile` reapplies the firewall.
+Once the owner creates `/etc/haven/persona-encryption` (ADR-0011),
+`haven-persona-keys.service` unlocks encrypted personas at boot and
+`haven-persona-start.service` then runs `reconcile` for every declaration. A
+persona that cannot unlock stays locked and stopped; check
+`systemctl status haven-persona-keys`.
 
 ```bash
 next="$(mktemp ./research.env.XXXXXXXX)"

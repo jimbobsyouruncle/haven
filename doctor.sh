@@ -2037,6 +2037,78 @@ if (( ${#PERSONA_FILES[@]} )); then
       pass "Persona ${PN} data included in the latest backup capture"
     fi
   done
+  # ADR-0011: encryption state per declared persona. Only fixed state words are
+  # printed, never key material. The root key tool does the reading; without
+  # root the state is not checked. Without the host marker every persona is
+  # unencrypted, information only.
+  PE_MARKER=/etc/haven/persona-encryption
+  PE_TOOL=("$SCRIPT_DIR/scripts/persona-keys.py")
+  if [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 && -n "${HAVEN_PERSONA_ENCRYPTION:-}" ]]; then
+    PE_MARKER="$HAVEN_PERSONA_ENCRYPTION"
+  fi
+  PE_OWNER=0
+  [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]] && PE_OWNER="$(id -u)"
+  PE_ROOT=0
+  if (( EUID == 0 )) || [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]]; then PE_ROOT=1; fi
+  PE_MARKED=0
+  if [[ -e "$PE_MARKER" || -L "$PE_MARKER" ]]; then
+    if [[ -f "$PE_MARKER" && ! -L "$PE_MARKER" && "$(stat -c %u -- "$PE_MARKER" 2>/dev/null)" == "$PE_OWNER" ]]; then
+      PE_MARKED=1
+    else
+      fail "The persona encryption marker is not a root-owned regular file" \
+           "Review ${PE_MARKER}. Provisioning refuses to run until it is fixed."
+    fi
+  fi
+  if (( PE_MARKED )); then
+    if (( PE_ROOT )); then
+      if [[ "$(python3 -IB "${PE_TOOL[@]}" device 2>/dev/null)" == programmed ]]; then
+        pass "Persona encryption device key is programmed"
+      else
+        fail "Persona encryption is on but the Pi device key is missing or not programmed" \
+             "Encrypted personas cannot unlock. Programming the OTP key is an owner host step (ADR-0011)."
+      fi
+    else
+      info "Persona encryption: run doctor as root to check the device key."
+    fi
+    for PE_UNIT in haven-persona-keys.service haven-persona-start.service; do
+      if systemctl is-enabled "$PE_UNIT" >/dev/null 2>&1; then
+        pass "${PE_UNIT} is enabled"
+      else
+        fail "${PE_UNIT} is not enabled" \
+             "Encrypted personas will not unlock and start after a reboot. Re-run ./install.sh as root."
+      fi
+    done
+  fi
+  for PF in "${PERSONA_FILES[@]}"; do
+    PN="$(basename "$PF" .env)"
+    PE_DIR="${HAVEN_DATA_DIR}/${PN}_data"
+    if [[ ! "$PN" =~ ^[a-z][a-z0-9-]{0,25}$ ]]; then
+      continue
+    elif [[ ! -d "$PE_DIR" ]]; then
+      info "Persona ${PN}: no data directory yet; encryption state not checked."
+    elif (( ! PE_ROOT )); then
+      info "Persona ${PN}: run doctor as root to check encryption."
+    else
+      PE_RC=0
+      PE_STATE="$(python3 -IB "${PE_TOOL[@]}" status "$PN" "$PE_DIR" 2>/dev/null)" || PE_RC=$?
+      case "${PE_RC}:${PE_STATE}" in
+        0:unencrypted)
+          if (( PE_MARKED )); then
+            info "Persona ${PN} is unencrypted (an existing persona; migration to encryption is opt-in)."
+          else
+            info "Persona ${PN} is unencrypted."
+          fi ;;
+        0:encrypted) pass "Persona ${PN} is encrypted and its key is present" ;;
+        3:locked)
+          fail "Persona ${PN} is encrypted and locked: its key is not present" \
+               "Its apps are refused until it unlocks. Check: systemctl status haven-persona-keys" ;;
+        *)
+          fail "Persona ${PN} encryption state is inconsistent or could not be verified" \
+               "A key file without a policy, a policy without a key file, or an unsafe key store. Run as root: python3 -IB ${SCRIPT_DIR}/scripts/persona-keys.py status ${PN} ${PE_DIR}" ;;
+      esac
+    fi
+  done
+  unset PE_OWNER PE_MARKER PE_TOOL PE_ROOT PE_MARKED PE_UNIT PE_DIR PE_RC PE_STATE
   unset PERSONA_CAPTURE PC_TS PC_STATUS PC_LIST PC_EPOCH PF PN PAPPS PRUNNING PMISSING PAPP_LIST PA PDECL_EPOCH
 fi
 unset PERSONA_DECLARATIONS PERSONA_FILES
