@@ -77,6 +77,23 @@ or verified on a host yet.
 
 ## Pages
 
+Every page sits in one shell (#438): a skip-to-content link first, a dark
+sidebar (Haven brand, Dashboard, Personas with one item per persona, Create
+persona, Shared services, System health), a top bar with the page title and
+the `admin.<TLS_DOMAIN>` host, and a content area with a page header. The
+sidebar item for the current page has `aria-current="page"`: Dashboard on
+`/`, System health on `/system` and doctor jobs. Pages about one persona
+(its job, confirmation pages) mark that persona's item `aria-current="true"`.
+Persona names in the sidebar come only from the agent's `list` (validated
+names, HTML-escaped); each page makes one extra read-only `list` call for it,
+and an agent failure just leaves the persona items out. On screens narrower
+than 48rem the sidebar is hidden behind a **Menu** link. Without JavaScript the
+link goes to the `#nav` anchor, which CSS shows with `:target`; with
+JavaScript it toggles the sidebar and focus moves into it. Colours, spacing and
+radius are CSS custom properties, light and dark by the system setting. The
+icons are inline SVG defined once in `ICONS`. No new CSP source, script or
+style attribute is used.
+
 - **Persona switcher.** Choose a persona to get one tile per routed app,
   linking to `https://<persona>-<app>.<TLS_DOMAIN>/`. The `haven_auth` cookie
   covers subdomains, so no second login is needed. Each tile shows the

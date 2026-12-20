@@ -57,3 +57,24 @@ document.querySelectorAll("form[data-need-app]").forEach(function (form) {
   boxes.forEach(function (b) { b.addEventListener("change", check); });
   check();
 });
+
+// Sidebar toggle on narrow screens. Without JavaScript the Menu link goes to
+// the #nav anchor, which CSS shows with :target.
+(function () {
+  var toggle = document.querySelector("[data-nav-toggle]");
+  var close = document.querySelector("[data-nav-close]");
+  if (!toggle) { return; }
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.addEventListener("click", function (event) {
+    event.preventDefault();
+    var open = document.body.classList.toggle("nav-open");
+    toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) { document.getElementById("nav").querySelector("a").focus(); }
+  });
+  if (close) {
+    close.addEventListener("click", function () {
+      document.body.classList.remove("nav-open");
+      toggle.setAttribute("aria-expanded", "false");
+    });
+  }
+})();
