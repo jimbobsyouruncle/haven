@@ -43,7 +43,7 @@ A single page showing whether everything is working, what recently went wrong, a
 
 It shows:
 
-- **Services** — Open WebUI, Ollama, Hermes Agent, OpenHands, and the GPU pod, with response times
+- **Services** — Open WebUI, Ollama, Hermes Agent, and the GPU pod, with response times
 - **Scheduled jobs** — the last outcome of every backup, integrity check, restore rehearsal, retention prune and install, with staleness detection
 - **System checks** — container states, disk, memory, installed models, backup freshness, database health
 - **Recent errors** — filtered from the last 120 log lines of each service

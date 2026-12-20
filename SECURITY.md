@@ -232,7 +232,7 @@ Add the output as a repository secret named `PI_SSH_HOST_KEY`. Without it the de
 
 **3. Confirm `--trust-remote-code` is off.** If you switched to a model that genuinely needs it, set `TRUST_REMOTE_CODE=1` explicitly and satisfy yourself the model repository is trustworthy.
 
-**4. Review and narrow the OpenHands token's repository list.** Check whether the existing OpenHands token lists repositories beyond this project, and if it does, narrow it. In GitHub → Settings → Developer settings → Fine-grained tokens, edit it so that **Only select repositories** lists only the three repositories named under [GitHub credential separation](#github-credential-separation), and confirm Contents and Metadata are both Read-only. If the token cannot be narrowed, revoke it and create a replacement.
+**4. Review and narrow the read-only agent token's repository list.** Check whether the existing read-only agent token lists repositories beyond this project, and if it does, narrow it. In GitHub → Settings → Developer settings → Fine-grained tokens, edit it so that **Only select repositories** lists only the three repositories named under [GitHub credential separation](#github-credential-separation), and confirm Contents and Metadata are both Read-only. If the token cannot be narrowed, revoke it and create a replacement.
 
 ---
 
@@ -305,7 +305,7 @@ also never prints file contents.
 
 Two distinct GitHub tokens are used. They are never interchangeable.
 
-| | OpenHands token | Builder token (`BUILDER_GITHUB_TOKEN`) |
+| | Read-only agent token | Builder token (`BUILDER_GITHUB_TOKEN`) |
 |---|---|---|
 | Type | Fine-grained PAT | Fine-grained PAT |
 | Repository access | Only select repositories: `hybrid-ai`, `shared-actions`, `runpod-hybrid-worker` | Only select repositories: `hybrid-ai`, `shared-actions`, `runpod-hybrid-worker` |
@@ -324,7 +324,7 @@ because they are not owner-created.
 The builder credential is additionally exposed to the **builder profile `.env`** under the
 `GH_TOKEN` key name (with `GITHUB_TOKEN` accepted as an alias), so the Hermes kanban
 PR-acceptance gate can call `gh api ...` when a card completes. It carries the same read-only
-scopes as the OpenHands token — no permission is widened for it — and the value is an
+scopes as the read-only agent token — no permission is widened for it — and the value is an
 owner-supplied secret entered through a masked prompt, never stored in the image or any tracked
 file. With no `GH_TOKEN` the gate fails closed ("GitHub acceptance evidence unavailable"). See
 [`hermes/README.md`](hermes/README.md) and
@@ -336,7 +336,7 @@ changes in both `jimbobsyouruncle/hybrid-ai` and `jimbobsyouruncle/shared-action
 include Action SHA pinning, `deploy.yml` changes that ship with the feature they deploy, and the
 agent-context caller and test workflows.
 
-The OpenHands token is read-only. OpenHands can read the repository and commit locally, but it
+The read-only agent token is read-only. An agent using it can read the repository and commit locally, but it
 cannot push, open a PR, or change anything on GitHub.
 
 The app-server used to clone with `https://<token>@github.com/...`, and git stored that URL
@@ -505,7 +505,7 @@ Everything below is root-owned unless noted.
 |---|---|---|
 | `/opt/hybrid-ai` | 0755 | A clone of the public https remote at `origin/main`, fetched with hooks disabled and credential helpers cleared |
 | `/var/lib/hybrid-ai/` | 0755 | Durable data: `hermes_data`, `webui_data`, `ollama_data`, `caddy`, `openhands`, `hermes-home` |
-| `/var/lib/hybrid-ai-agent` | 0755 | The OpenHands agent workspace (a clone). A SIBLING of the data dir, owned by `hybrid-ai`. Never inside `/var/lib/hybrid-ai` |
+| `/var/lib/hybrid-ai-agent` | 0755 | The agent workspace (a clone, `OPENHANDS_WORKSPACE`; retained data). A SIBLING of the data dir, owned by `hybrid-ai`. Never inside `/var/lib/hybrid-ai` |
 | `/var/lib/hybrid-ai-repos` | 0755 | The read-only agent repo reference tree. A SIBLING of the data dir, owned by `hybrid-ai`. Never inside `/var/lib/hybrid-ai` |
 | `/var/log/hybrid-ai` | 0755 | `install.log`, `backup.log`, migration manifests |
 | `/etc/hybrid-ai` | 0755 | The layout env file and the stack env file |

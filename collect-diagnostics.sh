@@ -356,14 +356,14 @@ else
   note "  Not configured (${BC} does not exist)"
 fi
 
-sub "OpenHands credential store"
+sub "Legacy agent state directory (retained)"
 {
   if [[ -d "$OPENHANDS_STATE_DIR" ]]; then
-    printf '  OpenHands state   present, permissions %s (expected 700)\n' "$(stat -c '%a' "$OPENHANDS_STATE_DIR" 2>/dev/null)"
+    printf '  legacy state      present, permissions %s (expected 700)\n' "$(stat -c '%a' "$OPENHANDS_STATE_DIR" 2>/dev/null)"
     printf '  contents          %s file(s) -- NOT read, only counted\n' \
       "$(find "$OPENHANDS_STATE_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')"
   else
-    printf '  ~/.openhands      not present (OpenHands not configured yet)\n'
+    printf '  ~/.openhands      not present (no legacy state)\n'
   fi
 } 2>&1 | redact >> "$OUTFILE"
 
