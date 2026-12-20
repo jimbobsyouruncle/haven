@@ -255,10 +255,13 @@ OPERATIONS = {
     "archive_persona": ("write", frozenset({"persona", "confirm"}), frozenset({"persona", "confirm"})),
 }
 # Metadata any caller may add: the browser address Caddy forwarded.
-META_FIELDS = frozenset({"op", "client"})
+META_FIELDS = frozenset({"op", "client", "reauth_until"})
+# #425: web callers need an open password re-entry window for these. The agent
+# cannot verify the console's copy of the value; it checks shape and recency only.
+FRESH_OPS = frozenset({"archive_persona"})
 
 
-def parse_request(cfg, raw):
+def parse_request(cfg, raw, need_fresh=False):
     """Return (op, kind, validated args, client). Raise Refused on anything else."""
     if len(raw) > MAX_REQUEST:
         raise Refused("bad_request", "Request too large.")
@@ -280,6 +283,9 @@ def parse_request(cfg, raw):
     if not isinstance(op, str) or op not in OPERATIONS:
         raise Refused("unknown_op", "Unknown operation.")
     kind, allowed, required = OPERATIONS[op]
+    until = request.get("reauth_until")
+    if need_fresh and op in FRESH_OPS and (type(until) is not int or not time.time() < until <= time.time() + 900):
+        raise Refused("reauth_required", "Confirm your password again, then retry.")
     fields = set(request) - META_FIELDS
     if fields - allowed:
         raise Refused("bad_request", "Unexpected field.")
@@ -687,7 +693,7 @@ class Agent:
             response = {"ok": False, "error": "forbidden", "message": "Caller not allowed."}
         else:
             try:
-                op, kind, args, client = parse_request(self.cfg, raw)
+                op, kind, args, client = parse_request(self.cfg, raw, need_fresh=peer_uid != 0)
                 record.update(op=op, args=args, client=client)
                 if kind == "read":
                     response = {"ok": True, "result": self.read(op, args)}

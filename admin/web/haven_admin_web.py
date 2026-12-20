@@ -25,6 +25,7 @@ import re
 import secrets
 import socket
 import sys
+import time
 import urllib.parse
 
 MAX_RESPONSE = 4 * 1024 * 1024
@@ -906,8 +907,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
+    def reauth_until(self):
+        """Caddy's X-Haven-Reauth-Until while it is a number in the future (#425), else None."""
+        raw = self.headers.get("X-Haven-Reauth-Until") or ""
+        return int(raw) if raw.isdigit() and len(raw) < 12 and int(raw) > time.time() else None
+
     def agent(self, request):
         """Call the agent with the browser address Caddy forwarded, for its audit log."""
+        request = dict(request, reauth_until=self.reauth_until()) if self.reauth_until() else request
         client = client_address(self.headers.get("X-Forwarded-For"))
         if client:
             request = dict(request, client=client)
@@ -1073,6 +1080,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         refusal = self.cross_site()
         if refusal:
             return self.respond(403, refusal)
+        if path == "/archive" and not self.reauth_until():  # #425; the agent checks again
+            return self.respond(403, f"Refused: confirm your password at https://{self.server.domain}/auth/reauth?next=https://admin.{self.server.domain}/ and retry.\n")
         body, failure = self.read_body()
         if failure:
             return self.respond(*failure)

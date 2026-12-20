@@ -358,21 +358,32 @@ https://*.{$TLS_DOMAIN} {
 		# Authorization are stripped as on persona routes.
 		@haven_admin host admin.{$TLS_DOMAIN}
 		handle @haven_admin {
-			# #411: the second verify call returns the re-entry freshness, and
-			# copy_headers puts it on the request to the console only.
-			# route keeps the strip ahead of the copy whatever Caddy's directive order.
-			route {
-				request_header -X-Haven-Reauth-Until
-				forward_auth auth:8080 {
-					uri /verify
-					copy_headers X-Haven-Reauth-Until
-				}
+			# #425: haven_auth alone is not enough here. The console also needs
+			# the host-only __Host-haven_admin cookie, checked by /verify-admin.
+			# These two paths issue and revoke it, so they skip that check (they
+			# still passed the haven_auth gate above) and go to the auth service.
+			handle /auth/admin-* {
+				reverse_proxy auth:8080
 			}
-			reverse_proxy haven-admin:8090 {
-				header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""
-				header_up -Authorization
-				header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""
-				header_down -Clear-Site-Data
+			handle {
+				# #411: the verify call returns the re-entry freshness, and
+				# copy_headers puts it on the request to the console only.
+				# route keeps the strip, the gate and the proxy in this order
+				# whatever Caddy's directive order.
+				route {
+					request_header -X-Haven-Reauth-Until
+					forward_auth auth:8080 {
+						uri /verify-admin
+						copy_headers X-Haven-Reauth-Until
+					}
+					reverse_proxy haven-admin:8090 {
+						header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""
+						header_up Cookie "(^|;)[[:blank:]]*__Host-haven_admin[[:blank:]]*=[^;]*" ""
+						header_up -Authorization
+						header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""
+						header_down -Clear-Site-Data
+					}
+				}
 			}
 		}
 		import /data/persona-files/*.caddy

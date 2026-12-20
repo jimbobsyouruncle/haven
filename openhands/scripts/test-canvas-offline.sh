@@ -14,7 +14,7 @@ fi
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 image=$(awk '/^    image: ghcr[.]io\/openhands\/agent-canvas@sha256:/ { print $2 }' "$repo_root/docker-compose.yml.tmpl")
 [[ "$image" =~ ^ghcr[.]io/openhands/agent-canvas@sha256:[0-9a-f]{64}$ ]]
-caddy_image=$(awk '/^FROM caddy@sha256:/ { image=$2 } END { print image }' "$repo_root/caddy/Dockerfile")
+caddy_image=$(awk '/^FROM caddy:[^ ]+@sha256:/ { image=$2 } END { print image }' "$repo_root/caddy/Dockerfile")
 auth_image=localhost/haven-canvas-auth-fixture
 if [[ ${1:-} == --pull && $# == 1 ]]; then
   podman --remote=false pull --platform linux/arm64 "$image"
