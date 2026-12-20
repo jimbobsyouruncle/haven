@@ -9,9 +9,9 @@ import sys
 
 # The published per-map budget, enforced here after normalization. It is the
 # only binding limit: scripts/check-agent-context.sh runs this wrapper.
-# 40 KiB leaves about 10 KiB for the epic #345 admin console code (#372); the
-# budget is a ceiling, so agents only read what the maps actually contain.
-MAX_BYTES = 40960
+# 48 KiB: 40 KiB ran out of headroom as the admin console grew (#372, PR #465);
+# the budget is a ceiling, so agents only read what the maps actually contain.
+MAX_BYTES = 49152
 # Normalization removes test case names, shell boilerplate and image pins, so
 # the raw upstream output can be much larger than the result. Give upstream a
 # wide sanity bound so it never fails a map that fits after normalization.
@@ -62,6 +62,10 @@ def main():
     )
     test_case = re.compile(r"^[ ]*- (?:async )?def test_[^\n]*\n", re.MULTILINE)
     content = pytest_file.sub(lambda match: test_case.sub("", match[0]), content)
+    # Drop the implicit self/cls parameter from method signatures. The class
+    # heading above each method already says what it belongs to.
+    method = re.compile(r"^([ ]*- (?:async )?def [^\s(]+\()(?:self|cls)(?:, |(?=\)))", re.MULTILINE)
+    content = method.sub(r"\1", content)
     index.write_text(content, encoding="utf-8")
     # Enforce the published budget after normalization and report headroom.
     for path in (args.output_dir / "REPO_MAP.md", index):

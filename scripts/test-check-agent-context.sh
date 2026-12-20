@@ -214,11 +214,13 @@ if ! grep -Fxq '## scripts/test-fixture.sh' "$TMP_REPO/CODE_INDEX.md" ||
 fi
 
 # Python test files keep their path, classes and helpers; individual test
-# case names are omitted. Non-test modules keep every symbol.
+# case names are omitted. Non-test modules keep every symbol. Methods are
+# listed without the implicit self/cls parameter.
 if ! grep -Fxq '## test_module.py' "$TMP_REPO/CODE_INDEX.md" ||
    ! grep -Fq -- '- class ModuleTests(TestCase)' "$TMP_REPO/CODE_INDEX.md" ||
-   ! grep -Fq -- '- def fixture_setup(self)' "$TMP_REPO/CODE_INDEX.md" ||
-   grep -Fq -- '- def test_add(self)' "$TMP_REPO/CODE_INDEX.md" ||
+   ! grep -Fq -- '- def fixture_setup()' "$TMP_REPO/CODE_INDEX.md" ||
+   grep -Fq -- 'def fixture_setup(self' "$TMP_REPO/CODE_INDEX.md" ||
+   grep -Fq -- '- def test_add(' "$TMP_REPO/CODE_INDEX.md" ||
    ! grep -Fq -- '- def test_shape(value)' "$TMP_REPO/CODE_INDEX.md"; then
   echo "FAIL: Python test files must keep classes and helpers, and modules every symbol"
   exit 1
