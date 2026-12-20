@@ -1142,6 +1142,7 @@ printf 'haven-admin 172.28.250.3/28\n' > "$NET_STATE/members"; : > "$NET_STATE/r
 verify_run; rc=$?
 if (( rc == 0 )) && ! grep -q '^network connect' "$NET_STATE/calls"; then ok "(l) a member that is not running is left alone"
 else bad "(l) stopped member rc=$rc"; fi
+# shellcheck disable=SC2016  # the patterns are literal text to find in install.sh
 if grep -qE 'admin_network_verify "\$APP_DIR' "$REPO/install.sh" \
    && awk '/"\$\{COMPOSE\[@\]\}" up "\$\{UP_ARGS/{u=NR} /admin_network_verify "\$APP_DIR/{v=NR} END{exit !(u && v && u<v)}' "$REPO/install.sh"; then
   ok "(l) install.sh runs the post-up check after compose up and dies on failure"
