@@ -342,6 +342,7 @@
 - scripts/uninstall.sh - FILE: scripts/uninstall.sh
 ## scripts/lib
 
+- scripts/lib/admin-network.sh - FILE: scripts/lib/admin-network.sh
 - scripts/lib/build-gate.sh - FILE: scripts/lib/build-gate.sh
 - scripts/lib/canvas.sh - Shared by installer preflight and the boot supervisor.
 - scripts/lib/git-reason.sh - FILE: scripts/lib/git-reason.sh

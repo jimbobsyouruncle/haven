@@ -804,6 +804,10 @@
 ## scripts/generate-agent-context.py
 - def main()
 
+## scripts/lib/admin-network.sh
+- admin_network_pinned_subnet()
+- admin_network_reconcile()
+
 ## scripts/lib/build-gate.sh
 - build_gate_file_sha()
 - build_gate_stream_sha()
@@ -1326,6 +1330,10 @@
 - stack_get()
 - expect_no_identity()
 - refuse_case()
+- net_case()
+- net_run()
+- event()
+- only_admin()
 
 ## scripts/test-doctor-agent-repos.sh
 - pass()
