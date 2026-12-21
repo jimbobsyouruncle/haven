@@ -299,7 +299,7 @@ success. The reader was blind, not the backup.
 ./backup/backup.sh --dry-run          # stage, report, upload nothing, pause nothing
 ./backup/backup.sh --check            # verify integrity (slow, reads data)
 ./backup/restore.sh --list            # list snapshots
-./backup/restore.sh --test            # rehearse a restore — DO THIS QUARTERLY
+./backup/restore.sh --test            # rehearse a restore (runs weekly by itself in system mode)
 ./backup/restore.sh                   # real restore, interactive
 ```
 
@@ -396,15 +396,28 @@ restic restore latest --target /tmp/recover --include '*/files/docs/thatfile.pdf
 
 ---
 
-## Verify quarterly
+## Verified weekly
+
+In system mode `haven-backup-restore-test.timer` runs `restore.sh --scheduled` every Saturday at 05:30. Backups stay nightly (restic is already incremental). The test:
+
+1. Skips itself, exit 75 "busy", if the capture, upload, check or forget unit (or another restore test) is running. It leaves the previous result alone and tries again next week.
+2. Refuses, with a failed result, if free space is below the snapshot size plus a margin (10%, at least 1 GiB), or if the size cannot be read.
+3. Restores the newest snapshot into `/var/lib/haven-backup/.restore-test-*` and runs SQLite's integrity check on every recovered database.
+4. **Never restores persona data.** The scratch directory is unencrypted storage, so `files/personas` is excluded (ADR-0011, #398). The test lists the persona paths' metadata and reads a rotating 1/20th of the repository's data (`restic check --read-data-subset=N/20`), so all stored data is read within 20 weekly runs. If a persona tree still shows up in the scratch copy, the run fails.
+5. **Removes the scratch copy** on success, failure, TERM and INT, and `ExecStopPost=` (`restore.sh --clean-scratch`) removes any leftover even after a hard kill. It deletes only real `.restore-test-*` directories directly under `/var/lib/haven-backup`, on one filesystem, and never follows a symlink.
+6. Writes `/var/lib/haven-backup/restore-test-result` (fixed words and numbers; never credentials): time, exit code, status, reason, snapshot id, databases checked and passed, persona paths listed, scratch removed yes/no. `doctor.sh` warns when the last test failed or is older than 8 days, and fails when a scratch copy was left on disk.
+
+The credentials come from `LoadCredential=`, like the upload unit, and are never printed. A failed run is not retried; see `journalctl -u haven-backup-restore-test.service`.
+
+By hand, the same check removes its scratch copy when it finishes:
 
 ```bash
-./backup/restore.sh --test
+./backup/restore.sh --test          # restore, verify, remove the scratch copy
+./backup/restore.sh --test --keep   # keep it for inspection; remove it yourself
+./backup/restore.sh --clean-scratch # remove leftover scratch copies
 ```
 
-This performs a complete restore into a scratch directory and runs SQLite's integrity check on every recovered database. Nothing live is touched, so it is safe on a working system.
-
-An untested backup is a hypothesis. Put a recurring reminder in your calendar — the monthly `--check` timer verifies the *repository*, but only `--test` proves the *data* comes back usable.
+An untested backup is a hypothesis. The monthly `--check` timer verifies the *repository*; the weekly restore test proves the *data* comes back usable.
 
 ---
 

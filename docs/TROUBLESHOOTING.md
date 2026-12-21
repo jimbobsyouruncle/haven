@@ -1988,13 +1988,13 @@ The restore script verifies recovered databases **before** overwriting anything,
 
 **Rebuilding on new hardware:** see the walkthrough in [`backup/README.md`](../backup/README.md). The short version is: complete the prerequisites, clone the repo, recreate `~/.config/hybrid-ai-backup/` from your password manager, run `./backup/restore.sh --latest`, then `./install.sh`. Model weights are not backed up — re-pull them.
 
-### Verify quarterly
+### Verified weekly
 
 ```bash
 ./backup/restore.sh --test
 ```
 
-The monthly timer verifies the *repository*. Only `--test` proves the *data* comes back usable, by running SQLite's own integrity check against every recovered database.
+In system mode `haven-backup-restore-test.timer` runs this weekly and removes the scratch copy (persona data is never restored into it); `--test` by hand also removes it unless you add `--keep`. The monthly timer verifies the *repository*. Only a restore test proves the *data* comes back usable, by running SQLite's own integrity check against every recovered database.
 
 ## Routine maintenance
 

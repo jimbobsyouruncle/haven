@@ -34,7 +34,21 @@
 #   ./restore.sh --latest            restore the newest snapshot, still prompts
 #   ./restore.sh --list              just list snapshots and exit
 #   ./restore.sh --test              restore to a scratch directory and verify,
-#                                    touching nothing live. DO THIS QUARTERLY.
+#                                    touching nothing live. The scratch copy is
+#                                    REMOVED afterwards (also on failure or
+#                                    interruption). Runs weekly by itself.
+#   ./restore.sh --test --keep       same, but keep the scratch copy for manual
+#                                    inspection; remove it yourself.
+#   ./restore.sh --scheduled         what haven-backup-restore-test.service runs:
+#                                    --test plus the busy, disk-space and
+#                                    repository checks, and the result file
+#                                    ${HAVEN_WORK_DIR}/restore-test-result.
+#   ./restore.sh --clean-scratch     remove leftover .restore-test-* copies
+#
+# PERSONA DATA IS NEVER RESTORED BY --test (ADR-0011, #398): the scratch copy
+# lives on unencrypted storage, so files/personas is excluded from the restore.
+# The scheduled run verifies those paths without writing them: it lists their
+# metadata and reads a rotating share of the repository's data.
 #
 # RESTORING ONTO A BRAND-NEW PI:
 #   1. Work through the Prerequisites in the main README.
@@ -63,6 +77,12 @@ cd "$HAVEN_APP_DIR" || exit 1
 # so a manual system-mode restore finds them where the units keep them.
 R2_ENV_FILE="${HAVEN_BACKUP_CRED_DIR}/r2.env"
 RESTIC_PW_FILE="${HAVEN_BACKUP_CRED_DIR}/repo-password"
+# A systemd unit (haven-backup-restore-test.service) hands the same two files
+# over with LoadCredential=; that private tmpfs takes precedence, as in backup.sh.
+if [[ -n "${CREDENTIALS_DIRECTORY:-}" ]]; then
+  R2_ENV_FILE="${CREDENTIALS_DIRECTORY}/r2.env"
+  RESTIC_PW_FILE="${CREDENTIALS_DIRECTORY}/repo-password"
+fi
 RESTORE_WORK="$HAVEN_RESTORE_WORK_DIR"
 
 # --- THE CONTROL: credentials must not sit inside the app/data/work trees ---
@@ -71,7 +91,7 @@ RESTORE_WORK="$HAVEN_RESTORE_WORK_DIR"
 # a credential file, so unlike a capture there is no phase to exempt.
 path_within() { [[ "$1" == "$2" || "$1" == "$2"/* ]]; }
 for _tree in "$HAVEN_APP_DIR" "$HAVEN_DATA_DIR" "$HAVEN_WORK_DIR"; do
-  if path_within "${HAVEN_BACKUP_CRED_DIR%/}" "${_tree%/}"; then
+  if [[ -z "${CREDENTIALS_DIRECTORY:-}" ]] && path_within "${HAVEN_BACKUP_CRED_DIR%/}" "${_tree%/}"; then
     printf '[ X ] HAVEN_BACKUP_CRED_DIR is inside %s.\n' "$_tree" >&2
     printf '     Backup credentials must live OUTSIDE the app, data and work directories.\n' >&2
     exit 1
@@ -87,6 +107,9 @@ STACK_CONTAINERS=(haven-proxy haven-status haven-openhands hermes-agent open-web
 SNAPSHOT_ID=""
 MODE="interactive"
 TEST_RESTORE=0
+KEEP_SCRATCH=0
+SCHEDULED=0
+CLEAN_SCRATCH=0
 STAMP="$(date +%Y%m%d-%H%M%S)"
 SAFETY=""
 
@@ -98,14 +121,20 @@ while [[ $# -gt 0 ]]; do
     --latest)   SNAPSHOT_ID="latest"; MODE="direct"; shift ;;
     --list)     MODE="list"; shift ;;
     --test)     TEST_RESTORE=1; shift ;;
+    --keep)     KEEP_SCRATCH=1; shift ;;
+    --scheduled) TEST_RESTORE=1; SCHEDULED=1; shift ;;
+    --clean-scratch) CLEAN_SCRATCH=1; shift ;;
     -h|--help)  sed -n '2,51p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 if (( TEST_RESTORE )); then MODE="test"; fi
+# --keep is for a person inspecting by hand, never for the unattended run.
+(( ! KEEP_SCRATCH )) || (( TEST_RESTORE && ! SCHEDULED )) || { echo "--keep needs --test (and is not allowed with --scheduled)" >&2; exit 2; }
+(( ! CLEAN_SCRATCH )) || (( ! TEST_RESTORE && ! KEEP_SCRATCH )) || { echo "--clean-scratch takes no other option" >&2; exit 2; }
 [[ "$MODE" != "direct" || -n "$SNAPSHOT_ID" ]] || { echo "--snapshot needs an id" >&2; exit 2; }
 
-readonly MODE TEST_RESTORE
+readonly MODE TEST_RESTORE KEEP_SCRATCH SCHEDULED CLEAN_SCRATCH
 # Interactive selection assigns SNAPSHOT_ID after listing available snapshots.
 if [[ "$MODE" != "interactive" ]]; then readonly SNAPSHOT_ID; fi
 
@@ -132,6 +161,104 @@ die() {
   exit 1
 }
 trap 'die "Failed at line ${LINENO}: ${BASH_COMMAND}"' ERR
+
+# --- Test-restore scratch handling (weekly restore test, #523) ----------------
+# remove_scratch <dir>: remove ONLY a directory this script family creates: a
+# real (not symlink) .restore-test-* directory directly under HAVEN_WORK_DIR.
+# --one-file-system and rm's refusal to follow symlinks keep it inside that tree.
+# Returns 0 when nothing is left at the path.
+remove_scratch() {
+  local d="$1"
+  [[ -n "$d" ]] || return 0
+  if [[ ! -L "$d" && -d "$d" && "$(dirname -- "$d")" == "${HAVEN_WORK_DIR%/}" &&
+        "$(basename -- "$d")" == .restore-test-* ]]; then
+    chmod -R u+rwX -- "$d" 2>/dev/null || true
+    rm -rf --one-file-system -- "$d" 2>/dev/null || true
+  fi
+  [[ ! -e "$d" && ! -L "$d" ]]
+}
+
+if (( CLEAN_SCRATCH )); then
+  trap - ERR
+  left=0
+  shopt -s nullglob
+  for _d in "${HAVEN_WORK_DIR%/}"/.restore-test-*; do
+    remove_scratch "$_d" || left=$(( left + 1 ))
+  done
+  event "restore_test_scratch_cleaned" "left=${left}"
+  exit $(( left > 0 ? 1 : 0 ))
+fi
+
+# Result of the last scheduled run: fixed words and numbers only, no secrets.
+RT_RESULT="${HAVEN_WORK_DIR}/restore-test-result"
+RT_LOCK="${HAVEN_WORK_DIR}/restore-test.lock"
+RT_WRITE=0
+RT_REASON="credentials"
+RT_SNAP="unknown"
+RT_PERSONA_PATHS=0
+TEST_DIR=""
+
+# EXIT trap for every test restore: the scratch copy never outlives the run
+# (success, failure, TERM or INT), and a scheduled run records its result.
+# shellcheck disable=SC2329  # invoked by the EXIT trap
+test_exit() {
+  local rc=$? removed=yes status=failed tmp
+  trap - ERR EXIT
+  if (( ! KEEP_SCRATCH )); then
+    remove_scratch "$TEST_DIR" || removed=no
+  elif [[ -n "$TEST_DIR" ]]; then
+    removed=no
+  fi
+  if (( RT_WRITE )); then
+    (( rc != 0 )) || { status=success; RT_REASON=ok; }
+    if tmp="$(mktemp "${RT_RESULT}.XXXXXX" 2>/dev/null)"; then
+      {
+        printf 'time=%s exit=%s status=%s reason=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$rc" "$status" "$RT_REASON"
+        printf 'snapshot=%s databases_checked=%s databases_passed=%s persona_paths=%s scratch_removed=%s\n' \
+          "$RT_SNAP" "${TOTAL:-0}" "${GOOD:-0}" "$RT_PERSONA_PATHS" "$removed"
+      } > "$tmp"
+      if ! chmod 0644 "$tmp" || ! mv -f -- "$tmp" "$RT_RESULT"; then rm -f -- "$tmp"; fi
+    fi
+    event "restore_test_result" "status=${status}" "reason=${RT_REASON}" "scratch_removed=${removed}"
+  fi
+  if [[ "$removed" == no ]] && (( ! KEEP_SCRATCH )); then rc=1; fi
+  exit "$rc"
+}
+if [[ "$MODE" == "test" ]]; then
+  trap test_exit EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+fi
+
+# A scheduled run never overlaps another restore test or the nightly backup
+# units. An unreadable unit state counts as busy (fail closed). Busy exits 75
+# and leaves the previous result untouched.
+if (( SCHEDULED )); then
+  mkdir -p -- "$HAVEN_WORK_DIR"
+  exec 9> "$RT_LOCK" || die "Cannot open the restore-test lock."
+  _busy=""
+  flock -n 9 || _busy="another_restore_test"
+  if [[ -z "$_busy" ]]; then
+    if [[ "$HAVEN_BACKUP_MODE" == "system" ]]; then
+      _units=(haven-backup-capture.service haven-backup-upload.service haven-backup-check.service haven-backup-forget.service)
+    else
+      _units=(haven-backup.service haven-check.service)
+    fi
+    for _u in "${_units[@]}"; do
+      case "$(systemctl "$HAVEN_BACKUP_SYSTEMCTL_SCOPE" show -p ActiveState --value -- "$_u" 2>/dev/null || true)" in
+        inactive|failed) ;;
+        *) _busy="backup_unit_active"; break ;;
+      esac
+    done
+  fi
+  if [[ -n "$_busy" ]]; then
+    event "restore_test_busy" "reason=${_busy}"
+    printf '[ ! ] Restore test skipped: busy (%s). Nothing changed.\n' "$_busy" >&2
+    exit 75
+  fi
+  unset _busy _units _u
+  RT_WRITE=1
+fi
 
 # Ask a y/N question on the terminal. Returns 0 for yes.
 confirm_yes() {
@@ -290,12 +417,47 @@ fi
 # ---------------------------------------------------------------------------
 if [[ "$MODE" == "test" ]]; then
   mkdir -p "$HAVEN_WORK_DIR"
+
+  # Short id of the snapshot under test, for the result file only.
+  _snap_json="$({ if [[ -z "${SNAPSHOT_ID:-}" || "${SNAPSHOT_ID:-}" == latest ]]; then
+      restic snapshots --json --latest 1 --tag haven --tag hybrid-ai
+    else restic snapshots --json "$SNAPSHOT_ID"; fi; } 2>/dev/null || true)"
+  RT_SNAP="$(printf '%s' "$_snap_json" | grep -o '"short_id": *"[0-9a-f]\{8\}"' | head -n1 | grep -o '[0-9a-f]\{8\}' || true)"
+  RT_SNAP="${RT_SNAP:-unknown}"
+  unset _snap_json
+
+  # DISK-SPACE GUARD: never fill the data filesystem. The size is the whole
+  # snapshot (personas included), so the estimate is an upper bound. An unknown
+  # size or too little room refuses the test.
+  RT_REASON="disk_space"
+  _size="$(restic stats --mode restore-size --json "${SNAPSHOT_ID:-latest}" --tag haven --tag hybrid-ai 2>/dev/null \
+    | grep -o '"total_size": *[0-9]*' | grep -o '[0-9]*$' | head -n1 || true)"
+  [[ "$_size" =~ ^[0-9]+$ ]] || die "Could not determine the restore size; refusing the test restore."
+  _avail="$(df -B1 --output=avail -- "$HAVEN_WORK_DIR" 2>/dev/null | tail -n1 | tr -d '[:space:]' || true)"
+  [[ "$_avail" =~ ^[0-9]+$ ]] || die "Could not read the free space; refusing the test restore."
+  _margin=$(( _size / 10 > 1073741824 ? _size / 10 : 1073741824 ))
+  (( _avail >= _size + _margin )) || die "Not enough free space for a test restore (needs the snapshot size plus a margin); refusing."
+  unset _size _avail _margin
+
+  RT_REASON="restore_failed"
   TEST_DIR="$(mktemp -d "${HAVEN_WORK_DIR}/.restore-test-XXXXXXXXXX")"
   log "Test restore into ${TEST_DIR} (nothing live is touched)..."
-  restic restore "${SNAPSHOT_ID:-latest}" --tag haven --tag hybrid-ai --target "$TEST_DIR" || die "Test restore failed."
+  # files/personas is never restored: the scratch copy is unencrypted storage
+  # (ADR-0011, #398). The scheduled run verifies those paths below instead.
+  restic restore "${SNAPSHOT_ID:-latest}" --tag haven --tag hybrid-ai --target "$TEST_DIR" \
+    --exclude '/**/files/personas' || die "Test restore failed."
 
+  # Fail closed if any persona tree landed anyway: the scratch copy is removed
+  # by the exit trap and the run is a failure.
+  RT_REASON="persona_plaintext"
+  if [[ -n "$(find "$TEST_DIR" -path '*/files/personas' -print -quit 2>/dev/null)" ]]; then
+    die "Persona data was restored into unencrypted scratch storage; removing it and failing."
+  fi
+
+  RT_REASON="no_databases"
   STAGED="$(find "$TEST_DIR" -type d -name databases | head -n1)"
   [[ -n "$STAGED" ]] || die "Restored data contains no databases/ directory."
+  RT_REASON="identity_or_canvas_check"
   check_persona_reservations "$(dirname "$STAGED")"
   check_canvas_copy "$(dirname "$STAGED")"
 
@@ -304,10 +466,11 @@ if [[ "$MODE" == "test" ]]; then
     warn "The download itself succeeded. Install it for a real test:"
     printf '      sudo apt-get install -y sqlite3\n\n'
     event "restore_test_unverified" "reason=sqlite3_missing"
-    printf '  Downloaded copy is at %s\n\n' "$TEST_DIR"
+    RT_REASON="sqlite3_missing"
     exit 1
   fi
 
+  RT_REASON="integrity_failed"
   log "Verifying recovered databases..."
   verify_databases "$STAGED" verbose
 
@@ -323,8 +486,26 @@ if [[ "$MODE" == "test" ]]; then
     event "restore_test_failed" "databases=${TOTAL}" "passed=${GOOD}" "severity=critical"
     die "Only ${GOOD}/${TOTAL} databases verified. Investigate before relying on these backups."
   fi
-  printf '  Scratch copy left at %s\n' "$TEST_DIR"
-  printf '  Remove it when finished: rm -rf %s\n\n' "$TEST_DIR"
+
+  if (( SCHEDULED )); then
+    # Persona trees were not restored. List their metadata (no file contents),
+    # then read a rotating 1/20th of the repository's data, so every blob,
+    # persona data included, is read within 20 weekly runs. restic's output is
+    # discarded: nothing from it reaches the log.
+    RT_REASON="persona_verify"
+    RT_PERSONA_PATHS="$(restic ls --json "${SNAPSHOT_ID:-latest}" --tag haven --tag hybrid-ai 2>/dev/null \
+      | awk '/\/files\/personas\//{c++} END{print c+0}')" || die "Could not list the snapshot's persona paths."
+    RT_REASON="repo_check_failed"
+    restic check --read-data-subset="$(( (10#$(date +%V) % 20) + 1 ))/20" >/dev/null 2>&1 \
+      || die "The repository data check failed. Do not trust these backups until resolved."
+  fi
+
+  if (( KEEP_SCRATCH )); then
+    printf '  Scratch copy kept at %s (persona data excluded)\n' "$TEST_DIR"
+    printf '  Remove it when finished: rm -rf %s\n\n' "$TEST_DIR"
+  else
+    log "Scratch copy will be removed."
+  fi
   exit 0
 fi
 

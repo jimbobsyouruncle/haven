@@ -1,0 +1,89 @@
+# ---------------------------------------------------------------------------
+# FILE: backup/system/haven-backup-restore-test.service
+# PURPOSE (plain English):
+#   The WEEKLY RESTORE TEST (issue #523). It restores the newest snapshot into
+#   a scratch directory, runs SQLite's integrity check on every recovered
+#   database, writes a one-line result for doctor.sh, and then DELETES the
+#   scratch copy. A backup nobody has restored is a hypothesis; the monthly
+#   check unit proves the repository reads back, this one proves the data comes
+#   back usable.
+#
+#   PERSONA DATA IS NEVER WRITTEN TO THE SCRATCH COPY (ADR-0011, #398): the
+#   scratch directory is unencrypted storage, so files/personas is excluded
+#   from the restore. restore.sh --scheduled verifies those paths another way:
+#   it lists their metadata and reads a rotating 1/20th of the repository.
+#
+#   Same account, credentials and hardening as the check and forget units: the
+#   R2 keys arrive only through LoadCredential=, no capability, no Docker.
+#
+#   It never runs alongside the nightly capture, upload, check or forget units:
+#   restore.sh --scheduled sees one of them active and exits 75 ("busy"),
+#   which this unit counts as success (SuccessExitStatus=75); the previous
+#   result is left untouched and the next week tries again. A real failure is
+#   NOT retried (no Restart=): the result file and the journal say why.
+#
+#   Cleanup is belt and braces: restore.sh removes its scratch copy on success,
+#   failure and TERM/INT, and ExecStopPost= removes any leftover
+#   .restore-test-* copy even if the process was killed.
+#
+# INSTALLED BY: install.sh in system mode (SYSTEM_UNITS), with its timer. See
+#   backup/README.md, "Verified weekly".
+# ---------------------------------------------------------------------------
+[Unit]
+Description=haven backup weekly restore test (restores to scratch, verifies, removes it)
+Documentation=file:///opt/haven/backup/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=haven-backup
+Group=haven-backup
+
+ExecStart=/opt/haven/backup/restore.sh --scheduled
+# Always remove the scratch copy, even after a kill or a timeout.
+ExecStopPost=/opt/haven/backup/restore.sh --clean-scratch
+
+# 75 = busy (another backup unit is running): not a failure.
+SuccessExitStatus=75
+
+# The same credentials the upload unit uses, from the same root-owned store.
+LoadCredential=r2.env:/etc/credstore/haven-backup/r2.env
+LoadCredential=repo-password:/etc/credstore/haven-backup/repo-password
+
+# StateDirectory holds the scratch copy, the result file and the lock.
+StateDirectory=haven-backup
+RuntimeDirectory=haven-backup
+CacheDirectory=haven-backup
+LogsDirectory=haven-backup
+Environment=HAVEN_ENV_FILE=/etc/haven/haven.env
+Environment=HAVEN_STACK_ENV_FILE=/etc/haven/haven.env
+Environment=HAVEN_BACKUP_MODE=system
+Environment=HAVEN_WORK_DIR=/var/lib/haven-backup
+Environment=RESTIC_CACHE_DIR=/var/cache/haven-backup
+
+# A full restore is slow on a Pi, and it should yield to anything interactive.
+TimeoutStartSec=6h
+# Time to remove the scratch copy after a TERM.
+TimeoutStopSec=10min
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+
+# --- Hardening (same as the upload unit) ------------------------------------
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+InaccessiblePaths=-/run/docker.sock
+InaccessiblePaths=-/var/run/docker.sock
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# Outbound HTTPS to R2; AF_UNIX for journald and systemctl.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
