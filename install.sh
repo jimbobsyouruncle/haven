@@ -2507,6 +2507,7 @@ SYSTEM_UNITS=(
   haven-backup-capture.service
   haven-backup-capture.timer
   haven-backup-upload.service
+  haven-backup-forget.service
   haven-backup-check.service
   haven-backup-check.timer
 )

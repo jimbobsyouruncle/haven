@@ -24,7 +24,10 @@ add `encryption_status`, `enable_persona_encryption`, `encrypt_persona` and
 ([#478](https://github.com/jimbobsyouruncle/haven/issues/478)); see
 [Bulk disable and archive](#bulk-disable-and-archive). Amended on 2026-12-21 to add
 `delete_persona` ([#410](https://github.com/jimbobsyouruncle/haven/issues/410)); see
-[Deleting a persona or an archive](#deleting-a-persona-or-an-archive).
+[Deleting a persona or an archive](#deleting-a-persona-or-an-archive). Amended on 2026-12-21 so the
+admin agent may request removal of named personas from backups
+([#507](https://github.com/jimbobsyouruncle/haven/issues/507), on the owner's request of the same day);
+see [Removing a persona from backups](#removing-a-persona-from-backups).
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0006](0006-installation-root.md),
 [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294) and the
@@ -315,11 +318,10 @@ renames only and brings the persona back disabled. The console reaches it
 through the operations in [Restoring an archive](#restoring-an-archive).
 
 Deleting data is added by [Deleting a persona or an archive](#deleting-a-persona-or-an-archive).
-Removing a persona from backups is an owner-run CLI step
-(`restic rewrite` and `prune`, documented in the persona guide). The agent
-never holds the restic password or R2 credentials, and the console offers no
-backup removal. The console says that backups still hold an archived persona's
-data until retention expires.
+Removing a persona from backups is added by
+[Removing a persona from backups](#removing-a-persona-from-backups); the agent still never holds the
+restic password or R2 credentials. Until that request is made and succeeds, backups still hold an
+archived persona's data until retention expires.
 
 ### Restoring an archive
 
@@ -423,7 +425,8 @@ ships in the lane E pull request of #410 as a one-off exception to the cross-lan
   the log with the container, so this proves it. The script deletes no log itself.
 - **Backups and credentials.** The agent and script delete no backup and read no restic or R2
   credential. The console, the job page and the guide state that backups still hold the data
-  until retention expires and that removing it from backups is an owner step on the host. Crypto-erase
+  until retention expires unless the owner also requests removal from backups
+  ([Removing a persona from backups](#removing-a-persona-from-backups)). Crypto-erase
   covers this host's storage, not R2 snapshots (ADR-0011).
 - **Confirmation and re-authentication.** The console shows a confirmation page for each delete
   with the typed name, no mode choice, what the delete will do for that persona or archive, the
@@ -438,6 +441,54 @@ ships in the lane E pull request of #410 as a one-off exception to the cross-lan
 - **Enforcement stays outside the console.** The console and the agent hold no Docker socket
   access to the data directory and no new privilege. The root script is the only code that
   deletes, and it is reachable only through the allowlisted operation.
+
+### Removing a persona from backups
+
+Amendment of 2026-12-21 (#507; owner request of 2026-12-21: "all deletes should include an option
+checkbox to delete from backup as well"). This reverses the 2026-12-18 decision on #410 that backup
+removal stays an owner-run CLI step with no checkbox. It implements the checkbox the owner chose on
+2026-12-18 (`restic rewrite` and `prune`). The console half is #508; this amendment and its backup-lane
+half (#507) come first.
+
+- **The agent still never reads backup credentials.** The agent may *request* removal of named
+  personas from backups. It writes a request file and starts one root-owned systemd unit,
+  `haven-backup-forget.service`. The unit loads the restic password and the R2 keys itself with
+  `LoadCredential=`, as the nightly upload unit does, and runs `backup/backup.sh --forget-personas`.
+  The agent, the console and every container hold no restic password, R2 key or repository URL, and
+  the unit's output and the result file contain none.
+- **Request.** `${HAVEN_WORK_DIR}/forget-request` (`/var/lib/haven-backup/forget-request` in system
+  mode) is a root-owned regular file with no group or other write bit, holding one persona name per
+  line (1 to 20 names, each once, each passing the persona-name rule, `canvas` and reserved names
+  refused). The script refuses a symlink, a file not owned by root, a writable-by-others file or any
+  other line, and deletes the file when it has read it. The capture unit runs as the backup account and
+  cannot create a root-owned file, so it cannot trigger a removal. Names never pass through a shell
+  string, an option or a unit-instance name.
+- **What it removes.** For the named personas only, `restic rewrite --forget` with one `--exclude` per
+  persona for the captured tree (`/**/files/personas/<persona>`), limited to this host's `haven` and
+  `hybrid-ai` snapshots, then `restic prune`. Snapshots hold no archive directory (the archive is not
+  captured), so no archive path is excluded. Snapshots keep the persona's name and UID/GID in
+  `env/persona-identities`, which holds no data; the console says so. The script refuses a persona whose
+  `${HAVEN_DATA_DIR}/<persona>_data` still exists, as a second check after the agent's own (live
+  personas are never removed from backups).
+- **Concurrency.** The unit never runs alongside the nightly backup. It refuses (result `busy`) while
+  the capture, upload or check unit is active, and restic's own exclusive repository lock is the second
+  guard: if a backup holds the repository, restic refuses and the result is `busy`. A second removal
+  holds a private lock and is refused the same way. A refusal changes nothing and can be retried.
+- **Object Lock and denied deletes.** If the bucket uses R2 Object Lock or the token cannot delete, the
+  rewrite or prune fails. The script then exits with a distinct code (4) and the result `blocked by Object
+  Lock`: the data stays in R2 until its lock expires and the owner runs the persona guide's steps from the
+  trusted retention machine. A failed or blocked removal never undoes the delete on the Pi. The script
+  fails closed: any unexpected state, unreadable credential or unknown failure is a failed result, never
+  a success.
+- **Result file.** `${HAVEN_WORK_DIR}/forget-result` records the time, the exit code and, per persona,
+  `removed`, `blocked_object_lock`, `busy` or `failed` with a fixed reason code. It holds no credential,
+  URL, path or restic output, and the agent parses it strictly. Doctor shows the last result.
+- **Accepted risk and trust consequence.** Anyone who can make the agent write the request file and start
+  the unit can destroy a named persona's history in R2 on a token that can delete. That token already
+  exists for nightly retention, and the Object Lock hardening in the backup README removes this power
+  from the Pi as before. The confirmation, session, Origin, CSRF and typed-name checks that guard
+  `delete_persona` guard the request (defined in #508). The unit grants the backup account no new
+  capability.
 
 ### Bulk disable and archive
 

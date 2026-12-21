@@ -902,6 +902,7 @@ haven-admin-agent.service admin/agent/haven_admin_agent.py
 haven-backup-capture.service backup/backup-containers.sh
 haven-backup-capture.service backup/backup.sh
 haven-backup-check.service backup/backup.sh
+haven-backup-forget.service backup/backup.sh
 haven-backup-upload.service backup/backup.sh
 haven-backup.service backup/backup.sh
 haven-canvas.service scripts/canvas-runtime.sh

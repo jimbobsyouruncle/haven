@@ -1,0 +1,76 @@
+# ---------------------------------------------------------------------------
+# FILE: backup/system/haven-backup-forget.service
+# PURPOSE (plain English):
+#   Removes named personas from the encrypted R2 backups on request: it rewrites
+#   every snapshot without them and prunes (backup.sh --forget-personas, which
+#   hands off to backup/backup-forget-persona.sh). ADR-0009, "Removing a
+#   persona from backups"; issue #507.
+#
+#   IT IS STARTED ON DEMAND, NEVER BY A TIMER. The admin agent (root) writes the
+#   persona names to /var/lib/haven-backup/forget-request and runs
+#   `systemctl start haven-backup-forget.service`. The agent never reads the
+#   backup credentials: THIS unit loads them with LoadCredential=, exactly as
+#   haven-backup-upload.service does, and nothing it prints contains them.
+#
+#   Same account, credentials and hardening as the upload unit: no capability,
+#   no Docker, only the restic cache and the backup state directory writable.
+#   It is deliberately NOT retried (no Restart=): a refusal because the nightly
+#   backup is running, or an Object Lock denial, would only fail again. The
+#   exit code says which (see backup-forget-persona.sh); the result file
+#   /var/lib/haven-backup/forget-result says what happened to each persona.
+#
+# INSTALLED BY: install.sh in system mode (SYSTEM_UNITS), with the other system
+#   backup units. See backup/README.md, "Removing a persona from backups".
+# ---------------------------------------------------------------------------
+[Unit]
+Description=haven backup persona removal (rewrite and prune; credentials, no read privilege)
+Documentation=file:///opt/haven/backup/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=haven-backup
+Group=haven-backup
+
+ExecStart=/opt/haven/backup/backup.sh --forget-personas
+
+# The R2 credentials, in a private tmpfs only this unit can see.
+LoadCredential=r2.env:/etc/credstore/haven-backup/r2.env
+LoadCredential=repo-password:/etc/credstore/haven-backup/repo-password
+
+# StateDirectory holds the request, result and lock files (never the staging
+# tree, which this unit does not touch). CacheDirectory is RESTIC_CACHE_DIR.
+StateDirectory=haven-backup
+RuntimeDirectory=haven-backup
+CacheDirectory=haven-backup
+LogsDirectory=haven-backup
+Environment=HAVEN_ENV_FILE=/etc/haven/haven.env
+Environment=HAVEN_STACK_ENV_FILE=/etc/haven/haven.env
+Environment=HAVEN_BACKUP_MODE=system
+Environment=HAVEN_WORK_DIR=/var/lib/haven-backup
+Environment=RESTIC_CACHE_DIR=/var/cache/haven-backup
+
+# Prune is slow on a Pi, and it should yield to anything interactive.
+TimeoutStartSec=6h
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+
+# --- Hardening (same as the upload unit) ------------------------------------
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+InaccessiblePaths=-/run/docker.sock
+InaccessiblePaths=-/var/run/docker.sock
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# Outbound HTTPS to R2; AF_UNIX for journald and systemctl.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

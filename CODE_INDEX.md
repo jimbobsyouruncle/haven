@@ -420,6 +420,17 @@
 - cmd_unpause()
 - cmd_host_info()
 
+## backup/backup-forget-persona.sh
+- cleanup()
+- say()
+- event()
+- write_result()
+- finish()
+- valid_persona()
+- add_persona()
+- read_request_file()
+- run_restic()
+
 ## backup/backup.sh
 - path_within()
 - log()
@@ -1299,6 +1310,13 @@
 - own_real()
 - own_restore()
 - event()
+- mkfrepo()
+- frepo_lists()
+- forget_request()
+- run_forget()
+- no_leak()
+- bad_request()
+- forget_cli()
 
 ## scripts/test-bootstrap.sh
 - have()
