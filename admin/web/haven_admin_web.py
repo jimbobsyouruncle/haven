@@ -49,6 +49,8 @@ ROUTE_HOST = re.compile(r"[a-z][a-z0-9-]{0,62}")
 DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
 RESERVED_PERSONAS = ("backup", "canvas", "deploy", "hermes", "ollama", "webui")
 MAX_APPS = 16
+# Bulk disable and archive (#478): at most this many personas in one request. The agent checks again.
+MAX_BULK = 20
 JOB_ID = re.compile(r"[0-9a-f]{32}")
 # Double-submit CSRF token. __Host- means only admin.<TLS_DOMAIN> itself can
 # set it (Secure, Path=/, no Domain), so a persona app on a sibling subdomain
@@ -89,6 +91,12 @@ FORMS = {
     "/encrypt": ("encrypt_persona", frozenset({"csrf", "persona", "confirm", "typed"})),
     "/remove-plaintext": ("remove_persona_plaintext", frozenset({"csrf", "persona", "confirm", "typed"})),
 }
+# Bulk forms (#478), posted only from the /bulk confirmation page. The persona field repeats; archive
+# also sends one "typed.<persona>" field per persona. No password re-entry (owner decision, #492).
+FORMS["/bulk-disable"] = ("disable_persona", frozenset({"csrf", "persona", "confirm"}))
+FORMS["/bulk-archive"] = ("archive_persona", frozenset({"csrf", "persona", "confirm"}))
+BULK_PATHS = ("/bulk-disable", "/bulk-archive")
+BULK_ACTIONS = {"disable": "/bulk-disable", "archive": "/bulk-archive"}
 ENCRYPTION_PATHS = ("/encryption-enable", "/encrypt", "/remove-plaintext")
 ENCRYPTION_OPS = ("enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext")
 # Their jobs have no app links: turn-on has no persona, and remove-plaintext starts nothing.
@@ -190,11 +198,11 @@ def catalog_apps(result):
 # Form validation: the agent's own rules, applied before any write request.
 # --------------------------------------------------------------------------
 
-def parse_form(body):
+def parse_form(body, max_fields=MAX_APPS + 8):
     """Return {name: [values]} from an urlencoded body, or raise FormError."""
     try:
         pairs = urllib.parse.parse_qsl(body.decode("ascii"), keep_blank_values=True, strict_parsing=bool(body),
-                                       max_num_fields=MAX_APPS + 8, errors="strict")
+                                       max_num_fields=max_fields, errors="strict")
     except (UnicodeDecodeError, ValueError):
         raise FormError("The form could not be read.") from None
     fields = {}
@@ -259,6 +267,51 @@ def changed_apps(path, app, catalog, current):
             raise FormError("Pick apps only from the reviewed catalog, each once.")
         apps = kept + [app]
     return valid_apps(apps, catalog)
+
+
+class BulkMismatch(FormError):
+    """Typed names that do not match their personas. `wrong` lists the personas, never the typed text."""
+
+    def __init__(self, message, wrong):
+        super().__init__(message)
+        self.wrong = wrong
+
+
+def bulk_names(values):
+    """The selected personas, each validated, once, 1 to MAX_BULK of them; or FormError."""
+    if not values:
+        raise FormError("Select at least one persona.")
+    if len(values) > MAX_BULK:
+        raise FormError(f"Select at most {MAX_BULK} personas at a time.")
+    names = [valid_persona(value) for value in values]
+    if len(set(names)) != len(names):
+        raise FormError("Each persona can be selected once.")
+    return names
+
+
+def build_bulk_request(path, fields):
+    """The agent request for a bulk form, every value validated; or FormError (BulkMismatch for typed names)."""
+    archive = path == "/bulk-archive"
+    names = bulk_names(fields.get("persona"))
+    allowed = FORMS[path][1] | ({f"typed.{name}" for name in names} if archive else set())
+    if set(fields) - allowed:
+        raise FormError("The form has an unexpected field.")
+    if one(fields, "confirm") != "yes":
+        raise FormError("Confirm the change on its confirmation page.")
+    request = {"op": FORMS[path][0], "personas": names}
+    if archive:
+        # Never echo what was typed; name only the personas whose field is wrong.
+        wrong = [name for name in names if fields.get(f"typed.{name}") != [name]]
+        if wrong:
+            raise BulkMismatch("A typed name does not match its persona, so nothing was archived. "
+                               f"Check: {', '.join(wrong)}.", wrong)
+        request["confirms"] = list(names)
+    return request
+
+
+def request_names(fields):
+    """The persona names of a bulk form that already passed bulk_names."""
+    return list(fields.get("persona") or [])
 
 
 def build_request(path, fields, catalog, current=None):
@@ -359,9 +412,10 @@ def badge(text, tone):
 
 
 def dashboard_rows(personas):
+    """The Personas table. Each valid row has a checkbox for the bulk form around it (#478)."""
     if not personas:
         return '<p class="empty">No personas are declared yet. <a href="/create">Create persona</a>.</p>'
-    rows = []
+    rows, selectable = [], 0
     for entry in personas:
         name = entry.get("persona")
         if entry.get("error"):
@@ -375,17 +429,37 @@ def dashboard_rows(personas):
         apply_cell = badge(apply_text, apply_tone)
         if job_id:
             apply_cell = f'<a href="/job?id={e(job_id)}">{apply_cell}</a>'
+        valid = isinstance(name, str) and PERSONA_NAME.fullmatch(name) and name not in RESERVED_PERSONAS
         link = f'<a href="{e(persona_href(name))}">{e(name)}</a>' if name else e("(invalid)")
+        box = ""
+        if valid:
+            selectable += 1
+            box = (f'<input type="checkbox" name="persona" value="{e(name)}" '
+                   f'aria-label="{e(f"Select {name}")}">')
         rows.append(
-            f'<tr><td class="select"></td><th scope="row">{link}</th><td data-label="Apps">{e(apps)}</td>'
+            f'<tr><td class="select">{box}</td><th scope="row">{link}</th><td data-label="Apps">{e(apps)}</td>'
             f'<td data-label="Internet">{badge(internet, "ok" if internet == "off" else "warn")}</td>'
             f'<td data-label="State">{badge(state, tone)}</td>'
             f'<td data-label="Backup">{badge(entry.get("backup", "unknown"), "ok" if entry.get("backup") == "covered" else "warn")}</td>'
             f'<td data-label="Last apply">{apply_cell}</td></tr>')
-    return ('<table class="personas"><thead><tr><th scope="col"><span class="sr">Select</span></th>'
-            '<th scope="col">Persona</th><th scope="col">Apps</th>'
-            '<th scope="col">Internet</th><th scope="col">State</th><th scope="col">Backup</th>'
-            '<th scope="col">Last apply</th></tr></thead><tbody>' + "".join(rows) + "</tbody></table>")
+    # Shown only when script reveals it: select all is the one control that needs JavaScript.
+    head = ('<th scope="col"><input type="checkbox" data-select-all hidden aria-label="Select all personas">'
+            '<span class="sr">Select</span></th>')
+    table = (f'<table class="personas"><thead><tr>{head}'
+             '<th scope="col">Persona</th><th scope="col">Apps</th>'
+             '<th scope="col">Internet</th><th scope="col">State</th><th scope="col">Backup</th>'
+             '<th scope="col">Last apply</th></tr></thead><tbody>' + "".join(rows) + "</tbody></table>")
+    if not selectable:
+        return table
+    # A plain GET form to the confirmation page: it works with JavaScript off. Script only counts the
+    # selection and enables the buttons.
+    bar = ('<div class="bulkbar" role="group" aria-label="Actions for the selected personas">'
+           '<span data-selected-count aria-live="polite">Select personas, then choose an action.</span>'
+           '<button type="submit" name="action" value="disable">Disable</button>'
+           '<button type="submit" name="action" value="archive">Archive</button>'
+           '<button type="button" disabled aria-describedby="why-bulk-delete">Delete</button>'
+           '<span class="hint" id="why-bulk-delete">Coming with #410</span></div>')
+    return f'<form method="get" action="/bulk" data-bulk>{bar}{table}</form>'
 
 
 def persona_names(personas):
@@ -1033,6 +1107,55 @@ def listed(personas):
     return [p for p in personas if isinstance(p, dict)] if isinstance(personas, list) else []
 
 
+def render_bulk(domain, action, kept, notes, csrf, nav=(), error=None, wrong=()):
+    """GET /bulk: the confirmation for a bulk disable or archive. `kept` are the listed entries still eligible."""
+    names = [entry["persona"] for entry in kept]
+    parts = [banner_html(error)]
+    if notes:
+        parts.append('<ul class="notes">' + "".join(f"<li>{e(note)}</li>" for note in notes) + "</ul>")
+    if not names:
+        parts.append('<p class="empty">No selected persona can take this action.</p>'
+                     '<p><a href="/personas">Back to Personas</a></p>')
+        return page(domain, "Haven admin: confirm", "".join(parts), heading="Confirm", active="personas", personas=nav)
+    count = f"{len(names)} persona{'s' if len(names) != 1 else ''}"
+    fields = hidden("csrf", csrf) + hidden("confirm", "yes") + "".join(hidden("persona", name) for name in names)
+    if action == "disable":
+        parts.append(f'<h2>{e(f"Disable {count}?")}</h2><ul>{"".join(f"<li>{e(n)}</li>" for n in names)}</ul>'
+                     "<p>All of each persona's apps stop and their containers are removed. Each persona's data, "
+                     "including the files in <code>projects</code>, its identity and its network are kept. You can "
+                     "re-enable each from this console.</p><p><strong>Nothing is deleted.</strong> The batch runs as "
+                     "one job, one persona after another, and the job page shows each persona's result.</p>"
+                     f'<form method="post" action="/bulk-disable" class="panel">{fields}'
+                     f'<button type="submit">{e(f"Disable {count}")}</button> <a href="/personas">Cancel</a></form>')
+    else:
+        inputs = []
+        for name in names:
+            bad = name in wrong
+            inputs.append(
+                f'<p><label for="typed-{e(name)}">{e(f"Type {name} to archive it")}</label>'
+                f'<input id="typed-{e(name)}" name="typed.{e(name)}" required maxlength="26" autocomplete="off" '
+                f'autocapitalize="none" spellcheck="false" pattern="{e(name)}"'
+                f'{" aria-invalid=" + chr(34) + "true" + chr(34) if bad else ""}>'
+                f'{"<span class=" + chr(34) + "hint bad" + chr(34) + ">This name does not match.</span>" if bad else ""}</p>')
+        parts.append(
+            f'<h2>{e(f"Archive {count}?")}</h2>'
+            "<p>For each persona the stopped containers, browser route, network and firewall rules are removed, and "
+            "its Unix user and group too when they are exactly what provisioning created. Its data directory "
+            "and declaration move into a new root-only directory, <code>persona-archive/&lt;persona&gt;-&lt;UTC "
+            "time&gt;/</code> in the Haven data directory. The persona disappears from this console.</p>"
+            "<p><strong>No persona data is deleted.</strong> You can bring each back from <strong>Archived "
+            "personas</strong>.</p>"
+            "<p><strong>Backups still hold each persona's data</strong> until their retention expires, about six "
+            "months. Removing it from backups is an owner step on the host. See "
+            f'<a href="{e(ARCHIVE_GUIDE)}" target="_blank" rel="noopener noreferrer">Archive or restore a '
+            "persona</a> in the persona guide.</p>"
+            "<p>The batch runs as one job, one persona after another. The whole batch is refused unless every "
+            "name matches. A persona that fails does not stop the others.</p>"
+            f'<form method="post" action="/bulk-archive" class="panel">{fields}{"".join(inputs)}'
+            f'<p><button type="submit">{e(f"Archive {count}")}</button> <a href="/personas">Cancel</a></p></form>')
+    return page(domain, "Haven admin: confirm", "".join(parts), heading="Confirm", active="personas", personas=nav)
+
+
 def render_personas(domain, personas, error=None):
     """GET /personas: the table. Each name opens that persona's page."""
     return page(domain, "Haven admin: personas", f"{banner_html(error)}{dashboard_rows(personas)}",
@@ -1092,6 +1215,28 @@ def render_hub(domain, personas, error=None):
 </section>""", heading="Hub", active="hub", personas=names)
 
 
+def step_label(name):
+    """A step's label. A bulk job's steps are named <persona>/<step> (#478)."""
+    if isinstance(name, str) and "/" in name:
+        persona, _, step = name.partition("/")
+        if PERSONA_NAME.fullmatch(persona):
+            return f"{persona}: {STEP_LABELS.get(step, step)}"
+    return STEP_LABELS.get(name, name)
+
+
+def render_results(job):
+    """The per-persona results of a bulk job, or nothing."""
+    results = [r for r in job.get("results") or [] if isinstance(r, dict) and isinstance(r.get("persona"), str)
+               and PERSONA_NAME.fullmatch(r["persona"])]
+    if not results:
+        return ""
+    rows = "".join(f'<tr><th scope="row">{e(r["persona"])}</th><td data-label="Result">'
+                   f'{badge(r.get("state"), {"succeeded": "ok", "pending": "muted"}.get(r.get("state"), "bad"))}</td></tr>'
+                   for r in results)
+    return ('<table class="personas"><thead><tr><th scope="col">Persona</th><th scope="col">Result</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table>')
+
+
 def render_job(domain, job, entry=None, error=None, nav=()):
     """One job: each step's state and redacted output, and app links once done."""
     if not isinstance(job, dict):
@@ -1104,20 +1249,21 @@ def render_job(domain, job, entry=None, error=None, nav=()):
     failed = next((s for s in steps if s.get("state") == "failed"), None)
     parts = [f'<h2>{e(job.get("op"))} {e(persona or "")} {badge(state, tone)}</h2>']
     if failed is not None:
-        label = STEP_LABELS.get(failed.get("name"), failed.get("name"))
+        label = step_label(failed.get("name"))
         parts.append(f'<p class="banner" role="alert">Failed at step: {e(label)}. {e(job.get("message"))}</p>')
     elif job.get("message"):
         parts.append(f'<p>{e(job["message"])}</p>')
     if state == "running":
         parts.append('<p class="hint">This page refreshes every 2 seconds until the job ends.</p>')
+    parts.append(render_results(job))
     items = []
     for step in steps:
         step_state = step.get("state")
-        step_tone = {"succeeded": "ok", "running": "warn", "pending": "muted"}.get(step_state, "bad")
+        step_tone = {"succeeded": "ok", "running": "warn", "pending": "muted", "skipped": "muted"}.get(step_state, "bad")
         output = [line for line in step.get("output") or [] if isinstance(line, str)]
         detail = (f'<details{" open" if step_state == "failed" else ""}><summary>Output</summary>'
                   f'<pre>{e(chr(10).join(output))}</pre></details>' if output else "")
-        items.append(f'<li><strong>{e(STEP_LABELS.get(step.get("name"), step.get("name")))}</strong> '
+        items.append(f'<li><strong>{e(step_label(step.get("name")))}</strong> '
                      f'{badge(step_state, step_tone)}{detail}</li>')
     parts.append(f'<ol class="steps">{"".join(items)}</ol>')
     if job.get("op") == "doctor":
@@ -1132,7 +1278,20 @@ def render_job(domain, job, entry=None, error=None, nav=()):
     if state in ("succeeded", "failed") and job.get("op") in APPLY_OPS:
         parts.append('<p class="hint">The declaration is saved only after provision and reconcile succeed. '
                      'A failure before that leaves the previous working state in place.</p>')
-    if archived and state in ("succeeded", "failed"):
+    bulk = bool(job.get("results"))
+    if bulk and state in ("succeeded", "failed"):
+        # One result per persona is listed above. Say what the batch did and did not do.
+        if archived:
+            parts.append('<p>Each archived persona\'s data is in its own <code>persona-archive/&lt;persona&gt;-&lt;UTC '
+                         'time&gt;/</code> directory in the Haven data directory. No persona data was deleted. '
+                         'A persona that failed can be archived again: the archive resumes where it stopped.</p>'
+                         '<p class="hint">Backups still hold their data until their retention expires, about six '
+                         f'months. <a href="/archives">Rehydrate</a> from Archived personas, or <a href="{e(ARCHIVE_GUIDE)}" '
+                         'target="_blank" rel="noopener noreferrer">remove them from backups</a> as an owner step on the host.</p>')
+        else:
+            parts.append('<p>Each disabled persona keeps its data. Re-enable it from its page. A persona that '
+                         'failed may need another try: open its page to see its state.</p>')
+    elif archived and state in ("succeeded", "failed"):
         if state == "succeeded":
             parts.append(f'<p>{e(persona)} is archived. Its data is in <code>persona-archive/{e(persona)}-&lt;UTC '
                          'time&gt;/</code> in the Haven data directory. No persona data was deleted.</p>')
@@ -1149,9 +1308,9 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         else:
             parts.append('<p>The archive was left in place. Fix the cause and rehydrate it again: the restore '
                          'resumes where it stopped.</p>')
-    elif state == "succeeded" and job.get("op") == "disable_persona":
+    elif state == "succeeded" and job.get("op") == "disable_persona" and not bulk:
         parts.append(f'<p>{e(persona)} is disabled. Its data is kept. Re-enable it from the console.</p>')
-    elif state == "succeeded" and isinstance(entry, dict) and job.get("op") not in NO_APP_LINK_OPS:
+    elif state == "succeeded" and isinstance(entry, dict) and job.get("op") not in NO_APP_LINK_OPS and not bulk:
         tiles, _ = app_tiles(entry, domain)
         if "hermes" in (entry.get("apps") or []) and not entry.get("internet"):
             parts.append(HERMES_NOTE)
@@ -1803,6 +1962,69 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise AgentError("The admin agent sent an invalid response.")
         return [app for app in apps if isinstance(app, str) and APP_NAME.fullmatch(app)]
 
+    def bulk_page(self, action, names, error=None, status=200, wrong=()):
+        """The /bulk confirmation for `names` (already validated), each re-checked against the agent's list.
+
+        Unknown personas, and personas the action does not apply to, are left out with a note.
+        """
+        personas, error = self.read_list(error)
+        if not personas and error:
+            return self.personas_page(error, 502)
+        known = {p["persona"]: p for p in personas if isinstance(p.get("persona"), str) and not p.get("error")}
+        kept, notes = [], []
+        for name in names:
+            entry = known.get(name)
+            if entry is None:
+                notes.append(f"{name} was not found, so it was left out.")
+            elif action == "disable" and not entry.get("enabled"):
+                notes.append(f"{name} is already disabled, so it was left out.")
+            elif action == "archive" and entry.get("enabled"):
+                notes.append(f"{name} is enabled: disable it first. It was left out.")
+            else:
+                kept.append(entry)
+        if not kept and status == 200:
+            status = 400
+        nav = persona_names(personas)
+        token, csrf_cookie = self.csrf()
+        return self.respond(status, render_bulk(self.server.domain, action, kept, notes, token, nav, error, wrong),
+                            "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
+
+    def bulk_confirm(self, query):
+        """GET /bulk?action=...&persona=...: the confirmation page. Nothing changes."""
+        try:
+            params = urllib.parse.parse_qs(query, max_num_fields=MAX_BULK + 4, strict_parsing=bool(query))
+        except ValueError:
+            return self.personas_page(f"Select at most {MAX_BULK} personas at a time.", 400)
+        actions = params.get("action") or []
+        try:
+            if set(params) - {"action", "persona"} or len(actions) != 1:
+                raise FormError("Choose Disable or Archive on the Personas page.")
+            if actions[0] == "delete":
+                raise FormError("Delete is not available yet. It comes with #410.")
+            if actions[0] not in BULK_ACTIONS:
+                raise FormError("Choose Disable or Archive on the Personas page.")
+            names = bulk_names(params.get("persona"))
+        except FormError as error:
+            return self.personas_page(str(error), 400)
+        return self.bulk_page(actions[0], names)
+
+    def bulk_post(self, path, fields):
+        """POST /bulk-disable and /bulk-archive, after the Origin and CSRF checks. One agent request, one job."""
+        action = "disable" if path == "/bulk-disable" else "archive"
+        try:
+            request = build_bulk_request(path, fields)
+            result = self.agent(request)
+        except BulkMismatch as error:
+            return self.bulk_page(action, request_names(fields), str(error), 400, error.wrong)
+        except FormError as error:
+            return self.personas_page(str(error), 400)
+        except AgentError as failure:
+            return self.personas_page(str(failure), failure.status)
+        job_id = result.get("job") if isinstance(result, dict) else None
+        if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
+            return self.personas_page("The admin agent sent an invalid response.", 502)
+        return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
+
     def confirm(self, path, query):
         """GET on a disable or archive path: the confirmation page, nothing changes."""
         params = urllib.parse.parse_qs(query, max_num_fields=4)
@@ -1848,6 +2070,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.credential_set(parsed.query)
         if parsed.path in CONFIRM:
             return self.confirm(parsed.path, parsed.query)
+        if parsed.path == "/bulk":
+            return self.bulk_confirm(parsed.query)
         if parsed.path in ("/", "/status") and not parsed.query:
             return self.status_page()
         if parsed.path == "/persona":
@@ -1923,7 +2147,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if failure:
             return self.respond(*failure)
         try:
-            fields = parse_form(body)
+            fields = parse_form(body, 2 * MAX_BULK + 4 if path in BULK_PATHS else MAX_APPS + 8)
         except FormError as error:
             return self.respond(400, f"{error}\n")
         if not self.csrf_valid(fields):
@@ -1932,6 +2156,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if set(fields) != {"csrf"}:
                 return self.respond(400, "The form has an unexpected field.\n")
             return self.diagnostic()
+        if path in BULK_PATHS:
+            return self.bulk_post(path, fields)
         requested = None
         try:
             catalog, current = {}, None

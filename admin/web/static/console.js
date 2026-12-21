@@ -107,3 +107,27 @@ document.querySelectorAll("form[data-reauth]").forEach(function (form) {
       .catch(function () { fail("Could not reach the sign-in service."); });
   });
 });
+
+// Bulk actions on the Personas table (#478). The form is a plain GET and works without script;
+// this only counts the selection, enables the buttons and wires "select all".
+document.querySelectorAll("form[data-bulk]").forEach(function (form) {
+  var boxes = form.querySelectorAll("tbody input[name=persona]");
+  var all = form.querySelector("[data-select-all]");
+  var count = form.querySelector("[data-selected-count]");
+  var buttons = form.querySelectorAll("button[type=submit]");
+  function update() {
+    var n = Array.prototype.filter.call(boxes, function (b) { return b.checked; }).length;
+    count.textContent = n ? n + " selected" : "Select personas, then choose an action.";
+    buttons.forEach(function (b) { b.disabled = n === 0; });
+    if (all) { all.checked = n > 0 && n === boxes.length; all.indeterminate = n > 0 && n < boxes.length; }
+  }
+  boxes.forEach(function (b) { b.addEventListener("change", update); });
+  if (all) {
+    all.hidden = false;
+    all.addEventListener("change", function () {
+      boxes.forEach(function (b) { b.checked = all.checked; });
+      update();
+    });
+  }
+  update();
+});

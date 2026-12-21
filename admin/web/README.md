@@ -66,7 +66,11 @@ or verified on a host yet.
   - for `/disable`, `/app-disable`, `/archive` and `/restore`, `confirm=yes`, which only
     their confirmation page sends;
   - for `/archive`, a `typed` field exactly equal to the persona name. It is
-    sent to the agent as `confirm`, and the agent checks the match again.
+    sent to the agent as `confirm`, and the agent checks the match again;
+  - for `/bulk-disable` and `/bulk-archive` (#478), 1 to 20 distinct `persona` fields, each valid, and
+    for archive one `typed.<persona>` field per persona, each exactly equal to its persona. A wrong or
+    missing one refuses the whole batch before the agent is called, and the page names the personas
+    whose field is wrong without echoing what was typed. One agent request starts one job.
 - Caddy's `secure_headers` sends `Referrer-Policy: no-referrer`, which makes
   browsers send `Origin: null` on form posts. The console's pages therefore
   carry `<meta name="referrer" content="same-origin">`, so the console's own
@@ -192,6 +196,14 @@ style attribute is used.
   from the Personas page and appears under Archived personas. There is no backup
   removal in the console. Delete and secure delete are
   [#410](https://github.com/jimbobsyouruncle/haven/issues/410).
+- **Bulk disable and archive (#478).** The Personas table is a plain `GET` form to `/bulk`: a
+  checkbox in each valid row, a script-revealed select-all, and **Disable**, **Archive** and a
+  disabled **Delete** ("Coming with #410"). `GET /bulk?action=disable|archive&persona=...` changes
+  nothing: it refuses a hostile, duplicate, empty or over-20 selection, re-checks each name against
+  the agent's `list`, drops unknown personas (and, for archive, enabled ones; for disable, already
+  disabled ones) with a note, and asks for one typed name per persona on archive. No password
+  re-entry (owner decision, #492). The script in `static/console.js` only counts the selection and
+  enables the buttons.
 - **Archived personas (#445).** The sidebar item opens `/archives`: one row per
   archive from `list_archives` with the persona, archived time (UTC), size and an
   encrypted badge, or a designed empty state. **Rehydrate** links to a

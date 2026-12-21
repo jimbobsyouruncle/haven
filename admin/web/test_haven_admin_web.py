@@ -198,8 +198,8 @@ class ConsoleTests(unittest.TestCase):
             self.assertIn(f'<a href="/persona?name={name}">{name}</a>', body)
         self.assertIn("set_internet failed at 2026-12-17T10:00:00Z", body)
         self.assertIn("disabled", body)
-        # A first, empty column is kept for the checkboxes #478 adds.
-        self.assertEqual(body.count('<td class="select"></td>'), 3)
+        # Each valid row has a checkbox in its first cell (#478).
+        self.assertEqual(body.count('<td class="select"><input type="checkbox" name="persona" value='), 3)
         self.assertIn('<span class="sr">Select</span>', body)
         # The table holds no app tiles, forms or create form.
         for absent in ("assistant-files.example.test", 'action="/apps"', 'action="/create"'):
@@ -2414,6 +2414,236 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("Host readiness", page)
         self.assertIsNone(web.encryption_view("x"))
         self.assertIn("Encryption state unavailable", web.render_encryption(DOMAIN, None, TOKEN))
+
+    # bulk disable and archive (#478) ----------------------------------------
+
+    def bulk_agent(self):
+        self.personas(persona("one", apps=()), persona("two", apps=()), persona("live"), persona("three", apps=()))
+        self.agent.replies["disable_persona"] = {"ok": True, "result": {"job": JOB}}
+        self.agent.replies["archive_persona"] = {"ok": True, "result": {"job": JOB}}
+
+    def bulk_fields(self, names=("one", "two"), typed=None, extra=()):
+        fields = [("persona", n) for n in names] + [("confirm", "yes")]
+        fields += [(f"typed.{n}", n) for n in names] if typed is None else typed
+        return fields + list(extra)
+
+    def test_table_is_a_plain_get_form_with_checkboxes_and_a_disabled_delete(self):
+        self.bulk_agent()
+        self.personas(persona("one", apps=()), {"persona": "broken", "error": "unreadable"})
+        status, _, body = self.get("/personas")
+        self.assertEqual(status, 200)
+        self.assertIn('<form method="get" action="/bulk" data-bulk>', body)
+        self.assertIn('<input type="checkbox" name="persona" value="one" aria-label="Select one">', body)
+        self.assertEqual(body.count('name="persona"'), 1)  # the error row has no checkbox
+        self.assertIn("data-select-all hidden", body)
+        self.assertIn('<button type="submit" name="action" value="disable">Disable</button>', body)
+        self.assertIn('<button type="submit" name="action" value="archive">Archive</button>', body)
+        self.assertIn('<button type="button" disabled aria-describedby="why-bulk-delete">Delete</button>', body)
+        self.assertIn("Coming with #410", body)
+        self.assertNotIn('value="delete"', body)
+        # No persona has a checkbox when none is valid, and so there is no form.
+        self.personas({"persona": "broken", "error": "unreadable"})
+        _, _, body = self.get("/personas")
+        self.assertNotIn("data-bulk", body)
+
+    def test_bulk_page_lists_the_selection_and_drops_what_does_not_apply(self):
+        self.bulk_agent()
+        status, headers, body = self.get("/bulk?action=archive&persona=one&persona=live&persona=ghost&persona=two")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["cookies"])
+        for name in ("one", "two"):
+            self.assertIn(f'name="typed.{name}"', body)
+            self.assertIn(f'<input type="hidden" name="persona" value="{name}">', body)
+        self.assertEqual(body.count('name="typed.'), 2)
+        self.assertIn("live is enabled: disable it first. It was left out.", body)
+        self.assertIn("ghost was not found, so it was left out.", body)
+        self.assertIn('action="/bulk-archive"', body)
+        self.assertIn("Archive 2 personas", body)
+        self.assertIn("about six months", body)
+        self.assertNotIn("password", body.lower().replace("passwords", ""))
+        self.assertEqual(self.writes(), [])
+        status, _, body = self.get("/bulk?action=disable&persona=one&persona=live&persona=two")
+        self.assertEqual(status, 200)
+        self.assertIn("one is already disabled, so it was left out.", body)
+        self.assertIn('action="/bulk-disable"', body)
+        self.assertIn("Disable 1 persona?", body)
+        self.assertNotIn("typed.", body)  # no typed name for disable
+        self.assertEqual(self.writes(), [])
+
+    def test_bulk_page_refuses_hostile_empty_duplicate_and_oversize_selections(self):
+        self.bulk_agent()
+        many = "&".join(f"persona=p{i}" for i in range(21))
+        exactly = "&".join(f"persona=p{i}" for i in range(20))
+        for query in ("", "action=archive", "action=archive&persona=", "action=archive&persona=one&persona=one",
+                      f"action=archive&persona={urllib.parse.quote(HOSTILE)}", "action=archive&persona=../one",
+                      "action=archive&persona=hermes", "action=archive&persona=ONE", "action=archive&persona=one%0a",
+                      "action=nuke&persona=one", "action=delete&persona=one", "action=archive&action=disable&persona=one",
+                      "persona=one", "action=archive&persona=one&extra=1", f"action=archive&{many}",
+                      f"action=archive&{many}&{many}"):
+            status, _, body = self.get(f"/bulk?{query}")
+            self.assertEqual(status, 400, query)
+            self.assertIn('role="alert"', body, query)
+            self.assertNotIn("<script>alert", body)
+            self.assertNotIn("typed.", body)
+        # Exactly the cap is accepted as far as the console goes; unknown names are then dropped.
+        status, _, body = self.get(f"/bulk?action=archive&{exactly}")
+        self.assertEqual(status, 400)
+        self.assertIn("was not found", body)
+        self.assertEqual(self.writes(), [])
+
+    def test_bulk_archive_sends_one_validated_request(self):
+        self.bulk_agent()
+        status, headers, _ = self.post("/bulk-archive", self.bulk_fields())
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        self.assertEqual(self.writes(), [{"op": "archive_persona", "personas": ["one", "two"],
+                                          "confirms": ["one", "two"], "client": "192.0.2.7"}])
+        # No re-entry window is asked of the console or passed on (#492).
+        self.assertNotIn("reauth_until", self.writes()[0])
+        status, headers, _ = self.post("/bulk-archive", self.bulk_fields(["one"]), extra={"X-Haven-Reauth-Until": None})
+        self.assertEqual(status, 303)
+
+    def test_bulk_archive_refuses_a_wrong_typed_name_before_the_agent(self):
+        self.bulk_agent()
+        fields = self.bulk_fields(typed=[("typed.one", "one"), ("typed.two", "twp")])
+        status, _, body = self.post("/bulk-archive", fields)
+        self.assertEqual(status, 400)
+        self.assertEqual(self.writes(), [])
+        self.assertIn("Check: two.", body)
+        self.assertIn('aria-invalid="true"', body)
+        self.assertEqual(body.count('aria-invalid="true"'), 1)
+        self.assertNotIn("twp", body)  # the typed text is never echoed
+        for typed in ([("typed.one", "one")],                                   # a missing field
+                      [("typed.one", "one"), ("typed.two", "")],
+                      [("typed.one", "one"), ("typed.two", "Two")],
+                      [("typed.one", "two"), ("typed.two", "one")],             # swapped
+                      [("typed.one", "one"), ("typed.two", "two"), ("typed.two", "two")],
+                      [("typed.one", "one"), ("typed.two", HOSTILE)],
+                      [("typed", "one"), ("typed", "two")],                     # the single form's field
+                      []):
+            status, _, body = self.post("/bulk-archive", self.bulk_fields(typed=typed))
+            self.assertEqual(status, 400, typed)
+            self.assertNotIn("<script>alert", body)
+        self.assertEqual(self.writes(), [])
+
+    def test_bulk_posts_refuse_hostile_duplicate_empty_oversize_and_extra_fields(self):
+        self.bulk_agent()
+        many = [f"p{i}" for i in range(21)]
+        cap = [f"p{i}" for i in range(20)]
+        bad = [
+            ("empty", self.bulk_fields([], typed=[])),
+            ("duplicate", self.bulk_fields(["one", "one"], typed=[("typed.one", "one")])),
+            ("oversize", self.bulk_fields(many)),
+            ("path", self.bulk_fields(["../one"], typed=[("typed.../one", "../one")])),
+            ("reserved", self.bulk_fields(["hermes"])),
+            ("hostile", self.bulk_fields([HOSTILE], typed=[(f"typed.{HOSTILE}", HOSTILE)])),
+            ("no confirm", [("persona", "one"), ("typed.one", "one")]),
+            ("confirm no", [("persona", "one"), ("confirm", "no"), ("typed.one", "one")]),
+            ("extra field", self.bulk_fields(extra=[("secure", "yes")])),
+            ("extra typed", self.bulk_fields(extra=[("typed.three", "three")])),
+            ("apps", self.bulk_fields(extra=[("apps", "files")])),
+            ("repeated confirm", self.bulk_fields(extra=[("confirm", "yes")])),
+        ]
+        for name, fields in bad:
+            for path in ("/bulk-archive", "/bulk-disable"):
+                status, _, body = self.post(path, fields)
+                self.assertEqual(status, 400, (name, path))
+                self.assertNotIn("<script>alert", body, name)
+        self.assertEqual(self.writes(), [])
+        # The cap itself passes through to the agent.
+        status, _, _ = self.post("/bulk-disable", self.bulk_fields(cap, typed=[]))
+        self.assertEqual(status, 303)
+        self.assertEqual(self.writes()[-1]["personas"], cap)
+
+    def test_bulk_disable_sends_one_request_with_no_typed_names(self):
+        self.bulk_agent()
+        status, headers, _ = self.post("/bulk-disable", [("persona", "live"), ("persona", "one"), ("confirm", "yes")])
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        self.assertEqual(self.writes(), [{"op": "disable_persona", "personas": ["live", "one"], "client": "192.0.2.7"}])
+        # A typed field is not part of the disable form.
+        status, _, _ = self.post("/bulk-disable", [("persona", "live"), ("confirm", "yes"), ("typed.live", "live")])
+        self.assertEqual(status, 400)
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_bulk_posts_refuse_cross_origin_and_csrf_before_the_agent(self):
+        self.bulk_agent()
+        cases = {
+            "no origin": dict(origin=None), "null origin": dict(origin="null"),
+            "persona app origin": dict(origin="https://one-files.example.test"),
+            "http origin": dict(origin="http://admin.example.test"),
+            "suffix origin": dict(origin="https://admin.example.test.evil.test"),
+            "cross-site fetch": dict(extra={"Sec-Fetch-Site": "cross-site"}),
+            "no token": dict(token=None), "no cookie": dict(cookie=""), "wrong token": dict(token="u" * 43),
+        }
+        for path in ("/bulk-archive", "/bulk-disable"):
+            for name, kwargs in cases.items():
+                status, _, body = self.post(path, self.bulk_fields(), **kwargs)
+                self.assertEqual(status, 403, (path, name))
+                self.assertIn("Refused", body)
+        status, _, _ = self.post("/bulk-archive", self.bulk_fields(extra=[("csrf", TOKEN)]))
+        self.assertEqual(status, 403)
+        # A GET never changes anything, and the old single paths do not accept a list.
+        self.get("/bulk-archive")
+        self.assertEqual(self.agent.requests, [])
+
+    def test_bulk_agent_refusal_is_shown_not_followed(self):
+        self.bulk_agent()
+        self.agent.replies["archive_persona"] = {"ok": False, "error": "conflict",
+                                                 "message": "That persona is enabled. Disable it before archiving it."}
+        status, headers, body = self.post("/bulk-archive", self.bulk_fields())
+        self.assertEqual(status, 409)
+        self.assertNotIn("Location", headers)
+        self.assertIn("Disable it before archiving it.", body)
+        self.agent.replies["archive_persona"] = {"ok": True, "result": {"job": "nope"}}
+        status, _, _ = self.post("/bulk-archive", self.bulk_fields())
+        self.assertEqual(status, 502)
+
+    def bulk_job(self, op, states, message):
+        steps = []
+        for name, state in states:
+            steps.append({"name": f"{name}/{'archive' if op == 'archive_persona' else 'provision'}", "state": state, "output": []})
+        self.agent.replies["job"] = {"ok": True, "result": {
+            "id": JOB, "op": op, "persona": None, "personas": [n for n, _ in states], "state": "failed" if "failed" in
+            [s for _, s in states] else "succeeded", "created": "2026-12-20T10:00:00Z", "finished": "2026-12-20T10:01:00Z",
+            "message": message, "steps": steps,
+            "results": [{"persona": n, "state": s} for n, s in states]}}
+
+    def test_bulk_job_page_shows_each_persona_result(self):
+        self.bulk_job("archive_persona", [("one", "succeeded"), ("two", "failed"), ("three", "succeeded")],
+                      "2 of 3 personas completed.")
+        status, _, body = self.get(f"/job?id={JOB}")
+        self.assertEqual(status, 200)
+        self.assertIn('<th scope="row">one</th><td data-label="Result"><span class="badge ok">succeeded</span>', body)
+        self.assertIn('<th scope="row">two</th><td data-label="Result"><span class="badge bad">failed</span>', body)
+        self.assertIn("two: Remove containers, route and network", body)
+        self.assertIn("2 of 3 personas completed.", body)
+        self.assertIn("No persona data was deleted", body)
+        self.assertNotIn("status", [r.get("op") for r in self.agent.requests])  # no per-persona status fetch
+        self.bulk_job("disable_persona", [("one", "succeeded"), ("two", "succeeded")], "Completed.")
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn("Each disabled persona keeps its data", body)
+
+    def test_bulk_job_page_escapes_hostile_results(self):
+        self.bulk_job("archive_persona", [(HOSTILE, "<b>x</b>")], "x")
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertNotIn("<script>alert", body)
+        self.assertNotIn("<b>x</b>", body)
+
+    def test_bulk_pages_have_no_inline_script_or_style(self):
+        self.bulk_agent()
+        self.bulk_job("archive_persona", [("one", "succeeded")], "Completed.")
+        for path in ("/personas", "/bulk?action=archive&persona=one&persona=two", "/bulk?action=disable&persona=live",
+                     "/bulk?action=archive&persona=live", "/bulk?action=archive", f"/job?id={JOB}"):
+            _, _, body = self.get(path)
+            lowered = body.lower()
+            self.assertNotIn("<style", lowered, path)
+            self.assertNotRegex(lowered, r"<script(?![^>]*\bsrc=)", path)
+            self.assertNotRegex(lowered, r"\sstyle\s*=", path)
+            self.assertNotRegex(lowered, r"\son[a-z]+\s*=", path)
+        status, headers, _ = self.get("/personas")
+        self.assertIn("script-src 'self'; style-src 'self'", headers["Content-Security-Policy"])
+        script = (HERE / "static" / "console.js").read_text()
+        self.assertIn("form[data-bulk]", script)
+        self.assertNotIn("innerHTML", script)
 
 
 class ConfigTests(unittest.TestCase):
