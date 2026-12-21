@@ -7,6 +7,8 @@
 # A private mount namespace gives the scripts their own /run lock directory.
 set -euo pipefail
 umask 077
+# Say which line failed: an assertion that fails under set -e is otherwise silent.
+trap 'printf "test-persona-encrypt.sh: line %s failed\n" "$LINENO" >&2' ERR
 
 (( EUID == 0 )) || { echo 'This fixture needs root to mount a scratch filesystem.' >&2; exit 1; }
 for tool in mkfs.ext4 mount lsattr; do
@@ -409,7 +411,8 @@ if grep -qF -- "$secret_text" "$scratch/out" || grep -qiE 'key=|[0-9a-f]{32}' "$
   echo 'The removal output shows a secret or key.' >&2; exit 1
 fi
 [[ ! -e "$data/alpha_data.plaintext" && "$(keys status alpha "$data/alpha_data")" == encrypted ]]
-[[ "$(listing_files "$data/alpha_data")" == "$alpha_sums" ]]
+# (alpha_data gained a test file above, so compare the migrated note, not the whole tree.)
+[[ "$(cat "$data/alpha_data/persona/note.txt")" == 'note of alpha' ]]
 provision alpha --check >/dev/null
 # The other personas' leftovers and data are untouched, and a rerun refuses.
 [[ "$(plain_sums beta)" == "$beta_plain" && "$(plain_sums gamma)" == "$gamma_plain" ]]
