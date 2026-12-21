@@ -150,3 +150,27 @@ declaration shares the persona's `projects` directory with both apps.
 Quantum keeps its database and cache in the separately provisioned `files`
 directory, runs with the reserved persona UID/GID, and publishes no ports.
 [Published image](https://github.com/gtsteffaniak/filebrowser/pkgs/container/filebrowser/1630175613?tag=2.1.0-stable)
+
+## Amendment 2026-12-21 — mapped UIDs under `userns-remap` (#531)
+
+The owner chose Docker `userns-remap` ([ADR-0013](0013-rootless-container-runtime.md),
+option B) and accepted one daemon-wide mapped range. The text above is kept as
+written. It is read as follows once ADR-0013 is implemented; **nothing here is
+implemented or verified yet**, and until the cutover (ADR-0013 stage 4) the host
+UID/GID wording above applies unchanged.
+
+- **"Distinct, non-reused host UID/GID"** means a distinct, non-reused **mapped**
+  UID/GID inside the daemon's single subordinate range. The persona's reserved
+  UID/GID (100..999, `scripts/provision-persona.sh`) is its container ID, which
+  runs on the host as `<base>+uid`. Distinct and never reassigned still hold.
+  The account `haven-<persona>` and its reservation remain the record of the
+  ID but no longer own the files.
+- **Persona data children** (`<p>_data/<app>`) are owned by the mapped
+  UID/GID. The `<p>_data` parent stays `0:0:700`.
+- **Accepted cost.** There is one range for the whole daemon, not one host user
+  per persona. Isolation between personas is slightly less than with separate
+  host user IDs: it rests on distinct mapped IDs, modes and the unchanged
+  `0:0:700` parent, and a daemon-level compromise still reaches every persona.
+  The owner accepted this on 2026-12-21.
+- Route addresses derived from the persona UID (above) are expected to keep
+  using the reserved ID, which ADR-0013 leaves unchanged; stage 2 audits this.

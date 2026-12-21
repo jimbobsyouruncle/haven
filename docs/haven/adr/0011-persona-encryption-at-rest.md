@@ -391,3 +391,27 @@ while it is unlocked. Removing the units or tooling without doing so leaves
 encrypted personas locked after the next reboot. Rollback of the code therefore
 requires first copying each encrypted persona back to plaintext, or a restore
 from backup.
+
+## Amendment 2026-12-21 — ownership under `userns-remap` (#531)
+
+The owner chose Docker `userns-remap` ([ADR-0013](0013-rootless-container-runtime.md),
+option B) and accepted one daemon-wide mapped range. The text above is kept as
+written. Once ADR-0013 is implemented (**not yet; nothing here is verified**),
+it reads as follows. Before the cutover (ADR-0013 stage 4) it applies unchanged.
+
+- **Layout.** `<persona>_data` stays `root:root` `0700` and the `0:0:700`
+  checks, key store, archives and ledger are unchanged. The per-app children
+  that this ADR describes as `<uid>:<gid>` `0700` become `<base+uid>:<base+gid>`
+  `0700`, that is, owned by the mapped UID/GID, where `<base>` is the start of
+  the daemon's subordinate range. The reserved persona UID/GID is the container
+  ID.
+- **Keys and crypto-erase are unchanged.** fscrypt policy, key custody, boot
+  unlock and removal of the key are root-only host operations and do not depend
+  on file owners. Re-ownership runs only while the persona is stopped and its
+  key is loaded, because names are ciphertext while locked.
+- **Restore.** A restore creates fresh keys as before. Restoring snapshots taken
+  before the migration needs a mapping step (and the inverse after rollback),
+  and the restore rehearsal (ADR-0013 R9) is required before cutover. Snapshots
+  are not rewritten.
+- **Accepted cost** (decision of 2026-12-21): slightly less isolation between
+  personas than separate host user IDs, as recorded in ADR-0008's amendment.
