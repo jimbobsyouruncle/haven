@@ -2,6 +2,7 @@
 # Encrypt one existing persona in place as root (ADR-0011 migration, issue #417).
 #
 #   persona-encrypt.sh PERSONA
+#   persona-encrypt.sh PERSONA --remove-plaintext
 #
 # Opt-in and one persona at a time. Refuses unless the host marker
 # /etc/haven/persona-encryption exists. It stops the persona's apps, creates
@@ -12,8 +13,14 @@
 # <persona>_data.plaintext and the staging directory into place. It then runs
 # the provisioning check and reconciles the persona's apps.
 #
-# It never deletes the plaintext directory: it prints the owner command to do
-# that. A failure before the renames removes only the staging directory and its
+# Migration never deletes the plaintext directory: it prints the owner command
+# to do that. The separate --remove-plaintext form (issue #490, also run by the
+# admin console) deletes exactly <persona>_data.plaintext, and only when the
+# persona's data directory is encrypted with its key present, the provisioning
+# check passes, and the plaintext path is a real directory on the data
+# filesystem (no symlink, mount point or nested mount). It is a plain delete,
+# not a crypto-erase: data written before the migration may survive in flash
+# cells. A failure before the renames removes only the staging directory and its
 # new key, so a rerun starts clean. A failure after them keeps both directories
 # and a rerun repeats the check and the reconcile. It prints no file contents,
 # secrets or key material.
@@ -22,7 +29,12 @@ export LC_ALL=C
 umask 077
 
 die() { printf 'persona-encrypt: %s\n' "$*" >&2; exit 1; }
-(( $# == 1 )) || die "Usage: persona-encrypt.sh PERSONA"
+remove_plaintext=0
+case "$#:${2:-}" in
+  1:) ;;
+  2:--remove-plaintext) remove_plaintext=1 ;;
+  *) die "Usage: persona-encrypt.sh PERSONA [--remove-plaintext]" ;;
+esac
 persona="$1"
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/persona-reservations.sh
@@ -53,8 +65,11 @@ marker=/etc/haven/persona-encryption
 if [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 && -n "${HAVEN_PERSONA_ENCRYPTION:-}" ]]; then
   marker="$HAVEN_PERSONA_ENCRYPTION"
 fi
-[[ -f "$marker" && ! -L "$marker" && "$(stat -c '%u' -- "$marker")" == 0 ]] ||
-  die "Encryption is not enabled on this host: the root-owned marker $marker does not exist."
+# Removing a leftover needs the encrypted state, not the marker.
+if (( ! remove_plaintext )); then
+  [[ -f "$marker" && ! -L "$marker" && "$(stat -c '%u' -- "$marker")" == 0 ]] ||
+    die "Encryption is not enabled on this host: the root-owned marker $marker does not exist."
+fi
 
 # shellcheck source=scripts/lib/haven-env.sh
 source "$script_dir/lib/haven-env.sh"
@@ -83,8 +98,18 @@ declaration="$declarations/$persona.env"
   die "The persona has no root-controlled declaration $declaration matching its PERSONA_ID."
 
 # The same lock as the admin agent and deployment: no apply runs during the copy.
-exec {apply_lock}>/run/haven-persona-apply.lock
-flock -x -n "$apply_lock" || die "A persona apply is running. Try again when it finishes."
+# The admin agent already holds it and hands the descriptor down in
+# HAVEN_APPLY_LOCK_FD. The descriptor must be that very lock file, and locking it
+# again from this process succeeds only if nobody else holds it.
+lock_file=/run/haven-persona-apply.lock
+if [[ -n "${HAVEN_APPLY_LOCK_FD:-}" ]]; then
+  [[ "$HAVEN_APPLY_LOCK_FD" =~ ^([3-9]|[1-9][0-9]{1,3})$ && "/proc/self/fd/$HAVEN_APPLY_LOCK_FD" -ef "$lock_file" ]] ||
+    die "HAVEN_APPLY_LOCK_FD is not the persona apply lock."
+  flock -x -n "$HAVEN_APPLY_LOCK_FD" || die "A persona apply is running. Try again when it finishes."
+else
+  exec {apply_lock}>"$lock_file"
+  flock -x -n "$apply_lock" || die "A persona apply is running. Try again when it finishes."
+fi
 
 # A persona data directory: root:root 0700, no symlink, no mount point anywhere
 # inside, so the copy cannot cross into another filesystem.
@@ -139,6 +164,27 @@ stage_ours() {
   fi
   (( result == 0 || result == 3 )) && [[ "$word" == encrypted || "$word" == locked ]]
 }
+
+if (( remove_plaintext )); then
+  # Delete exactly "$aside", a path built from the validated name and the
+  # root-controlled data directory. Every refusal leaves it untouched.
+  exists "$aside" || die "Persona $persona has no plaintext copy to remove."
+  [[ ! -L "$aside" ]] || die "$aside is a symlink. Review it and remove it yourself."
+  [[ -d "$aside" ]] || die "$aside is not a directory. Review it and remove it yourself."
+  check_data "$aside"
+  exists "$state" || die "Persona $persona has no data directory: the plaintext copy is the only one."
+  check_data "$state"
+  [[ "$(dir_state "$state")" == encrypted ]] ||
+    die "Persona $persona is not encrypted with its key present. The plaintext copy stays."
+  "$script_dir/provision-persona.sh" "$persona" --check ||
+    die "The provisioning check failed. The plaintext copy stays."
+  step "removing the plaintext copy"
+  rm -rf --one-file-system -- "$aside"
+  ! exists "$aside" || die "Could not remove all of $aside. Run the command again."
+  sync -f -- "$data"
+  step "plaintext copy removed. This was a plain delete, not a crypto-erase: data written before the migration may still survive in flash cells."
+  exit 0
+fi
 
 if exists "$stage" && exists "$state"; then
   # A staging directory beside a data directory: left by an earlier run that

@@ -54,12 +54,19 @@ here is deployed or verified on a host yet.
 | `deploy_status` | read | none | `journalctl --output-fields=UNIT,JOB_RESULT,JOB_TYPE` for `haven-deploy@*.service`: the newest start job's commit, time and result. No log lines |
 | `backup_status` | read | none | The `event=backup_*` lines `doctor.sh` reads from `BACKUP_LOG`: latest result, last success, age and failures since, with doctor's 36 h / 7 day thresholds. No log text |
 | `reapply_routes` | write | optional `persona` | `persona-routes.sh [persona]` |
+| `encryption_status` | read | none | Fixed words only (#490): whether `python3-cryptography` imports, the two boot units are enabled, the data filesystem is ext4 with the `encrypt` feature (`findmnt`, then `dumpe2fs -h` on the device it names), `persona-keys.py device` says `programmed`, and the marker state (`present`, `absent`, `invalid`); and for each declared persona `persona-keys.py status` as `encrypted`, `unencrypted`, `locked`, `inconsistent` or `none` plus whether `<persona>_data.plaintext` exists. No key material, tool output or path is returned |
+| `enable_persona_encryption` | write | `phrase` (exactly `encrypt new personas`) | Refused (`conflict`) unless every readiness item passes and the marker is absent. Creates the empty root-owned `0644` marker with `install -m 0644 -o UID /dev/null MARKER`. No operation removes it |
+| `encrypt_persona` | write | `persona`, `confirm` | `persona-encrypt.sh PERSONA` only, for an `unencrypted` persona while the marker is a plain root-owned file (`conflict` otherwise). The apply lock is handed down as `HAVEN_APPLY_LOCK_FD`, which the script verifies. Long timeout (6 h) |
+| `remove_persona_plaintext` | write | `persona`, `confirm` | Needs an `encrypted` persona with a `<persona>_data.plaintext` and a passing `provision-persona.sh PERSONA --check` (`conflict` / `not_found`), then runs only `persona-encrypt.sh PERSONA --remove-plaintext`, which repeats every check and deletes exactly that directory. A plain delete, not a crypto-erase |
 
 Any request may also carry `client`, the browser address Caddy forwarded. It
 must be an IP address and is recorded only in the audit log.
 
 Disabling or re-enabling one app is `set_apps` with the new list (ADR-0009).
-No operation deletes persona data. Archiving moves it; backups still hold it
+The only operation that deletes persona data is `remove_persona_plaintext`, which deletes a verified
+plaintext copy of an already encrypted persona. None of the three encryption writes needs the re-entry
+window (owner decision on #492), none turns encryption off, and none runs `tune2fs` or touches the OTP key.
+Archiving moves data; backups still hold it
 until retention expires, and removing it from backups is an owner CLI step in
 [`persona-apps/GUIDE.md`](../../persona-apps/GUIDE.md#8-archive-or-restore-a-persona).
 The agent itself never runs Docker writes, Compose, Caddy or firewall commands. Restarting an app and app logs need the

@@ -41,14 +41,15 @@ or verified on a host yet.
   `list`, `catalog`, `status`, `job`, `deploy_status` and `backup_status`, the
   `doctor` read job, and the writes `create_persona`,
   `set_apps`, `set_internet`, `disable_persona`, `enable_persona` and
-  `archive_persona` and `restore_persona`, the read `list_archives`, and the secret operations `app_credential_reveal` and
+  `archive_persona` and `restore_persona`, the read `list_archives`, the read `encryption_status` and the writes
+  `enable_persona_encryption`, `encrypt_persona` and `remove_persona_plaintext` (#490), and the secret operations `app_credential_reveal` and
   `app_credential_reset` (FileBrowser's admin password, behind the password
   re-entry window), each
   with the browser address Caddy forwarded as `client` for the audit log.
 - `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps`,
   `/internet`, `/enable`, `/disable`, `/app-enable`, `/app-disable` and
   `/archive`, `/restore` (rehydrate an archive; no re-entry window, by the owner's decision), `/credential-reveal`, `/credential-reset`, `/credential-set` (typed password; a form on `GET /credential-set`, linked after an apply that leaves `files` enabled; these four need an open
-  re-entry window and answer with the password page, never a redirect), and `/doctor` (a read job, with only the CSRF field). Every
+  re-entry window and answer with the password page, never a redirect), and `/doctor` (a read job, with only the CSRF field), and `/encryption-enable`, `/encrypt` and `/remove-plaintext` (#490: each from its confirmation page with the typed phrase or persona name; no re-entry window, by the owner's decision on #492). Every
   other method gets `405`. Before anything reaches the agent, a `POST` must
   have:
   - an `Origin` that equals `https://admin.<TLS_DOMAIN>` exactly, and no
@@ -202,6 +203,20 @@ style attribute is used.
   name that is not in the agent's list, and the agent refuses it again. Restore
   deletes nothing, so the owner decided it needs no password re-entry. **Delete
   permanently** is shown disabled with "Coming with #410".
+- **Encryption (#490).** The sidebar item opens `/encryption`: host readiness from
+  the read `encryption_status` (fixed words: `python3-cryptography`, the two boot units, the ext4
+  `encrypt` feature, the device key and the marker), then one row per persona with its state
+  (`encrypted`, `unencrypted`, `locked`, `inconsistent` or `none`) and whether a
+  `<persona>_data.plaintext` leftover exists. `tune2fs -O encrypt` and the OTP key are owner-only
+  host steps: the page shows their state and the written instructions with a link to #389, and has
+  **no button for either**. The page itself has no form. **Turn on encryption for new personas**
+  (`GET /encryption-enable`, then `POST` with the typed phrase `encrypt new personas`) appears only when every
+  machine-checkable item passes and the marker is absent; its confirmation page lists the two owner checks the
+  host cannot verify. **Encrypt** (`/encrypt?persona=NAME`) appears only for an `unencrypted` persona while the
+  marker exists and warns that its apps stop during the copy. **Remove plaintext copy**
+  (`/remove-plaintext?persona=NAME`) appears only for an `encrypted` persona with a leftover and repeats the
+  flash-cell caveat. Each POST needs the Origin and CSRF checks and a typed phrase or name, and becomes an agent
+  job under the apply lock. There is **no turn-off**. The console refuses and the agent refuses again.
 - **Job view.** Each change becomes one agent job (provision, reconcile, then
   routes and Caddy reload) at `/job?id=<id>`. The page refreshes while the
   job runs, shows each step's state and redacted output, names the step that

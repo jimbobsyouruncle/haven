@@ -312,4 +312,114 @@ provision delta --check >/dev/null
 encrypt beta >/dev/null
 [[ "$(keys status beta "$data/beta_data")" == encrypted && -d "$data/beta_data.plaintext" ]]
 
+# --- encrypt.sh PERSONA --remove-plaintext (#490) ---------------------------
+# Every refusal leaves the plaintext leftover intact. alpha, beta, gamma and
+# delta are encrypted and each has a leftover directory beside it.
+plain_sums() { listing_files "$data/$1_data.plaintext"; }
+alpha_plain="$(plain_sums alpha)"
+reject Usage encrypt alpha --remove
+reject Usage encrypt alpha --remove-plaintext extra
+reject Usage encrypt alpha --remove-plaintext --remove-plaintext
+for name in canvas Alpha ../alpha backup; do reject 'persona name' encrypt "$name" --remove-plaintext; done
+reject 'declaration' encrypt nobody --remove-plaintext
+reject 'no plaintext copy' encrypt zed --remove-plaintext
+
+# An unencrypted persona (made before the marker exists) keeps its leftover.
+rm -- "$HAVEN_PERSONA_ENCRYPTION"
+fixture_persona eps
+install -m 0600 /dev/null "$HAVEN_PERSONA_ENCRYPTION"
+[[ "$(keys status eps "$data/eps_data")" == unencrypted ]]
+mkdir -m 0700 "$data/eps_data.plaintext"
+printf 'keep\n' > "$data/eps_data.plaintext/keep"
+reject 'not encrypted' encrypt eps --remove-plaintext
+[[ "$(cat "$data/eps_data.plaintext/keep")" == keep && -d "$data/eps_data" ]]
+
+# A locked persona (key not present after a remount) keeps its leftover.
+umount -- "$data"
+mount -o loop -- "$scratch/fs.img" "$data"
+[[ "$(keys status alpha "$data/alpha_data" || true)" == locked ]]
+reject 'not encrypted' encrypt alpha --remove-plaintext
+[[ "$(plain_sums alpha)" == "$alpha_plain" ]]
+keys unlock "$data" >/dev/null
+[[ "$(keys status alpha "$data/alpha_data")" == encrypted ]]
+
+# A symlink is never followed or removed.
+mkdir -m 0700 "$scratch/decoy"
+printf 'decoy\n' > "$scratch/decoy/file"
+mv -T -- "$data/delta_data.plaintext" "$scratch/delta.plain"
+ln -s "$scratch/decoy" "$data/delta_data.plaintext"
+reject 'symlink' encrypt delta --remove-plaintext
+[[ -L "$data/delta_data.plaintext" && "$(cat "$scratch/decoy/file")" == decoy ]]
+rm -- "$data/delta_data.plaintext"
+mv -T -- "$scratch/delta.plain" "$data/delta_data.plaintext"
+# A regular file at that path is refused too.
+mv -T -- "$data/beta_data.plaintext" "$scratch/beta.plain"
+printf 'file\n' > "$data/beta_data.plaintext"
+reject 'not a directory' encrypt beta --remove-plaintext
+rm -- "$data/beta_data.plaintext"
+mv -T -- "$scratch/beta.plain" "$data/beta_data.plaintext"
+
+# A mount point at the leftover, or inside it, is refused and nothing is removed.
+beta_plain="$(plain_sums beta)"
+mount -t tmpfs -o mode=0700 tmpfs "$data/beta_data.plaintext"
+printf 'inside\n' > "$data/beta_data.plaintext/inside"
+reject 'mount point' encrypt beta --remove-plaintext
+[[ "$(cat "$data/beta_data.plaintext/inside")" == inside ]]
+umount -- "$data/beta_data.plaintext"
+[[ "$(plain_sums beta)" == "$beta_plain" ]]
+gamma_plain="$(plain_sums gamma)"
+mkdir "$data/gamma_data.plaintext/projects/nested"
+mount -t tmpfs tmpfs "$data/gamma_data.plaintext/projects/nested"
+printf 'inside\n' > "$data/gamma_data.plaintext/projects/nested/inside"
+reject 'mount point' encrypt gamma --remove-plaintext
+[[ "$(cat "$data/gamma_data.plaintext/projects/nested/inside")" == inside ]]
+umount -- "$data/gamma_data.plaintext/projects/nested"
+rmdir -- "$data/gamma_data.plaintext/projects/nested"
+[[ "$(plain_sums gamma)" == "$gamma_plain" ]]
+
+# A persona that fails the provisioning check keeps its leftover.
+delta_plain="$(plain_sums delta)"
+mv -T -- "$data/delta_data/projects" "$scratch/delta.projects"
+reject 'provisioning check failed' encrypt delta --remove-plaintext
+[[ "$(plain_sums delta)" == "$delta_plain" ]]
+mv -T -- "$scratch/delta.projects" "$data/delta_data/projects"
+provision delta --check >/dev/null
+
+# The apply lock: a lock held by someone else refuses; an inherited descriptor
+# must be the lock file itself.
+exec {held}>/run/haven-persona-apply.lock
+exec {mine}>/run/haven-persona-apply.lock
+flock -x "$held"
+reject 'apply is running' encrypt alpha --remove-plaintext
+# An inherited descriptor cannot take a lock another descriptor holds.
+HAVEN_APPLY_LOCK_FD=$mine reject 'apply is running' encrypt alpha --remove-plaintext
+HAVEN_APPLY_LOCK_FD=2 reject 'not the persona apply lock' encrypt alpha --remove-plaintext
+HAVEN_APPLY_LOCK_FD=x reject 'not the persona apply lock' encrypt alpha --remove-plaintext
+exec {other}>"$scratch/other.lock"
+HAVEN_APPLY_LOCK_FD=$other reject 'not the persona apply lock' encrypt alpha --remove-plaintext
+[[ "$(plain_sums alpha)" == "$alpha_plain" ]]
+exec {held}>&- {other}>&-
+
+# Success: only alpha's leftover is removed, and its output says what it was.
+beta_state="$(listing "$data/beta_data")"
+HAVEN_APPLY_LOCK_FD=$mine encrypt alpha --remove-plaintext > "$scratch/out" 2>&1
+exec {mine}>&-
+grep -qF 'plain delete, not a crypto-erase' "$scratch/out"
+if grep -qF -- "$secret_text" "$scratch/out" || grep -qiE 'key=|[0-9a-f]{32}' "$scratch/out"; then
+  echo 'The removal output shows a secret or key.' >&2; exit 1
+fi
+[[ ! -e "$data/alpha_data.plaintext" && "$(keys status alpha "$data/alpha_data")" == encrypted ]]
+[[ "$(listing_files "$data/alpha_data")" == "$alpha_sums" ]]
+provision alpha --check >/dev/null
+# The other personas' leftovers and data are untouched, and a rerun refuses.
+[[ "$(plain_sums beta)" == "$beta_plain" && "$(plain_sums gamma)" == "$gamma_plain" ]]
+[[ "$(plain_sums delta)" == "$delta_plain" && "$(listing "$data/beta_data")" == "$beta_state" ]]
+[[ "$(cat "$data/eps_data.plaintext/keep")" == keep ]]
+reject 'no plaintext copy' encrypt alpha --remove-plaintext
+# Removal does not need the marker.
+rm -- "$HAVEN_PERSONA_ENCRYPTION"
+encrypt beta --remove-plaintext >/dev/null
+[[ ! -e "$data/beta_data.plaintext" && "$(keys status beta "$data/beta_data")" == encrypted ]]
+install -m 0600 /dev/null "$HAVEN_PERSONA_ENCRYPTION"
+
 printf 'Persona migration fixtures passed.\n'
