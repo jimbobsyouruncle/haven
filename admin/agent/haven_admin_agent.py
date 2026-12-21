@@ -63,6 +63,7 @@ RESERVED_PERSONAS = frozenset({"backup", "deploy", "hermes", "ollama", "webui", 
 APP_NAME = re.compile(r"[a-z][a-z0-9-]{0,15}")
 RESERVED_APPS = frozenset({"persona", "projects"})
 JOB_ID = re.compile(r"[0-9a-f]{32}")
+COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 # Archive directory names, as persona-archive.sh creates them (#445): <persona>-<UTC time>.
 ARCHIVE_NAME = re.compile(r"([a-z][a-z0-9-]{0,25})-([0-9]{8})T([0-9]{6})Z")
 # One line of persona-restore.sh --list: name, persona, UTC time, bytes, encrypted.
@@ -101,6 +102,9 @@ _SECRET_ASSIGN = re.compile(
 _BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}")
 _LONG_SECRETISH = re.compile(r"\b(?=[A-Za-z0-9+/_=-]*[0-9])(?=[A-Za-z0-9+/_=-]*[A-Za-z])[A-Za-z0-9+/_=-]{32,}\b")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+# Credentials embedded in a URL (scheme://user:secret@host) and PEM private key headers.
+_URL_CREDENTIAL = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@")
+_PEM_PRIVATE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
 class Refused(Exception):
@@ -110,6 +114,7 @@ class Refused(Exception):
 def redact(raw, max_bytes=MAX_OUTPUT_BYTES, max_lines=MAX_OUTPUT_LINES):
     """Mask secret-shaped values in bounded script output; return its last lines."""
     text = _CONTROL.sub("", raw[-max_bytes:].decode("utf-8", errors="replace"))
+    text = _PEM_PRIVATE.sub("<redacted>", _URL_CREDENTIAL.sub(lambda m: m.group(1) + "<redacted>@", text))
     text = _BEARER.sub(lambda m: m.group(1) + " <redacted>", text)
     text = _SECRET_ASSIGN.sub(lambda m: m.group(1) + m.group(2) + "<redacted>", text)
     return _LONG_SECRETISH.sub("<redacted>", text).splitlines()[-max_lines:]
@@ -152,30 +157,43 @@ class Config:
         # One doctor run at a time, on its own lock so it never blocks persona changes.
         doctor_lock = more.pop("doctor_lock_path", None)
         self.doctor_lock_path = Path(doctor_lock) if doctor_lock else self.lock_path.with_name("haven-admin-doctor.lock")
+        # One manual backup start at a time, on its own lock (#429).
+        backup_lock = more.pop("backup_lock_path", None)
+        self.backup_lock_path = Path(backup_lock) if backup_lock else self.lock_path.with_name("haven-admin-backup.lock")
+        # HAVEN_LOG_DIR/deploy holds <sha>.log, the deploy unit's run logs (deploy_log, #429).
+        deploy_log_dir = more.pop("deploy_log_dir", None)
+        self.deploy_log_dir = Path(deploy_log_dir) if deploy_log_dir else None
         if more:
             raise TypeError("unknown Config option")
         # UID 0 is the CLI; the admin UID, when configured, is the web console.
         self.allowed_uids = {0} | ({self.admin_uid} if self.admin_uid is not None else set())
 
 
-def resolve_layout(app_dir):
-    """Resolve HAVEN_DATA_DIR and BACKUP_LOG with the one shared resolver."""
+def _resolve(app_dir, names):
+    """Resolve the named settings with the one shared resolver. Values only, absolute paths."""
     lib = Path(app_dir) / "scripts/lib/haven-env.sh"
+    script = 'set -e; source "$1"; shift; for n in "$@"; do printf "%s\\0" "${!n}"; done'
     out = subprocess.run(
-        ["bash", "-c", 'set -e; source "$1"; printf "%s\\0%s\\0" "$HAVEN_DATA_DIR" "$BACKUP_LOG"',
-         "haven-env", str(lib)],
+        ["bash", "-c", script, "haven-env", str(lib), *names],
         env={"PATH": CLEAN_PATH, "LC_ALL": "C"}, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=True,
     ).stdout.decode()
-    data_dir, backup_log = out.split("\0")[:2]
-    if not data_dir.startswith("/") or not backup_log.startswith("/"):
+    values = out.split("\0")[:len(names)]
+    if len(values) != len(names) or not all(value.startswith("/") for value in values):
         raise RuntimeError("haven-env.sh did not resolve absolute paths")
+    return values
+
+
+def resolve_layout(app_dir):
+    """Resolve HAVEN_DATA_DIR and BACKUP_LOG with the one shared resolver."""
+    data_dir, backup_log = _resolve(app_dir, ("HAVEN_DATA_DIR", "BACKUP_LOG"))
     return data_dir, backup_log
 
 
 def config_from_environment():
     app_dir = os.environ.get("HAVEN_ADMIN_APP_DIR") or str(Path(__file__).resolve().parents[2])
     data_dir, backup_log = resolve_layout(app_dir)
+    (log_dir,) = _resolve(app_dir, ("HAVEN_LOG_DIR",))
 
     def optional_id(name):
         value = os.environ.get(name, "")
@@ -193,6 +211,7 @@ def config_from_environment():
         data_dir=data_dir,
         lock_path="/run/haven-persona-apply.lock",
         backup_log=backup_log,
+        deploy_log_dir=os.path.join(log_dir, "deploy"),
         admin_uid=optional_id("HAVEN_ADMIN_UID"),
         admin_gid=optional_id("HAVEN_ADMIN_GID"),
     )
@@ -280,6 +299,11 @@ def make_validators(cfg):
             raise Refused("invalid_field", "Use 24 to 64 letters, digits, hyphens or underscores.")
         return value
 
+    def sha(value):
+        if not isinstance(value, str) or not COMMIT_SHA.fullmatch(value):
+            raise Refused("invalid_field", "Use a full 40-character lowercase commit SHA.")
+        return value
+
     def phrase(value):
         # The exact words the owner typed to turn encryption on for new personas.
         if not isinstance(value, str) or value != ENABLE_PHRASE:
@@ -301,7 +325,7 @@ def make_validators(cfg):
         # The archive name the owner typed. parse_request also requires it to equal archive.
         return archive(value)
 
-    return {"phrase": phrase, "password": password, "confirm_archive": confirm_archive, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
+    return {"sha": sha, "phrase": phrase, "password": password, "confirm_archive": confirm_archive, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
             "app": credential_app, "archive": archive, "personas": bulk(valid_persona), "confirms": bulk(confirm)}
 
 
@@ -328,6 +352,10 @@ OPERATIONS = {
     "deploy_status": ("read", frozenset(), frozenset()),
     "backup_status": ("read", frozenset(), frozenset()),
     "reapply_routes": ("write", frozenset({"persona"}), frozenset()),
+    # ADR-0009 "Starting a backup and reading the deploy log" (#429). backup_run takes no field: it
+    # starts the one fixed system backup unit. deploy_log takes one validated 40-hex commit SHA.
+    "backup_run": ("backup", frozenset(), frozenset()),
+    "deploy_log": ("read", frozenset({"sha"}), frozenset({"sha"})),
     # ADR-0009 "Persona encryption from the console" (#490). The read returns fixed words
     # only. The writes need the typed phrase or persona name, and by the owner's decision
     # (#492) no password re-entry: none is in FRESH_OPS. No operation turns encryption off,
@@ -819,6 +847,77 @@ def deploy_status(cfg):
     return status
 
 
+DEPLOY_LOG_MAX_BYTES = MAX_OUTPUT_BYTES
+
+
+def _safe_node(cfg, fd, want_dir):
+    """Raise Refused unless fd is a root-owned, not group or world writable directory or single-link regular file."""
+    st = os.fstat(fd)
+    kind_ok = stat.S_ISDIR(st.st_mode) if want_dir else (stat.S_ISREG(st.st_mode) and st.st_nlink == 1)
+    if not kind_ok or st.st_uid != cfg.owner_uid or stat.S_IMODE(st.st_mode) & 0o022:
+        raise Refused("unsafe", "The deploy log is not safe to read.")
+    return st
+
+
+def deploy_log(cfg, sha):
+    """The redacted tail of <deploy log dir>/<sha>.log: at most 200 lines and 64 KiB. Never stored.
+
+    sha is already a validated 40-hex string, so no request text reaches a path. Nothing is
+    followed: every component is opened O_NOFOLLOW, and the file must be a root-owned regular file.
+    """
+    if cfg.deploy_log_dir is None or not COMMIT_SHA.fullmatch(sha):
+        raise Refused("unavailable", "The deploy log directory is not configured.")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    parent = cfg.deploy_log_dir.parent
+    fds = []
+    try:
+        try:
+            # The log root and the deploy directory below it, never through a link.
+            fds.append(os.open(parent, flags | os.O_DIRECTORY))
+            _safe_node(cfg, fds[-1], True)
+            fds.append(os.open(cfg.deploy_log_dir.name, flags | os.O_DIRECTORY, dir_fd=fds[-1]))
+            _safe_node(cfg, fds[-1], True)
+            fds.append(os.open(f"{sha}.log", flags | os.O_NONBLOCK, dir_fd=fds[-1]))
+        except FileNotFoundError:
+            raise Refused("not_found", "There is no deploy log for that commit.") from None
+        except OSError:
+            raise Refused("unsafe", "The deploy log is not safe to read.") from None
+        size = _safe_node(cfg, fds[-1], False).st_size
+        start = max(0, size - DEPLOY_LOG_MAX_BYTES)
+        raw = os.pread(fds[-1], DEPLOY_LOG_MAX_BYTES, start)
+    finally:
+        for fd in fds:
+            os.close(fd)
+    if start:
+        # The cut usually lands inside a line: drop that partial first line.
+        raw = raw.split(b"\n", 1)[1] if b"\n" in raw else b""
+    lines = redact(raw)
+    # Masking can lengthen a line, so bound the answer again.
+    while lines and sum(len(line.encode()) + 1 for line in lines) > DEPLOY_LOG_MAX_BYTES:
+        lines.pop(0)
+    return {"sha": sha, "lines": lines, "truncated": bool(start) or len(lines) >= MAX_OUTPUT_LINES}
+
+
+# The fixed system-mode backup units (#429): capture starts upload on success (OnSuccess=). The
+# agent starts only the first and never reads the backup credentials the upload unit loads.
+BACKUP_UNITS = ("haven-backup-capture.service", "haven-backup-upload.service")
+BACKUP_BUSY_STATES = frozenset({"active", "activating", "reloading", "deactivating"})
+UNIT_PROPERTY = re.compile(r"(LoadState|ActiveState)=([a-z-]{1,24})")
+
+
+def check_backup_units(cfg):
+    """Refuse unless both backup units are installed (system mode) and neither is running."""
+    for unit in BACKUP_UNITS:
+        rc, out = run(cfg, cfg.systemctl + ["--system", "show", "--property=LoadState,ActiveState", unit],
+                      timeout=READ_TIMEOUT)
+        state = dict(UNIT_PROPERTY.findall(out.decode("utf-8", errors="replace"))) if rc == 0 else {}
+        if state.get("LoadState") != "loaded":
+            raise Refused("unavailable", "The system backup units are not installed on this host "
+                                         "(per-user backup mode cannot be started from the console).")
+        if state.get("ActiveState") in BACKUP_BUSY_STATES or "ActiveState" not in state:
+            raise Refused("busy", "A backup is already running. Try again when it finishes.")
+
+
 DOCTOR_ENV = {"PATH": CLEAN_PATH, "LC_ALL": "C", "HOME": "/root"}
 DOCTOR_ITEM = re.compile(r"  ([✓!✗]) (\S.*)")
 DOCTOR_COUNTS = re.compile(r"\s+(\d+) passed\s+(\d+) warning\(s\)\s+(\d+) failure\(s\)")
@@ -1055,6 +1154,9 @@ class Agent:
                     record["result"] = "accepted"
                     self.audit(record)
                     response = {"ok": True, "result": self.credential(op, args)}
+                elif kind == "backup":
+                    # start_backup audits the accepted request before the unit is started.
+                    return self.start_backup(record)
                 elif kind == "doctor":
                     # start_doctor audits the accepted request before the job starts.
                     return self.start_doctor(op, args, record)
@@ -1093,6 +1195,8 @@ class Agent:
             return deploy_status(self.cfg)
         if op == "backup_status":
             return backup_status(self.cfg)
+        if op == "deploy_log":
+            return deploy_log(self.cfg, args["sha"])
         if op == "encryption_status":
             return encryption_status(self.cfg)
         if op == "job":
@@ -1181,6 +1285,37 @@ class Agent:
         done = [dict(each) for each in records]
         threading.Thread(target=self.run_job, args=(job, plan, lock, done), daemon=True).start()
         return {"ok": True, "result": {"job": job["id"]}}
+
+    def start_backup(self, record):
+        """Start the fixed capture unit without waiting, one at a time.
+
+        Takes the persona-change lock and its own lock, both without waiting, so it cannot
+        overlap a persona change or a second request. Refuses while the nightly (or any)
+        backup is running. One audit line, written before the unit starts; fail closed.
+        """
+        persona_lock = try_lock(self.cfg.lock_path)
+        if persona_lock is None:
+            raise Refused("busy", "Another persona change is running. Try again later.")
+        try:
+            backup_lock = try_lock(self.cfg.backup_lock_path)
+            if backup_lock is None:
+                raise Refused("busy", "A backup is already being started. Try again later.")
+            try:
+                check_backup_units(self.cfg)
+                record["result"] = "accepted"
+                self.audit(record)
+                # Fixed argv, no arguments from the request. --no-block returns once systemd has
+                # queued the job; the capture unit then runs with its own sandbox and the upload
+                # unit gets the credentials through LoadCredential=, never through this agent.
+                rc, _ = run(self.cfg, self.cfg.systemctl + ["--system", "start", "--no-block", BACKUP_UNITS[0]],
+                            timeout=READ_TIMEOUT)
+            finally:
+                os.close(backup_lock)
+        finally:
+            os.close(persona_lock)
+        if rc != 0:
+            return {"ok": False, "error": "failed", "message": "systemd could not start the backup."}
+        return {"ok": True, "result": {"started": True}}
 
     def start_doctor(self, op, args, record):
         """Run doctor.sh as a job, one at a time on its own lock; refuse a second run."""

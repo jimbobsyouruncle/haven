@@ -38,7 +38,7 @@ JOB = "0123456789abcdef0123456789abcdef"
 WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disable_persona", "enable_persona",
           "archive_persona", "restore_persona", "doctor", "app_credential_reveal", "app_credential_reset",
           "app_credential_set", "enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext",
-          "delete_persona"}
+          "delete_persona", "backup_run"}
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
     "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
@@ -1517,7 +1517,96 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn(f'name="csrf" value="', body)
         self.assertTrue(any(c.startswith("__Host-haven_admin_csrf=") for c in headers["cookies"]))
         self.assertEqual([r["op"] for r in self.agent.requests], ["list", "deploy_status", "backup_status"])
-        self.assertNotIn("Start a backup", body)
+        self.assertIn('<a href="/backup-run">Start a backup</a>', body)
+        self.assertIn('<a href="/deploy-log">Show the deploy log</a>', body)
+
+    # backup_run and deploy_log (#429) -------------------------------------
+
+    def test_backup_confirmation_page_changes_nothing(self):
+        status, headers, body = self.get("/backup-run")
+        self.assertEqual(status, 200)
+        self.assertIn('<form method="post" action="/backup-run"', body)
+        self.assertIn('name="confirm" value="yes"', body)
+        self.assertEqual([r for r in self.agent.requests if r["op"] == "backup_run"], [])
+
+    def test_backup_post_sends_one_fixed_request_and_shows_the_system_page(self):
+        self.agent.replies["backup_run"] = {"ok": True, "result": {"started": True}}
+        status, _, body = self.post("/backup-run", [("confirm", "yes")])
+        self.assertEqual(status, 200)
+        self.assertEqual([r for r in self.agent.requests if r["op"] == "backup_run"],
+                         [{"op": "backup_run", "client": "192.0.2.7"}])
+        self.assertIn("The backup was started.", body)
+        self.assertIn("Latest backup", body)
+
+    def test_backup_post_refuses_bad_origin_csrf_and_missing_confirm_before_the_agent(self):
+        for kwargs in ({"origin": None}, {"origin": "https://evil.example"}, {"token": None}, {"token": "x" * 43},
+                       {"cookie": ""}, {"extra": {"Sec-Fetch-Site": "cross-site"}}):
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(self.post("/backup-run", [("confirm", "yes")], **kwargs)[0], 403)
+        self.assertEqual(self.post("/backup-run", [])[0], 400)
+        self.assertEqual(self.post("/backup-run", [("confirm", "no")])[0], 400)
+        self.assertEqual([r for r in self.agent.requests if r["op"] == "backup_run"], [])
+        # A GET never starts a backup.
+        self.get("/backup-run")
+        self.assertEqual([r for r in self.agent.requests if r["op"] == "backup_run"], [])
+
+    def test_backup_post_refuses_extra_fields_so_nothing_user_supplied_reaches_the_agent(self):
+        for fields in ([("confirm", "yes"), ("unit", "x.service")], [("confirm", "yes"), ("argv", "a")],
+                       [("confirm", "yes"), ("persona", "assistant")], [("confirm", "yes"), ("confirm", "yes")]):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.post("/backup-run", fields)[0], 400)
+        self.assertEqual([r for r in self.agent.requests if r["op"] == "backup_run"], [])
+
+    def test_backup_post_shows_busy_and_unavailable_and_bad_replies(self):
+        for reply, status in (({"ok": False, "error": "busy", "message": "A backup is already running. Try again when it finishes."}, 409),
+                              ({"ok": False, "error": "unavailable", "message": HOSTILE}, None),
+                              ({"ok": True, "result": {"started": "yes"}}, 502),
+                              ({"ok": True, "result": "x"}, 502)):
+            with self.subTest(reply=reply):
+                self.agent.replies["backup_run"] = reply
+                code, _, body = self.post("/backup-run", [("confirm", "yes")])
+                self.assertGreaterEqual(code, 400)
+                self.assertNotIn("<script>alert", body)
+                self.assertNotIn("The backup was started.", body)
+                self.assertIn('href="/backup-run"', body)
+
+    def test_deploy_log_page_shows_the_masked_escaped_tail(self):
+        sha = "ab" * 20
+        self.agent.replies["deploy_status"] = {"ok": True, "result": {"state": "failed", "commit": sha,
+                                                                      "time": "2026-12-19T10:00:00Z", "result": "failed"}}
+        self.agent.replies["deploy_log"] = {"ok": True, "result": {"sha": sha, "truncated": True, "lines": [
+            "step one", HOSTILE, "API_TOKEN=supersecretvalue123", "password=hunter2",
+            "git https://bot:hunter2@example.test/r", "-----BEGIN RSA PRIVATE KEY-----", 5, None]}}
+        status, _, body = self.get("/deploy-log")
+        self.assertEqual(status, 200)
+        self.assertIn("step one", body)
+        self.assertIn("&lt;script&gt;", body)
+        self.assertNotIn("<script>alert", body)
+        for secret in SECRETS + ("BEGIN RSA PRIVATE KEY",):
+            self.assertNotIn(secret, body)
+        self.assertIn(sha[:12], body)
+        self.assertEqual([r for r in self.agent.requests if r["op"] == "deploy_log"],
+                         [{"op": "deploy_log", "sha": sha}])
+
+    def test_deploy_log_page_without_a_recorded_deploy_or_with_agent_errors(self):
+        self.agent.replies["deploy_status"] = {"ok": True, "result": {"state": "unknown", "commit": None}}
+        self.assertEqual(self.get("/deploy-log")[0], 404)
+        self.assertEqual([r for r in self.agent.requests if r["op"] == "deploy_log"], [])
+        for commit in (HOSTILE, "../../etc/passwd", "AB" * 20, 7):
+            self.agent.replies["deploy_status"] = {"ok": True, "result": {"commit": commit}}
+            self.assertEqual(self.get("/deploy-log")[0], 404)
+        self.assertEqual([r for r in self.agent.requests if r["op"] == "deploy_log"], [])
+        sha = "ab" * 20
+        self.agent.replies["deploy_status"] = {"ok": True, "result": {"commit": sha}}
+        for reply in ({"ok": False, "error": "unsafe", "message": HOSTILE}, {"ok": True, "result": {"lines": "x"}},
+                      {"ok": True, "result": "x"}):
+            self.agent.replies["deploy_log"] = reply
+            status, _, body = self.get("/deploy-log")
+            self.assertGreaterEqual(status, 400)
+            self.assertNotIn("<script>alert", body)
+
+    def test_deploy_log_is_not_a_post_path(self):
+        self.assertEqual(self.post("/deploy-log", [])[0], 404)
 
     def test_system_page_escapes_and_masks_agent_values(self):
         self.agent.replies["deploy_status"] = {"ok": True, "result": {

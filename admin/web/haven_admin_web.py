@@ -89,6 +89,9 @@ FORMS = {
     "/delete-archive": ("delete_persona", frozenset({"csrf", "archive", "confirm", "typed"})),
     # A read: starts one doctor.sh run as a job. No persona, no field but the token.
     "/doctor": ("doctor", frozenset({"csrf"})),
+    # Start one backup (#429). Posted only from its confirmation page (GET /backup-run). No field
+    # reaches the agent: the op takes none. The answer is the System page, never a job.
+    "/backup-run": ("backup_run", frozenset({"csrf", "confirm"})),
     # Persona encryption (#490). Each is posted only from its confirmation page with the phrase
     # or name typed ("typed"). By the owner's decision (#492) none needs password re-entry.
     # No path turns encryption off, runs tune2fs or touches the OTP key.
@@ -1451,6 +1454,8 @@ _SECRET_ASSIGN = re.compile(
     r"credential|authorization|cookie|session)[A-Z0-9_.-]*)(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|\S+)")
 _BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}")
 _LONG_SECRETISH = re.compile(r"\b(?=[A-Za-z0-9+/_=-]*[0-9])(?=[A-Za-z0-9+/_=-]*[A-Za-z])[A-Za-z0-9+/_=-]{32,}\b")
+_URL_CREDENTIAL = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@")
+_PEM_PRIVATE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 STATE_TONES = {"ok": "ok", "pass": "ok", "succeeded": "ok", "warn": "warn", "fail": "bad", "failed": "bad",
                "error": "bad", "unknown": "muted"}
@@ -1460,6 +1465,7 @@ MAX_SHOWN = 400
 def mask(value):
     """A displayed string with secret-shaped values masked. Escape the result with e()."""
     text = value if isinstance(value, str) else ""
+    text = _PEM_PRIVATE.sub("<redacted>", _URL_CREDENTIAL.sub(lambda m: m.group(1) + "<redacted>@", text))
     text = _BEARER.sub(lambda m: m.group(1) + " <redacted>", text)
     text = _SECRET_ASSIGN.sub(lambda m: m.group(1) + m.group(2) + "<redacted>", text)
     return _LONG_SECRETISH.sub("<redacted>", text)
@@ -1482,7 +1488,7 @@ def render_deploy(deploy):
     commit = deploy.get("commit") if isinstance(deploy.get("commit"), str) and COMMIT.fullmatch(deploy["commit"]) else None
     return (f'<p>{badge(state, STATE_TONES[state])} commit <code>{e((commit or "unknown")[:12])}</code> '
             f'at {shown(deploy.get("time"), 32)}</p>'
-            f'<p class="hint">The result of the last deployment unit. The deploy log stays on the host.</p>')
+            f'<p class="hint">The result of the last deployment unit.</p>')
 
 
 def render_backup(backup):
@@ -1535,17 +1541,52 @@ def render_doctor(result):
     return "".join(parts)
 
 
-def render_system(domain, deploy, backup, csrf, error=None, nav=()):
+def render_system(domain, deploy, backup, csrf, error=None, nav=(), notice=None):
     banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
+    if notice:
+        banner += f'<p class="callout ok" role="status">{e(notice)}</p>'
     return page(domain, "Haven admin: system health", f"""{banner}
 <div class="cards">
-<section class="card" aria-labelledby="deploy"><h2 id="deploy">Latest deploy</h2>{render_deploy(deploy)}</section>
-<section class="card" aria-labelledby="backup"><h2 id="backup">Latest backup</h2>{render_backup(backup)}</section>
+<section class="card" aria-labelledby="deploy"><h2 id="deploy">Latest deploy</h2>{render_deploy(deploy)}
+<p><a href="/deploy-log">Show the deploy log</a></p></section>
+<section class="card" aria-labelledby="backup"><h2 id="backup">Latest backup</h2>{render_backup(backup)}
+<p><a href="/backup-run">Start a backup</a></p></section>
 </div>
 <section class="card" aria-labelledby="doctor"><h2 id="doctor">Doctor</h2>
 <form method="post" action="/doctor">{hidden("csrf", csrf)}<button type="submit">Run doctor</button></form>
 <p class="hint">Runs doctor.sh on the host, one run at a time. It can take a minute.</p></section>""",
                 heading="System health", active="system", personas=nav)
+
+
+def render_backup_confirm(domain, csrf, nav=()):
+    """GET /backup-run: what a manual backup does. Nothing starts until its POST."""
+    fields = hidden("csrf", csrf) + hidden("confirm", "yes")
+    return page(domain, "Haven admin: confirm", (
+        '<h2>Start a backup now?</h2><div class="callout warn">'
+        "<p>This starts the same backup the nightly timer runs: it stages a copy of Haven's data, then uploads it "
+        "to the encrypted offsite repository. It can take a long time and may briefly pause some services while "
+        "the data is copied.</p>"
+        "<p>Only one backup runs at a time. If one is already running, or a persona change is in progress, "
+        "nothing starts. The result appears under <strong>Latest backup</strong> when the run finishes.</p></div>"
+        f'<form method="post" action="/backup-run" class="card">{fields}'
+        '<button type="submit">Start a backup</button> <a href="/system">Cancel</a></form>'),
+        heading="Confirm", active="system", personas=nav)
+
+
+def render_deploy_log(domain, log, nav=()):
+    """The redacted deploy log tail. Every line is masked again here and escaped; nothing is stored."""
+    sha = log.get("sha") if isinstance(log, dict) and isinstance(log.get("sha"), str) else ""
+    lines = [mask(line)[:500] for line in (log.get("lines") if isinstance(log, dict) else None) or []
+             if isinstance(line, str)][-MAX_SHOWN:]
+    cut = ' The log is cut to its last lines; the whole file stays on the host.' if isinstance(log, dict) and log.get("truncated") else ""
+    shown_sha = e(sha[:12]) if COMMIT.fullmatch(sha) else "unknown"
+    body = (f'<pre aria-label="Deploy log">{e(chr(10).join(lines))}</pre>' if lines
+            else '<p class="empty">The log is empty.</p>')
+    return page(domain, "Haven admin: deploy log", (
+        f'<h2>Deploy log for <code>{shown_sha}</code></h2>{body}'
+        f'<p class="hint">The last lines of the run log, with secret-shaped values masked (best effort). '
+        f'Nothing is stored.{e(cut)}</p><p><a href="/system">Back to system health</a></p>'),
+        heading="Deploy log", active="system", personas=nav)
 
 
 # --------------------------------------------------------------------------
@@ -1956,7 +1997,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.respond(200 if job else 404, render_job(self.server.domain, job, entry, error, nav),
                             "text/html; charset=utf-8")
 
-    def system(self, error=None, status=200):
+    def system(self, error=None, status=200, notice=None):
         """Deploy status, backup status and the doctor button. Reads only."""
         nav = self.nav_names()
         deploy = backup = None
@@ -1972,8 +2013,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 backup = result
         token, csrf_cookie = self.csrf()
-        return self.respond(status, render_system(self.server.domain, deploy, backup, token, error, nav),
+        return self.respond(status, render_system(self.server.domain, deploy, backup, token, error, nav, notice),
                             "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
+
+    def backup_confirm(self):
+        """GET: the confirmation page for a manual backup. Nothing starts."""
+        token, csrf_cookie = self.csrf()
+        return self.respond(200, render_backup_confirm(self.server.domain, token, self.nav_names()),
+                            "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
+
+    def deploy_log_page(self):
+        """GET: the redacted tail of the latest deploy's log. A read; the commit comes from deploy_status."""
+        try:
+            commit = (self.agent({"op": "deploy_status"}) or {}).get("commit")
+            if not isinstance(commit, str) or not COMMIT.fullmatch(commit):
+                return self.system(error="No deployment is recorded, so there is no deploy log to show.", status=404)
+            log = self.agent({"op": "deploy_log", "sha": commit})
+            if not isinstance(log, dict) or not isinstance(log.get("lines"), list):
+                return self.system(error="The admin agent sent an invalid response.", status=502)
+        except AgentError as failure:
+            return self.system(error=str(failure), status=failure.status)
+        except (AttributeError, TypeError):
+            return self.system(error="The admin agent sent an invalid response.", status=502)
+        return self.respond(200, render_deploy_log(self.server.domain, log, self.nav_names()),
+                            "text/html; charset=utf-8")
 
     def archives(self, error=None, status=200):
         """The Archived personas page. Reads only."""
@@ -2207,6 +2270,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.job(parsed.query)
         if parsed.path == "/system":
             return self.system()
+        if parsed.path == "/backup-run":
+            return self.backup_confirm()
+        if parsed.path == "/deploy-log":
+            return self.deploy_log_page()
         if parsed.path == "/archives":
             return self.archives()
         if parsed.path == "/restore":
@@ -2322,6 +2389,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             request = build_request(path, fields, catalog, current)
             requested = request.get("persona") if path != "/create" else None
             result = self.agent(request)
+            if path == "/backup-run":
+                if not isinstance(result, dict) or result.get("started") is not True:
+                    return self.system(error="The admin agent sent an invalid response.", status=502)
+                return self.system(notice="The backup was started. Its result appears under Latest backup when it finishes.")
             if path in CREDENTIAL_PATHS:
                 if path == "/credential-set":
                     return self.credential_saved(request["persona"], result)
@@ -2329,6 +2400,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except FormError as error:
             if path in ENCRYPTION_PATHS:
                 return self.encryption_page(error=str(error), status=400)
+            if path == "/backup-run":
+                return self.system(error=str(error), status=400)
             if path in ("/restore", "/delete-archive"):
                 return self.archives(error=str(error), status=400)
             if path == "/create":
@@ -2341,7 +2414,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.create_page(error=str(failure), status=failure.status)
             if path in ("/restore", "/delete-archive"):
                 return self.archives(error=str(failure), status=failure.status)
-            if path == "/doctor":
+            if path in ("/doctor", "/backup-run"):
                 return self.system(error=str(failure), status=failure.status)
             return self.home(requested, error=str(failure), status=failure.status)
         job_id = result.get("job") if isinstance(result, dict) else None

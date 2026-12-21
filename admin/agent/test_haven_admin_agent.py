@@ -153,6 +153,22 @@ exit 0
 """
 
 
+# Fake systemctl for the backup start (#429): records its argv; `show` answers from
+# <unit>.active (default inactive) and the `not-installed` flag; `start` fails if start.fail exists.
+FAKE_SYSTEMCTL_BACKUP = """#!/bin/sh
+here="$(dirname "$0")"
+{ for a in "$@"; do printf '%s ' "$a"; done; printf '\\n'; } >> "$here/systemctl.log"
+case "$2" in
+  show) unit="$4"; load=loaded; [ -e "$here/not-installed" ] && load=not-found
+        active=inactive; [ -e "$here/$unit.active" ] && active="$(cat "$here/$unit.active")"
+        printf 'LoadState=%s\\nActiveState=%s\\n' "$load" "$active" ;;
+  start) [ -e "$here/start.fail" ] && exit 1; exit 0 ;;
+esac
+"""
+
+SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
 class AgentTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1551,6 +1567,205 @@ class AgentTests(unittest.TestCase):
             "--no-pager --output=json --output-fields=UNIT,JOB_RESULT,JOB_TYPE --lines=500 "
             "--unit=haven-deploy@*.service "])
         self.assertEqual(self.audit_lines()[-1]["result"], "ok")
+
+    # backup_run and deploy_log (#429) -------------------------------------
+
+    def use_fake_systemctl(self):
+        path = self.root / "systemctl"
+        path.write_text(FAKE_SYSTEMCTL_BACKUP)
+        path.chmod(0o755)
+        self.cfg.systemctl = [str(path)]
+        return self.root / "systemctl.log"
+
+    def test_backup_run_starts_only_the_fixed_capture_unit(self):
+        log = self.use_fake_systemctl()
+        response = self.call(op="backup_run")
+        self.assertEqual(response, {"ok": True, "result": {"started": True}})
+        starts = [line for line in self.calls(log) if " start " in line]
+        self.assertEqual(starts, ["--system start --no-block haven-backup-capture.service "])
+        audit = self.audit_lines()
+        self.assertEqual([(l["op"], l["args"], l["result"]) for l in audit], [("backup_run", {}, "accepted")])
+
+    def test_backup_run_refuses_any_field(self):
+        log = self.use_fake_systemctl()
+        for extra in ({"unit": "x.service"}, {"argv": ["a"]}, {"persona": "assistant"}, {"sha": SHA}):
+            self.assertEqual(self.call(op="backup_run", **extra)["error"], "bad_request")
+        self.assertEqual(self.calls(log), [])
+
+    def test_backup_run_refuses_while_a_backup_runs(self):
+        log = self.use_fake_systemctl()
+        for unit in agent.BACKUP_UNITS:
+            for state in ("active", "activating", "deactivating"):
+                (self.root / f"{unit}.active").write_text(state)
+                self.assertEqual(self.call(op="backup_run")["error"], "busy", (unit, state))
+            (self.root / f"{unit}.active").unlink()
+        self.assertEqual([l for l in self.calls(log) if " start " in l], [])
+        self.assertEqual({l["result"] for l in self.audit_lines()}, {"busy"})
+        # A failed or finished unit does not block a new run.
+        (self.root / f"{agent.BACKUP_UNITS[0]}.active").write_text("failed")
+        self.assertTrue(self.call(op="backup_run")["ok"])
+
+    def test_backup_run_refuses_while_a_second_start_or_a_persona_change_holds_a_lock(self):
+        log = self.use_fake_systemctl()
+        for path in (self.cfg.backup_lock_path, self.cfg.lock_path):
+            held = agent.try_lock(path)
+            try:
+                self.assertEqual(self.call(op="backup_run")["error"], "busy")
+            finally:
+                os.close(held)
+        self.assertEqual([l for l in self.calls(log) if " start " in l], [])
+        self.assertTrue(self.call(op="backup_run")["ok"])
+        # The locks were released: a persona change can run straight after.
+        os.close(agent.try_lock(self.cfg.lock_path))
+
+    def test_backup_run_refuses_when_system_units_are_not_installed(self):
+        log = self.use_fake_systemctl()
+        (self.root / "not-installed").touch()
+        response = self.call(op="backup_run")
+        self.assertEqual(response["error"], "unavailable")
+        self.assertEqual([l for l in self.calls(log) if " start " in l], [])
+        # Missing systemctl fails closed too.
+        (self.root / "not-installed").unlink()
+        self.cfg.systemctl = [str(self.root / "no-such-systemctl")]
+        self.assertEqual(self.call(op="backup_run")["error"], "unavailable")
+
+    def test_backup_run_reports_a_start_failure_without_details(self):
+        self.use_fake_systemctl()
+        (self.root / "start.fail").touch()
+        response = self.call(op="backup_run")
+        self.assertEqual((response["ok"], response["error"]), (False, "failed"))
+
+    def test_backup_run_fails_closed_without_an_audit_log(self):
+        log = self.use_fake_systemctl()
+        self.cfg.audit_log.parent.mkdir(exist_ok=True)
+        self.cfg.audit_log.parent.chmod(0o500)
+        try:
+            response = self.call(op="backup_run")
+        finally:
+            self.cfg.audit_log.parent.chmod(0o700)
+        self.assertFalse(response["ok"])
+        self.assertEqual([l for l in self.calls(log) if " start " in l], [])
+
+    def test_backup_run_environment_is_cleared(self):
+        self.use_fake_systemctl()
+        (self.root / "systemctl").write_text(FAKE_SYSTEMCTL_BACKUP + 'env > "$here/systemctl.env"\n')
+        self.call(op="backup_run")
+        env = dict(l.split("=", 1) for l in (self.root / "systemctl.env").read_text().splitlines() if "=" in l)
+        self.assertEqual(set(env) - {"PWD", "SHLVL", "_", "OLDPWD"}, {"PATH", "LC_ALL"})
+
+    def deploy_log_dir(self, sha=SHA, text=b"hello\n", mode=0o640):
+        base = self.root / "logs"
+        (base / "deploy").mkdir(parents=True, exist_ok=True)
+        base.chmod(0o755)
+        (base / "deploy").chmod(0o750)
+        self.cfg.deploy_log_dir = base / "deploy"
+        path = base / "deploy" / f"{sha}.log"
+        if text is not None:
+            path.write_bytes(text)
+            path.chmod(mode)
+        return path
+
+    def test_deploy_log_returns_the_redacted_tail(self):
+        self.deploy_log_dir(text=b"step one\nAPI_TOKEN=supersecretvalue123\nfetch https://bot:hunter2@git.example/r\n"
+                                 b"-----BEGIN OPENSSH PRIVATE KEY-----\nAuthorization: Bearer abcdefghijklmnop\n"
+                                 b"key fedcba9876543210fedcba9876543210fedc\n<b>markup</b>\n")
+        response = self.call(op="deploy_log", sha=SHA)
+        self.assertTrue(response["ok"], response)
+        text = json.dumps(response)
+        for secret in ("supersecretvalue123", "hunter2", "abcdefghijklmnop", "fedcba9876543210fedcba9876543210fedc",
+                       "BEGIN OPENSSH PRIVATE KEY"):
+            self.assertNotIn(secret, text)
+        self.assertEqual(response["result"]["lines"][0], "step one")
+        self.assertIn("<b>markup</b>", response["result"]["lines"])
+        self.assertEqual(response["result"]["sha"], SHA)
+
+    def test_deploy_log_audit_line_has_the_sha_and_never_the_output(self):
+        self.deploy_log_dir(text=b"UNIQUE-LOG-MARKER\n")
+        self.call(op="deploy_log", sha=SHA)
+        record = self.audit_lines()[-1]
+        self.assertEqual((record["op"], record["args"], record["result"]), ("deploy_log", {"sha": SHA}, "ok"))
+        self.assertNotIn("UNIQUE-LOG-MARKER", self.cfg.audit_log.read_text())
+
+    def test_deploy_log_is_bounded_by_lines_and_bytes(self):
+        self.deploy_log_dir(text=b"".join(b"line %d\n" % n for n in range(1000)))
+        result = self.call(op="deploy_log", sha=SHA)["result"]
+        self.assertEqual((len(result["lines"]), result["lines"][-1], result["truncated"]), (200, "line 999", True))
+        self.deploy_log_dir(text=b"x" * 10 + b"\n" + b"y" * 200000 + b"\nlast\n")
+        result = self.call(op="deploy_log", sha=SHA)["result"]
+        self.assertLessEqual(sum(len(l) + 1 for l in result["lines"]), agent.MAX_OUTPUT_BYTES)
+        self.assertEqual(result["lines"][-1], "last")
+        self.assertTrue(result["truncated"])
+
+    def test_deploy_log_refuses_bad_shas_without_touching_the_filesystem(self):
+        path = self.deploy_log_dir()
+        for sha in ("", "abc", SHA[:-1], SHA + "0", SHA.upper(), "../../etc/passwd", SHA[:-3] + "/..", f"{SHA}.log",
+                    "g" * 40, 5, None, [SHA], {"sha": SHA}, " " + SHA):
+            self.assertEqual(self.call(op="deploy_log", sha=sha)["error"], "invalid_field", sha)
+        self.assertEqual(self.call(op="deploy_log")["error"], "bad_request")
+        self.assertEqual(self.call(op="deploy_log", sha=SHA, path="x")["error"], "bad_request")
+        self.assertEqual(self.call(op="deploy_log", sha="a" * 40)["error"], "not_found")
+        self.assertEqual(path.read_text(), "hello\n")
+
+    def test_deploy_log_refuses_symlinks_and_non_regular_files(self):
+        path = self.deploy_log_dir(text=None)
+        secret = self.root / "outside.txt"
+        secret.write_text("OUTSIDE-SECRET\n")
+        path.symlink_to(secret)
+        response = self.call(op="deploy_log", sha=SHA)
+        self.assertEqual(response["error"], "unsafe")
+        self.assertNotIn("OUTSIDE-SECRET", json.dumps(response))
+        path.unlink()
+        path.mkdir()
+        self.assertEqual(self.call(op="deploy_log", sha=SHA)["error"], "unsafe")
+        path.rmdir()
+        os.mkfifo(path)
+        self.assertEqual(self.call(op="deploy_log", sha=SHA)["error"], "unsafe")
+
+    def test_deploy_log_refuses_hard_links_and_unsafe_modes(self):
+        path = self.deploy_log_dir()
+        os.link(path, self.root / "logs/deploy/other.log")
+        self.assertEqual(self.call(op="deploy_log", sha=SHA)["error"], "unsafe")
+        (self.root / "logs/deploy/other.log").unlink()
+        path.chmod(0o666)
+        self.assertEqual(self.call(op="deploy_log", sha=SHA)["error"], "unsafe")
+        path.chmod(0o640)
+        self.assertTrue(self.call(op="deploy_log", sha=SHA)["ok"])
+
+    def test_deploy_log_refuses_a_linked_or_writable_directory(self):
+        path = self.deploy_log_dir()
+        directory = self.root / "logs/deploy"
+        directory.chmod(0o770)
+        self.assertEqual(self.call(op="deploy_log", sha=SHA)["error"], "unsafe")
+        directory.chmod(0o750)
+        moved = self.root / "logs/real-deploy"
+        directory.rename(moved)
+        directory.symlink_to(moved)
+        self.assertEqual(self.call(op="deploy_log", sha=SHA)["error"], "unsafe")
+        directory.unlink()
+        moved.rename(directory)
+        self.assertTrue(self.call(op="deploy_log", sha=SHA)["ok"])
+
+    def test_deploy_log_refuses_files_not_owned_by_the_owner(self):
+        self.deploy_log_dir()
+        # Called directly: changing owner_uid on the running agent would also make its audit log unsafe.
+        self.assertEqual(len(agent.deploy_log(self.cfg, SHA)["lines"]), 1)
+        self.cfg.owner_uid = os.getuid() + 1
+        with self.assertRaises(agent.Refused) as refused:
+            agent.deploy_log(self.cfg, SHA)
+        self.assertEqual(refused.exception.args[0], "unsafe")
+
+    def test_deploy_log_is_unavailable_without_a_directory(self):
+        self.cfg.deploy_log_dir = None
+        self.assertEqual(self.call(op="deploy_log", sha=SHA)["error"], "unavailable")
+
+    def test_new_operations_refuse_other_callers(self):
+        self.cfg.allowed_uids = {os.getuid() + 1}
+        self.assertEqual(self.call(op="backup_run")["error"], "forbidden")
+        self.assertEqual(self.call(op="deploy_log", sha=SHA)["error"], "forbidden")
+
+    def test_resolver_returns_absolute_paths_for_the_deploy_log_directory(self):
+        values = agent._resolve(Path(__file__).resolve().parents[2], ("HAVEN_DATA_DIR", "HAVEN_LOG_DIR"))
+        self.assertTrue(all(v.startswith("/") for v in values))
 
     def test_deploy_status_unknown_when_nothing_is_recorded(self):
         self.assertEqual(self.call(op="deploy_status")["result"]["state"], "unknown")
