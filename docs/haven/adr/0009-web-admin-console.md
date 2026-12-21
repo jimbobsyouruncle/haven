@@ -144,16 +144,40 @@ not reach the host, Caddy or the admin network.
 
 **Re-authentication.** `disable_persona` is reversible and needs the
 confirmation step in the UI. `archive_persona` moves data without deleting it
-and needs both that confirmation and an open password re-entry window (see
+and needs that confirmation with the typed persona name. Since the owner's decision of
+2026-12-20 (#492) no console action needs a password re-entry window (see
 [Password re-entry](#password-re-entry)). A later operation that deletes data
-or exposes secrets (#410, #352) needs the same window and its own ADR amendment.
-[App credentials](#app-credentials-reveal-and-reset) is that amendment for #352.
+or exposes secrets (#410) relies on the admin session plus its typed name.
 
 ### Password re-entry
 
-Amendment of 2026-12-19 (owner decisions on #362 and #414, built in #411 and
-#425). `archive_persona` is the first operation to use it. #410 and #352 add
-theirs.
+**Amendment of 2026-12-20 (owner decision on #492): per-action re-entry removed.**
+The 5-minute password window no longer gates any console action. Signing in is
+enough. The password is asked once, at sign-in to the console:
+`GET /auth/admin-session` still needs a fresh `/auth/reauth` on the apex host before
+it issues the admin cookie. The admin session ends after 30 minutes idle and 8 hours
+in total (`HAVEN_AUTH_ADMIN_IDLE`, `HAVEN_AUTH_ADMIN_MAX_AGE`). The agent's `FRESH_OPS`
+is empty, and the console and agent no longer read `X-Haven-Reauth-Until` or
+`reauth_until`. The auth service no longer emits the header and Caddy no longer
+copies it to the console. Caddy still strips any client-supplied copy as a
+safeguard. The admin host no longer routes `/auth/reauth` (the in-page prompt of #472
+is gone). Destructive operations rely on the admin session plus the typed persona
+name, the exact `Origin` and the CSRF token, all unchanged.
+
+**Accepted risk (owner, 2026-12-20).** Within a live console session (sign-in at
+most 8 hours ago, active within the last 30 minutes), anyone at the owner's
+unlocked browser, or anyone holding the admin cookie together with `haven_auth`,
+can archive, delete or secure-delete a persona, and reveal or reset its
+FileBrowser password, without typing the password again. Haven is reached by one
+owner over the LAN and tailnet only. The admin cookie stays `__Host-`,
+`HttpOnly`, `SameSite=Strict`, bound to `haven_auth`, server-side and revocable.
+
+The rest of this section, the in-page prompt and "App credentials" are the design
+of 2026-12-19 and 2026-12-20 as first built. Where they say an action needs an
+open window, this amendment supersedes them.
+
+Earlier amendment of 2026-12-19 (owner decisions on #362 and #414, built in #411 and
+#425). `archive_persona` was the first operation to use it.
 
 | Control | Setting |
 | --- | --- |
@@ -206,10 +230,10 @@ The owner confirmed the transport below at the pre-PR security stop on
 2026-12-20 and accepted the limit of the agent's freshness check. No signed
 freshness value is a prerequisite.
 
-Three operations expose or set a secret, so all are in `FRESH_OPS`. They take a persona
-name and the literal app `files`. Any other app is refused. Each needs an open
-[password re-entry window](#password-re-entry) for a web caller, checked by the
-console and again by the agent. The root CLI is exempt, as for archive.
+Three operations expose or set a secret. They take a persona
+name and the literal app `files`. Any other app is refused. Since #492 none needs a
+[password re-entry window](#password-re-entry); the admin session and the console's
+Origin and CSRF checks gate them.
 
 | Operation | What it does |
 | --- | --- |
@@ -413,11 +437,11 @@ receives it.
 | --- | --- |
 | Admin cookie | `__Host-haven_admin`: no `Domain` (host-only, enforced by the prefix), `Path=/`, `Secure`, `HttpOnly`, `SameSite=Strict`. Only `admin.<TLS_DOMAIN>` receives it |
 | Limits | `HAVEN_AUTH_ADMIN_MAX_AGE` 8 h absolute and `HAVEN_AUTH_ADMIN_IDLE` 30 min idle, defaults, both settable. Never past the `haven_auth` session it is bound to |
-| Issue | `GET /auth/admin-session`, answered only for `Host: admin.<TLS_DOMAIN>`, needs a valid `haven_auth` and an open password re-entry window. A stolen `haven_auth` cannot mint the cookie without the password. No other host receives a `Set-Cookie` from it |
+| Issue | `GET /auth/admin-session`, answered only for `Host: admin.<TLS_DOMAIN>`, needs a valid `haven_auth` and an open password re-entry window, so the password is asked at sign-in (and again after the session ends). A stolen `haven_auth` cannot mint the cookie without the password. No other host receives a `Set-Cookie` from it |
 | Gate | The admin Caddy route calls `/verify-admin`: `haven_auth` and a live admin session, or it redirects to issue one. Caddy strips the admin cookie before the console |
 | Value | A random id with an HMAC under a key derived from `HAVEN_AUTH_COOKIE_SECRET` with its own label, so `haven_auth` signatures are never valid for it. Constant-time comparison |
 | State | In the auth service's memory, bound to the hash of the issuing `haven_auth` value. Logout (`POST /auth/admin-logout`, exact admin `Origin`), a new Haven login, either limit or a restart ends it, and an ended value cannot be replayed |
-| Destructive and credential actions | Need the password re-entry window as well; see [Password re-entry](#password-re-entry) |
+| Destructive and credential actions | Need no further password (owner decision of 2026-12-20, #492). They rely on this session and the typed persona name; see [Password re-entry](#password-re-entry) for the accepted risk |
 
 What this does not stop: an attacker who holds `haven_auth` and the owner's
 password, or who controls `haven-admin`, `haven-auth` or the owner's browser.
