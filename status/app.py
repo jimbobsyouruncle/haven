@@ -2,13 +2,10 @@
 """
 FILE: status/app.py
 PURPOSE (plain English):
-    A small web page at http://<your-pi>/status that shows, at a glance,
-    whether everything is working. It displays the state of every service,
-    tails recent error logs, and has a button that builds a diagnostic
-    bundle you can download and share.
-
-    It is meant for the moment when something is wrong and you do not want to
-    SSH in and start typing commands.
+    A small health API for the stack. The pages moved to the admin console
+    (#440, #477); this service now answers whether Haven is up, publishes a
+    names-and-states summary, and gives the console the full data over the
+    internal network.
 
 WHY THIS IS WRITTEN WITH ONLY THE PYTHON STANDARD LIBRARY:
     No Flask, no FastAPI, no pip install. Fewer dependencies means a smaller
@@ -45,18 +42,21 @@ SECURITY DESIGN -- please read before modifying:
     restricts /status to private and Tailscale addresses. This app assumes
     it is never directly exposed to the internet.
 
-ENDPOINTS:
-    GET  /status               the HTML page
-    GET  /hub                  the hub landing page
-    GET  /status/api           the same data as JSON
-    POST /status/diagnostic    build a bundle and return it as a download
+ENDPOINTS (through Caddy, allowlisted by path):
     GET  /status/healthz       liveness probe for Docker
+    GET  /status/health-summary  ok / warn / fail, HTTP 200 or 503
+    GET  /status/api           small JSON: generated, overall, name + state
+    GET  /, /status, /hub      302 to https://admin.<TLS_DOMAIN>/status or /hub;
+                               plain-text note when TLS is off
+ENDPOINTS (internal only, never routed by Caddy; refused when a forwarding
+header is present):
+    GET  /status/full          the full data, for the admin console
+    POST /status/diagnostic    build a bundle for the admin console
 """
 
 from __future__ import annotations
 
 import errno
-import html
 import http.client
 import json
 import os
@@ -84,9 +84,6 @@ LOCAL_DOMAIN = os.getenv("LOCAL_DOMAIN", "yourhostname.com")
 # no credential of any kind.
 TLS_ENABLED = os.getenv("TLS_ENABLED", "no")
 TLS_DOMAIN = os.getenv("TLS_DOMAIN", "")
-# Set to "1" only by admin/docker-compose.admin.yml, so it is present exactly
-# when the admin console is deployed.
-ADMIN_CONSOLE_DEPLOYED = os.getenv("HAVEN_ADMIN_CONSOLE") == "1"
 DOCKER_SOCK = os.getenv("DOCKER_SOCKET", "/var/run/docker.sock")
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://ollama:11434")
@@ -98,36 +95,26 @@ HERMES_URL = os.getenv("HERMES_URL", "http://hermes-agent:8501")
 _TLS_ON_VALUES = ("1", "yes", "YES", "Yes", "true", "TRUE", "True")
 
 
-def base_url(sub: str = "") -> str:
-    """Browser-facing URL for a service, honouring the TLS cutover.
+# Browser-facing console address. Built ONLY from the configured TLS domain,
+# never from a request header (Host, X-Forwarded-*), so a redirect cannot be
+# steered to another site. A value that is not a plain DNS name is ignored.
+_HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$")
 
-    TLS on: https://<sub>.<TLS_DOMAIN>, or https://<TLS_DOMAIN> for the apex.
-    TLS off: http://<sub>.<LOCAL_DOMAIN>, or http://<LOCAL_DOMAIN> -- exactly
-    the URLs this page printed before the cutover.
-
-    An empty TLS_DOMAIN falls back to LOCAL_DOMAIN, so no URL can ever render
-    as "https://." or "https://hermes.".
-    """
-    if TLS_ENABLED in _TLS_ON_VALUES:
-        scheme = "https"
-        domain = TLS_DOMAIN.strip() or LOCAL_DOMAIN
-    else:
-        scheme = "http"
-        domain = LOCAL_DOMAIN
-    host = f"{sub}.{domain}" if sub else domain
-    return f"{scheme}://{host}"
+_TLS_OFF_NOTE = (
+    "Haven status\n\n"
+    "This install serves plain HTTP and has no admin console, so there is no\n"
+    "status or hub page here.\n"
+    "  /health        ok, warn or fail (HTTP 200 or 503)\n"
+    "  /status/api    small JSON summary: each service and check with its state\n"
+)
 
 
-def domain_caption() -> str:
-    """The hub's subtitle, worded for the mode in force.
-
-    TLS off keeps today's exact text and markup. TLS on names the certificate
-    domain as a bare host name, so the caption can never be read as an
-    http:// address.
-    """
-    if TLS_ENABLED in _TLS_ON_VALUES:
-        return f"Domain: <strong>{html.escape(TLS_DOMAIN.strip() or LOCAL_DOMAIN)}</strong>"
-    return f"Local Domain: <strong>{html.escape(LOCAL_DOMAIN)}</strong>"
+def console_url(page: str) -> Optional[str]:
+    """https://admin.<TLS_DOMAIN>/<page>, or None when TLS is off or unset."""
+    domain = TLS_DOMAIN.strip().lower()
+    if TLS_ENABLED not in _TLS_ON_VALUES or not _HOSTNAME_RE.match(domain):
+        return None
+    return f"https://admin.{domain}/{page}"
 
 
 RUNPOD_HOST = os.getenv("RUNPOD_HOST", "")
@@ -865,244 +852,23 @@ def build_diagnostic() -> str:
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------------------
-# HTML rendering
-# ---------------------------------------------------------------------------
-_CSS = """
-:root{--bg:#0f1419;--card:#1a212b;--line:#2a3441;--fg:#e6edf3;--dim:#8b949e;
---ok:#3fb950;--warn:#d29922;--fail:#f85149;--info:#58a6ff;--accent:#58a6ff}
-@media(prefers-color-scheme:light){:root{--bg:#f6f8fa;--card:#fff;--line:#d8dee4;
---fg:#1f2328;--dim:#656d76;--ok:#1a7f37;--warn:#9a6700;--fail:#cf222e;--info:#0969da}}
-*{box-sizing:border-box}
-body{margin:0;padding:24px;background:var(--bg);color:var(--fg);
-font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-.wrap{max-width:1000px;margin:0 auto}
-header{display:flex;align-items:center;justify-content:space-between;
-flex-wrap:wrap;gap:12px;margin-bottom:8px}
-h1{font-size:20px;margin:0;font-weight:600}
-.sub{color:var(--dim);font-size:13px;margin-bottom:20px}
-.banner{padding:14px 18px;border-radius:8px;margin-bottom:20px;font-weight:600;
-display:flex;align-items:center;gap:10px}
-.banner.ok{background:rgba(63,185,80,.12);color:var(--ok);border:1px solid rgba(63,185,80,.3)}
-.banner.warn{background:rgba(210,153,34,.12);color:var(--warn);border:1px solid rgba(210,153,34,.3)}
-.banner.fail{background:rgba(248,81,73,.12);color:var(--fail);border:1px solid rgba(248,81,73,.3)}
-.card{background:var(--card);border:1px solid var(--line);border-radius:8px;
-padding:18px;margin-bottom:18px}
-h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);
-margin:0 0 14px;font-weight:600}
-.row{display:flex;align-items:flex-start;gap:12px;padding:9px 0;
-border-bottom:1px solid var(--line)}
-.row:last-child{border-bottom:0}
-.dot{width:9px;height:9px;border-radius:50%;margin-top:7px;flex:none}
-.dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}
-.dot.fail{background:var(--fail)}.dot.info{background:var(--info)}
-.nm{font-weight:500;min-width:150px}
-.dt{color:var(--dim);flex:1}
-.hint{display:block;margin-top:5px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
-font-size:12px;color:var(--accent);word-break:break-all}
-pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:12px;
-overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
-font-size:12px;line-height:1.55;margin:0;max-height:340px}
-.err{color:var(--fail)}
-button{background:var(--accent);color:#fff;border:0;border-radius:6px;
-padding:9px 16px;font-size:14px;font-weight:500;cursor:pointer;font-family:inherit}
-button:hover{filter:brightness(1.1)}
-button:disabled{opacity:.6;cursor:wait}
-button.ghost{background:transparent;color:var(--fg);border:1px solid var(--line)}
-.btns{display:flex;gap:10px;flex-wrap:wrap}
-.note{color:var(--dim);font-size:12px;margin-top:10px}
-details summary{cursor:pointer;color:var(--dim);font-size:13px;margin-bottom:10px}
-footer{color:var(--dim);font-size:12px;text-align:center;margin-top:28px}
-a{color:var(--accent)}
-nav{display:flex;gap:6px;margin-bottom:18px;flex-wrap:wrap}
-nav a{padding:6px 12px;border-radius:6px;text-decoration:none;font-size:13px;
-border:1px solid var(--line);color:var(--fg)}
-nav a.on{background:var(--accent);color:#fff;border-color:var(--accent)}
-nav a:hover:not(.on){background:var(--card)}
-.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}
-.tile{display:block;text-decoration:none;color:var(--fg);background:var(--card);
-border:1px solid var(--line);border-radius:8px;padding:18px}
-.tile:hover{border-color:var(--accent)}
-.tile h3{margin:0 0 6px;font-size:15px;display:flex;align-items:center;gap:8px}
-.tile p{margin:0;color:var(--dim);font-size:13px}
-.tile code{font-size:12px;color:var(--accent)}
-"""
+def small_summary(data: Dict[str, Any]) -> Dict[str, Any]:
+    """The public /status/api body: names and states only.
 
-_BANNER = {
-    "ok": "All systems operational",
-    "warn": "Running, but some checks need attention",
-    "fail": "Something is broken — see the failures below",
-}
-
-
-def _rows(items: List[Dict[str, Any]]) -> str:
-    out = []
-    for item in items:
-        hint = (f"<span class='hint'>{html.escape(item['hint'])}</span>"
-                if item.get("hint") else "")
-        out.append(
-            f"<div class='row'><span class='dot {item['state']}'></span>"
-            f"<span class='nm'>{html.escape(item['name'])}</span>"
-            f"<span class='dt'>{html.escape(item['detail'])}{hint}</span></div>"
-        )
-    return "".join(out)
-
-
-def render_html(data: Dict[str, Any]) -> str:
-    errors = "".join(
-        f"<span class='err'>[{html.escape(e['source'])}]</span> {html.escape(e['line'])}\n"
-        for e in data["errors"]
-    ) or "No errors detected in recent logs.\n"
-
-    tails = "".join(
-        f"<details><summary>{html.escape(name)} — last 40 lines</summary>"
-        f"<pre>{html.escape(chr(10).join(lines[-40:])) or '(no output)'}</pre></details>"
-        for name, lines in data["logs"].items()
-    )
-
-    return f"""<!DOCTYPE html>
-<html lang="en"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<title>Haven status</title><style>{_CSS}</style></head><body><div class="wrap">
-
-<nav>
-  <a href="/hub">Hub</a>
-  <a href="/status" class="on">Status</a>
-  <a href="{html.escape(base_url())}">Open WebUI</a>
-</nav>
-<header>
-  <h1>Haven status</h1>
-  <div class="btns">
-    <button id="dl">Download diagnostic</button>
-    <button class="ghost" onclick="location.reload()">Refresh</button>
-  </div>
-</header>
-<div class="sub">Generated {html.escape(data['generated'])} · auto-refreshes every 60s while visible</div>
-
-<div class="banner {data['overall']}">{_BANNER[data['overall']]}</div>
-
-<div class="card"><h2>Services</h2>{_rows(data['services'])}</div>
-<div class="card"><h2>System checks</h2>{_rows(data['checks'])}</div>
-
-<div class="card"><h2>Scheduled jobs — last run</h2>{_rows(data['jobs'])}
-  <div class="note">Parsed from structured event logs written by
-  <code>backup.sh</code> and <code>install.sh</code>.</div>
-</div>
-
-<div class="card"><h2>Recent errors</h2>
-  <pre>{errors}</pre>
-  <div class="note">Filtered from recent log lines of each service.</div>
-</div>
-
-<div class="card"><h2>Log tails</h2>{tails}</div>
-
-<div class="card"><h2>Diagnostics</h2>
-  <p style="margin:0 0 12px">Download a shareable bundle of the status above,
-  recent errors, and log tails. Contains no credentials or chat content.</p>
-  <div class="btns"><button id="dl2">Download diagnostic bundle</button></div>
-</div>
-
-<footer>Haven · <a href="/hub">Hub</a> · <a href="{html.escape(base_url())}">Open WebUI</a></footer>
-</div>
-<script>
-async function download(btn){{
-  const original = btn.textContent;
-  btn.disabled = true; btn.textContent = 'Building…';
-  try {{
-    const resp = await fetch('/status/diagnostic', {{method:'POST'}});
-    if(!resp.ok) throw new Error('HTTP ' + resp.status);
-    const blob = await resp.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    const stamp = new Date().toISOString().replace(/[:.]/g,'-').slice(0,19);
-    a.href = url; a.download = 'haven-diagnostic-' + stamp + '.txt';
-    document.body.appendChild(a); a.click(); a.remove();
-    URL.revokeObjectURL(url);
-    btn.textContent = 'Downloaded';
-  }} catch (err) {{
-    btn.textContent = 'Failed — see console';
-    console.error(err);
-  }}
-  setTimeout(() => {{ btn.disabled = false; btn.textContent = original; }}, 2500);
-}}
-document.getElementById('dl').onclick  = e => download(e.target);
-document.getElementById('dl2').onclick = e => download(e.target);
-
-let timer = null;
-function schedule(){{
-  clearInterval(timer);
-  timer = setInterval(() => {{
-    if(document.hidden) return;
-    if(document.querySelector('button:disabled')) return;
-    location.reload();
-  }}, 60000);
-}}
-schedule();
-document.addEventListener('visibilitychange', () => {{ if(!document.hidden) schedule(); }});
-</script></body></html>"""
-
-
-def render_hub(data: Dict[str, Any]) -> str:
+    No detail, hint, log line or error text. Built from an allowlist of two
+    keys per row, so a field added to the full data never leaks here.
     """
-    The landing page served at /hub — directory of available services
-    rendered with live status indicators and clickable subdomain URLs.
-    """
-    by_name = {item["name"]: item for item in data["services"] + data["checks"]}
+    def rows(items: Any) -> List[Dict[str, str]]:
+        return [{"name": str(i.get("name", "")), "state": str(i.get("state", ""))}
+                for i in (items if isinstance(items, list) else []) if isinstance(i, dict)]
 
-    def badge(name: str) -> str:
-        state = by_name.get(name, {}).get("state", "info")
-        detail = by_name.get(name, {}).get("detail", "")
-        return (f"<span class='dot {state}'></span>"
-                f"<span style='color:var(--dim);font-size:13px'>{html.escape(detail)}</span>")
-
-    tiles = [
-        (base_url(), "Open WebUI", "Chat, local RAG, and document workspace.",
-         badge("Open WebUI")),
-        (base_url("hermes"), "Hermes Agent", "System orchestrator & memory engine.",
-         badge("Hermes Agent")),
-        (base_url("status"), "Status Dashboard", "System diagnostics, health checks, and logs.",
-         f"<span class='dot {data['overall']}'></span>"
-         f"<span style='color:var(--dim);font-size:13px'>{_BANNER[data['overall']]}</span>"),
-    ]
-
-    # The admin console (ADR-0009) exists only on the HTTPS wildcard site, so
-    # the TLS-off hub keeps today's links exactly.
-    admin_link = (f'\n  <a href="{html.escape(base_url("admin"))}/">Admin</a>'
-                  if TLS_ENABLED in _TLS_ON_VALUES else "")
-    if ADMIN_CONSOLE_DEPLOYED and TLS_ENABLED in _TLS_ON_VALUES:
-        admin_link += f'\n  <a href="{html.escape(base_url("admin"))}/system">System health</a>'
-
-    cards = "".join(
-        f"<a class='tile' href='{href}' target='_blank'><h3>{html.escape(title)}</h3>"
-        f"<p>{html.escape(desc)}</p><p style='margin-top:10px'>{state}</p>"
-        f"<code style='display:block;margin-top:8px'>{html.escape(href)}</code></a>"
-        for href, title, desc, state in tiles
-    )
-
-    return f"""<!DOCTYPE html>
-<html lang="en"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<title>Haven hub</title><style>{_CSS}</style></head><body><div class="wrap">
-<nav>
-  <a href="/hub" class="on">Hub</a>
-  <a href="{html.escape(base_url('status'))}">Status</a>
-  <a href="{html.escape(base_url())}">Open WebUI</a>{admin_link}
-</nav>
-<header><h1>Haven service hub</h1></header>
-<div class="sub">{domain_caption()} · {html.escape(data['generated'])}</div>
-<div class="banner {data['overall']}">{_BANNER[data['overall']]}</div>
-<div class="tiles">{cards}</div>
-<div class="card" style="margin-top:18px"><h2>Addresses</h2>
-  <div class="row"><span class="nm">Open WebUI</span><span class="dt"><code>{html.escape(base_url())}</code></span></div>
-  <div class="row"><span class="nm">Hermes Agent</span><span class="dt"><code>{html.escape(base_url('hermes'))}</code></span></div>
-  <div class="row"><span class="nm">Status Page</span><span class="dt"><code>{html.escape(base_url('status'))}</code></span></div>
-  <div class="row"><span class="nm">Ollama API</span><span class="dt"><code>{html.escape(base_url())}/ollama/</code></span></div>
-  <div class="row"><span class="nm">Health Summary</span><span class="dt"><code>{html.escape(base_url())}/health</code></span></div>
-</div>
-<footer>Haven</footer>
-</div></body></html>"""
+    return {
+        "generated": data["generated"],
+        "overall": data["overall"],
+        "services": rows(data.get("services")),
+        "checks": rows(data.get("checks")),
+        "jobs": rows(data.get("jobs")),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1133,8 +899,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _internal_only(self) -> bool:
+        """True when this request did not come through a proxy.
+
+        /status/full and /status/diagnostic are for the admin console, which
+        reaches this service directly on the internal network. Caddy never
+        routes them, and any request that passed through a proxy carries
+        forwarding headers (Caddy's reverse_proxy always adds
+        X-Forwarded-For), so refuse those here as defence in depth.
+        """
+        return not any(self.headers.get(h) for h in
+                       ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
+                        "Forwarded", "Via"))
+
+    def _page_redirect(self, page: str) -> None:
+        target = console_url(page)
+        if target is None:
+            self._send(200, _TLS_OFF_NOTE.encode(), "text/plain; charset=utf-8")
+        else:
+            self._send(302, b"", "text/plain; charset=utf-8", {"Location": target})
+
     def do_GET(self) -> None:
-        path = self.path.split("?", 1)[0].rstrip("/") or "/hub"
+        path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if path == "/status/healthz":
             self._send(200, b"ok", "text/plain; charset=utf-8")
         elif path == "/status/health-summary":
@@ -1145,30 +931,25 @@ class Handler(BaseHTTPRequestHandler):
             code = 200 if overall == "ok" else 503
             self._send(code, overall.encode(), "text/plain; charset=utf-8")
         elif path == "/status/api":
+            try:
+                body = json.dumps(small_summary(collect_status()), indent=2).encode()
+            except Exception:
+                self._send(503, b"unavailable", "text/plain; charset=utf-8")
+                return
+            self._send(200, body, "application/json; charset=utf-8")
+        elif path == "/status/full" and self._internal_only():
             body = json.dumps(collect_status(), indent=2).encode()
             self._send(200, body, "application/json; charset=utf-8")
-        elif path in ("/hub", "/"):
-            try:
-                body = render_hub(collect_status()).encode()
-                self._send(200, body, "text/html; charset=utf-8")
-            except Exception as exc:
-                msg = (f"<h1>Hub error</h1><pre>{html.escape(type(exc).__name__)}: "
-                       f"{html.escape(redact(str(exc)))}</pre>").encode()
-                self._send(500, msg, "text/html; charset=utf-8")
-        elif path == "/status":
-            try:
-                body = render_html(collect_status()).encode()
-                self._send(200, body, "text/html; charset=utf-8")
-            except Exception as exc:
-                msg = (f"<h1>Status page error</h1><pre>{html.escape(type(exc).__name__)}: "
-                       f"{html.escape(redact(str(exc)))}</pre>").encode()
-                self._send(500, msg, "text/html; charset=utf-8")
+        elif path in ("/", "/status"):
+            self._page_redirect("status")
+        elif path == "/hub":
+            self._page_redirect("hub")
         else:
             self._send(404, b"not found", "text/plain; charset=utf-8")
 
     def do_POST(self) -> None:
         path = self.path.split("?", 1)[0].rstrip("/")
-        if path == "/status/diagnostic":
+        if path == "/status/diagnostic" and self._internal_only():
             try:
                 body = build_diagnostic().encode()
             except Exception as exc:

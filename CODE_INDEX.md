@@ -490,6 +490,7 @@
 - proxy_https_login_gate()
 - proxy_https_gate_answer()
 - proxy_https_verdict()
+- proxy_https_full_not_served()
 - proxy_http_redirect_only()
 - resolv_skip()
 
@@ -1686,6 +1687,7 @@
 - send()
 - refused()
 - passes()
+- redirects()
 
 ## scripts/test-sandbox-firewall.sh
 - have()
@@ -1875,8 +1877,7 @@
 - FROM python
 
 ## status/app.py
-- def base_url(sub)
-- def domain_caption()
+- def console_url(page)
 - def _http_get(url, timeout)
 - def redact(text)
 - class _UnixHTTPConnection(HTTPConnection)
@@ -1905,12 +1906,12 @@
 - def _collect_status_uncached()
 - def recent_errors()
 - def build_diagnostic()
-- def _rows(items)
-- def render_html(data)
-- def render_hub(data)
+- def small_summary(data)
 - class Handler(BaseHTTPRequestHandler)
   - def log_message(fmt, *args)
   - def _send(code, body, ctype, extra)
+  - def _internal_only()
+  - def _page_redirect(page)
   - def do_GET()
   - def do_POST()
 - class BackupVerifierHandler(BaseHTTPRequestHandler)
@@ -1942,7 +1943,11 @@
 - def ok(msg)
 - def bad(msg)
 - def check(label, got, want)
-- def render(tls_enabled, tls_domain, console)
+- def load(tls_enabled, tls_domain)
+- class Server()
+  - def __init__(mod)
+  - def request(method, path, headers)
+  - def close()
 
 ## status/test_pod_probe.py
 - def ok(msg)

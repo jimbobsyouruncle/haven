@@ -502,7 +502,10 @@ run "Local service probes" bash -c '
   printf "ollama     : "; curl -fsS --max-time 5 http://127.0.0.1:11434/api/tags >/dev/null 2>&1 && echo "responding" || echo "NOT RESPONDING"
   printf "open-webui : "; curl -fsS --max-time 5 http://127.0.0.1:3000/health >/dev/null 2>&1 && echo "responding" || echo "NOT RESPONDING"
   printf "status page: "; curl -fsS --max-time 5 http://127.0.0.1:80/status/healthz >/dev/null 2>&1 && echo "responding" || echo "NOT RESPONDING (optional)"
-  for p in /hub /status /app/ /openwebui /health /ollama/api/tags; do
+  # #479: /hub and /status redirect to the admin console (TLS on) or answer a
+  # plain-text note (TLS off); /status/api is the small summary; /status/full
+  # must be 404 here (it is internal to the console).
+  for p in /hub /status /status/api /status/full /app/ /openwebui /health /ollama/api/tags; do
     printf "route %-16s " "$p"
     curl -s -o /dev/null -w "HTTP %{http_code}\n" --max-time 6 "http://127.0.0.1:80${p}" 2>/dev/null || echo "unreachable"
   done

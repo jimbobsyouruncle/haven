@@ -1103,6 +1103,14 @@ if (( PROXY_TLS_ON )); then
         loc="$(proxy_https_location "https://${host}${path}" "$host")"
       fi
       proxy_https_login_gate "$code" "$loc" "$PROXY_TLS_DOMAIN" && accepted=1
+      # #479: /hub and /status are pages in the admin console, so the apex
+      # answers a 302 to exactly https://admin.<TLS_DOMAIN><path>. Any other
+      # location still FAILS below.
+      if [[ "$code" == "302" && "$loc" == "https://admin.${PROXY_TLS_DOMAIN}${path}" ]]; then
+        PROXY_HTTPS_RUN=$(( PROXY_HTTPS_RUN + 1 ))
+        pass "Proxy: ${path} -> ${label} over HTTPS (HTTP 302 to the admin console)"
+        return 0
+      fi
       PROXY_HTTPS_RUN=$(( PROXY_HTTPS_RUN + 1 ))
       if (( accepted )); then
         case "$code" in
@@ -1121,6 +1129,25 @@ if (( PROXY_TLS_ON )); then
       fi
     }
 
+    # #479: the full status data is for the console only and must never be
+    # served through Caddy. 404 is the answer; a login redirect that comes
+    # first is also not a serve. Any 2xx FAILS.
+    proxy_https_full_not_served() {  # HOST
+      local host="$1" code loc=""
+      code="$(proxy_https_code "https://${host}/status/full" "$host")"
+      if [[ "$code" == "302" ]]; then
+        loc="$(proxy_https_location "https://${host}/status/full" "$host")"
+        proxy_https_login_gate "$code" "$loc" "$PROXY_TLS_DOMAIN" || code="302 to ${loc:-nowhere}"
+      fi
+      case "$code" in
+        404|302|401|403) pass "Proxy: https://${host}/status/full is not served (HTTP ${code})" ;;
+        2*) fail "Proxy: https://${host}/status/full was served (HTTP ${code})" \
+                 "The full status data must stay internal. Check status/Caddyfile and: docker logs --tail 30 haven-proxy" ;;
+        *)  warn "Proxy: https://${host}/status/full returned HTTP ${code:-none}, expected 404" \
+                 "Check: docker logs --tail 30 haven-proxy" ;;
+      esac
+    }
+
     # How many of the six route checks actually ran. Zero is a warn, never a
     # pass: a skipped probe must not read as a verified proxy.
     PROXY_HTTPS_RUN=0
@@ -1136,6 +1163,8 @@ if (( PROXY_TLS_ON )); then
       warn "Proxy: https://${PROXY_TLS_DOMAIN}/status/healthz is not answering over HTTPS" \
            "With TLS on, port 80 redirects only. Check: docker logs --tail 30 haven-proxy; docker logs --tail 30 haven-status"
     fi
+    proxy_https_full_not_served "$PROXY_TLS_DOMAIN"
+    proxy_https_full_not_served "status.${PROXY_TLS_DOMAIN}"
     if (( PROXY_HTTPS_RUN > 0 )); then
       pass "Proxy: HTTPS route checks run: ${PROXY_HTTPS_RUN}/6"
     else
@@ -1184,7 +1213,8 @@ if (( PROXY_TLS_ON )); then
     proxy_http_redirect_only "hermes.${PROXY_TLS_DOMAIN}" /
     unset -f proxy_http_redirect_only
     unset -f proxy_https_code proxy_https_location proxy_https_login_gate \
-              proxy_https_gate_answer proxy_https_verdict
+              proxy_https_gate_answer proxy_https_verdict \
+              proxy_https_full_not_served
     unset PROXY_HTTPS_RUN
   fi
 elif curl -fsS --max-time 5 http://127.0.0.1:80/status/healthz >/dev/null 2>&1; then
@@ -1201,6 +1231,15 @@ elif curl -fsS --max-time 5 http://127.0.0.1:80/status/healthz >/dev/null 2>&1; 
            "Check the Caddyfile and: docker logs --tail 30 haven-proxy"
     fi
   done
+  # #479: with TLS off, /hub and /status answer a plain-text note (no console),
+  # and the full status data is never routed.
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 "http://127.0.0.1:80/status/full" 2>/dev/null)"
+  if [[ "$code" == "404" ]]; then
+    pass "Proxy: /status/full is not served (HTTP 404)"
+  else
+    fail "Proxy: /status/full returned HTTP ${code:-none}, expected 404" \
+         "The full status data must stay internal. Check status/Caddyfile and: docker logs --tail 30 haven-proxy"
+  fi
   code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 "http://127.0.0.1:80/openwebui" 2>/dev/null)"
   if [[ "$code" == "302" ]]; then
     pass "Proxy: /openwebui redirects to the site root / (expected)"

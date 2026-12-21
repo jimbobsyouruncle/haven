@@ -100,7 +100,7 @@ class FakeStatus(http.server.ThreadingHTTPServer):
 
             def answer(self):
                 outer.requests.append((self.command, self.path))
-                spec = outer.api if self.path == "/status/api" else outer.diagnostic
+                spec = outer.api if self.path == "/status/full" else outer.diagnostic
                 time.sleep(spec.get("delay", 0))
                 self.send_response(spec["code"])
                 self.send_header("Content-Type", spec["type"])
@@ -1756,13 +1756,15 @@ class ConsoleTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("status_app", HERE.parent.parent / "status" / "app.py")
         status_app = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(status_app)
-        old = status_app.render_html(FIXTURE)
+        # #479: the service no longer renders pages; its /status/full data is
+        # what the console reads, and the small public summary is a subset.
+        small = status_app.small_summary(FIXTURE)
         self.personas()
         _, _, body = self.get("/status")
         for item in FIXTURE["services"] + FIXTURE["checks"] + FIXTURE["jobs"]:
-            self.assertIn(status_app.html.escape(item["name"]), old)
+            self.assertIn({"name": item["name"], "state": item["state"]},
+                          small["services"] + small["checks"] + small["jobs"])
             self.assertIn(web.e(item["name"]), body)
-        self.assertIn(status_app._BANNER[FIXTURE["overall"]].split(" —")[0], old)
         for key in ("generated", "overall", "services", "checks", "jobs", "logs", "errors"):
             self.assertIn(key, FIXTURE)
 
@@ -1772,7 +1774,7 @@ class ConsoleTests(unittest.TestCase):
             self.agent.requests.clear()
             self.status.requests.clear()
             self.get(path)
-            self.assertEqual(self.status_calls(), [("GET", "/status/api")], path)
+            self.assertEqual(self.status_calls(), [("GET", "/status/full")], path)
             self.assertEqual(sorted(self.agent_ops()), ["backup_status", "deploy_status", "list"], path)
 
     def test_status_page_when_the_status_service_is_down(self):
@@ -2008,7 +2010,7 @@ class ConsoleTests(unittest.TestCase):
         # The console builds its status requests from fixed method/path pairs and one configured host.
         source = (HERE / "haven_admin_web.py").read_text(encoding="utf-8")
         self.assertEqual(sorted(set(__import__("re").findall(r'status_call\(\w+(?:\.\w+)*, "(\w+)", "([^"]+)"\)', source))),
-                         [("GET", "/status/api"), ("POST", "/status/diagnostic")])
+                         [("GET", "/status/full"), ("POST", "/status/diagnostic")])
         for forbidden in ("urllib.request", "urlopen", "docker.sock", "requests."):
             self.assertNotIn(forbidden, source)
 

@@ -90,12 +90,20 @@
 
 #@region local_http
 #@off
+# #479: the status service is a small health API. An allowlist of paths reaches
+# it; everything else, /status/full and /status/diagnostic included, is a 404
+# from Caddy on every host. route keeps the written order, because respond
+# would otherwise run before reverse_proxy. With TLS off there is no admin
+# console, so / and /status answer a plain-text note from the status service.
 http://status.{$LOCAL_DOMAIN} {
-	import trusted_only
-	import secure_headers
+	route {
+		import trusted_only
+		import secure_headers
 
-	redir / /status 302
-	reverse_proxy status:8088
+		@status_open path / /status /status/ /status/healthz /status/health-summary /status/api
+		reverse_proxy @status_open status:8088
+		respond 404
+	}
 }
 
 http://hermes.{$LOCAL_DOMAIN} {
@@ -112,16 +120,26 @@ http://{$LOCAL_DOMAIN} {
 	# trusted_only guards the sensitive routes; secure_headers applies the
 	# uniform response headers (and removes Server) on every route, including
 	# the open aliases and the catch-all.
+	# #479: only these paths reach the status service; the rest of /status*
+	# and /hub* is a 404 here (see the status.<domain> block above).
 	handle /status* {
-		import trusted_only
-		import secure_headers
-		reverse_proxy status:8088
+		route {
+			import trusted_only
+			import secure_headers
+			@status_open path /status /status/ /status/healthz /status/health-summary /status/api
+			reverse_proxy @status_open status:8088
+			respond 404
+		}
 	}
 
 	handle /hub* {
-		import trusted_only
-		import secure_headers
-		reverse_proxy status:8088
+		route {
+			import trusted_only
+			import secure_headers
+			@hub_note path /hub /hub/
+			reverse_proxy @hub_note status:8088
+			respond 404
+		}
 	}
 
 	handle /health {
@@ -226,21 +244,36 @@ https://{$TLS_DOMAIN} {
 	import hsts
 	import tls_dns
 
+	# #479: the pages live in the admin console. Only the health paths reach
+	# the status service; /status and /hub redirect to the console, built from
+	# the configured TLS domain only (never from the Host header); everything
+	# else under them, /status/full and /status/diagnostic included, is a 404.
+	# route keeps the written order: respond would otherwise run first.
 	handle /status* {
-		import trusted_only
-		#@auth
-		import auth
-		#@on
-		import secure_headers
-		reverse_proxy status:8088
+		route {
+			import trusted_only
+			#@auth
+			import auth
+			#@on
+			import secure_headers
+			@status_page path /status /status/
+			redir @status_page https://admin.{$TLS_DOMAIN}/status 302
+			@status_open path /status/healthz /status/health-summary /status/api
+			reverse_proxy @status_open status:8088
+			respond 404
+		}
 	}
 	handle /hub* {
-		import trusted_only
-		#@auth
-		import auth
-		#@on
-		import secure_headers
-		reverse_proxy status:8088
+		route {
+			import trusted_only
+			#@auth
+			import auth
+			#@on
+			import secure_headers
+			@hub_page path /hub /hub/
+			redir @hub_page https://admin.{$TLS_DOMAIN}/hub 302
+			respond 404
+		}
 	}
 	handle /health {
 		import secure_headers
@@ -323,16 +356,23 @@ https://canvas.{$TLS_DOMAIN} {
 }
 #@on
 https://status.{$TLS_DOMAIN} {
-	import trusted_only
-	#@auth
-	import auth
-	#@on
-	import secure_headers
 	import hsts
 	import tls_dns
 
-	redir / /status 302
-	reverse_proxy status:8088
+	# #479: same allowlist as the apex /status* handle, for every path on this
+	# host. Nothing else is proxied, so /status/full is a 404.
+	route {
+		import trusted_only
+		#@auth
+		import auth
+		#@on
+		import secure_headers
+		@status_page path / /status /status/
+		redir @status_page https://admin.{$TLS_DOMAIN}/status 302
+		@status_open path /status/healthz /status/health-summary /status/api
+		reverse_proxy @status_open status:8088
+		respond 404
+	}
 }
 
 https://*.{$TLS_DOMAIN} {

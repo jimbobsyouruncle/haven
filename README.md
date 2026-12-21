@@ -167,10 +167,10 @@ During setup, `install.sh` configures a local domain (e.g., `yourhostname.com`).
 
 | URL | What it serves | Who can reach it |
 |---|---|---|
-| `http://yourhostname.com/hub` | Directory of all services, with live health | LAN + tailnet |
+| `http://yourhostname.com/hub` | TLS on: redirects to the console hub page. TLS off: a plain-text note | LAN + tailnet |
 | `http://yourhostname.com` | Open WebUI (The chat interface) | Anyone (it has its own login) |
 | `http://hermes.yourhostname.com` | Hermes Agent UI (System orchestrator) | LAN + tailnet |
-| `http://status.yourhostname.com` | Service health, scheduled jobs, logs, diagnostics | LAN + tailnet |
+| `http://status.yourhostname.com` | Small health API (`/status/api`); the status page is in the admin console | LAN + tailnet |
 | `http://yourhostname.com/ollama/` | Local model API, for scripts | LAN + tailnet |
 | `http://yourhostname.com/health` | One word — `ok`, `warn`, or `fail` | Anyone |
 
