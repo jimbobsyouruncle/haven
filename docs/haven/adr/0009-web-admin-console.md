@@ -22,7 +22,9 @@ add `encryption_status`, `enable_persona_encryption`, `encrypt_persona` and
 [Persona encryption from the console](#persona-encryption-from-the-console). Amended on
 2026-12-20 so `disable_persona` and `archive_persona` accept a bounded list of personas
 ([#478](https://github.com/jimbobsyouruncle/haven/issues/478)); see
-[Bulk disable and archive](#bulk-disable-and-archive).
+[Bulk disable and archive](#bulk-disable-and-archive). Amended on 2026-12-21 to add
+`delete_persona` ([#410](https://github.com/jimbobsyouruncle/haven/issues/410)); see
+[Deleting a persona or an archive](#deleting-a-persona-or-an-archive).
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0006](0006-installation-root.md),
 [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294) and the
@@ -83,6 +85,7 @@ scripts.
 | `enable_persona` | write | `set_apps` with an app list the owner confirms |
 | `app_credential_reveal`, `app_credential_reset` | secret | FileBrowser's admin password only; see [App credentials](#app-credentials-reveal-and-reset) |
 | `archive_persona` | write | `persona-archive.sh PERSONA` for a disabled persona whose name the owner typed; see [Archiving a persona](#archiving-a-persona). Takes one `persona` with `confirm`, or `personas` with `confirms`; see [Bulk disable and archive](#bulk-disable-and-archive) |
+| `delete_persona` | write | `persona-delete.sh` for a persona or an archive whose name the owner typed; see [Deleting a persona or an archive](#deleting-a-persona-or-an-archive). Takes one `persona`, one `archive` or `personas`, each with its typed name and a `secure` flag |
 | `list_archives` | read | `persona-restore.sh --list`; see [Restoring an archive](#restoring-an-archive) |
 | `restore_persona` | write | `persona-restore.sh ARCHIVE_NAME` for a validated archive name; see [Restoring an archive](#restoring-an-archive) |
 | `encryption_status` | read | Fixed-word host readiness for persona encryption and each persona's state; see [Persona encryption from the console](#persona-encryption-from-the-console) |
@@ -311,10 +314,8 @@ Restoring an archive is `scripts/persona-restore.sh`, documented in the
 renames only and brings the persona back disabled. The console reaches it
 through the operations in [Restoring an archive](#restoring-an-archive).
 
-Deleting data stays out of scope. Delete, secure delete and crypto-erase on
-delete need re-authentication
-([#362](https://github.com/jimbobsyouruncle/haven/issues/362)) and a further
-amendment. Removing a persona from backups is an owner-run CLI step
+Deleting data is added by [Deleting a persona or an archive](#deleting-a-persona-or-an-archive).
+Removing a persona from backups is an owner-run CLI step
 (`restic rewrite` and `prune`, documented in the persona guide). The agent
 never holds the restic password or R2 credentials, and the console offers no
 backup removal. The console says that backups still hold an archived persona's
@@ -345,7 +346,83 @@ Amendment of 2026-12-20 (owner request on #445, 2026-12-19; built in #445).
   risk is that a compromised console container could bring an archived
   persona back (disabled, with no app running) without the owner's password.
   It cannot read or change the data, and an archive is only moved.
-- Deleting an archive stays out of scope until #410.
+- Deleting an archive is added by [Deleting a persona or an archive](#deleting-a-persona-or-an-archive).
+
+### Deleting a persona or an archive
+
+Amendment of 2026-12-21 (#410; owner decisions of 2026-12-18, 2026-12-19 and 2026-12-20 on #410,
+#388, #418 and #492). This adds one operation, `delete_persona`, and one root script,
+`scripts/persona-delete.sh`. The script belongs to lane D. By the owner's decision of 2026-12-20 it
+ships in the lane E pull request of #410 as a one-off exception to the cross-lane allowance.
+
+- **Schema.** Exactly one of three forms, each with the boolean `secure` (required):
+  `persona` with `confirm` (the persona's name as the owner typed it); `archive` with
+  `confirm_archive` (the archive name `<persona>-<UTC timestamp>` as typed); or `personas` with
+  `confirms` (1 to 20 names, each once, one typed name per persona, as in
+  [Bulk disable and archive](#bulk-disable-and-archive)). The typed value must equal the name
+  entry for entry, or the whole request is refused and nothing runs. Names pass the existing
+  validators: the persona rule (reserved names and `canvas` refused) and the archive-name rule
+  (`^[a-z][a-z0-9-]{0,25}-\d{8}T\d{6}Z$`). A name with path characters, an unknown field or a
+  mixed form is refused as `bad_request` or `invalid_field` before anything runs.
+- **Persona form.** The persona must have a declaration (`not_found` otherwise). An enabled
+  persona is disabled first, in the same job, by the existing disable steps (provision,
+  reconcile, routes). If any of them fails, the delete step never runs and nothing is deleted.
+  The last step is `persona-delete.sh --persona PERSONA [--secure]`, which runs
+  `persona-archive.sh PERSONA` as its first action. If the archive step fails, nothing is deleted.
+  The script then deletes only the archive that this run made. No archive step is offered
+  between the owner's click and the delete.
+- **Archive form.** The archive must be a real directory under
+  `${HAVEN_DATA_DIR}/persona-archive/` (`not_found` otherwise). The step is
+  `persona-delete.sh --archive ARCHIVE_NAME [--secure]`. A persona with the same name may exist
+  or not; the archive is not touched by it.
+- **Bulk form.** The personas form is the persona form for each persona, run as one job in the
+  order given. Every precondition is checked first under the lock, so one unknown persona or one
+  mistyped name refuses the whole batch. After that a failed persona ends only its own step
+  group; the job carries on with the others and reports each result. The argv of every step is
+  the one the single form runs.
+- **No arbitrary input.** Each step is a fixed argument vector run without a shell with a cleared
+  environment: the script path, `--persona` or `--archive`, the validated name and, when
+  `secure` is true, `--secure`. No path, option or command comes from the request.
+- **What the script checks, all before it touches anything.** Root only. Strict name patterns.
+  The target is a direct child of `${HAVEN_DATA_DIR}/persona-archive/`, a real directory (not a
+  symlink) owned `root:root` with mode `0700`, whose `realpath` equals that path, on the same
+  filesystem as `${HAVEN_DATA_DIR}`, with no `.archiving` marker. `${HAVEN_DATA_DIR}` and its
+  ancestors are checked as in `persona-archive.sh`. Nothing in the tree may be a symlink or a
+  special file, a hard-linked regular file, a mount point or on another device. Any failure
+  refuses with nothing deleted.
+- **Delete (`secure` false).** An encrypted archive (a key file or an fscrypt policy) is
+  crypto-erased as [ADR-0011](0011-persona-encryption-at-rest.md#delete-388) requires, by
+  `persona-keys.py erase-archive` (key removed for all users and confirmed absent, key file
+  deleted, ciphertext tree removed, `fstrim`). If that fails, nothing else is deleted. An
+  unencrypted archive is removed with `rm -r --one-file-system`, which is not a secure erase.
+- **Secure delete (`secure` true).** An encrypted archive is crypto-erased as above, and the
+  small leftover files (the summary and the declaration copy) are overwritten and removed. An
+  unencrypted archive has every regular file overwritten once (`shred -n 1 -z -u`, files only,
+  never following a symlink or crossing a mount point), the tree removed, the filesystem
+  synced and `fstrim` run on the data filesystem. A failed `fstrim` fails the job, saying the
+  data is already deleted. On flash storage this fallback is **not a guarantee** (wear
+  levelling): only crypto-erase is. The console and the persona guide say so.
+- **Container logs.** The script records the persona's container IDs before the archive step.
+  Afterwards it fails if any container of the Compose project `haven-persona-<persona>` remains
+  or any `<docker root>/containers/<id>` directory is left. Docker's `local` log driver removes
+  the log with the container, so this proves it. The script deletes no log itself.
+- **Backups and credentials.** The agent and script delete no backup and read no restic or R2
+  credential. The console, the job page and the guide state that backups still hold the data
+  until retention expires and that removing it from backups is an owner step on the host. Crypto-erase
+  covers this host's storage, not R2 snapshots (ADR-0011).
+- **Confirmation and re-authentication.** The console shows a confirmation page for each delete
+  with the typed name, the delete or secure-delete choice, the backup caveat and the flash
+  caveat. By the owner's decision of 2026-12-20 ([#492](https://github.com/jimbobsyouruncle/haven/issues/492))
+  there is **no password re-entry**: the admin session, the exact `Origin`, the CSRF token and the
+  typed name are the checks. `delete_persona` is not in `FRESH_OPS`. The accepted risk is the one
+  recorded under [Password re-entry](#password-re-entry), and this amendment adds no exposure beyond it.
+- **Audit.** One line per persona or archive when the request is accepted and one when the job
+  ends, with the operation, the name, the `secure` flag, the typed name and the result. No
+  secret, key material or file content is in any line. The script prints one result line:
+  archive name, mode and whether the erase was `crypto`, `shred` or `none`.
+- **Enforcement stays outside the console.** The console and the agent hold no Docker socket
+  access to the data directory and no new privilege. The root script is the only code that
+  deletes, and it is reachable only through the allowlisted operation.
 
 ### Bulk disable and archive
 
@@ -376,7 +453,8 @@ allowlist's schema for two existing operations. It adds no operation and no scri
   not a new exposure beyond it.
 - **Console.** The Personas table posts a plain `GET` form to `/bulk`, which lists each
   selected persona after re-checking it against `list`, and asks for one typed name per
-  persona on archive. Delete is not offered until #410.
+  persona on archive. Delete is added by #410; see
+  [Deleting a persona or an archive](#deleting-a-persona-or-an-archive).
 
 ### Persona encryption from the console
 
@@ -538,7 +616,8 @@ authorize it.
 The console must not do any of the following:
 
 - delete persona data, storage or backups, except the plaintext leftover of an
-  encrypted persona (`remove_persona_plaintext`) and what #410 adds;
+  encrypted persona (`remove_persona_plaintext`) and what `delete_persona` removes: a persona's
+  own archive, never a backup;
 - remove a persona identity other than through `archive_persona`;
 - run arbitrary images, commands, mounts, ports or unreviewed apps;
 - create human accounts, RBAC or OIDC;
@@ -563,6 +642,12 @@ issue proves its own part before merge, with offline tests at least:
 - audit lines contain no secret-shaped values;
 - `archive_persona` refuses an enabled persona, a mistyped confirmation and a
   name with path characters, and runs only `persona-archive.sh PERSONA`;
+- `delete_persona` refuses a mistyped name, a name with path characters, a reserved name, an unknown
+  persona or archive, a mixed or oversized form and a batch with one mistyped name; runs only
+  `persona-delete.sh` with a fixed argument vector; runs no delete step when the disable step of an
+  enabled persona fails; and `persona-delete.sh` refuses a symlink, a special file, a hard link, a
+  mount point and an archive that is still being written, overwrites files before unlinking them
+  in the secure fallback for an unencrypted archive, and checks that no container log is left;
 - `restore_persona` refuses a name with path characters, an unknown archive and
   a persona name already in use, and runs only `persona-restore.sh ARCHIVE_NAME`;
 - each persona encryption operation refuses unknown fields, invalid or reserved
