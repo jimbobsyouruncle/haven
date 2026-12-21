@@ -109,7 +109,7 @@ reject() {
 }
 key_id() { cut -d' ' -f3 "$HAVEN_PERSONA_KEYS/$1.key"; }
 
-# Without the host marker nothing changes: plaintext, no key store.
+# Fixture-only plaintext (the test flag is set): an existing plaintext persona, no key store.
 set_device "$device_a"
 provision plain >/dev/null
 [[ "$(keys status plain "$data/plain_data")" == unencrypted ]]

@@ -1260,6 +1260,10 @@ class Agent:
         if op == "create_persona":
             if current is not None:
                 raise Refused("exists", "That persona already has a declaration.")
+            # Encryption is mandatory for a new persona (#504, ADR-0011): refuse before anything is staged.
+            if marker_state(cfg) != "present":
+                raise Refused("unavailable", "Persona encryption is not turned on for this host. Finish the host "
+                                             "steps on the Encryption page, then create the persona.")
             apps, internet, mode = args["apps"], args["internet"], 0o600
         else:
             if current is None:

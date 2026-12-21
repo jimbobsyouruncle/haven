@@ -67,7 +67,12 @@ class FakeAgent(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.requests = []
         self.reply = {"ok": True, "result": {"personas": []}}
         # Replies for other operations; "list" (and anything unset) gets self.reply.
-        self.replies = {"catalog": {"ok": True, "result": CATALOG}}
+        # Encryption is on by default (#504): without the marker a persona cannot be created.
+        self.replies = {"catalog": {"ok": True, "result": CATALOG},
+                        "encryption_status": {"ok": True, "result": {
+                            "ready": True, "personas": [],
+                            "host": {"cryptography": True, "boot_units": True, "filesystem": True,
+                                     "device_key": True, "marker": "present"}}}}
 
         class Handler(socketserver.StreamRequestHandler):
             def handle(handler):
@@ -1822,7 +1827,7 @@ class ConsoleTests(unittest.TestCase):
             self.assertNotIn(gone, body)
         self.assertIn("<noscript>", body)  # the Hermes note also works with JavaScript off
         self.assertEqual(self.current_items(body), ["/create"])
-        self.assertEqual(self.agent.requests, [{"op": "list"}, {"op": "catalog"}])
+        self.assertEqual(self.agent.requests, [{"op": "list"}, {"op": "catalog"}, {"op": "encryption_status"}])
 
     def test_hub_lists_shared_services_and_each_personas_apps(self):
         self.personas(persona("assistant"), persona("paused", apps=(), routes=()),
@@ -1984,6 +1989,32 @@ class ConsoleTests(unittest.TestCase):
 
 
     # Encryption page and actions (#490) ----------------------------------------
+
+    def test_create_refused_without_the_encryption_marker(self):
+        """#504: no marker, no create form and no create request reaches the agent."""
+        fields = [("persona", "fresh"), ("apps", "files"), ("internet", "off")]
+        for marker in ("absent", "invalid"):
+            self.enc_status(marker=marker)
+            self.agent.requests.clear()
+            status, _, body = self.get("/create")
+            self.assertEqual(status, 200)
+            self.assertNotIn('action="/create"', body)
+            self.assertIn("Persona encryption is not turned on for this host", body)
+            self.assertIn('href="/encryption"', body)
+            self.assertNotRegex(body, r"(?i)encryption is optional|optional encryption")
+            status, _, body = self.post("/create", fields)
+            self.assertEqual(status, 400)
+            self.assertIn("Persona encryption is not turned on", body)
+            self.assertNotIn("create_persona", [r["op"] for r in self.agent.requests])
+        # An unreadable or failing status also fails closed.
+        self.agent.replies["encryption_status"] = {"ok": False, "error": "unsafe", "message": "x"}
+        self.assertNotIn('action="/create"', self.get("/create")[2])
+        self.assertEqual(self.post("/create", fields)[0], 400)
+        # With the marker the form and the create work as before.
+        self.enc_status(marker="present")
+        self.assertIn('action="/create"', self.get("/create")[2])
+        self.agent.replies["create_persona"] = {"ok": True, "result": {"job": JOB}}
+        self.assertEqual(self.post("/create", fields)[0], 303)
 
     def enc_status(self, marker="absent", ready=True, personas=(), **host):
         items = {"cryptography": ready, "boot_units": ready, "filesystem": ready, "device_key": ready}

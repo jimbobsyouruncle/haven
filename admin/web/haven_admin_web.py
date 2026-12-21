@@ -1063,7 +1063,7 @@ def render_encryption(domain, view, csrf, error=None, nav=()):
     marker_text = {"present": badge("present", "ok"), "absent": badge("absent", "muted"),
                    "invalid": badge("invalid", "bad"), None: badge("unknown", "warn")}[marker]
     rows += (f'<tr><th scope="row">Host marker</th><td>{marker_text}</td><td>'
-             + {"present": "New personas are encrypted.", "absent": "New personas are not encrypted yet.",
+             + {"present": "New personas are encrypted.", "absent": "New personas cannot be created until encryption is turned on.",
                 "invalid": "The marker is not a plain root-owned file. An owner step on the host; no button here.",
                 None: "Unknown."}[marker] + "</td></tr>")
     if marker == "absent" and view["ready"]:
@@ -1280,10 +1280,17 @@ def render_persona(domain, name, personas, error=None, catalog=None, csrf=None, 
     return page(domain, f"Haven admin: {name}", body, heading=name, active="persona", personas=nav, selected=name)
 
 
-def render_create(domain, personas, error=None, catalog=None, csrf=None, preselect=None):
-    """GET /create: the create form and nothing else."""
+NO_ENCRYPTION_NOTICE = ("Persona encryption is not turned on for this host, so a persona cannot be created yet. "
+                        "Every new persona is encrypted (ADR-0011).")
+
+
+def render_create(domain, personas, error=None, catalog=None, csrf=None, preselect=None, encryption_on=False):
+    """GET /create: the create form, or a notice with a link while encryption is not on (#504)."""
+    body = (create_form(personas, catalog, csrf, preselect) if encryption_on else
+            f'<p class="empty">{e(NO_ENCRYPTION_NOTICE)} <a href="/encryption">Finish the host steps on the '
+            "Encryption page</a>, then create the persona.</p>")
     return page(domain, "Haven admin: create persona",
-                f"{banner_html(error)}{create_form(personas, catalog, csrf, preselect)}",
+                f"{banner_html(error)}{body}",
                 heading="Create persona", active="create", personas=persona_names(personas))
 
 
@@ -1882,8 +1889,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def create_page(self, error=None, status=200, preselect=None):
         personas, error = self.read_list(error)
         catalog, error = self.read_catalog(error) if (not error or personas) else (None, error)
+        on = self.encryption_on()
         return self.html(status, lambda token: render_create(self.server.domain, personas, error, catalog, token,
-                                                             preselect))
+                                                             preselect, on))
+
+    def encryption_on(self):
+        """True only when the agent reports the host marker present. Any failure counts as not on (#504)."""
+        try:
+            view = encryption_view(self.agent({"op": "encryption_status"}))
+        except AgentError:
+            return False
+        return view is not None and view["marker"] == "present"
 
     def hub_page(self, error=None, status=200):
         personas, error = self.read_list(error)
@@ -2298,6 +2314,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.bulk_post(path, fields)
         requested = None
         try:
+            if path == "/create" and not self.encryption_on():
+                raise FormError(NO_ENCRYPTION_NOTICE)
             catalog, current = {}, None
             allowed = FORMS[path][1]
             if "apps" in allowed or "app" in allowed:

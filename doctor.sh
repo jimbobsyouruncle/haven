@@ -1802,6 +1802,9 @@ if [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 && -n "${HAVEN_PERSONA_ENCRYPTIO
 fi
 if [[ ! -e "$RD_MARKER" && ! -L "$RD_MARKER" ]]; then
   section "Persona encryption readiness"
+  # #504: encryption is mandatory for every new persona, so no marker means none can be created.
+  warn "Persona encryption is not turned on: personas cannot be created until the marker exists" \
+       "Finish the encryption host steps listed below (console Encryption page or ADR-0011), then create the persona."
   RD_ROOT=0
   if (( EUID == 0 )) || [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]]; then RD_ROOT=1; fi
   RD_TODO=0
