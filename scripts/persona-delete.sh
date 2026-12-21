@@ -57,6 +57,9 @@ require_unmounted() {
 
 # shellcheck source=scripts/lib/haven-env.sh
 source "$script_dir/lib/haven-env.sh"
+# shellcheck source=scripts/lib/userns-base.sh
+source "$script_dir/lib/userns-base.sh"
+userns_base="$(haven_userns_base)" || die "HAVEN_USERNS_BASE is not a valid mapped-ID offset."
 data="$HAVEN_DATA_DIR"
 [[ "$data" != / && "$_HAVEN_DATA_DIR_RAW" == "$data" ]] || die "HAVEN_DATA_DIR resolves through a symlink."
 path="$data"
@@ -168,6 +171,11 @@ left="$(container_ids)" || die "The archive was deleted, but the persona's conta
 if [[ -n "$before_ids" ]]; then
   root="$("${docker_cli[@]}" info --format '{{.DockerRootDir}}')" || die "The archive was deleted, but the Docker data directory could not be read to check logs."
   [[ "$root" == /* && "$root" != *..* ]] || die "Unexpected Docker data directory."
+  # Under userns-remap container state lives in the <base>.<gid> sub-root. A
+  # parent root has no containers/<id>, so the check below would pass falsely.
+  if (( userns_base != 0 )); then
+    [[ "${root##*/}" =~ ^${userns_base}\.[0-9]+$ ]] || die "Docker data directory is not the remapped sub-root."
+  fi
   while read -r id; do
     ! exists "$root/containers/$id" || die "The archive was deleted, but a container log directory remains."
   done <<< "$before_ids"

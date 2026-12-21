@@ -183,11 +183,9 @@ Log lines pass through the same patterns as `collect-diagnostics.sh` — RunPod 
 
 ### The Docker socket caveat — read this
 
-The status container mounts the Docker socket. It is mounted `:ro` and **this app only ever issues HTTP GET requests** — there is no code path in `app.py` that starts, stops, or modifies a container.
+The status container no longer mounts the Docker socket (#532). A second service, `docker-proxy`, built from this same image and the **only** holder of the real socket, answers `GET /containers/json`, `GET /containers/<name>/json` and `GET /containers/<name>/logs` (fixed query keys) on a private Unix socket shared with status, and refuses every other verb, path, query and `Upgrade`. It has no network, no capabilities and a read-only filesystem. Set `DOCKER_SOCKET` to point status at it (compose does).
 
-But you should understand what `:ro` actually means here: it makes the *socket file* read-only, **not the Docker API**. Anything that can talk to that socket can in principle control Docker, and controlling Docker is equivalent to root on the host.
-
-The mitigations are that the app is tiny and auditable, issues only GETs, holds no credentials, and is unreachable except from your own networks. If your threat model needs more, put a filtering socket proxy in front of it (restricted to `CONTAINERS=1`, `GET` only) and point `DOCKER_SOCKET` at that instead. For a single-user home system the current arrangement is a reasonable trade; for anything shared, add the proxy.
+The residual risk is the proxy's filter. A bug there is root-equivalent Docker API access, so it is small (`docker_proxy.py`) and tested hard (`python3 status/test_docker_proxy.py`: refused verbs, paths, normalisation tricks, queries, upgrade, request smuggling). It builds its own upstream request, so client bytes never reach Docker.
 
 ### Adding a password
 
@@ -296,8 +294,8 @@ Before rollout, record the current status image ID and retain the exact local ar
 |---|---|---|
 | `/status` returns 403 or nothing | Your client is outside the allowlist | Connect over the LAN or tailnet. Check the ranges in `Caddyfile` |
 | Port 80 already in use | Another web server is running | `sudo ss -tlnp \| grep :80`; stop it, or change the published port in `docker-compose.yml` |
-| Containers show "not found" | Socket permissions | Confirm `DOCKER_GID` in `.env` matches `stat -c '%g' /var/run/docker.sock`, then re-run `./install.sh` |
-| Logs are empty on the page | The app cannot read the socket | Same as above — check `docker compose --env-file .env logs status` |
+| Containers show "not found" | `docker-proxy` is down or cannot read the Docker socket | Confirm `DOCKER_GID` in `.env` matches `stat -c '%g' /var/run/docker.sock`, then re-run `./install.sh`; check `docker logs haven-docker-proxy` |
+| Logs are empty on the page | The app cannot reach the proxy socket | Same as above — check `docker compose --env-file .env logs docker-proxy status` |
 | `backup.log` mounted as a directory | Docker created it before the file existed | `./install.sh` now detects and repairs this automatically. The host side is the resolved `BACKUP_LOG` (`${BACKUP_LOG:?BACKUP_LOG must be set - run ./install.sh}`) |
 | Backups says "no successful backup recorded" though backups succeed | The container is reading a different file than the units write | `BACKUP_LOG` must resolve to the units' log in system mode. Re-run `./install.sh` so the stack env file carries the resolved value; see `docs/TROUBLESHOOTING.md` |
 | Download button fails | The service errored while building | Check `docker compose --env-file .env logs status` |

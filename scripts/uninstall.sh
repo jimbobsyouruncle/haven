@@ -17,7 +17,7 @@
 #   * anything outside the allowlist below; the script refuses to guess
 #
 # REMOVED:
-#   * containers ollama, open-webui, haven-status, haven-proxy,
+#   * containers ollama, open-webui, haven-status, haven-docker-proxy, haven-proxy,
 #     hermes-agent and haven-openhands; on a re-run, the OpenHands
 #     sandboxes named oh-agent-server*
 #   * Docker networks haven and haven-coder
@@ -319,7 +319,7 @@ COMPOSE_FILES=(
   "${APP_DIR}/docker-compose.yml"
   "${APP_DIR}/hermes/docker-compose.hermes.yml"
 )
-CONTAINER_NAMES=( ollama open-webui haven-status haven-proxy hermes-agent haven-openhands )
+CONTAINER_NAMES=( ollama open-webui haven-status haven-docker-proxy haven-proxy hermes-agent haven-openhands )
 SANDBOX_FILTER="oh-agent-server"
 NETWORKS=( haven haven-coder )
 # The admin agent goes first so no persona change starts during the teardown.

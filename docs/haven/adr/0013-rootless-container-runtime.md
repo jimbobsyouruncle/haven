@@ -724,6 +724,29 @@ Still to be decided later, each by the owner:
 - **Dropping the status container's Docker-backed tiles**, only if the owner
   chooses to lose that information (decision 4).
 
+## Stage 2 implementation notes (#532, owner decisions 2026-12-21)
+
+Source only; nothing here is deployed or runtime-verified.
+
+- **Offset source.** One variable, `HAVEN_USERNS_BASE`, read by
+  `scripts/lib/userns-base.sh` (shell) and `validated_userns_base()` in the
+  admin agent. Unset, empty or `0` is today's rootful runtime. Otherwise a
+  plain decimal 65536 to 4294901759; anything else is refused, never read as 0.
+- **Persona scripts.** `provision-persona.sh` expects child directories owned
+  by `(uid + base):(gid + base)`; the `0:0:700` parents are unchanged. With an
+  offset the unmapped owner fails closed. `persona-delete.sh` requires the
+  Docker data directory to be the `<base>.<gid>` sub-root before it trusts the
+  log-directory check.
+- **Admin agent.** `allowed_uids` is the exact set `{0, admin_uid, base +
+  admin_uid}`, never a range; with no offset it is `{0, admin_uid}`. The admin
+  UID and GID must lie in the 65536-ID range, and the socket group becomes
+  `base + admin_gid`.
+- **Status container.** A second compose service, `docker-proxy`, built from
+  the status image, is the only holder of the Docker socket (GET allowlist,
+  see `status/docker_proxy.py`). Status reaches it over a private tmpfs
+  volume. Residual risk: a filter bug is root-equivalent API access.
+- `doctor.sh` reports the runtime mode.
+
 ## Not changed by this ADR
 
 Runtime on Jarvis, `install.sh`, Compose files, deploy units, firewall rules,

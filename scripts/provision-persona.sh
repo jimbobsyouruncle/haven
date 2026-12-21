@@ -9,6 +9,9 @@ die() { printf 'provision-persona: %s\n' "$*" >&2; exit 1; }
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/persona-reservations.sh
 source "$script_dir/lib/persona-reservations.sh"
+# shellcheck source=scripts/lib/userns-base.sh
+source "$script_dir/lib/userns-base.sh"
+userns_base="$(haven_userns_base)" || die "HAVEN_USERNS_BASE is not a valid mapped-ID offset."
 
 if (( $# < 1 || $# > 2 )) || [[ "${2---check}" != --check ]]; then
   die "Usage: provision-persona.sh <persona|--declaration> [--check]"
@@ -164,6 +167,10 @@ if [[ -z "$reserved" ]]; then
   [[ -n "$uid" ]] || die "No unused system UID/GID pair is available."
 fi
 
+# Files of the persona's containers are owned by the mapped ID (#532). With no
+# offset this is uid:gid, exactly as before; the 0:0:700 parents never change.
+child_owner="$((uid + userns_base)):$((gid + userns_base))"
+
 # Use direct NSS lookups and enumeration to catch aliases and other primary
 # group users. Validate existing accounts before any mutation.
 numeric_user="$(lookup passwd "$uid")"
@@ -220,7 +227,7 @@ if exists "$state"; then
         case "${secret##*/}" in
           # The root-only record, and the config FileBrowser reads as the persona.
           files-admin-password) want=0:0:600:1 ;;
-          files-config.yaml) want="$uid:$gid:400:1" ;;
+          files-config.yaml) want="$child_owner:400:1" ;;
           *) die "Unexpected entry in persona secrets directory." ;;
         esac
         [[ -f "$secret" && ! -L "$secret" && "$(stat -c '%u:%g:%a:%h' -- "$secret")" == "$want" ]] ||
@@ -228,7 +235,7 @@ if exists "$state"; then
       done
     # Directories of disabled apps are retained, so accept any app-shaped name.
     elif [[ "$name" =~ ^[a-z][a-z0-9-]{0,15}$ ]]; then
-      [[ -d "$entry" && ! -L "$entry" && "$(metadata "$entry")" == "$uid:$gid:700" ]] ||
+      [[ -d "$entry" && ! -L "$entry" && "$(metadata "$entry")" == "$child_owner:700" ]] ||
         die "Unsafe persona child directory."
       require_unmounted "$entry"
     else
@@ -287,7 +294,7 @@ else
     new_key=1
     for child in "${children[@]}"; do
       mkdir -m 0700 -- "$stage/directory/$child"
-      chown -- "$uid:$gid" "$stage/directory/$child"
+      chown -- "$child_owner" "$stage/directory/$child"
     done
     mv -T -- "$stage/directory" "$state"
     new_key="" encryption=encrypted
@@ -300,14 +307,14 @@ else
       # A plaintext directory cannot be renamed into an encrypted one, so
       # stage a new app directory inside the persona directory instead.
       child_stage="$(mktemp -d -- "$state/.persona-provision.XXXXXXXX")"
-      chown -- "$uid:$gid" "$child_stage"
+      chown -- "$child_owner" "$child_stage"
       mv -T -- "$child_stage" "$entry"
       child_stage=""
       continue
     fi
     [[ -n "$stage" ]] || make_stage
     mkdir -m 0700 -- "$stage/directory"
-    if [[ "$entry" != "$state" ]]; then chown -- "$uid:$gid" "$stage/directory"; fi
+    if [[ "$entry" != "$state" ]]; then chown -- "$child_owner" "$stage/directory"; fi
     mv -T -- "$stage/directory" "$entry"
   done
   # FileBrowser admin password (#428). Only a files app that has never run
@@ -351,10 +358,10 @@ else
         printf 'auth:\n  methods:\n    password:\n      adminPassword: "%s"\n' "$files_secret"
       } > "$secret_tmp"
       unset files_secret
-      chown -- "$uid:$gid" "$secret_tmp"
+      chown -- "$child_owner" "$secret_tmp"
       chmod -- 0400 "$secret_tmp"
       if cmp -s -- "$secret_tmp" "$secrets_dir/files-config.yaml" 2>/dev/null &&
-         [[ "$(stat -c '%u:%g:%a:%h' -- "$secrets_dir/files-config.yaml")" == "$uid:$gid:400:1" ]]; then
+         [[ "$(stat -c '%u:%g:%a:%h' -- "$secrets_dir/files-config.yaml")" == "$child_owner:400:1" ]]; then
         rm -f -- "$secret_tmp"
       else
         mv -T -- "$secret_tmp" "$secrets_dir/files-config.yaml"

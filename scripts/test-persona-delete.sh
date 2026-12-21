@@ -38,7 +38,7 @@ mkdir -m 0700 "$archives"
 # --- stubs ------------------------------------------------------------------
 cat > "$scratch/bin/docker" <<'EOF2'
 #!/usr/bin/env bash
-if [[ " $* " == *" info "* ]]; then echo "$CONTROL/docker-root"; exit 0; fi
+if [[ " $* " == *" info "* ]]; then echo "${FAKE_DOCKER_ROOT:-$CONTROL/docker-root}"; exit 0; fi
 if [[ " $* " == *" ps "* ]]; then cat -- "$CONTROL/containers" 2>/dev/null; exit 0; fi
 exit 1
 EOF2
@@ -289,6 +289,17 @@ del --persona delta > "$scratch/output"
 grep -qx 'archive delta' "$log"
 grep -qx 'persona-delete: deleted archive=delta-20261219T130000Z mode=secure erase=shred' "$scratch/output"
 printf 'Persona delete and log checks passed.\n'
+
+# --- userns-remap (#532): the log check must look in the remapped sub-root -----
+arm; HAVEN_USERNS_BASE=165536 reject 'not the remapped sub-root' --persona delta
+rm -rf "$scratch/docker-root/containers/$id64"
+arm; HAVEN_USERNS_BASE=12 reject 'not a valid mapped-ID offset' --persona delta
+rm -rf "$scratch/docker-root/containers/$id64"
+mkdir -p "$scratch/165536.165536/containers"
+arm; FAKE_DOCKER_ROOT="$scratch/165536.165536" HAVEN_USERNS_BASE=165536 del --persona delta > "$scratch/output"
+grep -q 'deleted archive=delta' "$scratch/output"
+rm -rf "$scratch/docker-root/containers/$id64"
+printf 'Remapped sub-root checks passed.\n'
 
 # --- no plain mode survives in the script -------------------------------------
 ! grep -nE 'mode=plain|secure=|--secure' "$scripts/persona-delete.sh" | grep -v '^[0-9]*:#' ||
