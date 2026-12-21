@@ -1591,6 +1591,7 @@
 - reject()
 - make_archive()
 - snapshot()
+- links()
 - arm()
 
 ## scripts/test-persona-encrypt.sh
