@@ -35,7 +35,14 @@ safely, so the harness does not attempt it. Instead the second daemon runs with
   default route leads to a black-hole dummy link. The only other attachment is a
   veth between it and a second throwaway namespace used as the R4 client. The
   harness adds no interface, address, route or rule to the host namespace;
-- the daemon's mounts live in its own mount namespace and vanish with it;
+- the daemon's mounts live in its own mount namespace and vanish with it.
+  `ip netns exec` replaces `/sys` and so loses the cgroup mount, which `dockerd`
+  needs ("Devices cgroup isn't mounted"); the harness binds the host's cgroup tree
+  back. It is a bind and not a new cgroup2 mount, because a new mount would reset
+  the host-wide cgroup2 options;
+- production's `containerd` is **hidden** from the second daemon by an empty tmpfs
+  over `/run/containerd` in that mount namespace. `dockerd` otherwise adopts a
+  containerd it finds there. With it hidden, it starts its own under its exec root;
 - the harness **proves isolation before it runs any check**: `/proc/<pid>/ns/net`
   of `dockerd` must differ from PID 1's, and the `DOCKER`/`DOCKER-USER` chains must
   be found inside the namespace. Otherwise it records `R1 FAIL` and stops;
@@ -104,6 +111,10 @@ uses addresses in `10.238.0.0/15`.
 A **SKIP is not a pass.** The overall verdict is `PASS` only if every row passes,
 `INCOMPLETE` (exit 3) if nothing failed but something was skipped, and `FAIL`
 (exit 1) otherwise. Exit 0 means every row passed.
+
+A `FAIL` report ends with the last 60 lines of the second daemon's log, plus the
+errors of the harness's own probes, because teardown deletes the log. IP addresses
+and the host name are masked. Leave that block out when pasting results into the ADR.
 
 ## Owner steps on Jarvis (not done by this PR)
 

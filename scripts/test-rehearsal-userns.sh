@@ -2,7 +2,7 @@
 # Offline tests for scripts/rehearsal-userns.sh (ADR-0013 option B, stage 1, #535).
 #
 # NO Docker, NO real iptables, NO network namespaces and NO account changes: ip,
-# iptables-save, docker, dockerd, useradd, usermod, userdel, getent, setpriv
+# iptables-save, docker, dockerd, unshare, mount, useradd, usermod, userdel, getent, setpriv
 # (unless really root) and a busybox are stubs on PATH, and every host path is
 # relocated under a scratch root with the test-only flag. The stubs record each
 # call, so the tests can PROVE the safety rules:
@@ -97,7 +97,7 @@ new_world() { # NAME: a fresh scratch root with stubs
   W="$scratch/$1"
   rm -rf -- "$W"
   mkdir -p "$W/root/etc" "$W/root/proc/1/ns" "$W/root/proc/sys/user" "$W/root/var/run" "$W/root/run" \
-    "$W/root/sys/fs/cgroup" "$W/bin" "$W/stub"
+    "$W/root/run/containerd" "$W/root/sys/fs/cgroup" "$W/bin" "$W/stub"
   : > "$W/stub/calls"
   printf 'root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534::/:/sbin/nologin\n' > "$W/root/etc/passwd"
   printf 'root:x:0:\nnogroup:x:65534:\n' > "$W/root/etc/group"
@@ -152,8 +152,23 @@ STUB
 echo "HOST-IPTABLES $*" >> "$STUB/host-iptables.log"
 exit 0
 STUB
+  cat > "$W/bin/unshare" <<'STUB'
+#!/usr/bin/env bash
+echo "unshare $*" | head -n 1 >> "$STUB/calls"
+while (( $# )); do [[ "$1" != -- ]] || { shift; break; }; shift; done
+exec "$@"
+STUB
+  cat > "$W/bin/mount" <<'STUB'
+#!/usr/bin/env bash
+echo "mount netns=${IN_NETNS:-0} $*" >> "$STUB/calls"
+STUB
   cat > "$W/bin/dockerd" <<'STUB'
 #!/usr/bin/env bash
+echo "DOCKERD netns=${IN_NETNS:-0}" >> "$STUB/calls"
+if [[ -e "$STUB/dockerd-fails" ]]; then
+  echo "failed to start daemon: synthetic reason at 192.0.2.7 and 2001:db8::7 on $(uname -n)" >&2
+  exit 1
+fi
 # Stub second daemon: records itself like a process, makes its socket and pidfile.
 echo "dockerd $*" >> "$STUB/calls"
 cfg="$2"
@@ -349,7 +364,13 @@ no_host_details() { ! grep -q -e /home/ -e "$repo_dir" "$W/out"; }
 remap_range_clear() { local base; base="$(grep -o 'add-subuids [0-9]*' "$STUB/calls" | head -1 | awk '{print $2}')"; (( base >= 165536 && base % 65536 == 0 )); }
 three_ok() { rc_is 3; }
 twelve_rows() { (( $(grep -c '^| R[0-9]* |' "$W/out") == 12 )); }
-dockerd_in_ns() { grep -q 'NSEXEC haven-rehearsal dockerd --config-file' "$STUB/calls"; }
+dockerd_in_ns() { grep -q '^DOCKERD netns=1$' "$STUB/calls" && ! grep -q '^DOCKERD netns=0$' "$STUB/calls"; }
+cgroup_restored() {
+  grep -q -F "mount netns=0 --rbind $ROOT/sys/fs/cgroup $ROOT/run/haven-rehearsal/cgroup" "$STUB/calls" &&
+    grep -q -F "mount netns=1 --rbind $ROOT/run/haven-rehearsal/cgroup $ROOT/sys/fs/cgroup" "$STUB/calls"
+}
+containerd_hidden() { grep -q -F "mount netns=1 -t tmpfs -o mode=0711 tmpfs $ROOT/run/containerd" "$STUB/calls"; }
+mounts_are_private() { grep -q -e '^unshare --mount --propagation private -- ' "$STUB/calls"; }
 
 # ---- scenario 1: a clean run ------------------------------------------------------------
 new_world happy
@@ -365,6 +386,11 @@ check "the overall verdict is INCOMPLETE, not PASS" out_has 'Overall: INCOMPLETE
 check "all twelve result rows are printed" twelve_rows
 check "the report file is written 0600" mode_is "$W/report.md" 600
 check "dockerd ran inside the rehearsal network namespace" dockerd_in_ns
+check "the host's cgroup tree is bound back inside the namespace" cgroup_restored
+check "no new cgroup2 mount is made (it would reset host-wide options)" calls_lacks 'mount .*-t cgroup'
+check "production's containerd is hidden from the second dockerd" containerd_hidden
+check "those mounts are made in a private mount namespace" mounts_are_private
+check "a passing report carries no daemon log" out_lacks 'daemon and probe log'
 check "the remap range starts clear of every existing range" remap_range_clear
 check "nothing of the rehearsal remains" nothing_left
 check "the production daemon was only asked for read-only listings" no_violations
@@ -422,6 +448,18 @@ run_harness
 check "a shared network namespace stops the run" rc_is 1
 check "R1 reports that isolation was not proved" out_has 'isolation not proved'
 check "no check ran after the isolation failure" result_is R3 SKIP
+check "everything was torn down" nothing_left
+
+# ---- scenario 3b: the second daemon exits at startup ---------------------------------------------
+new_world startfail
+negatives
+touch "$STUB/dockerd-fails"
+run_harness --report "$W/report.md"
+check "a dockerd that exits stops the run with R1 FAIL" both rc_is_one result_is_r1_fail
+check "the exit is noticed at once, not after the readiness timeout" err_has 'dockerd exited during startup'
+check "the report carries the daemon's own error" grep -q 'failed to start daemon: synthetic reason' "$W/report.md"
+check "addresses in that log are masked" out_has 'at <ip> and <ip> on <host>'
+check "the report is still printable ASCII" ascii_only
 check "everything was torn down" nothing_left
 
 # ---- scenario 4: remap not in effect ------------------------------------------------------------
@@ -484,10 +522,20 @@ check "and it was not deleted" calls_lacks 'userdel'
 # ---- static properties of the harness -------------------------------------------------------------------
 no_prod_paths() { grep -v '^ *#' "$harness" > "$scratch/code" || true; ! grep -q -e 'persona-identities' -e '/etc/haven/' -e 'persona-keys.py' "$scratch/code"; }
 prod_socket_guarded() { [[ "$(grep -c 'PROD_SOCK' "$harness")" -le 6 ]] && grep -q 'refused production daemon command' "$harness"; }
-dockerd_only_in_ns() { grep -q -e 'ip netns exec ..NS. dockerd --config-file' "$harness"; }
+# shellcheck disable=SC2016 # matches the harness's literal text
+dockerd_only_in_ns() { # one launch, in the step that `ip netns exec` runs
+  [[ "$(grep -c -e 'dockerd --config-file' "$harness")" == 1 ]] &&
+    grep -q -F 'exec ip netns exec "$1" bash -c "$2"' "$harness"
+}
+# shellcheck disable=SC2016 # matches the harness's literal text
+image_dirs_open() { grep -q -F 'chmod 0755 "$root" "$root/bin"' "$harness"; }
+# shellcheck disable=SC2016 # matches the harness's literal text
+one_network_per_probe() { ! grep -q -e '--user "$uid:$gid" --network' "$harness"; }
 check "the harness never names the production key store or ledger" no_prod_paths
 check "the production socket is only reachable through the read-only listing wrapper" prod_socket_guarded
 check "dockerd is only ever started inside the namespace" dockerd_only_in_ns
+check "the synthetic image's / and /bin are open to persona uids despite umask 077" image_dirs_open
+check "a probe that names a network is not also given --network none" one_network_per_probe
 
 if (( failures )); then
   printf '%s check(s) failed\n' "$failures"
