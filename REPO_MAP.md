@@ -85,6 +85,8 @@
 - backup/system/haven-backup-check.service
 - backup/system/haven-backup-check.timer
 - backup/system/haven-backup-forget.service
+- backup/system/haven-backup-restore-test.service
+- backup/system/haven-backup-restore-test.timer
 - backup/system/haven-backup-upload.service
 ## caddy
 

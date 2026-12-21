@@ -93,8 +93,10 @@ cat > "$STUB/restic" <<'EOF'
 # exact artifact that would have been uploaded. On "restore" it lays down a
 # fixture snapshot given in SNAPSHOT_SRC, so restore.sh --test has something
 # real to verify.
+[[ -z "${RESTIC_CALLS:-}" ]] || printf '%s\n' "$*" >> "$RESTIC_CALLS"
 case "$1" in
   snapshots)
+    if [[ " $* " == *" --json "* ]]; then printf '[{"short_id":"abcd1234","id":"abcd1234ffff"}]\n'; exit 0; fi
     if [[ "${RESTIC_PROBE_RC:-0}" != 0 ]]; then
       printf '%s\n' 'synthetic-probe-secret https://probe.invalid/private?signature=fixture' >&2
       printf '%s\n' '/synthetic/private/path'
@@ -119,9 +121,18 @@ case "$1" in
       if [[ -n "$target" ]]; then
         mkdir -p "$target"
         cp -a "$SNAPSHOT_SRC/." "$target/" 2>/dev/null || true
+        # Like real restic: an --exclude of the persona tree is honoured, unless a
+        # case sets RESTORE_IGNORE_EXCLUDE=1 to prove restore.sh fails closed.
+        if [[ " $* " == *" --exclude /**/files/personas "* && "${RESTORE_IGNORE_EXCLUDE:-0}" != 1 ]]; then
+          find "$target" -path '*/files/personas' -prune -exec rm -rf {} + 2>/dev/null
+        fi
       fi
     fi
+    [[ -z "${RESTORE_SLEEP:-}" ]] || sleep "$RESTORE_SLEEP"
     exit 0 ;;
+  stats)   printf '{"total_size":%s}\n' "${STATS_SIZE:-1000}"; exit 0 ;;
+  ls)      printf '{"path":"/x/files/personas/alpha/a.txt"}\n{"path":"/x/files/personas/alpha/b.txt"}\n{"path":"/x/databases/a.db"}\n'; exit "${RESTIC_LS_RC:-0}" ;;
+  check)   exit "${RESTIC_CHECK_RC:-0}" ;;
   forget)  exit 0 ;;
   version) echo "restic 0.0.0 (test stub)"; exit 0 ;;
   *)       exit 0 ;;
@@ -165,6 +176,13 @@ done
 exit 0
 EOF
 
+cat > "$STUB/df" <<'EOF'
+#!/usr/bin/env bash
+# DF_AVAIL (bytes) fakes the free space `df -B1 --output=avail DIR`; otherwise the real df.
+if [[ -n "${DF_AVAIL:-}" ]]; then printf 'Avail\n%s\n' "$DF_AVAIL"; exit 0; fi
+exec /usr/bin/env -i PATH=/usr/bin:/bin df "$@"
+EOF
+
 cat > "$STUB/sqlite3" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> '${SQLITE_LOG}'
@@ -182,7 +200,7 @@ done
 exec '${REAL_SQLITE3}' "\$@"
 EOF
 
-chmod +x "$STUB/restic" "$STUB/docker" "$STUB/systemctl" "$STUB/sqlite3"
+chmod +x "$STUB/restic" "$STUB/docker" "$STUB/systemctl" "$STUB/sqlite3" "$STUB/df"
 
 # --- scratch repository ----------------------------------------------------
 REPO="$TMPROOT/repo"
@@ -540,8 +558,8 @@ env -u BACKUP_LOG HOME="$HOME2" \
 check "case g: restore --test exit code" 0 "$RESTORE_RC"
 assert "case g: restore log has restore_test_success" \
   bash -c "grep -q 'event=restore_test_success' '$LOG2/backup.log'"
-assert "case g: restore test dir made under WORK_DIR" \
-  bash -c "compgen -G '$WORK2/.restore-test-*' >/dev/null"
+assert "case g: restore test dir is removed afterwards" \
+  bash -c "! compgen -G '$WORK2/.restore-test-*' >/dev/null"
 assert "case g: restore wrote nothing under APP_DIR" \
   bash -c "[[ \"\$(find '$APP2' -mindepth 1 | sort)\" == '$APP_BEFORE' ]]"
 
@@ -595,15 +613,15 @@ run_safety_restore() {
 previous_target=""
 for variant in test-first snapshot-first test-only latest; do
   case "$variant" in
-    test-first) options=(--test --snapshot chosen-id); expected=chosen-id ;;
-    snapshot-first) options=(--snapshot chosen-id --test); expected=chosen-id ;;
-    test-only) options=(--test); expected=latest ;;
-    latest) options=(--latest --test); expected=latest ;;
+    test-first) options=(--test --keep --snapshot chosen-id); expected=chosen-id ;;
+    snapshot-first) options=(--snapshot chosen-id --test --keep); expected=chosen-id ;;
+    test-only) options=(--test --keep); expected=latest ;;
+    latest) options=(--latest --test --keep); expected=latest ;;
   esac
   run_safety_restore "${options[@]}"
   check "restore safety: $variant succeeds despite credential overrides" 0 "$restore_rc"
   assert "restore safety: requested snapshot preserved" grep -Fxq "$expected" "$TMPROOT/safety.args"
-  target="$(tail -n1 "$TMPROOT/safety.args")"
+  target="$(grep -A1 -Fx -- --target "$TMPROOT/safety.args" | tail -n1)"
   assert "restore safety: scratch destination" test "${target%/*}" = "$WORK2"
   assert "restore safety: private scratch permissions" test "$(stat -c %a "$target")" = 700
   assert "restore safety: unique scratch destination" test "$target" != "$previous_target"
@@ -1302,9 +1320,9 @@ check "Canvas cold capture succeeds again without backup credentials" 0 "$RUN_RC
 
 CANVAS_CAPTURE="$TMPROOT/canvas-capture"
 cp -a "$STAGE" "$CANVAS_CAPTURE"
-SNAPSHOT_SRC="$CANVAS_CAPTURE" RESTORE_ARGS="$TMPROOT/canvas-restore.args" run_restore_env -- --test
+SNAPSHOT_SRC="$CANVAS_CAPTURE" RESTORE_ARGS="$TMPROOT/canvas-restore.args" run_restore_env -- --test --keep
 check "Canvas scratch restore succeeds" 0 "$RUN_RC"
-canvas_scratch="$(tail -n1 "$TMPROOT/canvas-restore.args")"
+canvas_scratch="$(grep -A1 -Fx -- --target "$TMPROOT/canvas-restore.args" | tail -n1)"
 canvas_rows="$("$REAL_SQLITE3" "$canvas_scratch/files/canvas_data/persona/state.sqlite" 'select count(*) from t;')"
 assert "Canvas WAL rows survive scratch restore" test "$canvas_rows" = 7
 assert "Canvas default workspace survives scratch restore" cmp -s \
@@ -1800,6 +1818,153 @@ mkfrepo; forget_cli 'alpha;touch /tmp/x'
 check "forget: a shell-looking name exits 2" 2 "$RUN_RC"
 assert "forget: shell-looking name ran no restic command" test ! -s "$FLOG"
 assert "forget: staging directory still untouched at the end" test -f "$STAGEKEEP/marker"
+
+
+# ---------------------------------------------------------------------------
+# Weekly restore test (#523): restore.sh --scheduled and --clean-scratch.
+# Cleanup on success, failure and kill; no persona plaintext in the unencrypted
+# scratch copy; disk-space guard; busy refusal; fail closed; no credential leak.
+# ---------------------------------------------------------------------------
+RTROOT="$TMPROOT/rt"; RTWORK="$RTROOT/work"; RTCREDS="$RTROOT/creds"
+mkdir -p "$RTWORK" "$RTCREDS" "$RTROOT/empty-conf"
+chmod 700 "$RTCREDS"
+RT_SECRET="SECRETKEYVALUE-7c1d"
+printf 'RESTIC_REPOSITORY=s3:https://example.invalid/bucket\nAWS_ACCESS_KEY_ID=ACCESSIDVALUE-2b9e\nAWS_SECRET_ACCESS_KEY=%s\n' "$RT_SECRET" > "$RTCREDS/r2.env"
+printf 'REPOPASSWORD-5e5e\n' > "$RTCREDS/repo-password"
+chmod 600 "$RTCREDS/r2.env" "$RTCREDS/repo-password"
+RT_SNAP_SRC="$TMPROOT/rt-snapshot"
+rm -rf "$RT_SNAP_SRC"; cp -a "$CAPTURE" "$RT_SNAP_SRC"
+mkdir -p "$RT_SNAP_SRC/files/personas/alpha/projects"
+printf 'persona secret plaintext\n' > "$RT_SNAP_SRC/files/personas/alpha/projects/notes.txt"
+RTCALLS="$RTROOT/restic.calls"
+
+run_sched() {  # run_sched <env K=V...> -- <restore args...>; sets RUN_RC, output in $RTROOT/out
+  local -a envs=()
+  while [[ $# -gt 0 && "$1" != -- ]]; do envs+=("$1"); shift; done
+  shift
+  RUN_RC=0
+  : > "$RTCALLS"
+  env -u BACKUP_LOG HOME="$HOME2" HAVEN_APP_DIR="$APP2" HAVEN_DATA_DIR="$DATA2" \
+      HAVEN_LOG_DIR="$RTROOT/log" HAVEN_WORK_DIR="$RTWORK" BACKUP_CONF_DIR="$RTROOT/empty-conf" \
+      CREDENTIALS_DIRECTORY="$RTCREDS" SNAPSHOT_SRC="$RT_SNAP_SRC" RESTIC_CALLS="$RTCALLS" \
+      DF_AVAIL=50000000000 PATH="$STUB:$PATH" "${envs[@]}" \
+    bash "$APP2/backup/restore.sh" "$@" > "$RTROOT/out" 2>&1 || RUN_RC=$?
+}
+rt_scratch() { compgen -G "$RTWORK/.restore-test-*" >/dev/null; }
+rt_result_has() { grep -Eq -- "$1" "$RTWORK/restore-test-result"; }
+rt_no_secret() {
+  ! grep -rqE "$RT_SECRET|ACCESSIDVALUE-2b9e|REPOPASSWORD-5e5e" "$RTROOT/out" "$RTWORK/restore-test-result" "$RTROOT/log" 2>/dev/null
+}
+
+# Success: verified, cleaned up, persona tree excluded and verified without being restored.
+run_sched -- --scheduled
+check "weekly restore test: success exit code" 0 "$RUN_RC"
+assert "weekly restore test: scratch copy removed" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+assert "weekly restore test: result says success" rt_result_has '^time=[0-9TZ:-]+ exit=0 status=success reason=ok$'
+assert "weekly restore test: result names snapshot, databases and removal" \
+  rt_result_has '^snapshot=abcd1234 databases_checked=2 databases_passed=2 persona_paths=2 scratch_removed=yes$'
+assert "weekly restore test: restore excludes the persona tree" grep -Fq -- '--exclude /**/files/personas' "$RTCALLS"
+assert "weekly restore test: persona paths verified by a data subset check" grep -Eq '^check --read-data-subset=[0-9]+/20$' "$RTCALLS"
+assert "weekly restore test: persona paths listed without restoring them" grep -Eq '^ls --json' "$RTCALLS"
+assert "weekly restore test: lock and result are not world-writable" test "$(stat -c %a "$RTWORK/restore-test-result")" = 644
+assert "weekly restore test: credentials never printed or logged" rt_no_secret
+
+# Persona plaintext must never remain: if restic ignored the exclusion, fail closed and clean up.
+run_sched RESTORE_IGNORE_EXCLUDE=1 -- --scheduled
+assert "persona leak: run fails" test "$RUN_RC" -ne 0
+assert "persona leak: scratch copy removed" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+assert "persona leak: result is failed with the persona reason" rt_result_has 'status=failed reason=persona_plaintext$'
+assert "persona leak: result says the scratch was removed" rt_result_has 'scratch_removed=yes$'
+
+# Integrity failure: failed result, scratch removed.
+RT_BAD="$TMPROOT/rt-bad-snapshot"; rm -rf "$RT_BAD"; mkdir -p "$RT_BAD/databases"
+printf 'not a database\n' > "$RT_BAD/databases/corrupt.db"
+run_sched SNAPSHOT_SRC="$RT_BAD" -- --scheduled
+assert "integrity failure: run fails" test "$RUN_RC" -ne 0
+assert "integrity failure: scratch copy removed" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+assert "integrity failure: result is failed" rt_result_has 'status=failed reason='
+assert "integrity failure: repository data check not reached" bash -c "! grep -q '^check' '$RTCALLS'"
+
+# Repository data check failure fails closed.
+run_sched RESTIC_CHECK_RC=1 -- --scheduled
+assert "repository check failure: run fails" test "$RUN_RC" -ne 0
+assert "repository check failure: result names it" rt_result_has 'status=failed reason=repo_check_failed$'
+assert "repository check failure: scratch removed" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+
+# Disk-space guard: refuse before restoring anything, and when the size is unknown.
+run_sched DF_AVAIL=2000000000 STATS_SIZE=5000000000 -- --scheduled
+assert "space guard: too little room fails" test "$RUN_RC" -ne 0
+assert "space guard: nothing was restored" bash -c "! grep -q '^restore' '$RTCALLS'"
+assert "space guard: result names the reason" rt_result_has 'status=failed reason=disk_space$'
+assert "space guard: no scratch directory created" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+run_sched DF_AVAIL=1000000000 STATS_SIZE=1000 -- --scheduled
+assert "space guard: the safety margin counts" test "$RUN_RC" -ne 0
+run_sched STATS_SIZE=unknown -- --scheduled
+assert "space guard: unknown snapshot size fails closed" test "$RUN_RC" -ne 0
+assert "space guard: unknown size restored nothing" bash -c "! grep -q '^restore' '$RTCALLS'"
+run_sched DF_AVAIL=1500000000 STATS_SIZE=1000 -- --scheduled
+check "space guard: room for size plus margin passes" 0 "$RUN_RC"
+
+# Busy: any nightly backup unit active, or another restore test running, skips
+# cleanly (exit 75) and leaves the previous result and the repository alone.
+run_sched -- --scheduled
+RT_BEFORE="$(sha256sum "$RTWORK/restore-test-result")"
+run_sched FAKE_UNIT_STATE=active -- --scheduled
+check "busy: an active backup unit exits 75" 75 "$RUN_RC"
+assert "busy: no restic command ran" bash -c "! grep -q '^restore\|^check\|^snapshots' '$RTCALLS'"
+assert "busy: the previous result is untouched" test "$RT_BEFORE" = "$(sha256sum "$RTWORK/restore-test-result")"
+assert "busy: no scratch directory" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+run_sched FAKE_UNIT_STATE=unreadable -- --scheduled
+check "busy: an unreadable unit state counts as busy" 75 "$RUN_RC"
+( exec 9> "$RTWORK/restore-test.lock"; flock 9; sleep 4 ) & RT_HOLD=$!
+sleep 1
+run_sched -- --scheduled
+check "busy: a concurrent restore test exits 75" 75 "$RUN_RC"
+wait "$RT_HOLD" || true
+
+# Option handling.
+run_sched -- --scheduled --keep
+check "scheduled run refuses --keep" 2 "$RUN_RC"
+run_sched -- --test --keep
+check "manual --test --keep keeps the scratch copy" 0 "$RUN_RC"
+assert "manual --keep: scratch copy kept for inspection" rt_scratch
+assert "manual --keep: no persona data in it" bash -c "! find '$RTWORK'/.restore-test-* -path '*/files/personas' | grep -q ."
+run_sched -- --clean-scratch
+check "--clean-scratch removes a kept copy" 0 "$RUN_RC"
+assert "--clean-scratch: nothing left" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+
+# Interruption: TERM while the restore runs removes the scratch copy and records a failure.
+rm -f "$RTWORK/restore-test-result"
+: > "$RTCALLS"
+setsid env -u BACKUP_LOG HOME="$HOME2" HAVEN_APP_DIR="$APP2" HAVEN_DATA_DIR="$DATA2" \
+    HAVEN_LOG_DIR="$RTROOT/log" HAVEN_WORK_DIR="$RTWORK" BACKUP_CONF_DIR="$RTROOT/empty-conf" \
+    CREDENTIALS_DIRECTORY="$RTCREDS" SNAPSHOT_SRC="$RT_SNAP_SRC" RESTIC_CALLS="$RTCALLS" RESTORE_SLEEP=30 \
+    DF_AVAIL=50000000000 PATH="$STUB:$PATH" \
+  bash "$APP2/backup/restore.sh" --scheduled > "$RTROOT/out" 2>&1 &
+RT_PID=$!
+for _ in $(seq 1 50); do rt_scratch && break; sleep 0.2; done
+assert "kill: the scratch copy existed while running" rt_scratch
+kill -TERM -- "-$RT_PID" 2>/dev/null || true
+wait "$RT_PID" 2>/dev/null || true
+assert "kill: scratch copy removed after TERM" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+assert "kill: result records a failure" rt_result_has 'status=failed'
+assert "kill: result says the scratch was removed" rt_result_has 'scratch_removed=yes$'
+
+# ExecStopPost cleanup after a hard kill: leftovers go, even read-only ones;
+# a symlink is never followed and nothing outside the work directory is touched.
+mkdir -p "$RTWORK/.restore-test-LEFTOVER1/ro/deeper" "$RTROOT/outside"
+printf 'keep\n' > "$RTROOT/outside/sentinel"
+ln -s "$RTROOT/outside" "$RTWORK/.restore-test-LEFTOVER1/escape"
+chmod 500 "$RTWORK/.restore-test-LEFTOVER1/ro"
+ln -s "$RTROOT/outside" "$RTWORK/.restore-test-LINKED"
+run_sched -- --clean-scratch
+assert "clean-scratch: a leftover real directory is removed" test ! -e "$RTWORK/.restore-test-LEFTOVER1"
+assert "clean-scratch: a symlink is not followed" test -f "$RTROOT/outside/sentinel"
+assert "clean-scratch: a symlinked scratch name is reported, not removed" test -L "$RTWORK/.restore-test-LINKED"
+check "clean-scratch: a leftover it could not remove exits 1" 1 "$RUN_RC"
+rm -f "$RTWORK/.restore-test-LINKED"
+run_sched -- --clean-scratch
+check "clean-scratch: nothing to do exits 0" 0 "$RUN_RC"
 
 # ---------------------------------------------------------------------------
 if [[ "$FAILURES" -ne 0 ]]; then

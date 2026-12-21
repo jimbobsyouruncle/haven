@@ -867,7 +867,7 @@ docker compose --env-file .env logs -f open-webui
 
 # Backups (automatic nightly at 03:15; these are manual controls)
 ./backup/backup.sh                 # run now
-./backup/restore.sh --test         # rehearse a restore — quarterly
+./backup/restore.sh --test         # rehearse a restore; removes its scratch copy (weekly by itself in system mode)
 ./backup/restore.sh --latest       # full rebuild onto a new Pi
 
 # Manage local models

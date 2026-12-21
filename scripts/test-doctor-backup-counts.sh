@@ -337,6 +337,60 @@ else
   pass "forget: nothing shown when no removal was ever requested"
 fi
 
+# --- (6) the weekly restore test result (#523) -------------------------------
+# doctor.sh reads ${HAVEN_WORK_DIR}/restore-test-result (fixed format, no secrets).
+RTF="$APPD/restore-test-result"
+write_rt() { # <time> <status> <reason> <removed>
+  printf 'time=%s exit=0 status=%s reason=%s\nsnapshot=abcd1234 databases_checked=3 databases_passed=3 persona_paths=7 scratch_removed=%s\n' "$1" "$2" "$3" "$4" > "$RTF"
+}
+rm -f "$RTF"
+run_doctor rt-none "$LOG_CLEAN"
+if grep -q "weekly restore test" "$OUT"; then
+  fail "restore test: a line appeared with no result file"
+else
+  pass "restore test: nothing shown before the first weekly run"
+fi
+write_rt "$TS_OK" success ok yes
+run_doctor rt-ok "$LOG_CLEAN"
+if grep -q "Last weekly restore test (${TS_OK}: success, 3/3 database(s) passed, scratch removed: yes)" "$OUT" &&
+   [[ "$WARNED" == "$BASE_WARNED" && "$FAILED" == "$BASE_FAILED" ]]; then
+  pass "restore test: a recent success is a pass with no new warning or failure"
+else
+  fail "restore test: recent success not reported as a clean pass"
+fi
+TS_OLD="$(date -u -d '9 days ago' +%Y-%m-%dT%H:%M:%SZ)"
+write_rt "$TS_OLD" success ok yes
+run_doctor rt-old "$LOG_CLEAN"
+if grep -q "Last weekly restore test is older than 8 days" "$OUT" && [[ "$WARNED" == "$((BASE_WARNED + 1))" && "$FAILED" == "$BASE_FAILED" ]]; then
+  pass "restore test: a result older than 8 days is one warning"
+else
+  fail "restore test: stale result not reported as one warning"
+fi
+write_rt "$TS_OK" failed integrity_failed yes
+run_doctor rt-failed "$LOG_CLEAN"
+if grep -q "Last weekly restore test FAILED (.*reason: integrity_failed)" "$OUT" && [[ "$WARNED" == "$((BASE_WARNED + 1))" && "$FAILED" == "$BASE_FAILED" ]]; then
+  pass "restore test: a failed result is one warning naming the reason"
+else
+  fail "restore test: failed result not reported as one warning"
+fi
+write_rt "$TS_OK" success ok no
+run_doctor rt-dirty "$LOG_CLEAN"
+if grep -q "did not remove its scratch copy" "$OUT" && [[ "$FAILED" == "$((BASE_FAILED + 1))" ]]; then
+  pass "restore test: a result whose scratch was not removed is a failure"
+else
+  fail "restore test: unremoved scratch copy not reported as a failure"
+fi
+write_rt "$TS_OK" success ok yes
+mkdir -p "$APPD/.restore-test-ABC123"
+run_doctor rt-leftover "$LOG_CLEAN"
+if grep -q "restore-test scratch copy is still on disk" "$OUT" && [[ "$FAILED" == "$((BASE_FAILED + 1))" ]]; then
+  pass "restore test: a leftover scratch directory is a failure"
+else
+  fail "restore test: leftover scratch directory not reported as a failure"
+fi
+rmdir "$APPD/.restore-test-ABC123"
+rm -f "$RTF"
+
 echo "---"
 if (( FAILURES != 0 )); then
   echo "FAILURES: ${FAILURES}" >&2
