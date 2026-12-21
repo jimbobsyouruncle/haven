@@ -63,6 +63,12 @@ records this trust model and the accepted risk.
 
 ### Create a persona
 
+**Before the first persona on a fresh host:** every new persona is encrypted,
+so the encryption host steps come first (see
+[Backups and recovery](#backups-and-recovery) for the list). Without the host
+marker the **Create** page shows a notice linking to the **Encryption** page
+instead of the form, and the console refuses a create request.
+
 1. Under **Create a persona**, enter a **Name**: 1 to 26 lowercase letters,
    digits or hyphens, starting with a letter. The form flags a reserved name
    (`backup`, `canvas`, `deploy`, `hermes`, `ollama`, `webui`) or an existing
@@ -216,6 +222,10 @@ Run every command as the host administrator from the deployed checkout,
 `/opt/haven`. The examples use a persona named `research`.
 
 ### 1. Create a persona
+
+On a fresh host, finish the encryption host steps first. Without the marker
+`/etc/haven/persona-encryption`, `provision-persona.sh` refuses to create a
+persona and creates nothing (ADR-0011).
 
 Write a declaration with the persona name, its apps and its internet setting.
 Keep credentials out of it.
@@ -448,8 +458,8 @@ console (**Re-enable persona**, then choose its apps): that starts its apps and 
 routes. Without the console, restore its app list in the declaration, run
 [step 2](#2-deploy-it) and then `sudo ./scripts/persona-routes.sh research`.
 
-**Encrypt an existing persona (opt-in).** Once the host marker
-`/etc/haven/persona-encryption` exists, new personas are encrypted. An older
+**Encrypt an existing persona (opt-in).** New personas are always encrypted
+and need the host marker `/etc/haven/persona-encryption`. An older
 plaintext persona stays as it is until you migrate it, one at a time:
 
 ```bash
@@ -507,7 +517,9 @@ After a host reboot, persona apps stay stopped until the next deployment. To
 start them sooner, run `persona-hermes.sh reconcile` for each declaration.
 With persona encryption enabled (the `/etc/haven/persona-encryption` marker,
 ADR-0011) the boot units unlock encrypted personas and start the declared apps
-after a reboot with no owner action.
+after a reboot with no owner action. Restoring an archive of a plaintext
+persona still works (it is not a create): the persona then shows as
+unencrypted on the Encryption page, where **Encrypt** migrates it.
 
 Each deploy installs what encryption needs and a script may install:
 `python3-cryptography` (and `rpi-eeprom` on a Pi 5) and both boot units.

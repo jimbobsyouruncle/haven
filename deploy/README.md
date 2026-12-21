@@ -42,6 +42,12 @@ Schema and storage changes can make an older application revision incompatible w
 
 ## Declaring an additional persona
 
+**Encryption comes first on a fresh host.** Every new persona is encrypted
+(ADR-0011), and `provision-persona.sh` and the console refuse to create one
+until the owner has finished the encryption host steps and created
+`/etc/haven/persona-encryption`. Run `sudo ./doctor.sh` to see the steps that
+remain, then create the first persona. Existing personas are not affected.
+
 Keep one operator-reviewed, credential-free declaration per additional persona.
 Use these literal settings in order. The third line is optional and defaults to `true`.
 `PERSONA_APPS` lists enabled apps, comma-separated. Each must have a reviewed
@@ -132,8 +138,8 @@ retaining their addresses, state, projects and identity reservations. The
 first start after upgrading from an internal bridge replaces that bridge.
 Teardown also retains the persona's data. Persona apps stay stopped after a
 host restart until the next deployment or `reconcile` reapplies the firewall.
-Once the owner creates `/etc/haven/persona-encryption` (ADR-0011),
-`haven-persona-keys.service` unlocks encrypted personas at boot and
+Once the owner creates `/etc/haven/persona-encryption` (ADR-0011, required
+before any new persona), `haven-persona-keys.service` unlocks encrypted personas at boot and
 `haven-persona-start.service` then runs `reconcile` for every declaration. A
 persona that cannot unlock stays locked and stopped; check
 `systemctl status haven-persona-keys`.

@@ -130,6 +130,32 @@ HAVEN_PERSONA_ENCRYPTION_TEST='' HAVEN_PERSONA_ENCRYPTION="$scratch/bad-marker" 
 HAVEN_PERSONA_ENCRYPTION_TEST=yes HAVEN_PERSONA_ENCRYPTION="$scratch/bad-marker" \
   provision retired --check >/dev/null
 HAVEN_PERSONA_ENCRYPTION="$scratch/bad-marker" reject 'encryption marker' retired --check
+# #504: without the marker a new persona is refused before anything is created,
+# whatever the declaration, and the flag-less host path applies.
+snapshot() { find "$data" -mindepth 0 -printf '%p %U:%G:%m:%i\n' | sort; cat "$FIXTURE/passwd" "$FIXTURE/group" "$FIXTURE/shadow"; }
+before_refusal="$(snapshot)"
+refuse_new() {
+  if env -u HAVEN_PERSONA_ENCRYPTION_TEST -u HAVEN_PERSONA_ENCRYPTION "$scripts/provision-persona.sh" "$@" \
+    > "$scratch/error" 2>&1; then
+    printf 'Unexpected success for %s\n' "$*" >&2; exit 1
+  fi
+  grep -qF 'Persona encryption is not turned on for this host' "$scratch/error" ||
+    { cat "$scratch/error" >&2; exit 1; }
+}
+refuse_new newname
+printf 'PERSONA_ID=newdecl\nPERSONA_APPS=files\n' > "$scratch/decl"
+env -u HAVEN_PERSONA_ENCRYPTION_TEST "$scripts/provision-persona.sh" --declaration < "$scratch/decl" \
+  > "$scratch/error" 2>&1 && { echo 'declaration created a plaintext persona' >&2; exit 1; }
+grep -qF 'Persona encryption is not turned on' "$scratch/error"
+# The override variable alone, without the test flag, does not bypass it.
+HAVEN_PERSONA_ENCRYPTION="$scratch/no-marker" HAVEN_PERSONA_ENCRYPTION_TEST='' \
+  "$scripts/provision-persona.sh" newname > "$scratch/error" 2>&1 && { echo 'override bypassed' >&2; exit 1; }
+[[ "$(snapshot)" == "$before_refusal" ]]
+if grep -q 'newname\|newdecl' "$data/.persona-identities" "$FIXTURE/passwd"; then exit 1; fi
+# An existing plaintext persona still passes --check and re-provisions.
+env -u HAVEN_PERSONA_ENCRYPTION_TEST "$scripts/provision-persona.sh" retired --check >/dev/null
+env -u HAVEN_PERSONA_ENCRYPTION_TEST "$scripts/provision-persona.sh" retired >/dev/null
+[[ "$(snapshot)" == "$before_refusal" ]]
 provision first > "$scratch/first" &
 first=$!
 provision second > "$scratch/second" &
