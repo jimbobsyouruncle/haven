@@ -19,7 +19,10 @@ Nothing here is implemented, deployed or verified. Amended on 2026-12-18 to add
 of 2026-12-19); see [Restoring an archive](#restoring-an-archive). Amended on 2026-12-20 to
 add `encryption_status`, `enable_persona_encryption`, `encrypt_persona` and
 `remove_persona_plaintext` ([#490](https://github.com/jimbobsyouruncle/haven/issues/490)); see
-[Persona encryption from the console](#persona-encryption-from-the-console).
+[Persona encryption from the console](#persona-encryption-from-the-console). Amended on
+2026-12-20 so `disable_persona` and `archive_persona` accept a bounded list of personas
+([#478](https://github.com/jimbobsyouruncle/haven/issues/478)); see
+[Bulk disable and archive](#bulk-disable-and-archive).
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0006](0006-installation-root.md),
 [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294) and the
@@ -76,10 +79,10 @@ scripts.
 | `set_apps` (also enable and disable an app) | write | Changes `PERSONA_APPS`, then the apply sequence |
 | `set_internet` | write | Changes `PERSONA_INTERNET`, then the apply sequence |
 | `restart_app` | write | A narrow restart subcommand added to the persona launcher in its child issue |
-| `disable_persona` | write | Sets `PERSONA_APPS=` as the CLI guide does. Storage, identity and network stay |
+| `disable_persona` | write | Sets `PERSONA_APPS=` as the CLI guide does. Storage, identity and network stay. Takes one `persona`, or `personas`; see [Bulk disable and archive](#bulk-disable-and-archive) |
 | `enable_persona` | write | `set_apps` with an app list the owner confirms |
 | `app_credential_reveal`, `app_credential_reset` | secret | FileBrowser's admin password only; see [App credentials](#app-credentials-reveal-and-reset) |
-| `archive_persona` | write | `persona-archive.sh PERSONA` for a disabled persona whose name the owner typed; see [Archiving a persona](#archiving-a-persona) |
+| `archive_persona` | write | `persona-archive.sh PERSONA` for a disabled persona whose name the owner typed; see [Archiving a persona](#archiving-a-persona). Takes one `persona` with `confirm`, or `personas` with `confirms`; see [Bulk disable and archive](#bulk-disable-and-archive) |
 | `list_archives` | read | `persona-restore.sh --list`; see [Restoring an archive](#restoring-an-archive) |
 | `restore_persona` | write | `persona-restore.sh ARCHIVE_NAME` for a validated archive name; see [Restoring an archive](#restoring-an-archive) |
 | `encryption_status` | read | Fixed-word host readiness for persona encryption and each persona's state; see [Persona encryption from the console](#persona-encryption-from-the-console) |
@@ -319,6 +322,37 @@ Amendment of 2026-12-20 (owner request on #445, 2026-12-19; built in #445).
   persona back (disabled, with no app running) without the owner's password.
   It cannot read or change the data, and an archive is only moved.
 - Deleting an archive stays out of scope until #410.
+
+### Bulk disable and archive
+
+Amendment of 2026-12-20 (#478, on the owner's request of the same day). This changes the
+allowlist's schema for two existing operations. It adds no operation and no script.
+
+- **Schema.** `disable_persona` takes either `persona` or `personas`. `archive_persona` takes
+  either `persona` with `confirm`, or `personas` with `confirms`. Giving both forms, or a
+  field of the other form, is refused as `bad_request`.
+- **Bounds.** `personas` and `confirms` are lists of 1 to 20 names. Each name passes the
+  single-persona rule (`valid_persona`; `confirms` entries the `confirm` rule), so a reserved
+  name or one with path characters is refused. A duplicate is refused. `confirms` must equal
+  `personas` entry for entry, or the whole request is refused: no persona is touched.
+- **One job.** The persona-change lock allows one job at a time, so a batch is one job with
+  one step group per persona, run in the order given. The agent checks every persona's
+  precondition under the lock before it stages or runs anything: an unknown persona, an
+  enabled persona for archive, or a disabled one for disable refuses the whole batch. After
+  that, a failed step ends only its own persona's group. The job goes on with the next
+  persona, marks that persona's later steps `skipped`, and reports a result for each persona.
+  The argv of every step is the one the single-persona form runs.
+- **Audit.** One line per persona when the request is accepted and one when the job ends,
+  with that persona's own result.
+- **Password re-entry.** A request with `personas` needs no re-entry window. The owner decided
+  on 2026-12-20 ([#492](https://github.com/jimbobsyouruncle/haven/issues/492)) that the typed
+  names are the intent check, and #478 records that rule for bulk archive. Until #492 lands,
+  the single form keeps its check, so a batch of one passes where the single form needs the
+  window. That gap closes when #492 empties `FRESH_OPS`. It is the owner's recorded decision,
+  not a new exposure beyond it.
+- **Console.** The Personas table posts a plain `GET` form to `/bulk`, which lists each
+  selected persona after re-checking it against `list`, and asks for one typed name per
+  persona on archive. Delete is not offered until #410.
 
 ### Persona encryption from the console
 
