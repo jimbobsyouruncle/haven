@@ -336,9 +336,9 @@ no_violations() { [[ ! -e "$STUB/violations" ]]; }
 prod_only_listed() { ! grep "host=$ROOT/var/run/docker.sock" "$STUB/calls" | grep -v -e ' ps -a ' -e ' network ls '; }
 every_docker_call_has_host() { ! grep -q '^docker host= ' "$STUB/calls"; }
 firewall_helper_in_namespace() { grep -q '^NSEXEC haven-rehearsal python3 .*fw.py' "$STUB/calls"; }
-firewall_helper_never_prod() { ! grep '^FWHELPER' "$STUB/calls" | grep -q "$ROOT/var/run/docker.sock"; }
+firewall_helper_never_prod() { ! grep -q "^FWHELPER $ROOT/var/run/docker.sock" "$STUB/calls"; }
 no_production_secrets() { ! grep -q -e provision-persona -e /etc/haven -e persona-identities "$STUB/calls"; }
-ascii_only() { ! grep -v '^$' "$W/out" | grep -q -P '[^\x20-\x7e]'; }
+ascii_only() { ! grep -q -P '[^\x20-\x7e]' "$W/out"; }
 no_host_details() { ! grep -q -e /home/ -e "$repo_dir" "$W/out"; }
 remap_range_clear() { local base; base="$(grep -o 'add-subuids [0-9]*' "$STUB/calls" | head -1 | awk '{print $2}')"; (( base >= 165536 && base % 65536 == 0 )); }
 three_ok() { rc_is 3; }
@@ -476,9 +476,9 @@ check "a foreign haven-rehearsal account stops the run" rc_not 0
 check "and it was not deleted" calls_lacks 'userdel'
 
 # ---- static properties of the harness -------------------------------------------------------------------
-no_prod_paths() { ! grep -v '^ *#' "$harness" | grep -q -e 'persona-identities' -e '/etc/haven/' -e 'persona-keys.py'; }
+no_prod_paths() { grep -v '^ *#' "$harness" > "$scratch/code" || true; ! grep -q -e 'persona-identities' -e '/etc/haven/' -e 'persona-keys.py' "$scratch/code"; }
 prod_socket_guarded() { [[ "$(grep -c 'PROD_SOCK' "$harness")" -le 6 ]] && grep -q 'refused production daemon command' "$harness"; }
-dockerd_only_in_ns() { grep 'dockerd --config-file' "$harness" | grep -v '^ *#' | grep -q 'netns exec'; }
+dockerd_only_in_ns() { grep -q -e 'ip netns exec ..NS. dockerd --config-file' "$harness"; }
 check "the harness never names the production key store or ledger" no_prod_paths
 check "the production socket is only reachable through the read-only listing wrapper" prod_socket_guarded
 check "dockerd is only ever started inside the namespace" dockerd_only_in_ns

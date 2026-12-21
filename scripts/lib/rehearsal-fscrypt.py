@@ -93,7 +93,6 @@ def supported(directory):
     """True when a throwaway directory beside DIR can take an fscrypt policy."""
     try:
         with tempfile.TemporaryDirectory(dir=directory, prefix=".fscrypt-probe.") as probe:
-            os.chmod(probe, 0o700)
             mount = keys.mount_root(probe)
             identifier = keys.add_key(mount, os.urandom(keys.MASTER_KEY_BYTES))
             try:
