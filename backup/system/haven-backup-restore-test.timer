@@ -1,0 +1,21 @@
+# ---------------------------------------------------------------------------
+# FILE: backup/system/haven-backup-restore-test.timer
+# PURPOSE (plain English):
+#   Schedules the weekly restore test (issue #523): Saturday at 05:30, well
+#   clear of the nightly capture (03:15) and the monthly check (first Sunday,
+#   04:30). If another backup unit is still running, the test skips that week
+#   (exit 75, "busy") and tries again next Saturday; Persistent=true catches up
+#   a week missed while the Pi was off.
+#
+# INSTALLED BY: install.sh in system mode enables this timer.
+# ---------------------------------------------------------------------------
+[Unit]
+Description=Weekly haven backup restore test (system mode)
+
+[Timer]
+OnCalendar=Sat *-*-* 05:30:00
+Persistent=true
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target

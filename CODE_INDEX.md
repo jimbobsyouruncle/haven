@@ -516,6 +516,8 @@
 - hr()
 - event()
 - die()
+- remove_scratch()
+- test_exit()
 - confirm_yes()
 - verify_databases()
 - check_persona_reservations()
@@ -1354,6 +1356,10 @@
 - no_leak()
 - bad_request()
 - forget_cli()
+- run_sched()
+- rt_scratch()
+- rt_result_has()
+- rt_no_secret()
 
 ## scripts/test-bootstrap.sh
 - have()
@@ -1498,6 +1504,7 @@
 - fail()
 - summary_count()
 - run_doctor()
+- write_rt()
 
 ## scripts/test-doctor-backup-probe.sh
 - pass()

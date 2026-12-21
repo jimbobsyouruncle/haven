@@ -73,8 +73,10 @@ CTIMER="${UNITS}/haven-backup-capture.timer"
 CHECK="${UNITS}/haven-backup-check.service"
 CHECKTIMER="${UNITS}/haven-backup-check.timer"
 FORGET="${UNITS}/haven-backup-forget.service"
+RT="${UNITS}/haven-backup-restore-test.service"
+RTTIMER="${UNITS}/haven-backup-restore-test.timer"
 
-for f in "$CAP" "$UP" "$CTIMER" "$CHECK" "$CHECKTIMER" "$FORGET"; do
+for f in "$CAP" "$UP" "$CTIMER" "$CHECK" "$CHECKTIMER" "$FORGET" "$RT" "$RTTIMER"; do
   [[ -f "$f" ]] || { bad "missing unit file ${f}"; }
 done
 if (( FAIL > 0 )); then
@@ -170,6 +172,44 @@ hasnt_regex "$FORGET" '^(Restart|OnSuccess|WantedBy)=' "forget is never retried,
 hasnt_regex "$FORGET" '^(AmbientCapabilities|CapabilityBoundingSet)=[^ ]' "forget grants no capability"
 if [[ ! -e "${UNITS}/haven-backup-forget.timer" ]]; then ok "forget has no timer"; else bad "forget must have no timer"; fi
 has_line "$CAP" 'InaccessiblePaths=-/run/credentials/haven-backup-forget.service' "capture cannot access forget credentials"
+
+# ---------------------------------------------------------------------------
+# weekly restore-test unit (#523): same credentials and hardening as the check
+# and forget units; a weekly timer clear of the nightly capture and the monthly
+# check; scratch cleanup even after a kill; never retried, never chained.
+# ---------------------------------------------------------------------------
+echo "== restore-test unit =="
+has_line "$RT" 'User=haven-backup'                    "restore test runs as haven-backup"
+has_line "$RT" 'Group=haven-backup'                   "restore test group is haven-backup"
+has_line "$RT" 'Type=oneshot'                         "restore test is Type=oneshot"
+has_line "$RT" 'ExecStart=/opt/haven/backup/restore.sh --scheduled' "restore test runs the scheduled mode"
+has_line "$RT" 'ExecStopPost=/opt/haven/backup/restore.sh --clean-scratch' "restore test removes leftovers after any stop"
+has_line "$RT" 'SuccessExitStatus=75'                 "restore test counts busy (75) as a clean exit"
+has_line "$RT" 'LoadCredential=r2.env:/etc/credstore/haven-backup/r2.env' "restore test loads r2.env itself"
+has_line "$RT" 'LoadCredential=repo-password:/etc/credstore/haven-backup/repo-password' "restore test loads repo-password itself"
+has_line "$RT" 'CapabilityBoundingSet='               "restore test has an empty capability set"
+has_line "$RT" 'NoNewPrivileges=yes'                  "restore test sets NoNewPrivileges=yes"
+has_line "$RT" 'ProtectSystem=strict'                 "restore test protects system"
+has_line "$RT" 'ProtectHome=yes'                      "restore test protects home"
+has_line "$RT" 'PrivateTmp=yes'                       "restore test has a private tmp"
+has_line "$RT" 'InaccessiblePaths=-/run/docker.sock'      "restore test cannot reach /run/docker.sock"
+has_line "$RT" 'InaccessiblePaths=-/var/run/docker.sock'  "restore test cannot reach /var/run/docker.sock"
+has_line "$RT" 'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX' "restore test limits address families"
+has_line "$RT" 'MemoryDenyWriteExecute=yes'           "restore test denies writable-executable memory"
+has_line "$RT" 'StateDirectory=haven-backup'          "restore test has the state directory (scratch, result, lock)"
+has_line "$RT" 'CacheDirectory=haven-backup'          "restore test shares the restic cache directory"
+has_line "$RT" 'Environment=HAVEN_WORK_DIR=/var/lib/haven-backup' "restore test scratch lives under the state directory"
+hasnt_regex "$RT" '^(Restart|OnSuccess|WantedBy)='    "restore test is never retried, chained or enabled at boot"
+hasnt_regex "$RT" '^(AmbientCapabilities|CapabilityBoundingSet)=[^ ]' "restore test grants no capability"
+hasnt_regex "$RT" '^ReadWritePaths='                  "restore test writes only its own state directory"
+has_line "$CAP" 'InaccessiblePaths=-/run/credentials/haven-backup-restore-test.service' "capture cannot access restore-test credentials"
+has_line "$RTTIMER" 'OnCalendar=Sat *-*-* 05:30:00'    "restore-test timer runs weekly, clear of capture and check"
+has_line "$RTTIMER" 'Persistent=true'                  "restore-test timer catches up after downtime"
+has_line "$RTTIMER" 'RandomizedDelaySec=30min'         "restore-test timer is jittered"
+has_line "$RTTIMER" 'WantedBy=timers.target'           "restore-test timer is enabled with the timers"
+if command -v systemd-analyze >/dev/null 2>&1; then
+  if systemd-analyze calendar 'Sat *-*-* 05:30:00' >/dev/null 2>&1; then ok "restore-test calendar expression parses"; else bad "restore-test calendar expression does not parse"; fi
+fi
 
 # ---------------------------------------------------------------------------
 # timers and the monthly check

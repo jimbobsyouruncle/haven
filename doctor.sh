@@ -1603,6 +1603,41 @@ if [[ -f "${BACKUP_CONF}/r2.env" && -f "${BACKUP_CONF}/repo-password" ]]; then
     fi
   fi
 
+  # --- Last weekly restore test (#523) ---------------------------------------
+  # Reads only the fixed-format result restore.sh --scheduled writes (no
+  # credential, path or restic output); every field is matched against a fixed
+  # pattern before it is shown. Absent = no weekly test has run yet.
+  RT_FILE="${HAVEN_WORK_DIR}/restore-test-result"
+  RT_LEFT="$(find "${HAVEN_WORK_DIR}" -maxdepth 1 -name '.restore-test-*' -print -quit 2>/dev/null || true)"
+  RT_RUNNING=0
+  if systemctl "${HAVEN_BACKUP_SYSTEMCTL_SCOPE:---system}" is-active --quiet haven-backup-restore-test.service 2>/dev/null; then RT_RUNNING=1; fi
+  if [[ -f "$RT_FILE" && ! -L "$RT_FILE" ]]; then
+    RT_TIME="$(sed -n '1s/^time=\([0-9TZ:-]*\) .*/\1/p' "$RT_FILE" 2>/dev/null | head -c 20)"
+    RT_STATUS="$(sed -n '1s/.* status=\(success\|failed\) reason=.*/\1/p' "$RT_FILE" 2>/dev/null | head -c 10)"
+    RT_REASON="$(sed -n '1s/.* reason=\([a-z0-9_]*\)$/\1/p' "$RT_FILE" 2>/dev/null | head -c 40)"
+    RT_DB="$(sed -n '2s/.* databases_passed=\([0-9]*\) .*/\1/p' "$RT_FILE" 2>/dev/null | head -c 9)"
+    RT_DBN="$(sed -n '2s/.* databases_checked=\([0-9]*\) .*/\1/p' "$RT_FILE" 2>/dev/null | head -c 9)"
+    RT_REMOVED="$(sed -n '2s/.* scratch_removed=\(yes\|no\)$/\1/p' "$RT_FILE" 2>/dev/null | head -c 3)"
+    RT_EPOCH="$(date -d "${RT_TIME:-@0}" +%s 2>/dev/null || echo 0)"
+    RT_SUMMARY="${RT_TIME:-unknown time}: ${RT_STATUS:-unknown}, ${RT_DB:-0}/${RT_DBN:-0} database(s) passed, scratch removed: ${RT_REMOVED:-unknown}"
+    if [[ "$RT_REMOVED" != yes ]]; then
+      fail "Last weekly restore test (${RT_SUMMARY}) did not remove its scratch copy" \
+           "Remove it: sudo /opt/haven/backup/restore.sh --clean-scratch (persona data is never restored into it)."
+    elif [[ "$RT_STATUS" != success ]]; then
+      warn "Last weekly restore test FAILED (${RT_SUMMARY}; reason: ${RT_REASON:-unknown})" \
+           "See: journalctl -u haven-backup-restore-test.service -n 30"
+    elif (( RT_EPOCH == 0 || $(date +%s) - RT_EPOCH > 8 * 86400 )); then
+      warn "Last weekly restore test is older than 8 days (${RT_SUMMARY})" \
+           "Check: systemctl list-timers 'haven-backup*'; journalctl -u haven-backup-restore-test.service -n 30"
+    else
+      pass "Last weekly restore test (${RT_SUMMARY})"
+    fi
+  fi
+  if [[ -n "$RT_LEFT" ]] && (( ! RT_RUNNING )); then
+    fail "A restore-test scratch copy is still on disk" \
+         "Remove it: sudo /opt/haven/backup/restore.sh --clean-scratch"
+  fi
+
   if (( ! NO_CLOUD )); then
     # RESTIC_PASSWORD_FILE is resolved here with backup.sh's precedence (a
     # CREDENTIALS_DIRECTORY from systemd wins, else ${BACKUP_CONF}) so all three

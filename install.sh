@@ -2510,6 +2510,8 @@ SYSTEM_UNITS=(
   haven-backup-forget.service
   haven-backup-check.service
   haven-backup-check.timer
+  haven-backup-restore-test.service
+  haven-backup-restore-test.timer
 )
 
 # Install (or refresh) the system-mode units into /etc/systemd/system. Requires
@@ -2658,6 +2660,14 @@ install_backup_scheduler_system() {
     return 1
   fi
 
+  if systemctl enable --now haven-backup-restore-test.timer >/dev/null 2>&1; then
+    ok "Weekly restore-test timer enabled and active."
+  else
+    warn "Weekly restore-test timer could not be enabled or started."
+    event "restore_test_timer_failed"
+    return 1
+  fi
+
   if ! systemctl is-enabled haven-backup-capture.timer >/dev/null 2>&1 ||
      ! systemctl is-active haven-backup-capture.timer >/dev/null 2>&1; then
     warn "Backup capture timer verification failed."
@@ -2668,6 +2678,13 @@ install_backup_scheduler_system() {
      ! systemctl is-active haven-backup-check.timer >/dev/null 2>&1; then
     warn "Integrity-check timer verification failed."
     event "check_timer_verification_failed"
+    return 1
+  fi
+
+  if ! systemctl is-enabled haven-backup-restore-test.timer >/dev/null 2>&1 ||
+     ! systemctl is-active haven-backup-restore-test.timer >/dev/null 2>&1; then
+    warn "Weekly restore-test timer verification failed."
+    event "restore_test_timer_verification_failed"
     return 1
   fi
 

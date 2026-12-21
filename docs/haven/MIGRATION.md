@@ -10,7 +10,7 @@ Owner merge authorizes automatic deployment after scope-relevant CI and SAST und
 
 - Reuse the existing Caddy and Cloudflare DNS-01 certificate flow. Add routes in the source templates and test renewal instead of adding a second certificate manager.
 - Preserve the RunPod wake, readiness and streaming contracts and Tailscale endpoint checks when adding deployment management or routing. Existing Compose includes Ollama; the Haven target uses cloud inference.
-- Preserve Restic/R2 recovery. Independent destroyable project keys are a prerequisite to claiming cryptographic erasure of backed-up project data. The recovery targets are RPO up to four hours and RTO up to eight hours. Validate with an actual restore.
+- Preserve Restic/R2 recovery. Independent destroyable project keys are a prerequisite to claiming cryptographic erasure of backed-up project data. The recovery targets are RPO up to four hours and RTO up to eight hours. Validate with an actual restore. Backups stay nightly by owner decision (2026-12-21), so the RPO the current backup meets is up to 24 hours until the owner changes it. `haven-backup-restore-test.timer` restores weekly into scratch space with persona data excluded, verifies it and removes it ([#523](https://github.com/jimbobsyouruncle/haven/issues/523)); that is a recurring restore check, not the RPO/RTO validation.
 - Treat the current `auth/app.py` gate as single-user. The target is OIDC with passkeys and password plus TOTP fallback.
 - For a rootless runtime migration, validate isolation, networking, Caddy reachability, volumes and recovery on ARM64 before replacing the existing runtime. Upgrade to compatible stable components after validation. Preserve the existing deployment until its replacement is verified.
 
