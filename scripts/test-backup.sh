@@ -1638,7 +1638,7 @@ mkfrepo() {  # fresh fixture repository with two snapshots and several personas
     } > "$FREPO/$d/paths"
   done
 }
-frepo_lists() { cat "$FREPO"/*/paths | grep -qE "/files/personas/$1(/|\$)"; }
+frepo_lists() { grep -qE "/files/personas/$1(/|\$)" "$FREPO"/*/paths; }
 forget_request() {  # forget_request <names...> : a request file the script will trust (test owner)
   rm -f "$FWORK/forget-request"; printf '%s\n' "$@" > "$FWORK/forget-request"; chmod 640 "$FWORK/forget-request"
 }
