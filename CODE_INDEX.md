@@ -1184,6 +1184,17 @@
 ## scripts/persona-reconcile.sh
 - trusted()
 
+## scripts/persona-reown.py
+- class Refused(Exception)
+- def _safe_dir(path)
+- def _stack_stopped()
+- def _map_id(value, base, direction)
+- def _scan(roots, base, direction)
+- def apply(roots, base, ledger, direction, dry_run)
+- def _read_ledger(ledger)
+- def reverse(ledger, dry_run)
+- def main(argv)
+
 ## scripts/persona-restore.sh
 - die()
 - exists()
@@ -1815,6 +1826,13 @@
 - same_persona()
 - bridge_of()
 - rules()
+
+## scripts/test-persona-reown.py
+- def check(label, condition)
+- def fake_lstat(path, *a, **k)
+- def fake_lchown(path, uid, gid)
+- def run(fn, *args, root, docker, rc)
+- def tree(tmp, name)
 
 ## scripts/test-persona-restore.sh
 - finish()

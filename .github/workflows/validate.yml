@@ -393,6 +393,7 @@ jobs:
         # owner's run on the host (docs/haven/rehearsal-userns.md).
         run: |
           python3 -B scripts/test-rehearsal-helpers.py
+          python3 -B scripts/test-persona-reown.py
           sudo -n bash scripts/test-rehearsal-userns.sh
 
       - name: Canvas firewall boundary

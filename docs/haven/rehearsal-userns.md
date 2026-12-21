@@ -207,3 +207,33 @@ Stage 4 still needs its own separate approval.
   hardening (`read_only`, `cap_drop`, `mem_limit`, `pids_limit`, the
   `create_host_path: false` mounts and the external persona network) is what is
   run.
+
+## Stage 3 tooling: re-ownership, reversal and restore mapping (#533)
+
+`scripts/persona-reown.py` is the production form of R9 and R10. It is
+**dormant**: nothing installs, schedules or calls it, and merging changes no
+host data. The owner uses it at the cutover (#534) or on a rehearsal tree, with
+the stack stopped and the persona's fscrypt key loaded. Every command has a
+dry run, which needs no root and changes nothing.
+
+```
+persona-reown.py apply ROOT... --base N --ledger FILE --dry-run   # then without --dry-run
+persona-reown.py reverse --ledger FILE [--dry-run]                 # rollback
+# Restore mapping, run on the restored tree (snapshots are never rewritten):
+persona-reown.py apply ROOT --base N --ledger FILE                       # rootful-era snapshot into a remapped system
+persona-reown.py apply ROOT --base N --ledger FILE --direction to-unmapped  # mapped-era snapshot onto an unmapped system
+```
+
+`ROOT` is each persona data child or volume directory (never the `0:0:700`
+parent, which stays root). `N` is the daemon's subuid base. The tool refuses,
+before any `chown`: a caller that is not root, a running container or an
+unreadable daemon (`docker ps`), a root that is relative, symlinked or
+overlapping, a ledger inside a root or already present, mount points,
+hard-linked, setuid/setgid and special files, and ids outside the expected range
+(already mapped, or not mapped). Symlinks in a tree are re-owned themselves and
+never followed. The ledger (`0600`, created exclusively) is written and synced
+first. `reverse` refuses paths outside the ledger's roots, a replaced inode, or
+an owner that is neither the recorded old nor new one, and finishes a part-applied
+run. Offline tests: `scripts/test-persona-reown.py`. Not tested offline: real
+`chown` on a mapped daemon and `backup/restore.sh`; the owner's rehearsal run
+covers those.
