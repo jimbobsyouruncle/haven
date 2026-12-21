@@ -247,6 +247,7 @@
 - scripts/no-masked-literals-baseline.txt
 - scripts/persona-app-check.py - Check enabled persona app definitions against Haven's persona boundary.
 - scripts/persona-archive.sh - Archive a disabled persona as root (ADR-0009 archive_persona, issue #402).
+- scripts/persona-delete.sh - Delete a persona's archive as root (ADR-0009 delete_persona, issue #410).
 - scripts/persona-encrypt.sh - Encrypt one existing persona in place as root (ADR-0011 migration, issue #417).
 - scripts/persona-firewall.py - Apply Haven's existing bridge-firewall model to a persona network.
 - scripts/persona-hermes.sh - Manage one provisioned persona Compose project from a trusted operator declaration.
@@ -308,6 +309,7 @@
 - scripts/test-persona-archive.sh - Offline fixture for persona-archive.sh (#402). Run as root in a disposable
 - scripts/test-persona-boot-units.sh - FILE: scripts/test-persona-boot-units.sh
 - scripts/test-persona-boot-unlock.sh - Root fixture for the ADR-0011 boot unlock (scripts/persona-unlock-boot.sh, the
+- scripts/test-persona-delete.sh - Offline fixture for persona-delete.sh (#410). Run as root in a disposable
 - scripts/test-persona-encrypt.sh - Real fscrypt fixture for persona-encrypt.sh (ADR-0011 migration, #417) on a
 - scripts/test-persona-encryption.sh - Real fscrypt fixture for ADR-0011 on a scratch ext4 image. Run as root in a
 - scripts/test-persona-firewall.py - Offline checks for persona route addressing and rules (scripts/persona-firewall.py).

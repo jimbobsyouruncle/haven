@@ -161,7 +161,7 @@ class AgentTests(unittest.TestCase):
         self.scripts = root / "app/scripts"
         self.scripts.mkdir(parents=True)
         for name in ("provision-persona.sh", "persona-hermes.sh", "persona-routes.sh", "persona-archive.sh",
-                     "persona-restore.sh"):
+                     "persona-restore.sh", "persona-delete.sh"):
             path = self.scripts / name
             path.write_text(FAKE_RESTORE if name == "persona-restore.sh" else FAKE_SCRIPT)
             path.chmod(0o755)
@@ -310,7 +310,7 @@ class AgentTests(unittest.TestCase):
                 self.assertEqual(response["error"], code)
 
     def test_unknown_operation_refused(self):
-        for op in ("exec", "shell", "LIST", "delete_persona", None):
+        for op in ("exec", "shell", "LIST", "delete", "delete_archive", "rm", None):
             with self.subTest(op=op):
                 response = self.call(op=op)
                 self.assertEqual(response["error"], "unknown_op")
@@ -553,8 +553,8 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.docker_calls(), [])
         self.assertNotIn("../test", self.cfg.audit_log.read_text())
-        # Deletion is not an operation (#410).
-        for op in ("delete_persona", "secure_delete_persona", "purge_persona"):
+        # Only delete_persona deletes (#410); these are not operations.
+        for op in ("secure_delete_persona", "purge_persona"):
             self.assertEqual(self.call(op=op, persona="test", confirm="test")["error"], "unknown_op")
 
     def test_archive_failure_and_lock(self):
@@ -582,6 +582,212 @@ class AgentTests(unittest.TestCase):
     def raw_call(self, **request):
         """A request with no re-entry value at all, as a bulk archive sends it."""
         return self.raw(json.dumps(request).encode() + b"\n")
+
+    # delete (#410) -----------------------------------------------------------
+
+    DELETE_ARCHIVE = "test-20261219T120000Z"
+
+    def make_archive(self, name=None):
+        path = self.root / "data/persona-archive" / (name or self.DELETE_ARCHIVE)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def test_delete_disabled_persona_runs_only_the_delete_script(self):
+        live = self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\nPERSONA_INTERNET=false\n", mode=0o600)
+        response = self.call(op="delete_persona", persona="test", confirm="test", secure=False, client="192.0.2.9")
+        self.assertTrue(response["ok"], response)
+        job = self.wait_job(response["result"]["job"])
+        self.assertEqual((job["state"], job["op"], job["persona"]), ("succeeded", "delete_persona", "test"))
+        self.assertEqual([(s["name"], s["state"]) for s in job["steps"]], [("delete", "succeeded")])
+        # One fixed argv: the script, the form flag and the validated name. No stdin, no shell.
+        self.assertEqual(self.calls(), ["persona-delete.sh --persona test"])
+        self.assertEqual((self.scripts / "persona-delete.sh.stdin").read_text(), "")
+        self.assertEqual(live.read_text(), "PERSONA_ID=test\nPERSONA_APPS=\nPERSONA_INTERNET=false\n")
+        self.assertEqual(self.docker_calls(), [])
+        audit = [l for l in self.audit_lines() if l["op"] == "delete_persona"]
+        self.assertEqual([l["result"] for l in audit], [f"accepted job={job['id']}", f"succeeded job={job['id']}"])
+        for line in audit:
+            self.assertEqual((line["args"], line["client"]),
+                             ({"confirm": "test", "persona": "test", "secure": False}, "192.0.2.9"))
+        self.assertNotIn("supersecretvalue123", self.cfg.audit_log.read_text())
+        self.assertNotIn("supersecretvalue123", "\n".join(job["steps"][0]["output"]))
+        self.assertNotIn("delete_persona", agent.FRESH_OPS)
+
+    def test_secure_delete_adds_only_the_secure_flag(self):
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        self.wait_job(self.call(op="delete_persona", persona="test", confirm="test", secure=True)["result"]["job"])
+        self.assertEqual(self.calls(), ["persona-delete.sh --persona test --secure"])
+        self.make_archive()
+        self.wait_job(self.call(op="delete_persona", archive=self.DELETE_ARCHIVE, confirm_archive=self.DELETE_ARCHIVE,
+                                secure=True)["result"]["job"])
+        self.assertEqual(self.calls()[-1], f"persona-delete.sh --archive {self.DELETE_ARCHIVE} --secure")
+
+    def test_delete_enabled_persona_disables_first_then_deletes(self):
+        live = self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=hermes,files\nPERSONA_INTERNET=false\n", mode=0o600)
+        job = self.wait_job(self.call(op="delete_persona", persona="test", confirm="test", secure=False)["result"]["job"])
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual([s["name"] for s in job["steps"]], ["provision", "reconcile", "routes", "delete"])
+        self.assertEqual(self.calls(), ["provision-persona.sh --declaration", "persona-hermes.sh reconcile",
+                                        "persona-routes.sh test", "persona-delete.sh --persona test"])
+        self.assertEqual(live.read_text(), "PERSONA_ID=test\nPERSONA_APPS=\nPERSONA_INTERNET=false\n")
+
+    def test_failed_disable_step_means_nothing_is_deleted(self):
+        original = "PERSONA_ID=test\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n"
+        live = self.declare("test", original)
+        for failing in ("provision-persona.sh", "persona-hermes.sh"):
+            with self.subTest(failing=failing):
+                (self.scripts / f"fail-{failing}").touch()
+                job = self.wait_job(self.call(op="delete_persona", persona="test", confirm="test",
+                                              secure=True)["result"]["job"])
+                (self.scripts / f"fail-{failing}").unlink()
+                self.assertEqual(job["state"], "failed")
+                self.assertEqual(job["steps"][-1]["state"], "pending")
+                self.assertNotIn("persona-delete.sh --persona test --secure", self.calls())
+                self.assertEqual(live.read_text(), original)
+
+    def test_failed_delete_script_is_reported_failed(self):
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        (self.scripts / "fail-persona-delete.sh").touch()
+        job = self.wait_job(self.call(op="delete_persona", persona="test", confirm="test", secure=False)["result"]["job"])
+        self.assertEqual(job["state"], "failed")
+        self.assertIn(("delete_persona", f"failed job={job['id']}"),
+                      [(l["op"], l["result"]) for l in self.audit_lines()])
+
+    def test_delete_refusals_run_nothing(self):
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        self.make_archive()
+        a = self.DELETE_ARCHIVE
+        cases = [
+            ({"persona": "ghost", "confirm": "ghost", "secure": False}, "not_found"),
+            ({"archive": "ghost-20261219T120000Z", "confirm_archive": "ghost-20261219T120000Z", "secure": False}, "not_found"),
+            ({"persona": "test", "confirm": "tset", "secure": False}, "invalid_field"),   # mistyped
+            ({"persona": "test", "confirm": "Test", "secure": False}, "invalid_field"),
+            ({"persona": "test", "confirm": "test ", "secure": False}, "invalid_field"),
+            ({"persona": "test", "confirm": "", "secure": False}, "invalid_field"),
+            ({"persona": "test", "confirm": ["test"], "secure": False}, "invalid_field"),
+            ({"archive": a, "confirm_archive": "other-20261219T120000Z", "secure": False}, "invalid_field"),
+            ({"archive": a, "confirm_archive": a + " ", "secure": False}, "invalid_field"),
+            ({"archive": a, "confirm_archive": "test", "secure": False}, "invalid_field"),
+            ({"persona": "test", "confirm": "test", "secure": "yes"}, "invalid_field"),
+            ({"persona": "test", "confirm": "test", "secure": 1}, "invalid_field"),
+            ({"persona": "test", "confirm": "test", "secure": None}, "invalid_field"),
+            ({"persona": "../test", "confirm": "../test", "secure": False}, "invalid_field"),
+            ({"persona": "x/../test", "confirm": "x/../test", "secure": False}, "invalid_field"),
+            ({"persona": "test\n", "confirm": "test\n", "secure": False}, "invalid_field"),
+            ({"persona": "-rf", "confirm": "-rf", "secure": False}, "invalid_field"),
+            ({"persona": "hermes", "confirm": "hermes", "secure": False}, "invalid_field"),
+            ({"persona": "canvas", "confirm": "canvas", "secure": False}, "invalid_field"),
+            ({"archive": "../" + a, "confirm_archive": "../" + a, "secure": False}, "invalid_field"),
+            ({"archive": a + "/x", "confirm_archive": a + "/x", "secure": False}, "invalid_field"),
+            ({"archive": "/" + a, "confirm_archive": "/" + a, "secure": False}, "invalid_field"),
+            ({"archive": "hermes-20261219T120000Z", "confirm_archive": "hermes-20261219T120000Z", "secure": False}, "invalid_field"),
+            ({"archive": "canvas-20261219T120000Z", "confirm_archive": "canvas-20261219T120000Z", "secure": False}, "invalid_field"),
+            ({"archive": "test-2026", "confirm_archive": "test-2026", "secure": False}, "invalid_field"),
+            ({"persona": "test", "secure": False}, "bad_request"),                         # no confirmation
+            ({"archive": a, "secure": False}, "bad_request"),
+            ({"persona": "test", "confirm": "test"}, "bad_request"),                       # no mode
+            ({"secure": False}, "bad_request"),
+            ({"persona": "test", "confirm": "test", "secure": False, "path": "/srv"}, "bad_request"),
+            ({"persona": "test", "confirm": "test", "archive": a, "confirm_archive": a, "secure": False}, "bad_request"),
+            ({"persona": "test", "confirm": "test", "personas": ["test"], "confirms": ["test"], "secure": False}, "bad_request"),
+            ({"persona": "test", "confirm_archive": a, "secure": False}, "bad_request"),
+            ({"personas": ["test"], "confirm": "test", "secure": False}, "bad_request"),
+            ({"personas": ["test"], "secure": False}, "bad_request"),
+        ]
+        for fields, code in cases:
+            with self.subTest(fields=fields):
+                response = self.call(op="delete_persona", **fields)
+                self.assertEqual((response["ok"], response["error"]), (False, code))
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(sorted(p.name for p in self.decl.iterdir()), ["test.env"])
+        self.assertTrue(self.make_archive().is_dir())
+
+    def test_delete_archive_must_be_a_real_directory_in_the_archive_directory(self):
+        archives = self.root / "data/persona-archive"
+        archives.mkdir()
+        (archives / "file-20261219T120000Z").write_text("not a directory")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (archives / "link-20261219T120000Z").symlink_to(outside)
+        for name in ("file-20261219T120000Z", "link-20261219T120000Z", "none-20261219T120000Z"):
+            with self.subTest(name=name):
+                response = self.call(op="delete_persona", archive=name, confirm_archive=name, secure=True)
+                self.assertEqual(response["error"], "not_found")
+        self.assertEqual(self.calls(), [])
+        self.assertTrue(outside.is_dir())
+        self.make_archive()
+        job = self.wait_job(self.call(op="delete_persona", archive=self.DELETE_ARCHIVE,
+                                      confirm_archive=self.DELETE_ARCHIVE, secure=False)["result"]["job"])
+        self.assertEqual((job["state"], job["persona"]), ("succeeded", "test"))
+        self.assertEqual(self.calls(), [f"persona-delete.sh --archive {self.DELETE_ARCHIVE}"])
+
+    def test_delete_busy_runs_nothing(self):
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        held = os.open(self.cfg.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        try:
+            self.assertEqual(self.call(op="delete_persona", persona="test", confirm="test", secure=False)["error"], "busy")
+        finally:
+            os.close(held)
+        self.assertEqual(self.calls(), [])
+
+    def test_bulk_delete_is_one_job_with_a_group_per_persona(self):
+        self.declare("alpha", "PERSONA_ID=alpha\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")
+        self.declare("beta", "PERSONA_ID=beta\nPERSONA_APPS=\n")
+        response = self.call(op="delete_persona", personas=["alpha", "beta"], confirms=["alpha", "beta"], secure=True)
+        self.assertTrue(response["ok"], response)
+        job = self.wait_job(response["result"]["job"])
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual([r["state"] for r in job["results"]], ["succeeded", "succeeded"])
+        self.assertEqual(self.calls(), [
+            "provision-persona.sh --declaration", "persona-hermes.sh reconcile", "persona-routes.sh alpha",
+            "persona-delete.sh --persona alpha --secure", "persona-delete.sh --persona beta --secure"])
+        audit = [l for l in self.audit_lines() if l["op"] == "delete_persona"]
+        self.assertEqual(sorted((l["args"]["persona"], l["result"].split(" ")[0]) for l in audit),
+                         [("alpha", "accepted"), ("alpha", "succeeded"), ("beta", "accepted"), ("beta", "succeeded")])
+        for line in audit:
+            self.assertEqual(line["args"], {"persona": line["args"]["persona"], "confirm": line["args"]["persona"],
+                                            "secure": True})
+
+    def test_bulk_delete_refuses_the_whole_batch_on_one_bad_entry(self):
+        self.declare("alpha", "PERSONA_ID=alpha\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")
+        self.declare("beta", "PERSONA_ID=beta\nPERSONA_APPS=\n")
+        cases = [
+            ({"personas": ["alpha", "beta"], "confirms": ["alpha", "bata"]}, "invalid_field"),   # one mistyped name
+            ({"personas": ["alpha", "beta"], "confirms": ["beta", "alpha"]}, "invalid_field"),   # wrong order
+            ({"personas": ["alpha", "beta"], "confirms": ["alpha"]}, "invalid_field"),
+            ({"personas": ["alpha", "alpha"], "confirms": ["alpha", "alpha"]}, "invalid_field"),
+            ({"personas": ["alpha", "ghost"], "confirms": ["alpha", "ghost"]}, "not_found"),
+            ({"personas": ["alpha", "../x"], "confirms": ["alpha", "../x"]}, "invalid_field"),
+            ({"personas": ["alpha", "canvas"], "confirms": ["alpha", "canvas"]}, "invalid_field"),
+            ({"personas": [], "confirms": []}, "invalid_field"),
+            ({"personas": "alpha", "confirms": "alpha"}, "invalid_field"),
+            ({"personas": [f"p{i}" for i in range(21)], "confirms": [f"p{i}" for i in range(21)]}, "invalid_field"),
+        ]
+        for fields, code in cases:
+            with self.subTest(fields=fields):
+                response = self.call(op="delete_persona", secure=False, **fields)
+                self.assertEqual((response["ok"], response["error"]), (False, code))
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(sorted(p.name for p in self.decl.iterdir()), ["alpha.env", "beta.env"])
+
+    def test_bulk_delete_partial_failure_carries_on(self):
+        self.declare("alpha", "PERSONA_ID=alpha\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")
+        self.declare("beta", "PERSONA_ID=beta\nPERSONA_APPS=\n")
+        (self.scripts / "fail-persona-hermes.sh").touch()  # alpha's disable fails: alpha is not deleted
+        job = self.wait_job(self.call(op="delete_persona", personas=["alpha", "beta"],
+                                      confirms=["alpha", "beta"], secure=False)["result"]["job"])
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual([r["state"] for r in job["results"]], ["failed", "succeeded"])
+        self.assertNotIn("persona-delete.sh --persona alpha", self.calls())
+        self.assertIn("persona-delete.sh --persona beta", self.calls())
+
+    def test_delete_script_is_rooted_in_the_scripts_directory(self):
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        plan = agent.Agent(self.cfg).plan("delete_persona", {"persona": "test", "confirm": "test", "secure": True})
+        self.assertEqual(plan["steps"], [("delete", [str(self.cfg.scripts / "persona-delete.sh"), "--persona", "test",
+                                                     "--secure"], False)])
+
 
     def test_bulk_archive_is_one_job_with_a_group_per_persona(self):
         self.bulk_declare(["one", "two"])
@@ -846,8 +1052,8 @@ class AgentTests(unittest.TestCase):
                 self.assertEqual((response["ok"], response["error"]), (False, code))
         self.assertEqual(self.calls(), [])
         self.assertNotIn("../test", self.cfg.audit_log.read_text())
-        # Deletion is still not an operation (#410).
-        for op in ("delete_archive", "purge_archive", "delete_persona"):
+        # Only delete_persona deletes (#410); these are not operations.
+        for op in ("delete_archive", "purge_archive"):
             self.assertEqual(self.call(op=op, archive=self.ARCHIVE)["error"], "unknown_op")
 
     def test_restore_failure_and_lock(self):

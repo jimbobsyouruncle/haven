@@ -182,7 +182,7 @@ style attribute is used.
   confirmation page first (a `GET` that changes nothing), which says that
   data, `projects` files, identity and network are kept. A disabled persona
   shows only **Re-enable**, with the apps to start (`enable_persona`).
-  Nothing in the console deletes data. Restarting an app and app logs are
+  Only **Delete** (below) deletes data. Restarting an app and app logs are
   not in the console yet.
 - **Archive (#388).** A disabled persona also shows **Archive persona**. Its
   confirmation page (a `GET` that changes nothing) says what is removed and
@@ -193,14 +193,22 @@ style attribute is used.
   The owner types the persona name to confirm. The agent runs only
   `persona-archive.sh <persona>`. When the job succeeds the persona is gone
   from the Personas page and appears under Archived personas. There is no backup
-  removal in the console. Delete and secure delete are
-  [#410](https://github.com/jimbobsyouruncle/haven/issues/410).
+  removal in the console.
+- **Delete and secure delete (#410).** A persona's page (enabled or disabled) shows **Delete
+  persona**, and each archive row shows **Delete permanently**. Each opens a confirmation page
+  (`GET /delete?persona=NAME`, `GET /delete-archive?archive=NAME`; they change nothing) with the
+  backup and flash-storage caveats, a Delete or Secure delete choice and the typed name. The
+  `POST` (`/delete`, `/delete-archive`) needs the exact Origin, the CSRF token, `confirm=yes`,
+  `mode` and the typed name, and sends `delete_persona` with `secure`; the agent checks the name
+  again. No password re-entry (#492). The job runs only `persona-delete.sh`, and its page repeats
+  the caveats. Backups are never touched.
 - **Bulk disable and archive (#478).** The Personas table is a plain `GET` form to `/bulk`: a
-  checkbox in each valid row, a script-revealed select-all, and **Disable**, **Archive** and a
-  disabled **Delete** ("Coming with #410"). `GET /bulk?action=disable|archive&persona=...` changes
+  checkbox in each valid row, a script-revealed select-all, and **Disable**, **Archive** and
+  **Delete** (#410, with one typed name per persona and one Delete or Secure delete choice for the
+  batch, posted to `/bulk-delete`). `GET /bulk?action=disable|archive|delete&persona=...` changes
   nothing: it refuses a hostile, duplicate, empty or over-20 selection, re-checks each name against
   the agent's `list`, drops unknown personas (and, for archive, enabled ones; for disable, already
-  disabled ones) with a note, and asks for one typed name per persona on archive. No password
+  disabled ones) with a note, and asks for one typed name per persona on archive and delete. No password
   re-entry (owner decision, #492). The script in `static/console.js` only counts the selection and
   enables the buttons.
 - **Archived personas (#445).** The sidebar item opens `/archives`: one row per
@@ -213,7 +221,7 @@ style attribute is used.
   with the reason, when a persona of that name exists. The console refuses a
   name that is not in the agent's list, and the agent refuses it again. Restore
   deletes nothing, so the owner decided it needs no password re-entry. **Delete
-  permanently** is shown disabled with "Coming with #410".
+  permanently** links to the delete confirmation page (#410).
 - **Encryption (#490).** The sidebar item opens `/encryption`: host readiness from
   the read `encryption_status` (fixed words: `python3-cryptography`, the two boot units, the ext4
   `encrypt` feature, the device key and the marker), then one row per persona with its state
