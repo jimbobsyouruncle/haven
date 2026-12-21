@@ -438,6 +438,8 @@ ships in the lane E pull request of #410 as a one-off exception to the cross-lan
   validators: the persona rule (reserved names and `canvas` refused) and the archive-name rule
   (`^[a-z][a-z0-9-]{0,25}-\d{8}T\d{6}Z$`). A name with path characters, an unknown field or a
   mixed form is refused as `bad_request` or `invalid_field` before anything runs.
+  Each form also accepts the optional boolean `remove_from_backups` ([#508](https://github.com/jimbobsyouruncle/haven/issues/508);
+  see [Removing a persona from backups](#removing-a-persona-from-backups)); it is not one of the three forms' required fields.
 - **Persona form.** The persona must have a declaration (`not_found` otherwise). An enabled
   persona is disabled first, in the same job, by the existing disable steps (provision,
   reconcile, routes). If any of them fails, the delete step never runs and nothing is deleted.
@@ -550,6 +552,42 @@ half (#507) come first.
   from the Pi as before. The confirmation, session, Origin, CSRF and typed-name checks that guard
   `delete_persona` guard the request (defined in #508). The unit grants the backup account no new
   capability.
+- **Console request (#508; owner request of 2026-12-21).** `delete_persona` takes one more optional field,
+  `remove_from_backups`, a JSON boolean (absent means `false`; any other type is refused as `invalid_field`).
+  It is allowed with each of the four forms (`persona`, `archive`, `personas`, `archives`) and changes nothing
+  else about them: the typed names, the Origin and CSRF checks, the fixed delete argv and the audit of the
+  delete are the same, and `scripts/persona-delete.sh` is unchanged. Every delete form in the console has an
+  **unchecked** "Also remove from backups" checkbox.
+  - **When it runs.** Only after the persona-change lock is released and only for a persona whose Pi delete
+    **succeeded** in this job. One request covers the whole batch: the personas (an archive's persona, once each)
+    are written to the request file and `haven-backup-forget.service` is started **once**. A persona whose delete
+    failed is `skipped` with reason `delete_failed` and is never requested.
+  - **How the request is written.** The agent opens `${HAVEN_WORK_DIR}` (`/var/lib/haven-backup`) with
+    `O_NOFOLLOW|O_DIRECTORY`, refuses a directory that is not a directory or is writable by others, and refuses
+    to write while a request file already exists or the unit is active (`busy`). It creates a temporary file
+    with `O_EXCL|O_NOFOLLOW`, sets it to `root:haven-backup`, `0640`, writes the names one per line, syncs,
+    and renames it to `forget-request` inside that directory (a rename replaces a planted symlink, it never
+    follows one). It first checks that `${HAVEN_DATA_DIR}/<persona>_data` is absent for each persona (a persona that
+    is present is `skipped`, reason `persona_present`) and removes the old result file. The start is the fixed argv
+    `systemctl --system start haven-backup-forget.service`, no shell, cleared environment, no field from the request.
+    The agent never reads the R2 keys, the repository URL or the restic password: the unit loads them itself.
+  - **Reading the result.** The agent reads only `forget-result`, opened with `O_NOFOLLOW`, a regular file of at
+    most 4 KiB, ASCII, and parses it strictly: one header line `time=<UTC> exit=<n>` then exactly one
+    `persona=<name> status=<removed|blocked_object_lock|busy|failed> reason=<code>` line for each requested
+    persona (or the single `request=refused` line), nothing else. The exit code and the statuses must agree
+    (`0` removed, `4` blocked, `75` busy, `1` or `2` failed) and the time must be recent. A missing, stale, oversized
+    or malformed file is `failed` with reason `result_unreadable`. Nothing from it except those fixed words and
+    the bounded reason code reaches the job record.
+  - **A backup problem never fails the delete.** The job's state and each persona's delete result depend only on
+    the Pi delete. The backup outcome is a separate per-persona record on the job: `removed`, `blocked` (Object
+    Lock or a token that cannot delete; the console links the persona guide's steps), `busy`, `failed` or
+    `skipped`. The job stays `running` until the backup phase ends, because the console shows it.
+  - **Audit.** Besides the lines `delete_persona` already writes, each persona that is requested gets one line
+    before the request file is written and one with its backup outcome, with the same `job` id. A request is not
+    written if its line cannot be written.
+  - **Residual risk.** A console holder who passes the existing delete checks and ticks the box can destroy a
+    deleted persona's history in R2, as the accepted-risk bullet above records. The box adds no new reach: it
+    cannot name a path, a snapshot or a persona that is still present on the Pi.
 
 ### Bulk disable and archive
 

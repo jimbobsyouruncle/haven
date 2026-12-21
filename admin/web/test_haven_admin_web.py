@@ -2468,7 +2468,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn("Secure delete", body)
         self.assertIn('name="typed"', body)
         self.assertIn("cannot be undone from the Pi", body)
-        self.assertIn("Backups still hold this data", body)
+        self.assertIn("backups still hold this data", body)
         self.assertIn("only crypto-erase is a guarantee", body)
         # The encryption state is unknown here, so both effects are stated.
         self.assertIn("An encrypted persona or archive is crypto-erased", body)
@@ -2647,12 +2647,124 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.post("/bulk-delete", self.bulk_fields(["../one"], typed=[("typed.../one", "../one")]))[0], 400)
         self.assertEqual(self.writes(), [])
 
+    # "Also remove from backups" (#508) ---------------------------------------------
+
+    def delete_pages(self):
+        """The four delete confirmation pages, each as (name, body)."""
+        self.bulk_agent()
+        self.agent.replies["status"] = {"ok": True, "result": persona("one", apps=())}
+        pages = {"persona": self.get("/delete?persona=one")[2],
+                 "bulk personas": self.get("/bulk?action=delete&persona=one&persona=live")[2]}
+        self.archives_agent(self.listed())
+        pages["archive"] = self.get(f"/delete-archive?archive={self.RESTORE_NAME}")[2]
+        self.bulk_archives_agent()
+        pages["bulk archives"] = self.get(f"/archives-bulk?action=delete&archive={self.A1}&archive={self.A2}")[2]
+        return pages
+
+    def test_every_delete_form_has_an_unchecked_remove_from_backups_box(self):
+        for name, body in self.delete_pages().items():
+            with self.subTest(page=name):
+                self.assertEqual(body.count('name="remove_from_backups"'), 1)
+                box = re.search(r'<input type="checkbox" name="remove_from_backups"[^>]*>', body).group(0)
+                self.assertNotIn("checked", box)
+                self.assertIn('value="yes"', box)
+                self.assertIn("Also remove from backups", body)
+                self.assertIn("slow on a Pi", body)
+                self.assertIn("Object Lock", body)
+                self.assertIn("about six months", body)
+                self.assertIn("backups still hold this data", body)  # the caveat for leaving it unticked
+                form = body[body.index("<form"):]
+                self.assertLess(form.index("remove_from_backups"), form.index('type="submit"'))
+        # The archive and disable confirmations are not deletes and have no such box.
+        self.bulk_agent()
+        self.assertNotIn("remove_from_backups", self.get("/bulk?action=archive&persona=one")[2])
+        self.assertNotIn("remove_from_backups", self.get("/bulk?action=disable&persona=live")[2])
+        self.assertEqual(self.writes(), [])
+
+    def test_a_ticked_box_sends_the_flag_and_an_unticked_one_sends_nothing(self):
+        self.bulk_agent()
+        self.archives_agent(self.listed())
+        single = [("persona", "live"), ("confirm", "yes"), ("typed", "live")]
+        archive = [("archive", self.RESTORE_NAME), ("confirm", "yes"), ("typed", self.RESTORE_NAME)]
+        self.bulk_archives_agent()
+        forms = {"/delete": single, "/delete-archive": archive, "/bulk-delete": self.bulk_fields(["one", "live"]),
+                 "/bulk-delete-archives": self.archive_fields()}
+        for path, fields in forms.items():
+            with self.subTest(path=path):
+                before = len(self.writes())
+                self.assertEqual(self.post(path, fields)[0], 303)
+                self.assertNotIn("remove_from_backups", self.writes()[before])
+                self.assertEqual(self.post(path, fields + [("remove_from_backups", "yes")])[0], 303)
+                self.assertIs(self.writes()[before + 1]["remove_from_backups"], True)
+                self.assertEqual({k: v for k, v in self.writes()[before + 1].items() if k != "remove_from_backups"},
+                                 self.writes()[before])
+
+    def test_the_box_accepts_only_yes_once_and_only_on_delete_forms(self):
+        self.bulk_agent()
+        self.bulk_archives_agent()
+        single = [("persona", "live"), ("confirm", "yes"), ("typed", "live")]
+        for value in ("on", "true", "1", "", "no", "YES", "yes ", HOSTILE):
+            for path, fields in (("/delete", single), ("/bulk-delete", self.bulk_fields(["one"]))):
+                with self.subTest(value=value, path=path):
+                    status, _, body = self.post(path, fields + [("remove_from_backups", value)])
+                    self.assertEqual(status, 400)
+                    self.assertNotIn("<script>alert", body)
+        for path, fields in (("/delete", single), ("/bulk-delete", self.bulk_fields(["one"]))):
+            self.assertEqual(self.post(path, fields + [("remove_from_backups", "yes"), ("remove_from_backups", "yes")])[0], 400)
+        # Not a field of any other form.
+        for path, fields in (("/disable", [("persona", "live"), ("confirm", "yes")]),
+                             ("/bulk-disable", self.bulk_fields(["live"], typed=[])),
+                             ("/bulk-archive", self.bulk_fields(["one"])),
+                             ("/archive", [("persona", "one"), ("confirm", "yes"), ("typed", "one")]),
+                             ("/bulk-restore", [("archive", self.A1), ("confirm", "yes")])):
+            self.assertEqual(self.post(path, fields + [("remove_from_backups", "yes")])[0], 400, path)
+        self.assertEqual(self.writes(), [])
+
+    def test_the_job_page_shows_each_backup_result_apart_from_the_delete(self):
+        self.delete_job("succeeded")
+        states = [("removed", "rewrite_and_prune_ok"), ("blocked", "delete_denied_rewrite"), ("busy", "nightly_backup_active"),
+                  ("failed", "rewrite_failed"), ("skipped", "delete_failed")]
+        names = ["alpha", "bravo", "charlie", "delta", "echo"]
+        self.agent.replies["job"]["result"]["backup"] = [{"persona": n, "state": s, "reason": r} for n, (s, r) in zip(names, states)]
+        status, _, body = self.get(f"/job?id={JOB}")
+        self.assertEqual(status, 200)
+        self.assertIn('<span class="badge ok">succeeded</span>', body)  # the delete is a success whatever the backups did
+        self.assertIn("Deleted. Nothing is left on the Pi to rehydrate.", body)
+        for text in ("Removed from backups", "Blocked by Object Lock", "stays in the bucket until its lock expires",
+                     "Not run: a backup or another removal was busy", "Failed", "Not requested"):
+            self.assertIn(text, body)
+        self.assertEqual(body.count(f'href="{web.ARCHIVE_GUIDE}"'), 3)  # blocked, busy and failed link the guide
+        self.assertIn("<code>delete_denied_rewrite</code>", body)
+        self.assertNotIn("<code>rewrite_and_prune_ok</code>", body)
+        self.assertIn("only crypto-erase is a guarantee", body)
+        self.assertNotIn("backups still hold this data", body)  # replaced by the per-persona result
+        # Without the box the standing caveat stays.
+        del self.agent.replies["job"]["result"]["backup"]
+        self.assertIn("backups still hold this data", self.get(f"/job?id={JOB}")[2])
+
+    def test_the_job_page_refreshes_while_the_backup_runs_and_checks_what_the_agent_sent(self):
+        self.delete_job("running")
+        self.agent.replies["job"]["result"]["backup"] = [
+            {"persona": "alpha", "state": "running", "reason": ""},
+            {"persona": "../x", "state": "removed", "reason": ""},
+            {"persona": "bravo", "state": "<script>alert(1)</script>", "reason": ""},
+            {"persona": "charlie", "state": "failed", "reason": "<script>alert(2)</script>"},
+            "junk", {"persona": 7, "state": "removed"}]
+        status, _, body = self.get(f"/job?id={JOB}")
+        self.assertEqual(status, 200)
+        self.assertIn('http-equiv="refresh"', body)
+        self.assertIn("Running (slow on a Pi)", body)
+        self.assertIn("<th scope=\"row\">alpha</th>", body)
+        self.assertIn("<th scope=\"row\">charlie</th>", body)
+        for bad in ("../x", "bravo", "<script>alert"):
+            self.assertNotIn(bad, body)
+
     def test_delete_job_pages_show_the_caveats_and_offer_no_app_links(self):
         for state in ("succeeded", "failed"):
             self.delete_job(state)
             status, _, body = self.get(f"/job?id={JOB}")
             self.assertEqual(status, 200)
-            self.assertIn("Backups still hold this data", body)
+            self.assertIn("backups still hold this data", body)
             self.assertIn("only crypto-erase is a guarantee", body)
             self.assertIn('href="/personas"', body)
             self.assertNotIn("Open test", body)

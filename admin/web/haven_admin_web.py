@@ -85,8 +85,8 @@ FORMS = {
     "/restore": ("restore_persona", frozenset({"csrf", "archive", "confirm"})),
     # Delete a persona, or an archive (#410). Posted only from their confirmation pages. "typed" is the
     # name the owner typed again. There is no mode: every delete is a secure delete (#505). No password re-entry (owner decision, #492).
-    "/delete": ("delete_persona", frozenset({"csrf", "persona", "confirm", "typed"})),
-    "/delete-archive": ("delete_persona", frozenset({"csrf", "archive", "confirm", "typed"})),
+    "/delete": ("delete_persona", frozenset({"csrf", "persona", "confirm", "typed", "remove_from_backups"})),
+    "/delete-archive": ("delete_persona", frozenset({"csrf", "archive", "confirm", "typed", "remove_from_backups"})),
     # A read: starts one doctor.sh run as a job. No persona, no field but the token.
     "/doctor": ("doctor", frozenset({"csrf"})),
     # Start one backup (#429). Posted only from its confirmation page (GET /backup-run). No field
@@ -104,7 +104,7 @@ FORMS = {
 FORMS["/bulk-disable"] = ("disable_persona", frozenset({"csrf", "persona", "confirm"}))
 FORMS["/bulk-archive"] = ("archive_persona", frozenset({"csrf", "persona", "confirm"}))
 # Bulk delete (#410): one typed name per persona like archive. No mode (#505).
-FORMS["/bulk-delete"] = ("delete_persona", frozenset({"csrf", "persona", "confirm"}))
+FORMS["/bulk-delete"] = ("delete_persona", frozenset({"csrf", "persona", "confirm", "remove_from_backups"}))
 BULK_PATHS = ("/bulk-disable", "/bulk-archive", "/bulk-delete")
 BULK_ACTIONS = {"disable": "/bulk-disable", "archive": "/bulk-archive", "delete": "/bulk-delete"}
 BULK_TYPED = ("/bulk-archive", "/bulk-delete")
@@ -112,18 +112,43 @@ BULK_TYPED = ("/bulk-archive", "/bulk-delete")
 # archive field repeats; delete also sends one "typed.<archive>" field per archive. No mode (#505), no
 # password re-entry (#492).
 FORMS["/bulk-restore"] = ("restore_persona", frozenset({"csrf", "archive", "confirm"}))
-FORMS["/bulk-delete-archives"] = ("delete_persona", frozenset({"csrf", "archive", "confirm"}))
+FORMS["/bulk-delete-archives"] = ("delete_persona", frozenset({"csrf", "archive", "confirm", "remove_from_backups"}))
 ARCHIVE_BULK_PATHS = ("/bulk-restore", "/bulk-delete-archives")
 ARCHIVE_BULK_ACTIONS = {"rehydrate": "/bulk-restore", "delete": "/bulk-delete-archives"}
 # The agent's two sentences every delete page and job shows (ADR-0009 "Deleting a persona or an archive").
-DELETE_CAVEATS = ("<p><strong>Delete cannot be undone from the Pi.</strong> Backups still hold this data until "
-                  "their retention expires, about six months. Removing it from backups is an owner step on the "
-                  f'host: see <a href="{html.escape(ARCHIVE_GUIDE)}" target="_blank" rel="noopener noreferrer">Archive or '
-                  "restore a persona</a> in the persona guide.</p>"
-                  "<p><strong>On flash storage only crypto-erase is a guarantee.</strong> Overwriting files and "
-                  "trimming the filesystem cannot reach cells that wear levelling has already moved. Only an "
-                  "encrypted persona is crypto-erased (its key is destroyed), and that covers this Pi, not the "
-                  "backups.</p>")
+DELETE_BACKUP_CAVEAT = ("<p><strong>Delete cannot be undone from the Pi.</strong> Unless you also remove it from backups "
+                        "(the box on this page), backups still hold this data until their retention expires, about "
+                        "six months. Without the box, removing it from backups is an owner step on the host: see "
+                        f'<a href="{html.escape(ARCHIVE_GUIDE)}" target="_blank" rel="noopener noreferrer">Archive or '
+                        "restore a persona</a> in the persona guide.</p>")
+DELETE_FLASH_CAVEAT = ("<p><strong>On flash storage only crypto-erase is a guarantee.</strong> Overwriting files and "
+                       "trimming the filesystem cannot reach cells that wear levelling has already moved. Only an "
+                       "encrypted persona is crypto-erased (its key is destroyed), and that covers this Pi, not the "
+                       "backups.</p>")
+DELETE_CAVEATS = DELETE_BACKUP_CAVEAT + DELETE_FLASH_CAVEAT
+# The optional "Also remove from backups" box on every delete form (#508). Unchecked by default: an absent field is "no".
+BACKUP_OPTION = ('<p class="backup-option"><label><input type="checkbox" name="remove_from_backups" value="yes"> '
+                 'Also remove from backups</label></p>'
+                 '<p class="hint">Removal rewrites every backup snapshot without this data and then prunes, which is '
+                 'slow on a Pi. It runs after the delete, and the job stays open until it ends. If the backup bucket '
+                 'uses Object Lock, the data stays in the bucket until the lock expires. Leave the box unticked and '
+                 'backups keep the data for about six months.</p>')
+BACKUP_STATES = {"removed": ("ok", "Removed from backups"),
+                 "blocked": ("bad", "Blocked by Object Lock"),
+                 "busy": ("warn", "Not run: a backup or another removal was busy"),
+                 "failed": ("bad", "Failed"),
+                 "skipped": ("muted", "Not requested"),
+                 "pending": ("muted", "Waiting for the delete"),
+                 "running": ("warn", "Running (slow on a Pi)")}
+BACKUP_NOTES = {
+    "blocked": "The backup bucket denied the delete, as Object Lock does: the data stays in the bucket until its lock "
+               "expires. The delete on the Pi stands. Finish the removal with the steps in the guide, from the "
+               "trusted retention machine.",
+    "busy": "Nothing was changed in the backups. The delete on the Pi stands. Remove it from backups later with the steps in the guide.",
+    "failed": "The backups may still hold this data. The delete on the Pi stands. Retry from the host with the steps in the guide.",
+    "skipped": "No removal from backups was requested for this one.",
+}
+BACKUP_REASON = re.compile(r"[a-z][a-z_]{0,47}")
 # What every delete does, by the persona's or archive's encryption state (#505). Always a secure delete.
 DELETE_EFFECT = {
     "encrypted": "<p>It is encrypted, so its key is destroyed first (crypto-erase) and what is left cannot be "
@@ -324,6 +349,14 @@ def bulk_names(values, check=valid_persona, noun="persona"):
     return names
 
 
+def backups_flag(fields, request, allowed):
+    """Add remove_from_backups (#508) when the box was ticked. An absent field means no; any other value is refused."""
+    if "remove_from_backups" in allowed and "remove_from_backups" in fields:
+        if fields["remove_from_backups"] != ["yes"]:
+            raise FormError("The form has an invalid field.")
+        request["remove_from_backups"] = True
+
+
 def build_bulk_request(path, fields):
     """The agent request for a bulk form, every value validated; or FormError (BulkMismatch for typed names)."""
     typed_names = path in BULK_TYPED
@@ -334,6 +367,7 @@ def build_bulk_request(path, fields):
     if one(fields, "confirm") != "yes":
         raise FormError("Confirm the change on its confirmation page.")
     request = {"op": FORMS[path][0], "personas": names}
+    backups_flag(fields, request, FORMS[path][1])
     if typed_names:
         # Never echo what was typed; name only the personas whose field is wrong.
         wrong = [name for name in names if fields.get(f"typed.{name}") != [name]]
@@ -354,6 +388,7 @@ def build_archive_bulk_request(path, fields):
     if one(fields, "confirm") != "yes":
         raise FormError("Confirm the change on its confirmation page.")
     request = {"op": FORMS[path][0], "archives": names}
+    backups_flag(fields, request, FORMS[path][1])
     if typed:
         # Never echo what was typed; name only the archives whose field is wrong. One wrong field refuses all.
         wrong = [name for name in names if fields.get(f"typed.{name}") != [name]]
@@ -411,6 +446,7 @@ def build_request(path, fields, catalog, current=None):
                         "/delete": "delete it"}.get(path, "archive it")
                 raise FormError(f"The name you typed does not match. Type the persona's name exactly to {what}.")
             request["confirm"] = request["persona"]
+    backups_flag(fields, request, allowed)
     if "app" in allowed:
         request["apps"] = changed_apps(path, one(fields, "app"), catalog, current or [])
     if "apps" in allowed:
@@ -630,7 +666,7 @@ def enable_form(name, catalog, csrf):
 def delete_panel(name):
     """The persona page's entry to delete it, beside Archive (#410). The page it opens asks for the name."""
     return (f'<div class="panel"><p><strong>Delete {e(name)}</strong>: remove its data permanently. An enabled '
-            'persona is disabled first. This cannot be undone from the Pi.</p>'
+            'persona is disabled first. This cannot be undone from the Pi. The next page offers to remove it from backups too.</p>'
             f'{danger_link("/delete", name, "Delete persona")}</div>')
 
 
@@ -786,7 +822,7 @@ def render_delete_confirm(domain, persona, enabled, csrf, nav=(), state=None):
         f'<form method="post" action="/delete" class="card">{fields}'
         '<label for="typed">Type the persona name to confirm</label>'
         '<input id="typed" name="typed" required maxlength="26" autocomplete="off" autocapitalize="none" '
-        f'spellcheck="false" pattern="{e(persona)}">'
+        f'spellcheck="false" pattern="{e(persona)}">{BACKUP_OPTION}'
         f'<p><button type="submit" class="danger">Delete {e(persona)}</button> <a href="{e(persona_href(persona))}">Cancel</a></p></form>'),
         heading="Confirm", active="persona", personas=nav, selected=persona)
 
@@ -802,7 +838,7 @@ def render_delete_archive_confirm(domain, archive, encrypted, csrf, nav=()):
         f'<form method="post" action="/delete-archive" class="card">{fields}'
         '<label for="typed">Type the archive name to confirm</label>'
         f'<input id="typed" name="typed" required maxlength="40" autocomplete="off" autocapitalize="none" '
-        f'spellcheck="false" pattern="{e(archive)}">'
+        f'spellcheck="false" pattern="{e(archive)}">{BACKUP_OPTION}'
         f'<p><button type="submit" class="danger">Delete {e(archive)}</button> <a href="/archives">Cancel</a></p></form>'),
         heading="Confirm", active="archives", personas=nav)
 
@@ -1075,7 +1111,7 @@ def render_archive_bulk(domain, action, kept, notes, csrf, nav=(), error=None, w
         f"{DELETE_EFFECT[None]}{DELETE_CAVEATS}"
         "<p>The batch runs as one job, one archive after another. The whole batch is refused unless every "
         "name matches. An archive that fails does not stop the others.</p></div>"
-        f'<form method="post" action="/bulk-delete-archives" class="panel">{fields}{"".join(inputs)}'
+        f'<form method="post" action="/bulk-delete-archives" class="panel">{fields}{"".join(inputs)}{BACKUP_OPTION}'
         f'<p><button type="submit" class="danger">{e(f"Delete {count}")}</button> <a href="/archives">Cancel</a></p></form>')
     return page(domain, "Haven admin: confirm", "".join(parts), heading="Confirm", active="archives", personas=nav)
 
@@ -1313,7 +1349,7 @@ def render_bulk(domain, action, kept, notes, csrf, nav=(), error=None, wrong=())
                 f"{DELETE_EFFECT[None]}{DELETE_CAVEATS}"
                 "<p>The batch runs as one job, one persona after another. The whole batch is refused unless every "
                 "name matches. A persona that fails does not stop the others.</p>"
-                f'<form method="post" action="/bulk-delete" class="panel">{fields}{"".join(inputs)}'
+                f'<form method="post" action="/bulk-delete" class="panel">{fields}{"".join(inputs)}{BACKUP_OPTION}'
                 f'<p><button type="submit">{e(f"Delete {count}")}</button> <a href="/personas">Cancel</a></p></form>')
             return page(domain, "Haven admin: confirm", "".join(parts), heading="Confirm", active="personas", personas=nav)
         parts.append(
@@ -1424,6 +1460,30 @@ def render_results(job):
             f'<tbody>{rows}</tbody></table>')
 
 
+def render_backups(job):
+    """The per-persona result of "Also remove from backups" (#508), or nothing. It never changes the delete's state."""
+    rows = []
+    items = job.get("backup")
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        name, state = item.get("persona"), item.get("state")
+        if not isinstance(name, str) or not PERSONA_NAME.fullmatch(name) or not isinstance(state, str) or state not in BACKUP_STATES:
+            continue
+        tone, label = BACKUP_STATES[state]
+        reason = item.get("reason")
+        code = f' <code>{e(reason)}</code>' if isinstance(reason, str) and BACKUP_REASON.fullmatch(reason) and state != "removed" else ""
+        note = BACKUP_NOTES.get(state)
+        guide = (f' <a href="{e(ARCHIVE_GUIDE)}" target="_blank" rel="noopener noreferrer">Persona guide</a>'
+                 if state in ("blocked", "busy", "failed") else "")
+        rows.append(f'<tr><th scope="row">{e(name)}</th><td data-label="Backups">{badge(label, tone)}{code}'
+                    f'{f"<br>{e(note)}{guide}" if note else ""}</td></tr>')
+    if not rows:
+        return ""
+    return ('<h3>Backups</h3><table class="personas"><thead><tr><th scope="col">Persona</th>'
+            f'<th scope="col">Removal from backups</th></tr></thead><tbody>{"".join(rows)}</tbody></table>')
+
+
 def render_job(domain, job, entry=None, error=None, nav=()):
     """One job: each step's state and redacted output, and app links once done."""
     if not isinstance(job, dict):
@@ -1469,11 +1529,15 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         parts.append('<p class="hint">The declaration is saved only after provision and reconcile succeed. '
                      'A failure before that leaves the previous working state in place.</p>')
     bulk = bool(job.get("results"))
+    backups = render_backups(job) if deleted else ""
     if deleted and state in ("succeeded", "failed"):
         parts.append('<p>' + ("Deleted. Nothing is left on the Pi to rehydrate." if state == "succeeded" else
                               "Something failed. Read the output above: a failed delete leaves the archive it made "
                               "(or the one you picked) in place, and running the delete again resumes it.") + '</p>'
-                     f'{DELETE_CAVEATS}')
+                     # When removal from backups was asked for, its own result replaces the standing caveat.
+                     f'{backups}{DELETE_FLASH_CAVEAT if backups else DELETE_CAVEATS}')
+    elif backups:
+        parts.append(backups)
     elif bulk and job.get("op") == "restore_persona" and state in ("succeeded", "failed"):
         parts.append('<p>Each rehydrated persona is back and <strong>disabled</strong>: open its page and choose '
                      '<strong>Re-enable</strong> to start its apps. An archive that failed was left in place; fix the '

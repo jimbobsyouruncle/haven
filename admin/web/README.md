@@ -203,8 +203,8 @@ style attribute is used.
   [`persona-apps/GUIDE.md`](../../persona-apps/GUIDE.md#8-archive-or-restore-a-persona).
   The owner types the persona name to confirm. The agent runs only
   `persona-archive.sh <persona>`. When the job succeeds the persona is gone
-  from the Personas page and appears under Archived personas. There is no backup
-  removal in the console.
+  from the Personas page and appears under Archived personas. Archive never touches
+  backups; only the delete forms offer removal from them (#508).
 - **Delete (#410, every delete is a secure delete since #505).** A persona's page (enabled or disabled) shows **Delete
   persona**, and each archive row shows **Delete permanently**. Each opens a confirmation page
   (`GET /delete?persona=NAME`, `GET /delete-archive?archive=NAME`; they change nothing) with the
@@ -213,7 +213,16 @@ style attribute is used.
   `POST` (`/delete`, `/delete-archive`) needs the exact Origin, the CSRF token, `confirm=yes`,
   and the typed name (a `mode` field is refused), and sends `delete_persona` with no mode; the agent checks the name
   again. No password re-entry (#492). The job runs only `persona-delete.sh`, and its page repeats
-  the caveats. Backups are never touched.
+  the caveats. Backups are untouched unless the box below is ticked.
+- **Also remove from backups (#508).** Every delete form (a persona's confirmation page, an archive's, the bulk delete on
+  Personas and the bulk delete on Archived personas) has an **unchecked** *Also remove from backups* checkbox. It says that
+  removal rewrites every snapshot and prunes, which is slow on a Pi and runs after the delete, that Object Lock keeps the data
+  until the lock expires, and that leaving it unticked keeps today's caveat (backups hold the data for about six months). A ticked
+  box posts `remove_from_backups=yes`; the console accepts only that one value, once, and only on the four delete forms, and sends
+  `remove_from_backups: true` to `delete_persona` (an unticked box sends nothing). The agent, not the console, writes the request and
+  starts the one backup unit after every Pi delete in the job; the console holds no backup credential. The job page lists, per
+  persona, the backup result apart from the delete: removed, **blocked by Object Lock** (with the persona guide link), busy, failed,
+  or not requested. A backup problem never marks the delete failed, and the job refreshes until the backup phase ends.
 - **Bulk disable and archive (#478).** The Personas table is a plain `GET` form to `/bulk`: a
   checkbox in each valid row, a script-revealed select-all, and **Disable**, **Archive** and
   **Delete** (#410, with one typed name per persona and no mode choice,

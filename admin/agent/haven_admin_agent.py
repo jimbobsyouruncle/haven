@@ -13,10 +13,12 @@ audit log. app_credential_reveal and app_credential_reset (ADR-0009, #352) answe
 the response and never record the password. Python standard library only.
 """
 import argparse
+import calendar
 import collections
 import datetime
 import errno
 import fcntl
+import grp
 import ipaddress
 import json
 import os
@@ -54,6 +56,7 @@ STEP_TIMEOUT = 900
 ENCRYPT_TIMEOUT = 6 * 3600
 DELETE_TIMEOUT = 6 * 3600  # a secure delete overwrites every file of a large archive
 READ_TIMEOUT = 60
+FORGET_TIMEOUT = 6 * 3600 + 600  # the unit's own TimeoutStartSec is 6h; prune is slow on a Pi
 CLEAN_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # Same rules as persona_valid_name and persona-app-check.py APP_NAME. Canvas is
@@ -163,6 +166,12 @@ class Config:
         # HAVEN_LOG_DIR/deploy holds <sha>.log, the deploy unit's run logs (deploy_log, #429).
         deploy_log_dir = more.pop("deploy_log_dir", None)
         self.deploy_log_dir = Path(deploy_log_dir) if deploy_log_dir else None
+        # Removal from backups (#508): the unit's state directory, the group it reads the request as, and
+        # the longest the agent waits for it. Tests inject their own.
+        forget_dir = more.pop("forget_dir", None)
+        self.forget_dir = Path(forget_dir or "/var/lib/haven-backup")
+        self.forget_gid = more.pop("forget_gid", None)
+        self.forget_timeout = more.pop("forget_timeout", None) or FORGET_TIMEOUT
         if more:
             raise TypeError("unknown Config option")
         # UID 0 is the CLI; the admin UID, when configured, is the web console.
@@ -321,13 +330,19 @@ def make_validators(cfg):
             return names
         return validate
 
+    def flag(value):
+        # remove_from_backups (#508) is a JSON boolean and nothing else, so "false" or 0 never means true.
+        if not isinstance(value, bool):
+            raise Refused("invalid_field", "remove_from_backups must be true or false.")
+        return value
+
     def confirm_archive(value):
         # The archive name the owner typed. parse_request also requires it to equal archive.
         return archive(value)
 
     return {"sha": sha, "phrase": phrase, "password": password, "confirm_archive": confirm_archive, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
             "app": credential_app, "archive": archive, "personas": bulk(valid_persona), "confirms": bulk(confirm),
-            "archives": bulk(archive), "confirm_archives": bulk(confirm_archive)}
+            "archives": bulk(archive), "confirm_archives": bulk(confirm_archive), "remove_from_backups": flag}
 
 
 ENABLE_PHRASE = "encrypt new personas"
@@ -378,9 +393,10 @@ OPERATIONS = {
     # ADR-0009 "Deleting a persona or an archive" (#410): exactly one of persona+confirm,
     # archive+confirm_archive or personas+confirms (see DELETE_FORMS), and no mode: every delete is a secure
     # delete (#505), so a request with `mode` or `secure` is refused as an unknown field.
-    # Runs only persona-delete.sh with a fixed argv. Not in FRESH_OPS (#492).
+    # Runs only persona-delete.sh with a fixed argv. Not in FRESH_OPS (#492). The optional boolean
+    # remove_from_backups (#508) asks for a separate backup removal after the delete; see forget_from_backups.
     "delete_persona": ("write", frozenset({"persona", "confirm", "archive", "confirm_archive", "personas",
-                                           "confirms", "archives", "confirm_archives"}), frozenset()),
+                                           "confirms", "archives", "confirm_archives", "remove_from_backups"}), frozenset()),
     # ADR-0009 "App credentials" (#352). Kind "secret": answered in the response,
     # never as a job, and audited without the value.
     "app_credential_reveal": ("secret", frozenset({"persona", "app"}), frozenset({"persona", "app"})),
@@ -447,7 +463,7 @@ def parse_request(cfg, raw):
             raise Refused("bad_request", "Give one persona or a list, not both.")
         else:
             raise Refused("bad_request", "Missing field.")
-    if op == "delete_persona" and fields not in DELETE_FORMS:
+    if op == "delete_persona" and fields - {"remove_from_backups"} not in DELETE_FORMS:
         raise Refused("bad_request", "Give one persona, one archive or a list of either, each with its typed name.")
     if op == "restore_persona" and fields not in RESTORE_FORMS:
         raise Refused("bad_request", "Give one archive or a list of archives.")
@@ -926,6 +942,140 @@ def check_backup_units(cfg):
             raise Refused("busy", "A backup is already running. Try again when it finishes.")
 
 
+# Removal from backups (#508, ADR-0009). The agent writes a request file and starts one unit. The unit
+# loads the restic and R2 credentials itself; this code never reads, receives or passes one.
+FORGET_UNIT = "haven-backup-forget.service"
+FORGET_REQUEST, FORGET_RESULT = "forget-request", "forget-result"
+FORGET_MAX_RESULT = 4096
+FORGET_HEAD = re.compile(rb"time=([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})Z exit=([0-9]{1,3})")
+FORGET_LINE = re.compile(rb"persona=([a-z][a-z0-9-]{0,25}) status=(removed|blocked_object_lock|busy|failed)"
+                         rb" reason=([a-z][a-z_]{0,47})")
+FORGET_REFUSED = re.compile(rb"request=refused status=failed reason=([a-z][a-z_]{0,47})")
+# status word -> (the exit code that goes with it, the console's state)
+FORGET_STATUS = {"removed": ((0,), "removed"), "blocked_object_lock": ((4,), "blocked"),
+                 "busy": ((75,), "busy"), "failed": ((1, 2), "failed")}
+
+
+def open_forget_dir(cfg):
+    """The unit's state directory by descriptor, never through a symlink; refuse one others can write."""
+    try:
+        fd = os.open(cfg.forget_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        raise Refused("unavailable", "state_dir_unavailable") from None
+    if os.fstat(fd).st_mode & 0o002:
+        os.close(fd)
+        raise Refused("unsafe", "state_dir_unsafe")
+    return fd
+
+
+def write_forget_request(cfg, names):
+    """Write the request root:haven-backup 0640, one name per line, in the format backup-forget-persona.sh reads.
+
+    Created with O_EXCL|O_NOFOLLOW under a temporary name and renamed into place, so a planted symlink is
+    replaced and never followed. Refuses (busy) while a request is already waiting. Removes the old result.
+    """
+    try:
+        gid = cfg.forget_gid if cfg.forget_gid is not None else grp.getgrnam("haven-backup").gr_gid
+    except KeyError:
+        raise Refused("unavailable", "group_missing") from None
+    directory, temp = open_forget_dir(cfg), None
+    try:
+        try:
+            os.lstat(FORGET_REQUEST, dir_fd=directory)
+            raise Refused("busy", "request_pending")
+        except FileNotFoundError:
+            pass
+        try:
+            os.unlink(FORGET_RESULT, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+        temp = f".{FORGET_REQUEST}.{secrets.token_hex(8)}"
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
+        try:
+            os.fchown(fd, 0 if os.geteuid() == 0 else -1, gid)
+            os.fchmod(fd, 0o640)
+            data = ("\n".join(names) + "\n").encode("ascii")
+            if os.write(fd, data) != len(data):
+                raise OSError(errno.EIO, "short write")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(temp, FORGET_REQUEST, src_dir_fd=directory, dst_dir_fd=directory)
+        temp = None
+        os.fsync(directory)
+    except OSError:
+        raise Refused("failed", "request_unwritable") from None
+    finally:
+        if temp is not None:
+            try:
+                os.unlink(temp, dir_fd=directory)
+            except OSError:
+                pass
+        os.close(directory)
+
+
+def drop_forget_request(cfg):
+    """Remove a request the unit never read, so it is not replayed by the next start. Best effort."""
+    try:
+        directory = open_forget_dir(cfg)
+    except Refused:
+        return
+    try:
+        os.unlink(FORGET_REQUEST, dir_fd=directory)
+    except OSError:
+        pass
+    finally:
+        os.close(directory)
+
+
+def read_forget_result(cfg, names, since):
+    """Parse forget-result strictly. Return {persona: (state, reason)}; ValueError for anything else.
+
+    One header line, then exactly one fixed-field line for each requested persona (or the single
+    refused line). Status, exit code and time must agree, so a hostile or stale file is never believed.
+    """
+    directory = open_forget_dir(cfg)
+    try:
+        fd = os.open(FORGET_RESULT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+    except OSError:
+        raise ValueError("missing") from None
+    finally:
+        os.close(directory)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > FORGET_MAX_RESULT:
+            raise ValueError("not a small regular file")
+        raw = os.read(fd, FORGET_MAX_RESULT + 1)
+    finally:
+        os.close(fd)
+    if not raw.endswith(b"\n"):
+        raise ValueError("unterminated")
+    lines = raw[:-1].split(b"\n")
+    head = FORGET_HEAD.fullmatch(lines[0])
+    if not head:
+        raise ValueError("header")
+    year, month, day, hour, minute, second, code = (int(v) for v in head.groups())
+    try:
+        when = calendar.timegm((year, month, day, hour, minute, second))
+    except (ValueError, OverflowError):
+        raise ValueError("time") from None
+    if not since - 5 <= when <= time.time() + 300:
+        raise ValueError("stale")
+    body = lines[1:]
+    refused = FORGET_REFUSED.fullmatch(body[0]) if len(body) == 1 else None
+    if refused:
+        if code == 0:
+            raise ValueError("exit")
+        return {name: ("failed", refused.group(1).decode()) for name in names}
+    rows = [FORGET_LINE.fullmatch(line) for line in body]
+    if None in rows or sorted(m.group(1).decode() for m in rows) != sorted(names) or len({m.group(2) for m in rows}) != 1:
+        raise ValueError("lines")
+    codes, state = FORGET_STATUS[rows[0].group(2).decode()]
+    if code not in codes:
+        raise ValueError("exit")
+    return {m.group(1).decode(): (state, m.group(3).decode()) for m in rows}
+
+
 DOCTOR_ENV = {"PATH": CLEAN_PATH, "LC_ALL": "C", "HOME": "/root"}
 DOCTOR_ITEM = re.compile(r"  ([✓!✗]) (\S.*)")
 DOCTOR_COUNTS = re.compile(r"\s+(\d+) passed\s+(\d+) warning\(s\)\s+(\d+) failure\(s\)")
@@ -1123,6 +1273,16 @@ class Jobs:
         return None
 
 
+def delete_personas(plan, default):
+    """The personas a delete plan names, once each, in order: a persona's own name, or an archive's persona."""
+    names = []
+    for group in plan.get("bulk") or [plan]:
+        name = ARCHIVE_NAME.fullmatch(group["archive"]).group(1) if "archive" in group else group.get("persona") or default
+        if name not in names:
+            names.append(name)
+    return names
+
+
 # --------------------------------------------------------------------------
 # The agent
 # --------------------------------------------------------------------------
@@ -1132,6 +1292,7 @@ class Agent:
         self.cfg = cfg
         self.jobs = Jobs()
         self._audit_lock = threading.Lock()
+        self._forget_lock = threading.Lock()  # one backup removal at a time from this agent (#508)
 
     # Audit: one JSON line per request, root-only, append-only, fail closed.
     def audit(self, record):
@@ -1281,6 +1442,10 @@ class Agent:
                                    [name for name, _, _ in plan["steps"]],
                                    personas=[group["persona"] for group in bulk] if bulk and not by_archive else None,
                                    archives=[group["archive"] for group in bulk] if bulk and by_archive else None)
+            if args.get("remove_from_backups"):
+                # One record per persona the delete names (an archive's persona, once), filled in after the delete.
+                self.jobs.set(job, backup=[{"persona": name, "state": "pending", "reason": ""}
+                                           for name in delete_personas(plan, job["persona"])])
             # Fail closed: nothing runs unless the request is on record. A batch has one line per persona.
             records = [record]
             if bulk:
@@ -1292,6 +1457,9 @@ class Agent:
                     records = [dict(record, args=dict({"persona": group["persona"]},
                                                       **({"confirm": group["persona"]} if op in ("archive_persona", "delete_persona") else {})))
                                for group in bulk]
+            if bulk and "remove_from_backups" in args:
+                for each in records:
+                    each["args"]["remove_from_backups"] = args["remove_from_backups"]
             for each in records:
                 each["result"] = f"accepted job={job['id']}"
                 self.audit(each)
@@ -1630,6 +1798,8 @@ class Agent:
                     group["stage"].unlink(missing_ok=True)
             os.close(lock)
         failed = any(f for f, _ in outcomes) or len(outcomes) < len(groups or [plan])
+        deleted = list(dict.fromkeys(delete_personas(group, job["persona"])[0]
+                                     for group, (bad, _) in zip(groups or [plan], outcomes) if not bad)) if job.get("backup") else []
         replaced = any(r for _, r in outcomes)
         stage = None if bulk else plan["stage"]
         if not failed:
@@ -1645,7 +1815,9 @@ class Agent:
             message = "A step failed after the declaration was replaced. The next apply or deployment reconciles it."
         else:
             message = "A step failed."
-        self.jobs.set(job, state="failed" if failed else "succeeded", finished=time.strftime(UTCNOW, time.gmtime()), message=message)
+        # A backup removal keeps the job running until it ends, but never changes its own state (#508).
+        if not job.get("backup"):
+            self.jobs.set(job, state="failed" if failed else "succeeded", finished=time.strftime(UTCNOW, time.gmtime()), message=message)
         for index, record in enumerate(records):
             one_failed = outcomes[index][0] if bulk and index < len(outcomes) else failed
             record.update(time=time.strftime(UTCNOW, time.gmtime()),
@@ -1654,6 +1826,94 @@ class Agent:
                 self.audit(record)
             except Exception:
                 print("haven-admin-agent: could not write a job result to the audit log", file=sys.stderr, flush=True)
+        if job.get("backup"):
+            try:
+                self.backup_phase(job, deleted, records[0])
+            except Exception:
+                for entry in job["backup"]:
+                    if entry["state"] in ("pending", "running"):
+                        self.jobs.set(entry, state="failed", reason="internal")
+            self.jobs.set(job, state="failed" if failed else "succeeded", finished=time.strftime(UTCNOW, time.gmtime()), message=message)
+
+    def backup_phase(self, job, deleted, template):
+        """Remove the personas whose Pi delete succeeded from the backups (#508): one request, one unit start.
+
+        Runs after the persona-change lock is released. Records a state for each persona on the job and one
+        audit line each; it never raises into the delete's result and the delete's own state is untouched.
+        """
+        cfg, entries = self.cfg, {entry["persona"]: entry for entry in job["backup"]}
+
+        def mark(names, state, reason, audited=True):
+            for name in names:
+                self.jobs.set(entries[name], state=state, reason=reason)
+                if audited:
+                    self.audit_backup(template, job, name, f"backup={state} reason={reason}", soft=True)
+
+        mark([n for n in entries if n not in deleted], "skipped", "delete_failed")
+        todo = []
+        for name in deleted:
+            # Fail closed: a data directory that exists, or that cannot be checked, means the persona is not gone.
+            present = cfg.data_dir is None
+            if not present:
+                try:
+                    os.lstat(cfg.data_dir / f"{name}_data")
+                    present = True
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    present = True
+            if present:
+                mark([name], "skipped", "persona_present")  # a live persona's history is never removed
+            else:
+                todo.append(name)
+        if not todo:
+            return
+        if not self._forget_lock.acquire(blocking=False):
+            return mark(todo, "busy", "removal_running")
+        try:
+            rc, out = run(cfg, cfg.systemctl + ["--system", "show", "--property=LoadState,ActiveState", FORGET_UNIT],
+                          timeout=READ_TIMEOUT)
+            state = dict(UNIT_PROPERTY.findall(out.decode("utf-8", errors="replace"))) if rc == 0 else {}
+            if state.get("LoadState") != "loaded":
+                return mark(todo, "failed", "unit_missing")
+            if state.get("ActiveState") in BACKUP_BUSY_STATES or "ActiveState" not in state:
+                return mark(todo, "busy", "unit_active")
+            try:
+                for name in todo:  # fail closed: the request is on record before it is written
+                    self.audit_backup(template, job, name, "backup=requested")
+            except Exception:
+                return mark(todo, "failed", "audit", audited=False)
+            for name in todo:
+                self.jobs.set(entries[name], state="running")
+            started = int(time.time())
+            try:
+                write_forget_request(cfg, todo)
+            except Refused as refusal:
+                return mark(todo, "busy" if refusal.args[0] == "busy" else "failed", refusal.args[1])
+            # Fixed argv, no shell, cleared environment, nothing from the request. Blocks until the unit ends.
+            rc, _ = run(cfg, cfg.systemctl + ["--system", "start", FORGET_UNIT], timeout=cfg.forget_timeout)
+            if rc == 124:
+                return mark(todo, "failed", "timeout")
+            drop_forget_request(cfg)
+            try:
+                results = read_forget_result(cfg, todo, started)
+            except (ValueError, Refused):
+                results = {name: ("failed", "start_failed" if rc == 127 else "result_unreadable") for name in todo}
+            for name in todo:
+                mark([name], *results[name])
+        finally:
+            self._forget_lock.release()
+
+    def audit_backup(self, template, job, persona, result, soft=False):
+        """One audit line for a persona's backup removal. A result line is best effort; a request line is not."""
+        record = dict(template, time=time.strftime(UTCNOW, time.gmtime()),
+                      args={"persona": persona, "remove_from_backups": True}, result=f"{result} job={job['id']}")
+        try:
+            self.audit(record)
+        except Exception:
+            if not soft:
+                raise
+            print("haven-admin-agent: could not write a job result to the audit log", file=sys.stderr, flush=True)
 
 
 # --------------------------------------------------------------------------
