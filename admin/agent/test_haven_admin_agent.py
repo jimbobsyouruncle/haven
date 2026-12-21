@@ -112,6 +112,46 @@ cat "$(dirname "$0")/journal.out"
 """
 
 
+# Persona encryption (#490). The fake key tool reports the state in keys-<persona> (a word, or
+# nothing for unencrypted) and the device key from device-ok. The fake encrypt script records
+# its argv, the inherited lock descriptor and the HAVEN_ environment.
+FAKE_KEYS = """import os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(here, "keys.log"), "a") as log:
+    log.write(" ".join(["persona-keys.py"] + sys.argv[1:]) + "\\n")
+if sys.argv[1] == "device":
+    if os.path.exists(os.path.join(here, "device-ok")):
+        print("programmed"); sys.exit(0)
+    print("persona-keys: The device key is not programmed.", file=sys.stderr); sys.exit(1)
+word = open(os.path.join(here, "keys-" + sys.argv[2])).read().strip() if os.path.exists(os.path.join(here, "keys-" + sys.argv[2])) else "unencrypted"
+if word == "inconsistent":
+    print("persona-keys: disagree", file=sys.stderr); sys.exit(1)
+print(word); sys.exit(3 if word == "locked" else 0)
+"""
+FAKE_ENCRYPT = """#!/bin/sh
+here="$(dirname "$0")"
+{ printf 'persona-encrypt.sh'; for a in "$@"; do printf ' %s' "$a"; done; printf '\\n'; } >> "$here/calls.log"
+fd="${HAVEN_APPLY_LOCK_FD:-none}"
+{ echo "fd=$fd"; [ "$fd" != none ] && readlink "/proc/self/fd/$fd"; env | grep '^HAVEN_'; } > "$here/encrypt.info"
+echo "persona $1: step line"
+echo "API_TOKEN=supersecretvalue123"
+[ -e "$here/fail-persona-encrypt.sh" ] && { echo "boom" >&2; exit 3; }
+[ -e "$here/slow-persona-encrypt.sh" ] && sleep 2
+exit 0
+"""
+FAKE_FINDMNT = """#!/bin/sh
+cat "$(dirname "$0")/findmnt.out"
+"""
+FAKE_DUMPE2FS = """#!/bin/sh
+{ for a in "$@"; do printf '%s ' "$a"; done; printf '\\n'; } >> "$(dirname "$0")/dumpe2fs.log"
+cat "$(dirname "$0")/dumpe2fs.out"
+"""
+FAKE_OK = """#!/bin/sh
+[ -e "$(dirname "$0")/$(basename "$0").fail" ] && exit 1
+exit 0
+"""
+
+
 class AgentTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1181,6 +1221,340 @@ class AgentTests(unittest.TestCase):
         personas = json.loads(result.stdout)["result"]["personas"]
         self.assertEqual([(p["persona"], p["apps"]) for p in personas], [("assistant", ["hermes"])])
         self.assertEqual(self.audit_lines()[-1]["op"], "list")
+
+
+    # persona encryption (#490) -------------------------------------------
+
+    def encryption(self, ready=True, marker=False):
+        """Fake tools for the console's Encryption operations; a ready, unmarked host by default."""
+        root = self.root
+        for name, text in (("findmnt", FAKE_FINDMNT), ("dumpe2fs", FAKE_DUMPE2FS), ("systemctl", FAKE_OK),
+                           ("crypto-check", FAKE_OK)):
+            (root / name).write_text(text)
+            (root / name).chmod(0o755)
+        (root / "findmnt.out").write_text("/dev/mmcblk0p2 ext4\n")
+        (root / "dumpe2fs.out").write_text("dumpe2fs 1.47\nFilesystem features:      has_journal ext_attr encrypt extent\n")
+        (self.scripts / "persona-keys.py").write_text(FAKE_KEYS)
+        (self.scripts / "persona-encrypt.sh").write_text(FAKE_ENCRYPT)
+        (self.scripts / "persona-encrypt.sh").chmod(0o755)
+        if ready:
+            (self.scripts / "device-ok").touch()
+        self.cfg.findmnt, self.cfg.dumpe2fs = [str(root / "findmnt")], [str(root / "dumpe2fs")]
+        self.cfg.systemctl, self.cfg.crypto_check = [str(root / "systemctl")], [str(root / "crypto-check")]
+        etc = root / "etc-haven"
+        etc.mkdir(mode=0o755)
+        self.cfg.marker = etc / "persona-encryption"
+        self.cfg.install = ["install"]
+        if marker:
+            self.cfg.marker.touch(mode=0o644)
+            self.cfg.marker.chmod(0o644)
+
+    def enc_persona(self, name="test", state="unencrypted", leftover=False, data=True):
+        self.declare(name, f"PERSONA_ID={name}\nPERSONA_APPS=hermes\n")
+        if data:
+            (self.root / f"data/{name}_data").mkdir(exist_ok=True)
+        if leftover:
+            (self.root / f"data/{name}_data.plaintext").mkdir(exist_ok=True)
+        if state != "unencrypted":
+            (self.scripts / f"keys-{name}").write_text(state)
+
+    def test_encryption_status_reports_fixed_words_only(self):
+        self.encryption()
+        self.enc_persona("alpha", "encrypted", leftover=True)
+        self.enc_persona("beta", "unencrypted")
+        self.enc_persona("gamma", "locked")
+        self.enc_persona("delta", "inconsistent")
+        self.enc_persona("eps", data=False)
+        response = self.call(op="encryption_status", client="192.0.2.9")
+        self.assertTrue(response["ok"], response)
+        result = response["result"]
+        self.assertEqual(result["host"], {"cryptography": True, "boot_units": True, "filesystem": True,
+                                          "device_key": True, "marker": "absent"})
+        self.assertTrue(result["ready"])
+        self.assertEqual({p["persona"]: (p["state"], p["plaintext"]) for p in result["personas"]},
+                         {"alpha": ("encrypted", True), "beta": ("unencrypted", False), "gamma": ("locked", False),
+                          "delta": ("inconsistent", False), "eps": ("none", False)})
+        self.assertEqual(set(result), {"ready", "host", "personas"})
+        text = json.dumps(result)
+        for forbidden in (str(self.root), "/dev/", "mmcblk", "has_journal", "supersecret"):
+            self.assertNotIn(forbidden, text)
+        self.assertEqual(self.calls(), [])  # the read runs no persona script
+        line = self.audit_lines()[-1]
+        self.assertEqual((line["op"], line["result"], line["args"], line["client"]),
+                         ("encryption_status", "ok", {}, "192.0.2.9"))
+
+    def test_encryption_status_each_readiness_item(self):
+        self.encryption()
+        root = self.root
+
+        def host():
+            result = self.call(op="encryption_status")["result"]
+            return result["ready"], result["host"]
+
+        self.assertEqual(host()[0], True)
+        (root / "crypto-check.fail").touch()
+        ready, items = host()
+        self.assertEqual((ready, items["cryptography"]), (False, False))
+        (root / "crypto-check.fail").unlink()
+        (root / "systemctl.fail").touch()
+        ready, items = host()
+        self.assertEqual((ready, items["boot_units"]), (False, False))
+        (root / "systemctl.fail").unlink()
+        (root / "dumpe2fs.out").write_text("Filesystem features:      has_journal extent\n")
+        ready, items = host()
+        self.assertEqual((ready, items["filesystem"]), (False, False))
+        (root / "dumpe2fs.out").write_text("Filesystem features:      has_journal encrypted_thing extent\n")
+        self.assertEqual(host()[1]["filesystem"], False)  # a whole word only
+        (root / "dumpe2fs.out").write_text("Filesystem features:      has_journal encrypt\n")
+        (root / "findmnt.out").write_text("/dev/sda1 xfs\n")
+        self.assertEqual(host()[1]["filesystem"], False)
+        (root / "findmnt.out").write_text("tmpfs tmpfs\n")
+        self.assertEqual(host()[1]["filesystem"], False)
+        (root / "findmnt.out").write_text("/dev/sda1 ext4\n")
+        self.assertEqual(host()[1]["filesystem"], True)
+        (self.scripts / "device-ok").unlink()
+        ready, items = host()
+        self.assertEqual((ready, items["device_key"]), (False, False))
+
+    def test_encryption_marker_states(self):
+        self.encryption(marker=True)
+        marker = self.cfg.marker
+        self.assertEqual(self.call(op="encryption_status")["result"]["host"]["marker"], "present")
+        marker.chmod(0o666)
+        self.assertEqual(self.call(op="encryption_status")["result"]["host"]["marker"], "invalid")
+        marker.unlink()
+        marker.symlink_to(self.root / "elsewhere")
+        self.assertEqual(self.call(op="encryption_status")["result"]["host"]["marker"], "invalid")
+        marker.unlink()
+        self.assertEqual(self.call(op="encryption_status")["result"]["host"]["marker"], "absent")
+
+    def test_encryption_ops_refuse_bad_requests_and_run_nothing(self):
+        self.encryption()
+        self.enc_persona("test")
+        self.enc_persona("done", "encrypted", leftover=True)
+        cases = [
+            ({"op": "encryption_status", "persona": "test"}, "bad_request"),
+            ({"op": "enable_persona_encryption"}, "bad_request"),
+            ({"op": "enable_persona_encryption", "phrase": "encrypt new personas", "persona": "test"}, "bad_request"),
+            ({"op": "enable_persona_encryption", "phrase": "Encrypt new personas"}, "invalid_field"),
+            ({"op": "enable_persona_encryption", "phrase": "encrypt new personas "}, "invalid_field"),
+            ({"op": "enable_persona_encryption", "phrase": ""}, "invalid_field"),
+            ({"op": "enable_persona_encryption", "phrase": 1}, "invalid_field"),
+        ]
+        for op in ("encrypt_persona", "remove_persona_plaintext"):
+            cases += [
+                ({"op": op, "persona": "test"}, "bad_request"),
+                ({"op": op, "confirm": "test"}, "bad_request"),
+                ({"op": op, "persona": "test", "confirm": "other"}, "invalid_field"),
+                ({"op": op, "persona": "test", "confirm": "Test"}, "invalid_field"),
+                ({"op": op, "persona": "test", "confirm": "test "}, "invalid_field"),
+                ({"op": op, "persona": "test", "confirm": ""}, "invalid_field"),
+                ({"op": op, "persona": "test", "confirm": "test", "extra": 1}, "bad_request"),
+                ({"op": op, "persona": "test", "confirm": "test", "apps": ["hermes"]}, "bad_request"),
+                ({"op": op, "persona": "test", "confirm": "test", "argv": ["x"]}, "bad_request"),
+                ({"op": op, "persona": "Bad", "confirm": "Bad"}, "invalid_field"),
+                ({"op": op, "persona": "../test", "confirm": "../test"}, "invalid_field"),
+                ({"op": op, "persona": "test\n", "confirm": "test\n"}, "invalid_field"),
+                ({"op": op, "persona": 7, "confirm": 7}, "invalid_field"),
+            ]
+            for reserved in ("canvas", "hermes", "backup", "deploy", "ollama", "webui"):
+                cases.append(({"op": op, "persona": reserved, "confirm": reserved}, "invalid_field"))
+        for request, code in cases:
+            with self.subTest(request=request):
+                response = self.call(**request)
+                self.assertEqual((response["ok"], response["error"]), (False, code))
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(self.cfg.marker.exists())
+        self.assertEqual(list((self.root / "data").glob("*_data.plaintext")), [self.root / "data/done_data.plaintext"])
+
+    def test_no_operation_for_tune2fs_otp_or_turning_encryption_off(self):
+        self.encryption()
+        for op in ("tune2fs", "enable_encrypt_feature", "program_otp", "otp_key", "disable_persona_encryption",
+                   "disable_encryption", "remove_marker", "decrypt_persona", "rm", "exec"):
+            with self.subTest(op=op):
+                self.assertEqual(self.call(op=op)["error"], "unknown_op")
+        writes = {op for op, (kind, _, _) in agent.OPERATIONS.items() if kind == "write" and "encrypt" in op}
+        self.assertEqual(writes, {"enable_persona_encryption", "encrypt_persona"})
+        for word in ("tune2fs", "otp", "rpi-otp"):
+            self.assertFalse([op for op in agent.OPERATIONS if word in op])
+        self.assertEqual(self.calls(), [])
+
+    def test_encryption_writes_need_no_reauth_window_by_decision(self):
+        # Owner decision on #492: no password re-entry for these operations.
+        for op in ("enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext", "encryption_status"):
+            self.assertNotIn(op, agent.FRESH_OPS)
+
+    def test_enable_creates_only_the_marker(self):
+        self.encryption()
+        self.enc_persona("test")
+        response = self.call(op="enable_persona_encryption", phrase="encrypt new personas", client="192.0.2.9")
+        self.assertTrue(response["ok"], response)
+        job = self.wait_job(response["result"]["job"])
+        self.assertEqual((job["state"], job["op"], job["persona"]), ("succeeded", "enable_persona_encryption", None))
+        self.assertEqual([(s["name"], s["state"]) for s in job["steps"]], [("marker", "succeeded")])
+        st = self.cfg.marker.stat()
+        self.assertEqual((stat.S_IMODE(st.st_mode), st.st_size, st.st_uid), (0o644, 0, os.getuid()))
+        self.assertEqual(list(self.cfg.marker.parent.iterdir()), [self.cfg.marker])
+        self.assertEqual(self.calls(), [])  # no persona script ran
+        audit = [l for l in self.audit_lines() if l["op"] == "enable_persona_encryption"]
+        self.assertEqual([l["result"] for l in audit], [f"accepted job={job['id']}", f"succeeded job={job['id']}"])
+        self.assertEqual((audit[0]["args"], audit[0]["interface"], audit[0]["client"]),
+                         ({"phrase": "encrypt new personas"}, "web", "192.0.2.9"))
+        # Turned on already: a second request is refused and changes nothing.
+        again = self.call(op="enable_persona_encryption", phrase="encrypt new personas")
+        self.assertEqual((again["ok"], again["error"]), (False, "conflict"))
+
+    def test_enable_refused_unless_every_readiness_item_passes(self):
+        self.encryption()
+        root = self.root
+        breakers = {
+            "cryptography": lambda: (root / "crypto-check.fail").touch(),
+            "boot units": lambda: (root / "systemctl.fail").touch(),
+            "filesystem": lambda: (root / "dumpe2fs.out").write_text("Filesystem features: has_journal\n"),
+            "device key": lambda: (self.scripts / "device-ok").unlink(),
+        }
+        for name, breaker in breakers.items():
+            with self.subTest(item=name):
+                for fix in (root / "crypto-check.fail", root / "systemctl.fail"):
+                    fix.unlink(missing_ok=True)
+                (root / "dumpe2fs.out").write_text("Filesystem features: encrypt\n")
+                (self.scripts / "device-ok").touch()
+                breaker()
+                response = self.call(op="enable_persona_encryption", phrase="encrypt new personas")
+                self.assertEqual((response["ok"], response["error"]), (False, "conflict"))
+                self.assertFalse(self.cfg.marker.exists())
+        self.assertEqual(self.calls(), [])
+
+    def test_enable_refused_for_an_unsafe_marker_or_directory(self):
+        self.encryption(marker=True)
+        self.cfg.marker.chmod(0o666)  # present but not a plain root-owned file
+        self.assertEqual(self.call(op="enable_persona_encryption", phrase="encrypt new personas")["error"], "conflict")
+        self.cfg.marker.unlink()
+        self.cfg.marker.parent.chmod(0o777)
+        self.assertEqual(self.call(op="enable_persona_encryption", phrase="encrypt new personas")["error"], "unsafe")
+        self.assertFalse(self.cfg.marker.exists())
+
+    def test_encrypt_runs_only_the_encrypt_script_with_the_persona_name(self):
+        self.encryption(marker=True)
+        self.enc_persona("test")
+        response = self.call(op="encrypt_persona", persona="test", confirm="test", client="192.0.2.9")
+        self.assertTrue(response["ok"], response)
+        job = self.wait_job(response["result"]["job"])
+        self.assertEqual((job["state"], job["op"], job["persona"]), ("succeeded", "encrypt_persona", "test"))
+        self.assertEqual([(s["name"], s["state"]) for s in job["steps"]], [("encrypt", "succeeded")])
+        self.assertEqual(self.calls(), ["persona-encrypt.sh test"])
+        # The step lines come back masked, and the job page never needs more.
+        self.assertIn("persona test: step line", job["steps"][0]["output"])
+        self.assertNotIn("supersecretvalue123", json.dumps(job))
+        # The script gets the apply lock as an inherited descriptor and no other HAVEN_ variable.
+        info = (self.scripts / "encrypt.info").read_text().splitlines()
+        self.assertRegex(info[0], r"^fd=\d+$")
+        self.assertEqual(info[1], str(self.cfg.lock_path))
+        self.assertEqual(info[2:], [f"HAVEN_APPLY_LOCK_FD={info[0][3:]}"])
+        audit = [l for l in self.audit_lines() if l["op"] == "encrypt_persona"]
+        self.assertEqual([l["result"] for l in audit], [f"accepted job={job['id']}", f"succeeded job={job['id']}"])
+        self.assertEqual(audit[0]["args"], {"persona": "test", "confirm": "test"})
+        self.assertNotIn("supersecretvalue123", json.dumps(audit))
+
+    def test_encrypt_refusals_run_nothing(self):
+        self.encryption(marker=True)
+        for name, state in (("encd", "encrypted"), ("lockd", "locked"), ("bad", "inconsistent")):
+            self.enc_persona(name, state)
+        self.enc_persona("nodata", data=False)
+        for name in ("encd", "lockd", "bad", "nodata"):
+            with self.subTest(persona=name):
+                response = self.call(op="encrypt_persona", persona=name, confirm=name)
+                self.assertEqual((response["ok"], response["error"]), (False, "conflict"))
+        self.assertEqual(self.call(op="encrypt_persona", persona="ghost", confirm="ghost")["error"], "not_found")
+        self.enc_persona("test")
+        self.cfg.marker.unlink()  # the host marker is missing
+        self.assertEqual(self.call(op="encrypt_persona", persona="test", confirm="test")["error"], "conflict")
+        self.cfg.marker.touch(mode=0o644)
+        self.cfg.marker.chmod(0o666)  # present, but writable by others
+        self.assertEqual(self.call(op="encrypt_persona", persona="test", confirm="test")["error"], "conflict")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.jobs_started(), 0)
+
+    def jobs_started(self):
+        return len([l for l in self.audit_lines() if str(l.get("result", "")).startswith("accepted")])
+
+    def test_encrypt_failure_busy_and_lock(self):
+        self.encryption(marker=True)
+        self.enc_persona("test")
+        (self.scripts / "fail-persona-encrypt.sh").touch()
+        job = self.wait_job(self.call(op="encrypt_persona", persona="test", confirm="test")["result"]["job"])
+        self.assertEqual((job["state"], job["steps"][0]["state"]), ("failed", "failed"))
+        self.assertIn("boom", job["steps"][0]["output"])
+        self.assertEqual([l["result"] for l in self.audit_lines() if l["op"] == "encrypt_persona"][-1],
+                         f"failed job={job['id']}")
+        (self.scripts / "fail-persona-encrypt.sh").unlink()
+        # While one job runs the apply lock is held: a second write is busy.
+        (self.scripts / "slow-persona-encrypt.sh").touch()
+        first = self.call(op="encrypt_persona", persona="test", confirm="test")
+        self.assertTrue(first["ok"], first)
+        second = self.call(op="encrypt_persona", persona="test", confirm="test")
+        self.assertEqual((second["ok"], second["error"]), (False, "busy"))
+        self.assertEqual(self.call(op="enable_persona_encryption", phrase="encrypt new personas")["error"], "busy")
+        self.wait_job(first["result"]["job"])
+        # A lock held by someone else (deploy reconcile) refuses before anything runs.
+        fd = os.open(self.cfg.lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            (self.scripts / "calls.log").write_text("")
+            self.assertEqual(self.call(op="encrypt_persona", persona="test", confirm="test")["error"], "busy")
+        finally:
+            os.close(fd)
+        self.assertEqual(self.calls(), [])
+
+    def test_remove_plaintext_runs_the_check_then_only_the_remove_command(self):
+        self.encryption(marker=True)
+        self.enc_persona("test", "encrypted", leftover=True)
+        response = self.call(op="remove_persona_plaintext", persona="test", confirm="test", client="192.0.2.9")
+        self.assertTrue(response["ok"], response)
+        job = self.wait_job(response["result"]["job"])
+        self.assertEqual((job["state"], job["op"], job["persona"]), ("succeeded", "remove_persona_plaintext", "test"))
+        self.assertEqual([(s["name"], s["state"]) for s in job["steps"]], [("remove_plaintext", "succeeded")])
+        self.assertEqual(self.calls(), ["provision-persona.sh test --check",
+                                        "persona-encrypt.sh test --remove-plaintext"])
+        info = (self.scripts / "encrypt.info").read_text().splitlines()
+        self.assertEqual(info[1], str(self.cfg.lock_path))
+        audit = [l for l in self.audit_lines() if l["op"] == "remove_persona_plaintext"]
+        self.assertEqual([l["result"] for l in audit], [f"accepted job={job['id']}", f"succeeded job={job['id']}"])
+        self.assertEqual(audit[0]["args"], {"persona": "test", "confirm": "test"})
+
+    def test_remove_plaintext_refusals_run_no_delete(self):
+        self.encryption(marker=True)
+        self.enc_persona("plain", "unencrypted", leftover=True)
+        self.enc_persona("lockd", "locked", leftover=True)
+        self.enc_persona("bad", "inconsistent", leftover=True)
+        self.enc_persona("nodata", leftover=True, data=False)
+        self.enc_persona("nocopy", "encrypted", leftover=False)
+        for name in ("plain", "lockd", "bad", "nodata"):
+            with self.subTest(persona=name):
+                response = self.call(op="remove_persona_plaintext", persona=name, confirm=name)
+                self.assertEqual((response["ok"], response["error"]), (False, "conflict"))
+        self.assertEqual(self.call(op="remove_persona_plaintext", persona="nocopy", confirm="nocopy")["error"], "not_found")
+        self.assertEqual(self.call(op="remove_persona_plaintext", persona="ghost", confirm="ghost")["error"], "not_found")
+        # An encrypted persona that fails its provisioning check keeps its leftover.
+        self.enc_persona("test", "encrypted", leftover=True)
+        (self.scripts / "fail-provision-persona.sh").touch()
+        response = self.call(op="remove_persona_plaintext", persona="test", confirm="test")
+        self.assertEqual((response["ok"], response["error"]), (False, "conflict"))
+        self.assertNotIn("persona-encrypt.sh test --remove-plaintext", self.calls())
+        self.assertFalse([c for c in self.calls() if c.startswith("persona-encrypt.sh")])
+        self.assertEqual(self.jobs_started(), 0)
+        self.assertTrue((self.root / "data/test_data.plaintext").exists())
+
+    def test_remove_plaintext_works_without_the_marker(self):
+        # The delete needs the encrypted state and a passing check, not the host marker.
+        self.encryption(marker=False)
+        self.enc_persona("test", "encrypted", leftover=True)
+        response = self.call(op="remove_persona_plaintext", persona="test", confirm="test")
+        self.assertTrue(response["ok"], response)
+        self.assertEqual(self.wait_job(response["result"]["job"])["state"], "succeeded")
+
+    def test_encryption_job_timeout_is_long_but_bounded(self):
+        self.assertTrue(agent.STEP_TIMEOUT < agent.ENCRYPT_TIMEOUT <= 24 * 3600)
 
 
 class UnitTests(unittest.TestCase):

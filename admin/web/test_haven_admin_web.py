@@ -12,6 +12,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import socket
 import socketserver
 import sys
@@ -36,7 +37,7 @@ CATALOG = {"apps": [{"app": "files", "browser_route": True}, {"app": "hermes", "
 JOB = "0123456789abcdef0123456789abcdef"
 WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disable_persona", "enable_persona",
           "archive_persona", "restore_persona", "doctor", "app_credential_reveal", "app_credential_reset",
-          "app_credential_set"}
+          "app_credential_set", "enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext"}
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
     "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
@@ -2074,6 +2075,345 @@ class ConsoleTests(unittest.TestCase):
                 web.proxy_addr(env)
 
 
+    # Encryption page and actions (#490) ----------------------------------------
+
+    def enc_status(self, marker="absent", ready=True, personas=(), **host):
+        items = {"cryptography": ready, "boot_units": ready, "filesystem": ready, "device_key": ready}
+        items.update(host)
+        result = {"ready": ready and all(items.values()), "host": dict(items, marker=marker),
+                  "personas": [dict(persona="alpha", state="unencrypted", plaintext=False, **{}) if not isinstance(p, dict)
+                               else p for p in personas]}
+        self.agent.replies["encryption_status"] = {"ok": True, "result": result}
+        for op in ("enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext"):
+            self.agent.replies[op] = {"ok": True, "result": {"job": JOB}}
+        self.personas()
+
+    @staticmethod
+    def enc(name, state="unencrypted", plaintext=False):
+        return {"persona": name, "state": state, "plaintext": plaintext}
+
+    COOKIE = {"Cookie": f"__Host-haven_admin_csrf={TOKEN}"}
+
+    def test_encryption_page_in_the_sidebar_and_ready_to_turn_on(self):
+        self.enc_status()
+        status, headers, body = self.get("/encryption")
+        self.assertEqual(status, 200)
+        self.assert_page_safe(headers, body)
+        self.assertIn("<h1>Encryption</h1>", body)
+        self.assertIn('<a class="nav-link" href="/encryption" aria-current="page">', body)
+        self.assertEqual(body.count("badge ok\">done"), 4)
+        self.assertIn('href="/encryption-enable"', body)
+        self.assertIn("Turn on encryption for new personas", body)
+        self.assertNotIn("<form", body)  # the page itself only links to confirmation pages
+        self.assertEqual(self.writes(), [])
+        self.assertEqual([r["op"] for r in self.agent.requests if r["op"] != "list"], ["encryption_status"])
+        _, _, other = self.get("/personas")
+        self.assertIn('href="/encryption"', other)
+
+    def test_encryption_page_every_readiness_state(self):
+        owner = {"filesystem": "tune2fs -O encrypt", "device_key": "OTP key"}
+        for item, label in (("cryptography", "install.sh"), ("boot_units", "install.sh"),
+                            ("filesystem", "tune2fs -O encrypt"), ("device_key", "OTP key")):
+            with self.subTest(item=item):
+                self.enc_status(**{item: False})
+                _, _, body = self.get("/encryption")
+                self.assertIn('badge bad">not done', body)
+                self.assertEqual(body.count('badge ok">done'), 3)
+                self.assertIn(label, body)
+                self.assertNotIn("/encryption-enable", body)
+                self.assertIn("Not ready.", body)
+                if item in owner:
+                    self.assertIn("Owner step on the host", body)
+                    self.assertIn("issues/389", body)
+                    self.assertIn("This console never runs it and has no button for it", body)
+        # Unknown readiness values never count as done.
+        self.agent.replies["encryption_status"] = {"ok": True, "result": {
+            "ready": True, "host": {"cryptography": "yes", "boot_units": 1, "filesystem": None, "device_key": True,
+                                    "marker": "absent"}, "personas": []}}
+        _, _, body = self.get("/encryption")
+        self.assertIn('badge warn">unknown', body)
+        self.assertNotIn("/encryption-enable", body)
+
+    def test_encryption_page_has_no_button_for_tune2fs_otp_or_turning_off(self):
+        for marker in ("absent", "present", "invalid"):
+            for ready in (True, False):
+                self.enc_status(marker=marker, ready=ready, personas=[self.enc("a", "unencrypted"),
+                                                                       self.enc("b", "encrypted", True)])
+                _, _, body = self.get("/encryption")
+                self.assertNotIn("<form", body)
+                self.assertNotIn("<button", body)
+                self.assertNotRegex(body, r"(?i)turn off|disable encryption|remove the marker</a>|href=\"/[a-z-]*(tune2fs|otp)")
+                for link in re.findall(r'href="(/[^"]*)"', body):
+                    self.assertRegex(link, r"^/($|static/|encryption|encrypt\?|remove-plaintext\?|persona\?|status|personas|create|archives|hub|system)")
+        self.assertEqual(self.writes(), [])
+
+    def test_encryption_page_marker_states(self):
+        self.enc_status(marker="present")
+        _, _, body = self.get("/encryption")
+        self.assertIn("Encryption is on for new personas.", body)
+        self.assertIn("There is no turn-off here", body)
+        self.assertNotIn("/encryption-enable", body)
+        self.enc_status(marker="invalid")
+        _, _, body = self.get("/encryption")
+        self.assertIn("not a plain root-owned file", body)
+        self.assertNotIn("/encryption-enable", body)
+
+    def test_encryption_page_buttons_only_when_allowed(self):
+        people = [self.enc("plain"), self.enc("done", "encrypted", True), self.enc("clean", "encrypted"),
+                  self.enc("lockd", "locked", True), self.enc("bad", "inconsistent", True), self.enc("empty", "none")]
+        self.enc_status(marker="present", personas=people)
+        _, _, body = self.get("/encryption")
+        self.assertIn('href="/encrypt?persona=plain"', body)
+        self.assertIn('href="/remove-plaintext?persona=done"', body)
+        for name in ("clean", "lockd", "bad", "empty"):
+            self.assertNotIn(f"persona={name}\"", body.replace("/persona?name", ""))
+        self.assertEqual(body.count('href="/encrypt?'), 1)
+        self.assertEqual(body.count('href="/remove-plaintext?'), 1)
+        for word in ("badge ok\">encrypted", "badge warn\">locked", "badge bad\">inconsistent", "badge muted\">none"):
+            self.assertIn(word, body)
+        self.assertIn("left over", body)
+        # Without the marker an unencrypted persona has no Encrypt button.
+        self.enc_status(marker="absent", personas=people)
+        _, _, body = self.get("/encryption")
+        self.assertNotIn("/encrypt?", body)
+        self.assertIn("Turn on encryption first.", body)
+        self.assertIn('href="/remove-plaintext?persona=done"', body)
+
+    def test_encryption_page_escapes_and_drops_hostile_agent_values(self):
+        self.enc_status(marker="present", personas=[
+            {"persona": HOSTILE, "state": "encrypted", "plaintext": True},
+            {"persona": "hermes", "state": "encrypted", "plaintext": True},
+            {"persona": "ok", "state": HOSTILE, "plaintext": "yes"},
+            "not a dict", {"persona": 7}])
+        _, _, body = self.get("/encryption")
+        self.assertNotIn(HOSTILE, body)
+        self.assertNotIn("persona=hermes", body)
+        self.assertIn('badge bad">inconsistent', body)  # an unknown state is never trusted
+        self.assertNotIn("/remove-plaintext?persona=ok", body)
+
+    def test_encryption_page_agent_failure_and_bad_reply(self):
+        self.agent.replies["encryption_status"] = {"ok": False, "error": "unsafe", "message": "The declarations directory must be root-controlled."}
+        self.personas()
+        _, _, body = self.get("/encryption")
+        self.assertIn("The declarations directory must be root-controlled.", body)
+        self.assertIn("Encryption state unavailable.", body)
+        self.assertNotIn("/encryption-enable", body)
+        self.agent.replies["encryption_status"] = {"ok": True, "result": ["nope"]}
+        _, _, body = self.get("/encryption")
+        self.assertIn("invalid response", body)
+        self.assertIn("Encryption state unavailable.", body)
+
+    def test_enable_confirmation_lists_the_owner_checks_and_posts_nothing(self):
+        self.enc_status()
+        status, headers, body = self.get("/encryption-enable", headers=self.COOKIE)
+        self.assertEqual(status, 200)
+        self.assert_page_safe(headers, body)
+        self.assertIn("Turn on encryption for new personas?", body)
+        self.assertIn("scratch Pi 5 test", body)
+        self.assertIn("backup checks on real hardware", body)
+        self.assertIn("issues/389", body)
+        self.assertIn("There is no turn-off here", body)
+        self.assertIn('action="/encryption-enable"', body)
+        self.assertIn('pattern="encrypt new personas"', body)
+        self.assertIn(f'name="csrf" value="{TOKEN}"', body)
+        self.assertNotIn('name="persona"', body)
+        self.assertEqual(self.writes(), [])
+        for kwargs in ({"ready": False}, {"marker": "present"}, {"marker": "invalid"}, {"filesystem": False}):
+            self.enc_status(**kwargs)
+            status, _, body = self.get("/encryption-enable")
+            self.assertEqual(status, 400, kwargs)
+            self.assertNotIn('action="/encryption-enable"', body)
+        self.assertEqual(self.writes(), [])
+
+    def test_encrypt_confirmation_warns_that_apps_stop(self):
+        self.enc_status(marker="present", personas=[self.enc("alpha")])
+        status, headers, body = self.get("/encrypt?persona=alpha", headers=self.COOKIE)
+        self.assertEqual(status, 200)
+        self.assert_page_safe(headers, body)
+        self.assertIn("Encrypt alpha?", body)
+        self.assertIn("alpha's apps stop while its data is copied", body)
+        self.assertIn("Nothing is", body)
+        self.assertIn('action="/encrypt"', body)
+        self.assertIn('name="persona" value="alpha"', body)
+        self.assertIn('name="confirm" value="yes"', body)
+        self.assertIn('pattern="alpha"', body)
+        self.assertEqual(self.writes(), [])
+
+    def test_remove_plaintext_confirmation_repeats_the_flash_caveat(self):
+        self.enc_status(marker="present", personas=[self.enc("alpha", "encrypted", True)])
+        status, headers, body = self.get("/remove-plaintext?persona=alpha", headers=self.COOKIE)
+        self.assertEqual(status, 200)
+        self.assert_page_safe(headers, body)
+        self.assertIn("permanently deletes", body)
+        self.assertIn("plain delete, not a crypto-erase", body)
+        self.assertIn("survive in flash cells", body)
+        self.assertIn("Backups also hold", body)
+        self.assertIn('action="/remove-plaintext"', body)
+        self.assertIn('pattern="alpha"', body)
+        self.assertEqual(self.writes(), [])
+
+    def test_persona_confirmations_refuse_wrong_state_and_bad_names(self):
+        people = [self.enc("plain"), self.enc("done", "encrypted", True), self.enc("clean", "encrypted"),
+                  self.enc("lockd", "locked", True), self.enc("bad", "inconsistent", True)]
+        self.enc_status(marker="present", personas=people)
+        refused = [("/encrypt", name) for name in ("done", "clean", "lockd", "bad", "ghost", "hermes", "canvas", "")]
+        refused += [("/remove-plaintext", name) for name in ("plain", "clean", "lockd", "bad", "ghost", "hermes", "")]
+        for path, name in refused:
+            with self.subTest(path=path, name=name):
+                status, _, body = self.get(f"{path}?persona={name}")
+                self.assertEqual(status, 400)
+                self.assertNotIn(f'action="{path}"', body)
+        for query in ("persona=a&persona=b", "", "persona=../plain", f"persona={urllib.parse.quote(HOSTILE)}"):
+            for path in ("/encrypt", "/remove-plaintext"):
+                status, _, body = self.get(f"{path}?{query}")
+                self.assertEqual(status, 400)
+                self.assertNotIn(HOSTILE, body)
+        # Encrypt also needs the marker.
+        self.enc_status(marker="absent", personas=people)
+        self.assertEqual(self.get("/encrypt?persona=plain")[0], 400)
+        self.assertEqual(self.writes(), [])
+
+    def test_enable_post_sends_only_the_typed_phrase(self):
+        self.enc_status()
+        status, headers, _ = self.post("/encryption-enable", [("typed", "encrypt new personas")])
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        self.assertEqual(self.writes(), [{"op": "enable_persona_encryption", "phrase": "encrypt new personas",
+                                          "client": "192.0.2.7"}])
+        # By the owner's decision (#492) there is no re-entry window and no reauth field.
+        self.assertNotIn("reauth_until", self.writes()[0])
+        for path in ("/encryption-enable", "/encrypt", "/remove-plaintext"):
+            self.assertNotIn(path, web.FRESH_PATHS)
+
+    def test_enable_post_refusals_reach_no_agent_write(self):
+        self.enc_status()
+        good = [("typed", "encrypt new personas")]
+        cases = [
+            ("wrong phrase", [("typed", "encrypt")], {}, 400),
+            ("case", [("typed", "Encrypt new personas")], {}, 400),
+            ("trailing space", [("typed", "encrypt new personas ")], {}, 400),
+            ("empty", [("typed", "")], {}, 400),
+            ("no phrase", [], {}, 400),
+            ("repeated", good + good, {}, 400),
+            ("persona field", good + [("persona", "alpha")], {}, 400),
+            ("extra field", good + [("confirm", "yes")], {}, 400),
+            ("no csrf", good, {"token": None}, 403),
+            ("wrong csrf", good, {"token": "u" * 43}, 403),
+            ("no origin", good, {"origin": None}, 403),
+            ("other origin", good, {"origin": "https://evil.example"}, 403),
+            ("cross-site", good, {"extra": {"Sec-Fetch-Site": "cross-site"}}, 403),
+        ]
+        for label, fields, options, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(self.post("/encryption-enable", fields, **options)[0], expected)
+        self.assertEqual(self.writes(), [])
+
+    def test_persona_posts_send_only_the_validated_name(self):
+        self.enc_status(marker="present", personas=[self.enc("alpha"), self.enc("beta", "encrypted", True)])
+        for path, op, name in (("/encrypt", "encrypt_persona", "alpha"),
+                               ("/remove-plaintext", "remove_persona_plaintext", "beta")):
+            fields = [("persona", name), ("confirm", "yes"), ("typed", name)]
+            status, headers, _ = self.post(path, fields)
+            self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"), path)
+            self.assertEqual(self.writes()[-1], {"op": op, "persona": name, "confirm": name, "client": "192.0.2.7"})
+            self.assertNotIn("reauth_until", self.writes()[-1])
+
+    def test_persona_post_refusals_reach_no_agent_write(self):
+        self.enc_status(marker="present", personas=[self.enc("alpha")])
+        for path in ("/encrypt", "/remove-plaintext"):
+            good = [("persona", "alpha"), ("confirm", "yes"), ("typed", "alpha")]
+            cases = [
+                ("wrong name", [("persona", "alpha"), ("confirm", "yes"), ("typed", "beta")], {}, 400),
+                ("name case", [("persona", "alpha"), ("confirm", "yes"), ("typed", "Alpha")], {}, 400),
+                ("empty name", [("persona", "alpha"), ("confirm", "yes"), ("typed", "")], {}, 400),
+                ("no typed", [("persona", "alpha"), ("confirm", "yes")], {}, 400),
+                ("no confirm", [("persona", "alpha"), ("typed", "alpha")], {}, 400),
+                ("confirm no", [("persona", "alpha"), ("confirm", "no"), ("typed", "alpha")], {}, 400),
+                ("no persona", [("confirm", "yes"), ("typed", "alpha")], {}, 400),
+                ("reserved", [("persona", "hermes"), ("confirm", "yes"), ("typed", "hermes")], {}, 400),
+                ("canvas", [("persona", "canvas"), ("confirm", "yes"), ("typed", "canvas")], {}, 400),
+                ("path chars", [("persona", "../alpha"), ("confirm", "yes"), ("typed", "../alpha")], {}, 400),
+                ("repeated", good + [("persona", "beta")], {}, 400),
+                ("extra field", good + [("apps", "hermes")], {}, 400),
+                ("phrase field", good + [("phrase", "encrypt new personas")], {}, 400),
+                ("no csrf", good, {"token": None}, 403),
+                ("wrong csrf", good, {"token": "u" * 43}, 403),
+                ("no origin", good, {"origin": None}, 403),
+                ("other origin", good, {"origin": "https://evil.example"}, 403),
+                ("cross-site", good, {"extra": {"Sec-Fetch-Site": "cross-site"}}, 403),
+            ]
+            for label, fields, options, expected in cases:
+                with self.subTest(path=path, case=label):
+                    status, _, body = self.post(path, fields, **options)
+                    self.assertEqual(status, expected)
+                    self.assertNotIn("Alpha", body.replace("alpha", ""))
+        self.assertEqual(self.writes(), [])
+
+    def test_encryption_post_shows_an_agent_refusal_on_the_encryption_page(self):
+        self.enc_status(marker="present", personas=[self.enc("alpha")])
+        self.agent.replies["encrypt_persona"] = {"ok": False, "error": "conflict",
+                                                  "message": "Only an unencrypted persona can be encrypted."}
+        status, _, body = self.post("/encrypt", [("persona", "alpha"), ("confirm", "yes"), ("typed", "alpha")])
+        self.assertGreaterEqual(status, 400)
+        self.assertIn("Only an unencrypted persona can be encrypted.", body)
+        self.assertIn("<h1>Encryption</h1>", body)
+        self.agent.replies["remove_persona_plaintext"] = {"ok": True, "result": {"job": "bad"}}
+        status, _, body = self.post("/remove-plaintext", [("persona", "alpha"), ("confirm", "yes"), ("typed", "alpha")])
+        self.assertEqual(status, 502)
+        self.assertIn("<h1>Encryption</h1>", body)
+
+    def test_no_route_turns_encryption_off_or_runs_host_steps(self):
+        for path in ("/encryption-disable", "/encryption-off", "/tune2fs", "/otp", "/decrypt", "/remove-marker"):
+            self.assertEqual(self.get(path)[0], 404, path)
+            self.assertEqual(self.post(path, [("typed", "x")])[0], 404, path)
+        for path in web.FORMS:
+            self.assertNotRegex(path, r"(?i)tune2fs|otp|disable-enc|decrypt|marker")
+        self.assertEqual(self.writes(), [])
+
+    def test_encryption_job_pages(self):
+        steps = lambda name, state, out: [(name, state, out)]
+        self.job("running", steps("encrypt", "running", []), op="encrypt_persona", name="alpha")
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn('<meta http-equiv="refresh" content="2">', body)
+        self.assertIn("alpha's apps stop during the copy", body)
+        self.assertIn("Copy the data into an encrypted directory", body)
+        self.assertIn('href="/encryption"', body)
+        self.job("succeeded", steps("encrypt", "succeeded", ["persona alpha: copy verified", HOSTILE]),
+                 op="encrypt_persona", name="alpha", message="Completed.")
+        self.agent.replies["status"] = {"ok": True, "result": persona("alpha", apps=("hermes",), routes=("hermes",))}
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn("alpha is encrypted and its apps are reconciled", body)
+        self.assertIn("persona alpha: copy verified", body)
+        self.assertNotIn(HOSTILE, body)
+        self.assertIn("Open alpha", body)  # the app links, to check it works
+        self.assertIn("Back to Encryption", body)
+        self.job("failed", steps("encrypt", "failed", ["boom"]), op="encrypt_persona", name="alpha",
+                 message="A step failed.")
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn("a rerun repeats the checks and resumes", body)
+        # Removing the plaintext copy says what it was.
+        self.agent.requests.clear()
+        self.job("succeeded", steps("remove_plaintext", "succeeded", ["persona alpha: plaintext copy removed"]),
+                 op="remove_persona_plaintext", name="alpha", message="Completed.")
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn("plain delete, not a crypto-erase", body)
+        self.assertIn("Back to Encryption", body)
+        self.assertNotIn("status", [r["op"] for r in self.agent.requests])
+        self.job("succeeded", steps("marker", "succeeded", []), op="enable_persona_encryption", name=None,
+                 message="Completed.")
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn("Encryption is on for new personas.", body)
+        self.assertIn("Create the encryption marker", body)
+        self.assertNotIn("status", [r["op"] for r in self.agent.requests])
+
+    def test_encryption_pages_render_without_an_agent(self):
+        view = web.encryption_view({"host": {"cryptography": True, "boot_units": True, "filesystem": True,
+                                              "device_key": True, "marker": "absent"}, "ready": True, "personas": []})
+        page = web.render_encryption(DOMAIN, view, TOKEN)
+        self.assertIn("Host readiness", page)
+        self.assertIsNone(web.encryption_view("x"))
+        self.assertIn("Encryption state unavailable", web.render_encryption(DOMAIN, None, TOKEN))
+
+
 class ConfigTests(unittest.TestCase):
     def test_config_validation(self):
         self.assertEqual(web.config({"TLS_DOMAIN": "Example.Test"}),
@@ -2085,6 +2425,7 @@ class ConfigTests(unittest.TestCase):
             web.config({"TLS_DOMAIN": "example.test", "HAVEN_ADMIN_PORT": "80"})
         with self.assertRaises(SystemExit):
             web.config({"TLS_DOMAIN": "example.test", "HAVEN_ADMIN_SOCKET": "agent.sock"})
+
 
     def test_render_needs_no_agent(self):
         page = web.render_personas(DOMAIN, [], error=None)

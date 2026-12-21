@@ -16,7 +16,10 @@ Nothing here is implemented, deployed or verified. Amended on 2026-12-18 to add
 [App credentials](#app-credentials-reveal-and-reset). Amended on 2026-12-20 to add
 `list_archives` and `restore_persona`
 ([#445](https://github.com/jimbobsyouruncle/haven/issues/445), on the owner's request
-of 2026-12-19); see [Restoring an archive](#restoring-an-archive).
+of 2026-12-19); see [Restoring an archive](#restoring-an-archive). Amended on 2026-12-20 to
+add `encryption_status`, `enable_persona_encryption`, `encrypt_persona` and
+`remove_persona_plaintext` ([#490](https://github.com/jimbobsyouruncle/haven/issues/490)); see
+[Persona encryption from the console](#persona-encryption-from-the-console).
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0006](0006-installation-root.md),
 [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294) and the
@@ -79,6 +82,10 @@ scripts.
 | `archive_persona` | write | `persona-archive.sh PERSONA` for a disabled persona whose name the owner typed; see [Archiving a persona](#archiving-a-persona) |
 | `list_archives` | read | `persona-restore.sh --list`; see [Restoring an archive](#restoring-an-archive) |
 | `restore_persona` | write | `persona-restore.sh ARCHIVE_NAME` for a validated archive name; see [Restoring an archive](#restoring-an-archive) |
+| `encryption_status` | read | Fixed-word host readiness for persona encryption and each persona's state; see [Persona encryption from the console](#persona-encryption-from-the-console) |
+| `enable_persona_encryption` | write | Creates the root-owned marker `/etc/haven/persona-encryption` once every machine-checkable readiness item passes and the owner typed `encrypt new personas` |
+| `encrypt_persona` | write | `persona-encrypt.sh PERSONA` for an unencrypted persona while the marker exists, with the persona name typed |
+| `remove_persona_plaintext` | write | `persona-encrypt.sh PERSONA --remove-plaintext` for an encrypted persona that passes `--check`, with the persona name typed. **The first console operation that deletes persona data other than archive** |
 | `reapply_routes` | write | `persona-routes.sh [PERSONA]` |
 | `doctor` | read | `doctor.sh` |
 | `deploy_status`, `backup_status` | read | The last deployment unit result and the backup state that `doctor.sh` already reads |
@@ -313,6 +320,53 @@ Amendment of 2026-12-20 (owner request on #445, 2026-12-19; built in #445).
   It cannot read or change the data, and an archive is only moved.
 - Deleting an archive stays out of scope until #410.
 
+### Persona encryption from the console
+
+Amendment of 2026-12-20 (owner request on #490; decision on #492; built in #490).
+It builds on [ADR-0011](0011-persona-encryption-at-rest.md).
+
+- `encryption_status` is a read with no fields. It returns fixed words only:
+  whether `python3-cryptography` imports, whether the two boot units are
+  enabled, whether the data filesystem is ext4 with the `encrypt` feature,
+  whether the device key is programmed, whether the marker exists, and for each
+  declared persona `encrypted`, `unencrypted`, `locked`, `inconsistent` or
+  `none` (no data directory) and whether a `<persona>_data.plaintext` leftover
+  exists. It never returns key material, tool output or paths beyond the
+  persona name. The read-only tools it runs (`findmnt`, `dumpe2fs -h`,
+  `systemctl is-enabled`, `persona-keys.py status` and `device`) are fixed
+  argument vectors.
+- `enable_persona_encryption` (no fields beyond the typed phrase) creates the
+  root-owned `0644` marker with no content. It is refused unless every
+  machine-checkable readiness item passes. The console lists the two owner
+  checks the host cannot verify (scratch Pi 5 test, backup checks on real
+  hardware, #389) and needs the typed phrase `encrypt new personas`. There is
+  **no operation to remove the marker**: removing it while encrypted personas
+  exist would leave them locked after a reboot.
+- `encrypt_persona` (`persona`, typed `confirm`) runs only
+  `persona-encrypt.sh PERSONA`, for a persona whose state is `unencrypted`
+  while the marker exists. The persona's apps stop during the copy.
+- `remove_persona_plaintext` (`persona`, typed `confirm`) runs only
+  `persona-encrypt.sh PERSONA --remove-plaintext`, for a persona whose state is
+  `encrypted` with its key present and whose `provision-persona.sh --check`
+  passes. The script deletes exactly the schema-validated
+  `<persona>_data.plaintext` with `rm -rf --one-file-system`, refuses a
+  symlink or mount point, and repeats the state and `--check` conditions. This is a
+  plain delete, not a crypto-erase: data written before the migration may
+  survive in flash cells, and the confirmation page says so. It is the first
+  console operation that deletes persona data other than archive, so it needs the
+  typed name, as #410 will.
+- All four are audited with their validated arguments and result only, run
+  under the apply lock one at a time, and need the console's Origin and CSRF
+  checks. By the owner's decision of 2026-12-20 (#492) none of them needs
+  password re-entry: they are not in `FRESH_OPS`. The residual risk is that a
+  compromised console container could enable encryption for new personas,
+  encrypt a persona (stopping its apps during the copy) or delete a persona's
+  plaintext leftover without the owner's password. It cannot read or change
+  encrypted data, and the leftover is a copy of data that the encrypted
+  directory already holds and `--check` has verified.
+- `tune2fs -O encrypt` and the OTP key stay owner-only host steps. The agent has
+  no operation, argument or script for either (ADR-0011).
+
 ### Admin session and cookie impersonation
 
 Amendment of 2026-12-19 (owner decision on #414, built in #425). It replaces the
@@ -425,7 +479,8 @@ authorize it.
 
 The console must not do any of the following:
 
-- delete persona data, storage or backups;
+- delete persona data, storage or backups, except the plaintext leftover of an
+  encrypted persona (`remove_persona_plaintext`) and what #410 adds;
 - remove a persona identity other than through `archive_persona`;
 - run arbitrary images, commands, mounts, ports or unreviewed apps;
 - create human accounts, RBAC or OIDC;
@@ -451,7 +506,10 @@ issue proves its own part before merge, with offline tests at least:
 - `archive_persona` refuses an enabled persona, a mistyped confirmation and a
   name with path characters, and runs only `persona-archive.sh PERSONA`;
 - `restore_persona` refuses a name with path characters, an unknown archive and
-  a persona name already in use, and runs only `persona-restore.sh ARCHIVE_NAME`.
+  a persona name already in use, and runs only `persona-restore.sh ARCHIVE_NAME`;
+- each persona encryption operation refuses unknown fields, invalid or reserved
+  names, a wrong typed name and a wrong state, and runs only its fixed argument
+  vector.
 
 Runtime verification after deployment must show the following:
 `haven-admin` runs without the Docker socket, secrets or capabilities; a
