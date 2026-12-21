@@ -124,6 +124,7 @@ jobs:
           sudo -n bash scripts/test-provision-persona.sh
           sudo -n bash scripts/test-persona-archive.sh
           sudo -n bash scripts/test-persona-restore.sh
+          sudo -n bash scripts/test-persona-delete.sh
 
       - name: Persona encryption fixtures (fscrypt)
         if: steps.components.outputs.full == 'true'

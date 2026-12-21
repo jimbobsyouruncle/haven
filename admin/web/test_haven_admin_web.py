@@ -37,7 +37,8 @@ CATALOG = {"apps": [{"app": "files", "browser_route": True}, {"app": "hermes", "
 JOB = "0123456789abcdef0123456789abcdef"
 WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disable_persona", "enable_persona",
           "archive_persona", "restore_persona", "doctor", "app_credential_reveal", "app_credential_reset",
-          "app_credential_set", "enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext"}
+          "app_credential_set", "enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext",
+          "delete_persona"}
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
     "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
@@ -807,7 +808,7 @@ class ConsoleTests(unittest.TestCase):
         _, _, home = self.get("/personas")
         self.assertIn('href="/archives"', home)
 
-    def test_archives_page_lists_rows_with_rehydrate_and_a_disabled_delete(self):
+    def test_archives_page_lists_rows_with_rehydrate_and_a_delete_link(self):
         self.archives_agent(self.listed(), self.listed("work-20261101T010203Z", "work", size=3 * 1024 * 1024,
                                                        encrypted=False, archived="2026-11-01T01:02:03Z"))
         _, _, body = self.get("/archives")
@@ -818,10 +819,10 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn(">encrypted<", body)
         self.assertIn(">not encrypted<", body)
         self.assertEqual(body.count("Delete permanently"), 2)
-        self.assertEqual(body.count("Coming with #410"), 2)
-        self.assertNotIn("action=", body.split("<main", 1)[1])
-        for op in ("delete", "purge"):
-            self.assertNotIn(op + "_", body)
+        self.assertNotIn("Coming with #410", body)
+        self.assertIn(f'href="/delete-archive?archive={self.RESTORE_NAME}">Delete permanently</a>', body)
+        self.assertIn('href="/delete-archive?archive=work-20261101T010203Z">Delete permanently</a>', body)
+        self.assertNotIn("action=", body.split("<main", 1)[1])  # a link to a confirmation page, never a form
         self.assertEqual(self.writes(), [])
 
     def test_archives_page_disables_rehydrate_when_the_name_is_in_use(self):
@@ -2318,19 +2319,217 @@ class ConsoleTests(unittest.TestCase):
         self.assertIsNone(web.encryption_view("x"))
         self.assertIn("Encryption state unavailable", web.render_encryption(DOMAIN, None, TOKEN))
 
+    # delete and secure delete (#410) ------------------------------------------
+
+    def delete_job(self, state="succeeded", name="test", message="Completed."):
+        self.agent.replies["job"] = {"ok": True, "result": {
+            "id": JOB, "op": "delete_persona", "persona": name, "state": state, "created": "2026-12-21T10:00:00Z",
+            "finished": "2026-12-21T10:01:00Z", "message": message,
+            "steps": [{"name": "delete", "state": "succeeded" if state == "succeeded" else "failed",
+                       "output": ["persona-delete: deleted"]}]}}
+
+    def test_persona_pages_offer_delete_beside_archive_and_disable(self):
+        self.bulk_agent()
+        _, _, body = self.get("/persona?name=one")  # disabled
+        self.assertIn('href="/delete?persona=one">Delete persona</a>', body)
+        self.assertIn('href="/archive?persona=one">Archive persona</a>', body)
+        _, _, body = self.get("/persona?name=live")  # enabled
+        self.assertIn('href="/delete?persona=live">Delete persona</a>', body)
+        self.assertEqual(self.writes(), [])
+
+    def test_delete_confirmation_states_the_caveats_and_changes_nothing(self):
+        self.bulk_agent()
+        self.agent.replies["status"] = {"ok": True, "result": persona("one", apps=())}
+        status, headers, body = self.get("/delete?persona=one", headers={"Cookie": f"__Host-haven_admin_csrf={TOKEN}"})
+        self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
+        self.assertIn("Delete one permanently?", body)
+        self.assertIn('action="/delete"', body)
+        self.assertIn('name="mode" value="delete" checked', body)
+        self.assertIn('name="mode" value="secure"', body)
+        self.assertIn('name="typed"', body)
+        self.assertIn("cannot be undone from the Pi", body)
+        self.assertIn("Backups still hold this data", body)
+        self.assertIn("not a guarantee", body)
+        self.assertNotIn("is running", body)
+        self.assertEqual(self.writes(), [])
+        self.agent.replies["status"] = {"ok": True, "result": persona("live")}
+        _, _, body = self.get("/delete?persona=live")
+        self.assertIn("This persona is running.", body)
+        self.assertIn("If that fails, nothing is deleted.", body)
+        self.assertEqual(self.writes(), [])
+
+    def test_delete_confirmation_refuses_bad_names(self):
+        self.bulk_agent()
+        for query in ("", "persona=", "persona=../one", "persona=hermes", "persona=canvas", "persona=ONE",
+                      f"persona={urllib.parse.quote(HOSTILE)}"):
+            with self.subTest(query=query):
+                status, _, body = self.get(f"/delete?{query}")
+                self.assertEqual(status, 400)
+                self.assertNotIn('action="/delete"', body)
+                self.assertNotIn("<script>alert", body)
+        self.assertEqual(self.writes(), [])
+
+    def test_delete_post_sends_one_validated_request(self):
+        self.bulk_agent()
+        for mode, secure in (("delete", False), ("secure", True)):
+            status, headers, _ = self.post("/delete", [("persona", "live"), ("confirm", "yes"), ("typed", "live"),
+                                                       ("mode", mode)])
+            self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+            self.assertEqual(self.writes()[-1], {"op": "delete_persona", "persona": "live", "confirm": "live",
+                                                 "secure": secure, "client": "192.0.2.7"})
+        self.assertNotIn("reauth_until", self.writes()[-1])
+
+    def test_delete_post_refuses_a_wrong_name_mode_or_field_before_the_agent(self):
+        self.bulk_agent()
+        good = [("persona", "live"), ("confirm", "yes"), ("typed", "live"), ("mode", "delete")]
+        cases = {
+            "mistyped": [("persona", "live"), ("confirm", "yes"), ("typed", "liv"), ("mode", "delete")],
+            "case": [("persona", "live"), ("confirm", "yes"), ("typed", "Live"), ("mode", "delete")],
+            "empty typed": [("persona", "live"), ("confirm", "yes"), ("typed", ""), ("mode", "delete")],
+            "other persona's name": [("persona", "live"), ("confirm", "yes"), ("typed", "one"), ("mode", "delete")],
+            "no typed": [("persona", "live"), ("confirm", "yes"), ("mode", "delete")],
+            "no confirm": [("persona", "live"), ("typed", "live"), ("mode", "delete")],
+            "confirm no": [("persona", "live"), ("confirm", "no"), ("typed", "live"), ("mode", "delete")],
+            "no mode": [("persona", "live"), ("confirm", "yes"), ("typed", "live")],
+            "bad mode": [("persona", "live"), ("confirm", "yes"), ("typed", "live"), ("mode", "rm -rf")],
+            "empty mode": [("persona", "live"), ("confirm", "yes"), ("typed", "live"), ("mode", "")],
+            "repeated mode": good + [("mode", "secure")],
+            "path": [("persona", "../live"), ("confirm", "yes"), ("typed", "../live"), ("mode", "delete")],
+            "reserved": [("persona", "hermes"), ("confirm", "yes"), ("typed", "hermes"), ("mode", "delete")],
+            "canvas": [("persona", "canvas"), ("confirm", "yes"), ("typed", "canvas"), ("mode", "delete")],
+            "hostile": [("persona", HOSTILE), ("confirm", "yes"), ("typed", HOSTILE), ("mode", "delete")],
+            "extra field": good + [("secure", "true")],
+            "archive field": good + [("archive", "live-20261219T120000Z")],
+        }
+        for name, fields in cases.items():
+            status, _, body = self.post("/delete", fields)
+            self.assertEqual(status, 400, name)
+            self.assertNotIn("<script>alert", body, name)
+            self.assertNotIn("'liv'", body)
+        self.assertEqual(self.writes(), [])
+
+    def test_delete_posts_refuse_cross_origin_and_csrf_before_the_agent(self):
+        self.bulk_agent()
+        self.archives_agent(self.listed())
+        forms = {"/delete": [("persona", "live"), ("confirm", "yes"), ("typed", "live"), ("mode", "secure")],
+                 "/delete-archive": [("archive", self.RESTORE_NAME), ("confirm", "yes"), ("typed", self.RESTORE_NAME),
+                                     ("mode", "secure")],
+                 "/bulk-delete": self.bulk_fields(extra=[("mode", "secure")])}
+        for path, fields in forms.items():
+            for kwargs in (dict(origin=None), dict(origin="https://live-files.example.test"), dict(origin="null"),
+                           dict(token="u" * 43), dict(token=None), dict(cookie=""),
+                           dict(extra={"Sec-Fetch-Site": "cross-site"})):
+                self.assertEqual(self.post(path, fields, **kwargs)[0], 403, (path, kwargs))
+        self.assertEqual(self.agent.requests, [])
+        for path in forms:  # a GET never changes anything
+            self.assertEqual(self.get(path.replace("/bulk-delete", "/bulk?action=delete&persona=one"))[0] in (200, 400), True)
+        self.assertEqual(self.writes(), [])
+
+    def test_delete_archive_confirmation_and_post(self):
+        self.archives_agent(self.listed(), self.listed("work-20261101T010203Z", "work", encrypted=False))
+        status, headers, body = self.get(f"/delete-archive?archive={self.RESTORE_NAME}")
+        self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
+        self.assertIn(f"Delete the archive {self.RESTORE_NAME} permanently?", body)
+        self.assertIn("It is encrypted: its key is destroyed first", body)
+        self.assertIn('action="/delete-archive"', body)
+        self.assertIn("cannot be undone from the Pi", body)
+        _, _, body = self.get("/delete-archive?archive=work-20261101T010203Z")
+        self.assertIn("It is not encrypted", body)
+        self.assertEqual(self.writes(), [])
+        self.agent.replies["delete_persona"] = {"ok": True, "result": {"job": JOB}}
+        for mode, secure in (("delete", False), ("secure", True)):
+            status, headers, _ = self.post("/delete-archive", [("archive", self.RESTORE_NAME), ("confirm", "yes"),
+                                                               ("typed", self.RESTORE_NAME), ("mode", mode)])
+            self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+            self.assertEqual(self.writes()[-1], {"op": "delete_persona", "archive": self.RESTORE_NAME,
+                                                 "confirm_archive": self.RESTORE_NAME, "secure": secure,
+                                                 "client": "192.0.2.7"})
+
+    def test_delete_archive_refuses_unknown_names_and_wrong_typed_names(self):
+        self.archives_agent(self.listed())
+        for query in ("archive=ghost-20261219T120000Z", "archive=../test-20261219T120000Z", "archive=", "",
+                      "archive=hermes-20261219T120000Z", "archive=a&archive=b", f"archive={urllib.parse.quote(HOSTILE)}"):
+            with self.subTest(query=query):
+                status, _, body = self.get(f"/delete-archive?{query}")
+                self.assertEqual(status, 400)
+                self.assertNotIn('action="/delete-archive"', body)
+                self.assertNotIn(HOSTILE, body)
+        name = self.RESTORE_NAME
+        for typed in ("", "test", name.upper(), name + " ", "other-20261219T120000Z"):
+            status, _, _ = self.post("/delete-archive", [("archive", name), ("confirm", "yes"), ("typed", typed),
+                                                         ("mode", "delete")])
+            self.assertEqual(status, 400, typed)
+        for archive in ("../" + name, name + "/x", "hermes-20261219T120000Z", "canvas-20261219T120000Z"):
+            status, _, _ = self.post("/delete-archive", [("archive", archive), ("confirm", "yes"),
+                                                         ("typed", archive), ("mode", "delete")])
+            self.assertEqual(status, 400, archive)
+        self.assertEqual(self.writes(), [])
+
+    def test_bulk_delete_page_and_post(self):
+        self.bulk_agent()
+        status, headers, body = self.get("/bulk?action=delete&persona=one&persona=live&persona=ghost")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["cookies"])
+        self.assertIn('action="/bulk-delete"', body)
+        for name in ("one", "live"):
+            self.assertIn(f'name="typed.{name}"', body)
+        self.assertEqual(body.count('name="typed.'), 2)
+        self.assertIn("ghost was not found, so it was left out.", body)
+        self.assertIn("Running personas are stopped first</strong> (live)", body)
+        self.assertIn('name="mode" value="secure"', body)
+        self.assertIn("Delete 2 personas permanently?", body)
+        self.assertEqual(self.writes(), [])
+        fields = self.bulk_fields(["one", "live"], extra=[("mode", "secure")])
+        status, headers, _ = self.post("/bulk-delete", fields)
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        self.assertEqual(self.writes(), [{"op": "delete_persona", "personas": ["one", "live"], "secure": True,
+                                          "confirms": ["one", "live"], "client": "192.0.2.7"}])
+
+    def test_bulk_delete_one_mistyped_name_refuses_the_whole_batch(self):
+        self.bulk_agent()
+        fields = self.bulk_fields(typed=[("typed.one", "one"), ("typed.two", "twp")], extra=[("mode", "delete")])
+        status, _, body = self.post("/bulk-delete", fields)
+        self.assertEqual(status, 400)
+        self.assertIn("nothing was deleted", body)
+        self.assertIn("Check: two.", body)
+        self.assertNotIn("twp", body)
+        for extra in ([], [("mode", "")], [("mode", "shred")], [("mode", "delete"), ("mode", "secure")]):
+            self.assertEqual(self.post("/bulk-delete", self.bulk_fields(extra=extra))[0], 400, extra)
+        self.assertEqual(self.post("/bulk-delete", self.bulk_fields(["one", "one"], typed=[("typed.one", "one")],
+                                                                     extra=[("mode", "delete")]))[0], 400)
+        self.assertEqual(self.post("/bulk-delete", self.bulk_fields(["../one"], typed=[("typed.../one", "../one")],
+                                                                     extra=[("mode", "delete")]))[0], 400)
+        self.assertEqual(self.writes(), [])
+
+    def test_delete_job_pages_show_the_caveats_and_offer_no_app_links(self):
+        for state in ("succeeded", "failed"):
+            self.delete_job(state)
+            status, _, body = self.get(f"/job?id={JOB}")
+            self.assertEqual(status, 200)
+            self.assertIn("Backups still hold this data", body)
+            self.assertIn("not a guarantee", body)
+            self.assertIn('href="/personas"', body)
+            self.assertNotIn("Open test", body)
+        self.assertNotIn("status", [r["op"] for r in self.agent.requests])
+        self.delete_job("succeeded")
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn("Deleted. Nothing is left on the Pi to rehydrate.", body)
+        self.assertIn("Archive if needed, then delete", body)
+
     # bulk disable and archive (#478) ----------------------------------------
 
     def bulk_agent(self):
         self.personas(persona("one", apps=()), persona("two", apps=()), persona("live"), persona("three", apps=()))
         self.agent.replies["disable_persona"] = {"ok": True, "result": {"job": JOB}}
         self.agent.replies["archive_persona"] = {"ok": True, "result": {"job": JOB}}
+        self.agent.replies["delete_persona"] = {"ok": True, "result": {"job": JOB}}
 
     def bulk_fields(self, names=("one", "two"), typed=None, extra=()):
         fields = [("persona", n) for n in names] + [("confirm", "yes")]
         fields += [(f"typed.{n}", n) for n in names] if typed is None else typed
         return fields + list(extra)
 
-    def test_table_is_a_plain_get_form_with_checkboxes_and_a_disabled_delete(self):
+    def test_table_is_a_plain_get_form_with_checkboxes_and_a_delete_button(self):
         self.bulk_agent()
         self.personas(persona("one", apps=()), {"persona": "broken", "error": "unreadable"})
         status, _, body = self.get("/personas")
@@ -2341,9 +2540,8 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("data-select-all hidden", body)
         self.assertIn('<button type="submit" name="action" value="disable">Disable</button>', body)
         self.assertIn('<button type="submit" name="action" value="archive">Archive</button>', body)
-        self.assertIn('<button type="button" disabled aria-describedby="why-bulk-delete">Delete</button>', body)
-        self.assertIn("Coming with #410", body)
-        self.assertNotIn('value="delete"', body)
+        self.assertIn('<button type="submit" name="action" value="delete">Delete</button>', body)
+        self.assertNotIn("Coming with #410", body)
         # No persona has a checkbox when none is valid, and so there is no form.
         self.personas({"persona": "broken", "error": "unreadable"})
         _, _, body = self.get("/personas")
@@ -2380,7 +2578,8 @@ class ConsoleTests(unittest.TestCase):
         for query in ("", "action=archive", "action=archive&persona=", "action=archive&persona=one&persona=one",
                       f"action=archive&persona={urllib.parse.quote(HOSTILE)}", "action=archive&persona=../one",
                       "action=archive&persona=hermes", "action=archive&persona=ONE", "action=archive&persona=one%0a",
-                      "action=nuke&persona=one", "action=delete&persona=one", "action=archive&action=disable&persona=one",
+                      "action=nuke&persona=one", "action=delete&persona=../one", "action=delete", "action=delete&persona=one&persona=one",
+                      "action=Delete&persona=one", "action=archive&action=disable&persona=one",
                       "persona=one", "action=archive&persona=one&extra=1", f"action=archive&{many}",
                       f"action=archive&{many}&{many}"):
             status, _, body = self.get(f"/bulk?{query}")

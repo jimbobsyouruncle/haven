@@ -58,6 +58,7 @@ JOB_ID = re.compile(r"[0-9a-f]{32}")
 CSRF_COOKIE = "__Host-haven_admin_csrf"
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 MAX_BODY = 4096
+ARCHIVE_GUIDE = "https://github.com/jimbobsyouruncle/haven/blob/main/persona-apps/GUIDE.md#8-archive-or-restore-a-persona"
 
 # path -> (agent operation, form fields)
 FORMS = {
@@ -82,6 +83,10 @@ FORMS = {
     # Restore an archive (#445). Posted only from its confirmation page. It deletes nothing,
     # so by the owner's decision it needs no password re-entry.
     "/restore": ("restore_persona", frozenset({"csrf", "archive", "confirm"})),
+    # Delete a persona, or an archive (#410). Posted only from their confirmation pages. "typed" is the
+    # name the owner typed again, "mode" is delete or secure. No password re-entry (owner decision, #492).
+    "/delete": ("delete_persona", frozenset({"csrf", "persona", "confirm", "typed", "mode"})),
+    "/delete-archive": ("delete_persona", frozenset({"csrf", "archive", "confirm", "typed", "mode"})),
     # A read: starts one doctor.sh run as a job. No persona, no field but the token.
     "/doctor": ("doctor", frozenset({"csrf"})),
     # Persona encryption (#490). Each is posted only from its confirmation page with the phrase
@@ -95,8 +100,21 @@ FORMS = {
 # also sends one "typed.<persona>" field per persona. No password re-entry (owner decision, #492).
 FORMS["/bulk-disable"] = ("disable_persona", frozenset({"csrf", "persona", "confirm"}))
 FORMS["/bulk-archive"] = ("archive_persona", frozenset({"csrf", "persona", "confirm"}))
-BULK_PATHS = ("/bulk-disable", "/bulk-archive")
-BULK_ACTIONS = {"disable": "/bulk-disable", "archive": "/bulk-archive"}
+# Bulk delete (#410): one typed name per persona like archive, and the mode once for the batch.
+FORMS["/bulk-delete"] = ("delete_persona", frozenset({"csrf", "persona", "confirm", "mode"}))
+BULK_PATHS = ("/bulk-disable", "/bulk-archive", "/bulk-delete")
+BULK_ACTIONS = {"disable": "/bulk-disable", "archive": "/bulk-archive", "delete": "/bulk-delete"}
+BULK_TYPED = ("/bulk-archive", "/bulk-delete")
+DELETE_MODES = ("delete", "secure")
+# The agent's two sentences every delete page and job shows (ADR-0009 "Deleting a persona or an archive").
+DELETE_CAVEATS = ("<p><strong>Delete cannot be undone from the Pi.</strong> Backups still hold this data until "
+                  "their retention expires, about six months. Removing it from backups is an owner step on the "
+                  f'host: see <a href="{html.escape(ARCHIVE_GUIDE)}" target="_blank" rel="noopener noreferrer">Archive or '
+                  "restore a persona</a> in the persona guide.</p>"
+                  "<p><strong>Secure delete on flash storage is not a guarantee.</strong> Overwriting files and "
+                  "trimming the filesystem cannot reach cells that wear levelling has already moved. Only an "
+                  "encrypted persona is crypto-erased (its key is destroyed), and that covers this Pi, not the "
+                  "backups.</p>")
 ENCRYPTION_PATHS = ("/encryption-enable", "/encrypt", "/remove-plaintext")
 ENCRYPTION_OPS = ("enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext")
 # Their jobs have no app links: turn-on has no persona, and remove-plaintext starts nothing.
@@ -118,6 +136,7 @@ STEP_LABELS = {
     "routes": "Write routes and reload Caddy",
     "doctor": "Run doctor.sh",
     "restore": "Move the archive's data and declaration back and check the persona",
+    "delete": "Archive if needed, then delete: crypto-erase, or overwrite and remove, and check no container log is left",
     "archive": "Remove containers, route and network, then move the data into the archive",
     "marker": "Create the encryption marker",
     "encrypt": "Copy the data into an encrypted directory, check it and swap it in",
@@ -129,7 +148,6 @@ STEP_LABELS = {
 HERMES_NEEDS_INTERNET = ("Hermes needs internet to reach any model provider. "
                          "With internet off it can't use cloud models or the host's Ollama.")
 HERMES_NOTE = f'<p class="hint warn" role="note" data-hermes-warning>{html.escape(HERMES_NEEDS_INTERNET)}</p>'
-ARCHIVE_GUIDE = "https://github.com/jimbobsyouruncle/haven/blob/main/persona-apps/GUIDE.md#8-archive-or-restore-a-persona"
 
 # Shared Haven services, each on its existing route.
 SHARED = (
@@ -230,6 +248,13 @@ def valid_archive(value):
     return value
 
 
+def valid_mode(value):
+    """True for secure delete, False for delete; or FormError."""
+    if value not in DELETE_MODES:
+        raise FormError("Choose Delete or Secure delete.")
+    return value == "secure"
+
+
 def valid_apps(values, catalog):
     if not values:
         raise FormError("Pick at least one app. Disabling a persona is a separate step.")
@@ -289,19 +314,22 @@ def bulk_names(values):
 
 def build_bulk_request(path, fields):
     """The agent request for a bulk form, every value validated; or FormError (BulkMismatch for typed names)."""
-    archive = path == "/bulk-archive"
+    typed_names = path in BULK_TYPED
     names = bulk_names(fields.get("persona"))
-    allowed = FORMS[path][1] | ({f"typed.{name}" for name in names} if archive else set())
+    allowed = FORMS[path][1] | ({f"typed.{name}" for name in names} if typed_names else set())
     if set(fields) - allowed:
         raise FormError("The form has an unexpected field.")
     if one(fields, "confirm") != "yes":
         raise FormError("Confirm the change on its confirmation page.")
     request = {"op": FORMS[path][0], "personas": names}
-    if archive:
+    if path == "/bulk-delete":
+        request["secure"] = valid_mode(one(fields, "mode"))
+    if typed_names:
         # Never echo what was typed; name only the personas whose field is wrong.
         wrong = [name for name in names if fields.get(f"typed.{name}") != [name]]
         if wrong:
-            raise BulkMismatch("A typed name does not match its persona, so nothing was archived. "
+            done = "deleted" if path == "/bulk-delete" else "archived"
+            raise BulkMismatch(f"A typed name does not match its persona, so nothing was {done}. "
                                f"Check: {', '.join(wrong)}.", wrong)
         request["confirms"] = list(names)
     return request
@@ -344,11 +372,18 @@ def build_request(path, fields, catalog, current=None):
             if typed != ENABLE_PHRASE:
                 raise FormError("The phrase you typed does not match. Type it exactly to turn on encryption.")
             request["phrase"] = typed
+        elif path == "/delete-archive":
+            if typed != request["archive"]:
+                raise FormError("The name you typed does not match. Type the archive's name exactly to delete it.")
+            request["confirm_archive"] = request["archive"]
         else:
             if typed != request["persona"]:
-                what = {"/encrypt": "encrypt it", "/remove-plaintext": "remove its plaintext copy"}.get(path, "archive it")
+                what = {"/encrypt": "encrypt it", "/remove-plaintext": "remove its plaintext copy",
+                        "/delete": "delete it"}.get(path, "archive it")
                 raise FormError(f"The name you typed does not match. Type the persona's name exactly to {what}.")
             request["confirm"] = request["persona"]
+    if "mode" in allowed:
+        request["secure"] = valid_mode(one(fields, "mode"))
     if "app" in allowed:
         request["apps"] = changed_apps(path, one(fields, "app"), catalog, current or [])
     if "apps" in allowed:
@@ -455,8 +490,7 @@ def dashboard_rows(personas):
            '<span data-selected-count aria-live="polite">Select personas, then choose an action.</span>'
            '<button type="submit" name="action" value="disable">Disable</button>'
            '<button type="submit" name="action" value="archive">Archive</button>'
-           '<button type="button" disabled aria-describedby="why-bulk-delete">Delete</button>'
-           '<span class="hint" id="why-bulk-delete">Coming with #410</span></div>')
+           '<button type="submit" name="action" value="delete">Delete</button></div>')
     return f'<form method="get" action="/bulk" data-bulk>{bar}{table}</form>'
 
 
@@ -554,7 +588,15 @@ def enable_form(name, catalog, csrf):
             '<button type="submit">Re-enable persona</button></form>'
             f'<div class="panel"><p><strong>Archive {e(name)}</strong>: take it out of service and move its data '
             'into the archive directory. No persona data is deleted.</p>'
-            f'<a class="button" href="{e(query_link("/archive", persona=name))}">Archive persona</a></div>')
+            f'<a class="button" href="{e(query_link("/archive", persona=name))}">Archive persona</a></div>'
+            + delete_panel(name))
+
+
+def delete_panel(name):
+    """The persona page's entry to delete it, beside Archive (#410). The page it opens asks for the name."""
+    return (f'<div class="panel"><p><strong>Delete {e(name)}</strong>: remove its data permanently. An enabled '
+            'persona is disabled first. This cannot be undone from the Pi.</p>'
+            f'<a class="button" href="{e(query_link("/delete", persona=name))}">Delete persona</a></div>')
 
 
 def password_link(name):
@@ -640,7 +682,8 @@ def edit_forms(entry, catalog, csrf):
             + app_actions(name, apps, catalog, csrf)
             + (credential_forms(name, csrf) if "files" in apps else "")
             + f'<div class="panel"><p><strong>Disable {e(name)}</strong>: stop all its apps. Its data is kept.</p>'
-            f'<a class="button" href="{e(query_link("/disable", persona=name))}">Disable persona</a></div>')
+            f'<a class="button" href="{e(query_link("/disable", persona=name))}">Disable persona</a></div>'
+            + delete_panel(name))
 
 
 def render_confirm(domain, path, persona, app, csrf, nav=()):
@@ -685,6 +728,51 @@ def render_confirm(domain, path, persona, app, csrf, nav=()):
                 f'<form method="post" action="{e(path)}" class="panel">{fields}{hidden("confirm", "yes")}'
                 f'<button type="submit">{e(button)}</button> <a href="{e(back)}">Cancel</a></form>',
                 heading="Confirm", active="persona", personas=nav, selected=persona)
+
+
+def mode_choices():
+    """The delete-or-secure choice. Plain delete is the default; secure is an explicit extra."""
+    return ('<fieldset><legend>How to delete</legend>'
+            '<p><label><input type="radio" name="mode" value="delete" checked> <strong>Delete</strong>: '
+            'remove the data. An encrypted persona is crypto-erased.</label></p>'
+            '<p><label><input type="radio" name="mode" value="secure"> <strong>Secure delete</strong>: for an '
+            'encrypted persona, crypto-erase; otherwise overwrite every file once, remove the tree, then trim the '
+            'filesystem. Slower.</label></p></fieldset>')
+
+
+def render_delete_confirm(domain, persona, enabled, csrf, nav=()):
+    """GET /delete: confirm deleting one persona (enabled or disabled). Nothing changes until the POST."""
+    fields = hidden("csrf", csrf) + hidden("persona", persona) + hidden("confirm", "yes")
+    first = ("<p><strong>This persona is running.</strong> Its apps are stopped first, in the same job. If that "
+             "fails, nothing is deleted.</p>" if enabled else "")
+    return page(domain, "Haven admin: confirm", (
+        f'<h2>{e(f"Delete {persona} permanently?")}</h2>{first}'
+        "<p>Its containers, browser route, network, firewall rules and Unix user are removed, and its data "
+        "directory and declaration are deleted. It disappears from this console and cannot be rehydrated.</p>"
+        f"{DELETE_CAVEATS}"
+        f'<form method="post" action="/delete" class="panel">{fields}{mode_choices()}'
+        '<label for="typed">Type the persona name to confirm</label>'
+        '<input id="typed" name="typed" required maxlength="26" autocomplete="off" autocapitalize="none" '
+        f'spellcheck="false" pattern="{e(persona)}">'
+        f'<p><button type="submit">Delete {e(persona)}</button> <a href="{e(persona_href(persona))}">Cancel</a></p></form>'),
+        heading="Confirm", active="persona", personas=nav, selected=persona)
+
+
+def render_delete_archive_confirm(domain, archive, encrypted, csrf, nav=()):
+    """GET /delete-archive: confirm deleting one archive. Nothing changes until the POST."""
+    fields = hidden("csrf", csrf) + hidden("archive", archive) + hidden("confirm", "yes")
+    kind = ("It is encrypted: its key is destroyed first, so what is left cannot be read."
+            if encrypted else "It is not encrypted, so its files are removed (overwritten first with Secure delete).")
+    return page(domain, "Haven admin: confirm", (
+        f'<h2>{e(f"Delete the archive {archive} permanently?")}</h2>'
+        f"<p>The archive's data, declaration and summary are deleted. {kind} It cannot be rehydrated afterwards.</p>"
+        f"{DELETE_CAVEATS}"
+        f'<form method="post" action="/delete-archive" class="panel">{fields}{mode_choices()}'
+        '<label for="typed">Type the archive name to confirm</label>'
+        f'<input id="typed" name="typed" required maxlength="40" autocomplete="off" autocapitalize="none" '
+        f'spellcheck="false" pattern="{e(archive)}">'
+        f'<p><button type="submit">Delete {e(archive)}</button> <a href="/archives">Cancel</a></p></form>'),
+        heading="Confirm", active="archives", personas=nav)
 
 
 def create_form(personas, catalog, csrf, preselect=None):
@@ -847,7 +935,7 @@ def archive_entries(result):
 
 
 def render_archives(domain, archives, in_use, csrf, error=None, nav=()):
-    """The Archived personas page: one row per archive, Rehydrate and a disabled permanent delete."""
+    """The Archived personas page: one row per archive, Rehydrate and Delete permanently."""
     banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
     if not archives:
         body = ('<p class="empty">No archived personas. Archive a disabled persona from its page and it '
@@ -868,8 +956,7 @@ def render_archives(domain, archives, in_use, csrf, error=None, nav=()):
                 f'<td data-label="Size">{e(human_size(item["size"]))}</td>'
                 f'<td data-label="Encrypted">{badge("encrypted", "ok") if item["encrypted"] else badge("not encrypted", "muted")}</td>'
                 f'<td data-label="Actions">{rehydrate} '
-                '<button type="button" disabled aria-describedby="why-delete">Delete permanently</button> '
-                '<span class="hint" id="why-delete">Coming with #410</span></td></tr>')
+                f'<a class="button" href="/delete-archive?archive={e(urllib.parse.quote(name))}">Delete permanently</a></td></tr>')
         body = ('<table class="personas"><thead><tr><th scope="col">Persona</th><th scope="col">Archived</th>'
                 '<th scope="col">Size</th><th scope="col">Encrypted</th><th scope="col">Actions</th></tr></thead>'
                 f'<tbody>{"".join(rows)}</tbody></table>')
@@ -1085,7 +1172,7 @@ def listed(personas):
 
 
 def render_bulk(domain, action, kept, notes, csrf, nav=(), error=None, wrong=()):
-    """GET /bulk: the confirmation for a bulk disable or archive. `kept` are the listed entries still eligible."""
+    """GET /bulk: the confirmation for a bulk disable, archive or delete. `kept` are the listed entries still eligible."""
     names = [entry["persona"] for entry in kept]
     parts = [banner_html(error)]
     if notes:
@@ -1105,15 +1192,30 @@ def render_bulk(domain, action, kept, notes, csrf, nav=(), error=None, wrong=())
                      f'<form method="post" action="/bulk-disable" class="panel">{fields}'
                      f'<button type="submit">{e(f"Disable {count}")}</button> <a href="/personas">Cancel</a></form>')
     else:
+        verb = "delete" if action == "delete" else "archive"
         inputs = []
         for name in names:
             bad = name in wrong
             inputs.append(
-                f'<p><label for="typed-{e(name)}">{e(f"Type {name} to archive it")}</label>'
+                f'<p><label for="typed-{e(name)}">{e(f"Type {name} to {verb} it")}</label>'
                 f'<input id="typed-{e(name)}" name="typed.{e(name)}" required maxlength="26" autocomplete="off" '
                 f'autocapitalize="none" spellcheck="false" pattern="{e(name)}"'
                 f'{" aria-invalid=" + chr(34) + "true" + chr(34) if bad else ""}>'
                 f'{"<span class=" + chr(34) + "hint bad" + chr(34) + ">This name does not match.</span>" if bad else ""}</p>')
+        if action == "delete":
+            running = [entry["persona"] for entry in kept if entry.get("enabled")]
+            first = (f"<p><strong>Running personas are stopped first</strong> ({e(', '.join(running))}), in the "
+                     "same job. If that fails for one, nothing of that persona is deleted.</p>" if running else "")
+            parts.append(
+                f'<h2>{e(f"Delete {count} permanently?")}</h2><ul>{"".join(f"<li>{e(n)}</li>" for n in names)}</ul>{first}'
+                "<p>For each persona the containers, browser route, network, firewall rules and Unix user are removed, "
+                "and its data directory and declaration are deleted. None of them can be rehydrated.</p>"
+                f"{DELETE_CAVEATS}"
+                "<p>The batch runs as one job, one persona after another. The whole batch is refused unless every "
+                "name matches. A persona that fails does not stop the others.</p>"
+                f'<form method="post" action="/bulk-delete" class="panel">{fields}{mode_choices()}{"".join(inputs)}'
+                f'<p><button type="submit">{e(f"Delete {count}")}</button> <a href="/personas">Cancel</a></p></form>')
+            return page(domain, "Haven admin: confirm", "".join(parts), heading="Confirm", active="personas", personas=nav)
         parts.append(
             f'<h2>{e(f"Archive {count}?")}</h2>'
             "<p>For each persona the stopped containers, browser route, network and firewall rules are removed, and "
@@ -1249,6 +1351,7 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
                     active="system", personas=nav)
     archived = job.get("op") == "archive_persona"
+    deleted = job.get("op") == "delete_persona"
     encryption = job.get("op") in ENCRYPTION_OPS
     if encryption and state in ("running", "succeeded", "failed"):
         parts.append(encryption_job_note(job["op"], state, persona))
@@ -1256,7 +1359,12 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         parts.append('<p class="hint">The declaration is saved only after provision and reconcile succeed. '
                      'A failure before that leaves the previous working state in place.</p>')
     bulk = bool(job.get("results"))
-    if bulk and state in ("succeeded", "failed"):
+    if deleted and state in ("succeeded", "failed"):
+        parts.append('<p>' + ("Deleted. Nothing is left on the Pi to rehydrate." if state == "succeeded" else
+                              "Something failed. Read the output above: a failed delete leaves the archive it made "
+                              "(or the one you picked) in place, and running the delete again resumes it.") + '</p>'
+                     f'{DELETE_CAVEATS}')
+    elif bulk and state in ("succeeded", "failed"):
         # One result per persona is listed above. Say what the batch did and did not do.
         if archived:
             parts.append('<p>Each archived persona\'s data is in its own <code>persona-archive/&lt;persona&gt;-&lt;UTC '
@@ -1298,12 +1406,14 @@ def render_job(domain, job, entry=None, error=None, nav=()):
                      '<p class="empty">This persona has no browser routes.</p>'))
     elif error:
         parts.append(f'<p class="banner" role="alert">{e(error)}</p>')
-    back = persona_href(persona) if persona and not (archived and state == "succeeded") else "/personas"
+    back = persona_href(persona) if persona and not (archived and state == "succeeded") and not deleted else "/personas"
     label = f"Open the {persona} page" if back.startswith("/persona?") else "Back to the console"
     if job.get("op") == "create_persona" and state != "succeeded":
         back, label = "/create", "Back to Create persona"  # a failed create has no persona page yet
     if job.get("op") == "restore_persona":
         back, label = "/archives", "Back to the console"
+    if deleted and not persona:
+        back, label = "/personas", "Back to the console"
     if encryption:
         back, label = "/encryption", "Back to Encryption"
     parts.append(f'<p><a href="{e(back)}">{e(label)}</a></p>')
@@ -1807,7 +1917,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         persona = job.get("persona") if job else None
         # An archived persona has no status and no app links.
         if job and job.get("state") == "succeeded" and isinstance(persona, str) and PERSONA_NAME.fullmatch(persona) \
-                and persona not in RESERVED_PERSONAS and job.get("op") not in ("archive_persona", "restore_persona") + NO_APP_LINK_OPS:
+                and persona not in RESERVED_PERSONAS and job.get("op") not in ("archive_persona", "restore_persona", "delete_persona") + NO_APP_LINK_OPS:
             try:
                 entry = self.agent({"op": "status", "persona": persona})
                 entry = entry if isinstance(entry, dict) else None
@@ -1914,6 +2024,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.respond(200, render_restore_confirm(self.server.domain, archive, token, self.nav_names()),
                             "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
 
+    def delete_confirm(self, query):
+        """GET /delete?persona=: the confirmation page for deleting one persona. Nothing changes."""
+        params = urllib.parse.parse_qs(query, max_num_fields=4)
+        persona = (params.get("persona") or [""])[0]
+        try:
+            valid_persona(persona)
+            enabled = bool(self.current_apps(persona))
+        except FormError as error:
+            return self.home(persona if PERSONA_NAME.fullmatch(persona) else None, error=str(error), status=400)
+        except AgentError as failure:
+            return self.home(error=str(failure), status=failure.status)
+        token, csrf_cookie = self.csrf()
+        return self.respond(200, render_delete_confirm(self.server.domain, persona, enabled, token, self.nav_names()),
+                            "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
+
+    def delete_archive_confirm(self, query):
+        """GET /delete-archive?archive=: the confirmation page for deleting one archive. Nothing changes."""
+        params = urllib.parse.parse_qs(query, max_num_fields=4)
+        archive = (params.get("archive") or [""])[0]
+        try:
+            valid_archive(archive)
+            listed = {a["archive"]: a for a in archive_entries(self.agent({"op": "list_archives"}))}
+            if archive not in listed:
+                raise FormError("No such archive.")
+        except FormError as error:
+            return self.archives(error=str(error), status=400)
+        except AgentError as failure:
+            return self.archives(error=str(failure), status=failure.status)
+        token, csrf_cookie = self.csrf()
+        return self.respond(200, render_delete_archive_confirm(self.server.domain, archive, listed[archive]["encrypted"],
+                                                               token, self.nav_names()),
+                            "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
+
     def static(self, path):
         """One of the allowlisted files in STATIC_DIR; any other path is 404."""
         entry = STATIC.get(path)
@@ -1969,11 +2112,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         actions = params.get("action") or []
         try:
             if set(params) - {"action", "persona"} or len(actions) != 1:
-                raise FormError("Choose Disable or Archive on the Personas page.")
-            if actions[0] == "delete":
-                raise FormError("Delete is not available yet. It comes with #410.")
+                raise FormError("Choose Disable, Archive or Delete on the Personas page.")
             if actions[0] not in BULK_ACTIONS:
-                raise FormError("Choose Disable or Archive on the Personas page.")
+                raise FormError("Choose Disable, Archive or Delete on the Personas page.")
             names = bulk_names(params.get("persona"))
         except FormError as error:
             return self.personas_page(str(error), 400)
@@ -1981,7 +2122,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def bulk_post(self, path, fields):
         """POST /bulk-disable and /bulk-archive, after the Origin and CSRF checks. One agent request, one job."""
-        action = "disable" if path == "/bulk-disable" else "archive"
+        action = {"/bulk-disable": "disable", "/bulk-archive": "archive", "/bulk-delete": "delete"}[path]
         try:
             request = build_bulk_request(path, fields)
             result = self.agent(request)
@@ -2032,6 +2173,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.archives()
         if parsed.path == "/restore":
             return self.restore_confirm(parsed.query)
+        if parsed.path == "/delete":
+            return self.delete_confirm(parsed.query)
+        if parsed.path == "/delete-archive":
+            return self.delete_archive_confirm(parsed.query)
         if parsed.path == "/encryption":
             return self.encryption_page()
         if parsed.path in ENCRYPTION_PATHS:
@@ -2144,7 +2289,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except FormError as error:
             if path in ENCRYPTION_PATHS:
                 return self.encryption_page(error=str(error), status=400)
-            if path == "/restore":
+            if path in ("/restore", "/delete-archive"):
                 return self.archives(error=str(error), status=400)
             if path == "/create":
                 return self.create_page(error=str(error), status=400)
@@ -2154,7 +2299,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.encryption_page(error=str(failure), status=failure.status)
             if path == "/create":
                 return self.create_page(error=str(failure), status=failure.status)
-            if path == "/restore":
+            if path in ("/restore", "/delete-archive"):
                 return self.archives(error=str(failure), status=failure.status)
             if path == "/doctor":
                 return self.system(error=str(failure), status=failure.status)
@@ -2165,7 +2310,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.encryption_page(error="The admin agent sent an invalid response.", status=502)
             if path == "/doctor":
                 return self.system(error="The admin agent sent an invalid response.", status=502)
-            if path == "/restore":
+            if path in ("/restore", "/delete-archive"):
                 return self.archives(error="The admin agent sent an invalid response.", status=502)
             if path == "/create":
                 return self.create_page(error="The admin agent sent an invalid response.", status=502)

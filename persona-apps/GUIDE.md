@@ -37,7 +37,8 @@ tailnet can open the console and run every operation it offers. There is no
 separate admin password, so treat the Haven login as the key to every
 persona. Disabling a persona or app and archiving a persona each show a
 confirmation page first, but that guards against a slip, not against another
-signed-in user. The console cannot delete persona data, run
+signed-in user. The console deletes persona data only through
+**Delete** on a persona or an archive (below), never a backup, and cannot run
 arbitrary commands or start apps outside the reviewed catalog. ADR-0009
 records this trust model and the accepted risk.
 
@@ -161,9 +162,26 @@ To bring an archive back, open **Archived personas** in the sidebar and choose
 **Rehydrate** on its row. A confirmation page follows, then a job. The persona
 returns **disabled**: open its page and choose **Re-enable** to start its apps,
 with its data intact. Rehydrate is disabled while a persona of that name
-exists. **Delete permanently** shows "Coming with #410". The console has no way
-to remove the persona from backups, which stays an owner step on the host, in
-[step 8](#8-archive-or-restore-a-persona).
+exists. The console has no way to remove the persona from backups, which stays an owner step on
+the host, in [step 8](#8-archive-or-restore-a-persona).
+
+### Delete a persona or an archive
+
+Delete is permanent on the Pi. Use **Archive** if you may want the persona back.
+
+- **From a persona's page** (enabled or disabled), select **Delete persona**. For an enabled
+  persona the same job stops its apps first; if that fails, nothing is deleted. The job then
+  archives the persona and deletes that archive, so no separate archive step is needed.
+- **From Archived personas**, select **Delete permanently** on a row.
+- **For several personas**, tick them on the Personas page and choose **Delete**. Type each name.
+  One mistyped name refuses the whole batch.
+
+The confirmation page asks you to type the name and choose **Delete** or **Secure delete**.
+An encrypted persona or archive is crypto-erased either way: its key is destroyed, then the
+ciphertext is removed. For an unencrypted one, **Delete** removes the files and **Secure delete**
+overwrites each file once, removes it, then trims the filesystem. **On flash storage that is not a
+guarantee** (wear levelling can leave the old cells); only crypto-erase is. **Backups still hold the
+data** until their retention expires. The job fails, and says why, if a container or its log is left.
 
 ### Check system health
 
@@ -472,9 +490,10 @@ cannot delete, so run these from the trusted machine that runs retention. The
 locked objects stay in R2 until their lock expires. Snapshots keep the
 persona's name and UID/GID in `env/persona-identities`, which holds no data.
 
-Deleting a persona's data on the Pi, including secure delete and crypto-erase,
-waits for re-authentication in the console
-([#362](https://github.com/jimbobsyouruncle/haven/issues/362)).
+The console's **Delete** (see [Delete a persona or an archive](#delete-a-persona-or-an-archive))
+removes the data on the Pi only. It never touches backups, so run the steps above afterwards if the
+data must leave them too. As a root-only command line equivalent, `sudo scripts/persona-delete.sh
+--archive NAME [--secure]` or `--persona NAME [--secure]` does the same as the console job.
 
 ## Backups and recovery
 
