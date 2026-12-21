@@ -8,8 +8,9 @@
 # persona and moves data without copying it), then deletes the archive it just
 # made. If the archive step fails, nothing is deleted. The target is always a
 # direct child of ${HAVEN_DATA_DIR}/persona-archive/. Every check runs before
-# anything is touched: no symlink, special file, hard link, mount point or
-# other filesystem anywhere in the tree, and no .archiving marker.
+# anything is touched: no device file, hard link to a file outside the archive,
+# mount point or other filesystem anywhere in the tree, and no .archiving
+# marker. Symlinks, sockets and FIFOs are unlinked, never followed.
 #
 # An encrypted archive (key file or fscrypt policy) is crypto-erased by
 # persona-keys.py erase-archive (ADR-0011 "Delete"). Plain delete of an
@@ -123,14 +124,21 @@ data_dev="$(stat -c '%d' -- "$data")"
 require_unmounted "$target"
 ! exists "$target/.archiving" || die "The archive is still being written. Finish or resume the archive first."
 
-# The whole tree, before anything is touched.
-[[ -z "$(find -P "$target" ! -type d ! -type f -print -quit)" ]] ||
-  die "The archive holds a symlink or a special file. Nothing was deleted."
-[[ -z "$(find -P "$target" -type f -links +1 -print -quit)" ]] ||
-  die "The archive holds a hard-linked file. Nothing was deleted."
+# The whole tree, before anything is touched. Symlinks, sockets and FIFOs are
+# normal in persona data (Python venvs, node_modules/.bin, app sockets). They
+# are only unlinked, never followed: rm -r, the key tool and shred (regular
+# files only) do not follow them, so a symlink cannot reach outside the archive.
+[[ -z "$(find -P "$target" \( -type b -o -type c \) -print -quit)" ]] ||
+  die "The archive holds a device file. Nothing was deleted."
 while IFS= read -r -d '' dir; do require_unmounted "$dir"; done < <(find -P "$target" -type d -print0)
 [[ "$(find -P "$target" -printf '%D\n' | sort -u)" == "$data_dev" ]] ||
   die "The archive crosses a filesystem boundary. Nothing was deleted."
+# A hard link is allowed only when every name of that file is inside the
+# archive, so shred can never overwrite a file that lives on elsewhere.
+# Columns: names found in the archive, inode, link count.
+[[ -z "$(find -P "$target" -type f -links +1 -printf '%i %n\n' | sort | uniq -c |
+  awk '$1 != $3 { print; exit }')" ]] ||
+  die "The archive holds a file hard-linked from outside it. Nothing was deleted."
 
 # Encrypted: crypto-erase (key removed first, then the ciphertext tree, then fstrim).
 erase=none
