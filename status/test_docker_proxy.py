@@ -226,14 +226,18 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
 
     def test_prepare_refuses_open_directory_and_non_socket(self):
-        with tempfile.TemporaryDirectory(prefix="dpx-") as d:
-            os.chmod(d, 0o755)
+        with tempfile.TemporaryDirectory(prefix="dpx-") as base:
+            old = os.umask(0)
+            try:
+                os.mkdir(os.path.join(base, "open"), 0o755)
+                os.mkdir(os.path.join(base, "closed"), 0o700)
+            finally:
+                os.umask(old)
             with self.assertRaises(RuntimeError):
-                proxy.prepare(os.path.join(d, "docker.sock"))
-            os.chmod(d, 0o700)
-            Path(d, "docker.sock").write_text("x")
+                proxy.prepare(os.path.join(base, "open", "docker.sock"))
+            Path(base, "closed", "docker.sock").write_text("x")
             with self.assertRaises(RuntimeError):
-                proxy.prepare(os.path.join(d, "docker.sock"))
+                proxy.prepare(os.path.join(base, "closed", "docker.sock"))
 
     def test_source_has_no_write_verb_or_exec(self):
         text = (ROOT / "docker_proxy.py").read_text()
