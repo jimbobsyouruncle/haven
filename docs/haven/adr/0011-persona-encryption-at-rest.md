@@ -161,6 +161,20 @@ Data written in plaintext before the migration may still survive in flash
 cells. Migration protects everything written afterwards. It cannot crypto-erase
 the plaintext history. Doctor and the command output say so.
 
+### Console-run steps (owner decision 2026-12-20, #490)
+
+The migration and the host marker may also be run from the admin console
+([ADR-0009](0009-web-admin-console.md#persona-encryption-from-the-console)), in
+addition to the owner-run commands above: `enable_persona_encryption` creates
+the marker, `encrypt_persona` runs `persona-encrypt.sh PERSONA`, and
+`remove_persona_plaintext` runs `persona-encrypt.sh PERSONA --remove-plaintext`,
+which deletes only the persona's `<persona>_data.plaintext` after the persona is
+encrypted and `--check` passes. The console never removes the marker.
+`tune2fs -O encrypt` and programming the OTP key **stay owner-only host steps,
+never run by the agent**: the console shows their state and the written
+instructions only. Password re-entry is not required for these operations
+(#492).
+
 ### Delete (#388)
 
 #388's delete applies only to a disabled persona, so its containers are already
