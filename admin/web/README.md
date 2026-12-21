@@ -195,7 +195,8 @@ style attribute is used.
   shows only **Re-enable**, with the apps to start (`enable_persona`).
   Only **Delete** (below) deletes data. Restarting an app and app logs are
   not in the console yet.
-- **Archive (#388).** A disabled persona also shows **Archive persona**. Its
+- **Archive (#388, #518).** Any persona shows **Archive persona**; for a running one the confirmation
+  says its apps stop first, in the same job, and a failed stop leaves it as it was. Its
   confirmation page (a `GET` that changes nothing) says what is removed and
   moved, that no persona data is deleted, and that backups still hold the
   data for up to about six months, with a link to the owner-only restore and
