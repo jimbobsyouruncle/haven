@@ -6,7 +6,7 @@ The owner's browser console from
 [#349](https://github.com/jimbobsyouruncle/haven/issues/349),
 [#350](https://github.com/jimbobsyouruncle/haven/issues/350) and
 [#388](https://github.com/jimbobsyouruncle/haven/issues/388): a persona
-status page, persona switcher, forms to create a persona, change its apps or
+status page, personas table, persona pages, hub, forms to create a persona, change its apps or
 internet setting, disable and re-enable it or one of its apps, archive a
 disabled persona, and a job view. The #350 and #388 changes are not deployed
 or verified on a host yet.
@@ -87,11 +87,13 @@ or verified on a host yet.
 
 Every page sits in one shell (#438): a skip-to-content link first, a dark
 sidebar (Haven brand, Status, Personas with one item per persona, Create
-persona, Archived personas, Shared services, System health), a top bar with the page title and
+persona, Archived personas, Hub, System health), a top bar with the page title and
 the `admin.<TLS_DOMAIN>` host, and a content area with a page header. The
 sidebar item for the current page has `aria-current="page"`: Status on `/` and
-`/status`, Personas on `/personas`, System health on `/system` and doctor jobs. Pages about one persona
-(its job, confirmation pages) mark that persona's item `aria-current="true"`.
+`/status`, Personas on `/personas`, Create persona on `/create`, Archived personas on
+`/archives`, Hub on `/hub`, System health on `/system` and doctor jobs. The persona page
+(`/persona?name=...`), and pages about one persona (its job, confirmation pages), mark that
+persona's sub-item `aria-current="true"`.
 Persona names in the sidebar come only from the agent's `list` (validated
 names, HTML-escaped); each page makes one extra read-only `list` call for it,
 and an agent failure just leaves the persona items out. On screens narrower
@@ -102,14 +104,17 @@ radius are CSS custom properties, light and dark by the system setting. The
 icons are inline SVG defined once in `ICONS`. No new CSP source, script or
 style attribute is used.
 
-- **Persona switcher.** Choose a persona to get one tile per routed app,
-  linking to `https://<persona>-<app>.<TLS_DOMAIN>/`. The `haven_auth` cookie
-  covers subdomains, so no second login is needed. Each tile shows the
-  container state from the agent and a live check from the browser (a
-  `no-cors` request: it proves only that the route answers). Apps without a
-  browser route get a note. The last choice is remembered in the
-  `haven_admin_persona` cookie (`Secure`, `HttpOnly`, `SameSite=Lax`). It
-  holds only a persona name and is ignored unless the agent lists that persona.
+- **Persona page (#477).** `GET /persona?name=<name>` shows only that persona: one tile per
+  routed app, linking to `https://<persona>-<app>.<TLS_DOMAIN>/` (the `haven_auth` cookie covers
+  subdomains, so no second login is needed), the container state from the agent, a live check
+  from the browser (a `no-cors` request: it proves only that the route answers), a note for
+  apps without a browser route, the FileBrowser password controls and the change forms. It is
+  reached from a name in the Personas table or the sidebar sub-list. `name` must match the
+  persona name rule exactly once: a missing, repeated or malformed `name` gives a 400 page,
+  and a valid name the agent does not list gives a 404 "not found" page. Neither echoes the
+  value. Old `/?persona=<name>` and `/personas?persona=<name>` links answer 303 to this page.
+  The `haven_admin_persona` last-selected cookie is **dropped**: routing no longer needs it,
+  and the console no longer sets or reads it (an existing one is ignored).
 - **Status (#440).** `GET /` and `GET /status` show what `status.<TLS_DOMAIN>`
   shows, in the console's own look: the overall banner, services with their
   response times, system checks, scheduled jobs with staleness, recent errors,
@@ -139,25 +144,32 @@ style attribute is used.
     it chooses, masked line by line again. The bundle holds the same sections
     the page shows, nothing else. If the service fails, the Status page shows the reason
     (HTTP 502). The status service's own page at `status.<TLS_DOMAIN>` is unchanged
-    (#479 reduces it to an API afterwards). `GET /?persona=...` from old
-    bookmarks redirects to `/personas?persona=...`.
-- **Personas.** `/personas` is the old dashboard, unchanged (until #477 splits
-  it): the switcher, every persona with its apps, internet setting, container
-  state, backup coverage and last apply result, the create form and shared
-  links. The last apply result is the agent's newest in-memory job, so it is
-  empty after an agent restart.
-- **Shared services.** Open WebUI, Hermes, Canvas, Status and the hub.
-- **Create a persona.** Name, apps from the reviewed catalog and internet on
-  or off. The browser checks the name as you type (format, reserved and
-  existing names). The server checks it again.
-  **Start with Hermes** (`/personas?with=hermes`) preselects Hermes with internet on;
+    (#479 reduces it to an API afterwards). Old dashboard bookmarks redirect: see
+    the persona page and Create page entries.
+- **Personas (#477).** `GET /personas` is the table: for each persona its name (a link to its
+  persona page), apps, internet setting, container state, backup coverage and last apply
+  result, after a first, empty column kept for the checkboxes #478 adds. The last apply result
+  is the agent's newest in-memory job, so it is empty after an agent restart. One agent `list`
+  call a page.
+- **Hub (#477).** `GET /hub` lists every service the owner can open: a **Shared services**
+  section (Open WebUI, Hermes, Canvas, and a Status tile that opens the console's own Status
+  page) and one section per persona from the agent's `list`: each routed app as a link tile
+  with its container state. A disabled persona shows "disabled, no apps running" and a link to
+  its page. Entries with an error or an invalid name are skipped, not echoed. With no personas
+  it links to Create persona. One `list` call a page.
+- **Create a persona.** `GET /create` shows only the create form: name, apps from the
+  reviewed catalog and internet on or off. The browser checks the name as you type (format,
+  reserved and existing names). The server checks it again. A failed create shows this page
+  again with the reason; a finished one links its job page to the new persona page.
+  **Start with Hermes** (`/create?with=hermes`) preselects Hermes with internet on;
   ticking Hermes in the browser does the same. Hermes with internet off is
   allowed, but the console warns on the form, the result page and the
   persona page's internet button, because it then cannot reach any model
-  provider or the host's Ollama (#386).
-- **Change a persona.** For the selected enabled persona: tick its apps and
+  provider or the host's Ollama (#386). `/?with=hermes` and `/personas?with=hermes`
+  redirect (303) here.
+- **Change a persona.** On the persona page, for an enabled persona: tick its apps and
   apply, or turn internet off or on.
-- **Disable and re-enable (#350).** For the selected enabled persona, each
+- **Disable and re-enable (#350).** On the persona page, for an enabled persona, each
   app has **Disable** and each catalog app it lacks has **Enable**. These
   send `set_apps` with the persona's current list (read from the agent's
   `status` just before) minus or plus that one app. The last app cannot be
