@@ -102,10 +102,23 @@ metadata, is listed under [limits](#what-this-does-not-protect).
 
 ### Provisioning
 
-- **Host switch.** Encryption is off until the owner has completed the host
-  steps and creates the root-owned marker `/etc/haven/persona-encryption`.
-  Until then provisioning is unchanged, and doctor reports each persona as
-  unencrypted.
+- **Host precondition.** *Amended 2026-12-21 (owner request on
+  [#504](https://github.com/jimbobsyouruncle/haven/issues/504)): encryption is
+  mandatory for every new persona.* The root-owned marker
+  `/etc/haven/persona-encryption` is no longer an opt-in switch. It is a
+  precondition for creating a persona, created by the owner after the host
+  steps. Without it, `provision-persona.sh` refuses to create a persona whose
+  `<persona>_data` does not exist yet, before it creates anything (no account,
+  reservation, directory, key or network change), and the console's Create page
+  and `create_persona` operation refuse too. No flag, environment variable or
+  console option creates a plaintext persona. The one exception is the
+  existing test-fixture relocation (`HAVEN_PERSONA_ENCRYPTION_TEST=1`), which
+  exists only for tests on filesystems without ext4 encryption and is ignored
+  otherwise. Existing personas, plaintext or encrypted, are unchanged:
+  `--check`, reconcile and boot start still work. **Rehydrate is not create:**
+  restoring a plaintext archive still brings back its data (refusing would
+  strand old archives); the persona then shows as unencrypted with the
+  Encrypt action. Doctor warns while the marker is missing.
 - With the marker present, `provision-persona.sh` creates every **new**
   `<persona>_data` as an empty `root:root` `0700` directory, generates and wraps
   the key, writes the key file, adds the key, sets the v2 policy on the empty
@@ -360,6 +373,8 @@ one explicitly on 2026-12-18, during the pre-PR security review for #389:
 2. **Fail-closed host switch: approved.** Once `/etc/haven/persona-encryption`
    exists, new personas are always encrypted. Provisioning fails rather than
    creating plaintext.
+   *Amended 2026-12-21 (#504, owner request): the refusal also applies when the
+   marker is missing. Encryption is mandatory for every new persona.*
 3. **Residual risks: accepted as written** under
    [limits](#what-this-does-not-protect), including the whole-device case for
    deleted personas and the unencrypted Docker layers, logs, swap and core
