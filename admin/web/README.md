@@ -205,18 +205,19 @@ style attribute is used.
   `persona-archive.sh <persona>`. When the job succeeds the persona is gone
   from the Personas page and appears under Archived personas. There is no backup
   removal in the console.
-- **Delete and secure delete (#410).** A persona's page (enabled or disabled) shows **Delete
+- **Delete (#410, every delete is a secure delete since #505).** A persona's page (enabled or disabled) shows **Delete
   persona**, and each archive row shows **Delete permanently**. Each opens a confirmation page
   (`GET /delete?persona=NAME`, `GET /delete-archive?archive=NAME`; they change nothing) with the
-  backup and flash-storage caveats, a Delete or Secure delete choice and the typed name. The
+  backup and flash-storage caveats, what the delete will do (crypto-erase for an encrypted persona or
+  archive; overwrite, remove and trim for an unencrypted one) and the typed name. There is no mode choice. The
   `POST` (`/delete`, `/delete-archive`) needs the exact Origin, the CSRF token, `confirm=yes`,
-  `mode` and the typed name, and sends `delete_persona` with `secure`; the agent checks the name
+  and the typed name (a `mode` field is refused), and sends `delete_persona` with no mode; the agent checks the name
   again. No password re-entry (#492). The job runs only `persona-delete.sh`, and its page repeats
   the caveats. Backups are never touched.
 - **Bulk disable and archive (#478).** The Personas table is a plain `GET` form to `/bulk`: a
   checkbox in each valid row, a script-revealed select-all, and **Disable**, **Archive** and
-  **Delete** (#410, with one typed name per persona and one Delete or Secure delete choice for the
-  batch, posted to `/bulk-delete`). `GET /bulk?action=disable|archive|delete&persona=...` changes
+  **Delete** (#410, with one typed name per persona and no mode choice,
+  posted to `/bulk-delete`). `GET /bulk?action=disable|archive|delete&persona=...` changes
   nothing: it refuses a hostile, duplicate, empty or over-20 selection, re-checks each name against
   the agent's `list`, drops unknown personas (and, for archive, enabled ones; for disable, already
   disabled ones) with a note, and asks for one typed name per persona on archive and delete. No password

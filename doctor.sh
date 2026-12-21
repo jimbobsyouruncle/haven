@@ -1780,7 +1780,7 @@ if (( ${#PERSONA_FILES[@]} )); then
            "Review it as the owner. Doctor does not read or remove it."
     elif [[ -d "$PE_ASIDE" ]]; then
       warn "Persona ${PN} has a leftover plaintext directory from its encryption migration" \
-           "After confirming the persona works, remove it as root: sudo rm -rf --one-file-system -- $(printf '%q' "$PE_ASIDE")"
+           "After confirming the persona works, remove it (overwrite, remove, fstrim) as root: sudo ${SCRIPT_DIR}/scripts/persona-encrypt.sh ${PN} --remove-plaintext"
     fi
     if [[ ! -d "$PE_DIR" ]]; then
       info "Persona ${PN}: no data directory yet; encryption state not checked."

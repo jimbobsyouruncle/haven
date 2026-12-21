@@ -2153,7 +2153,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assert_page_safe(headers, body)
         self.assertIn("permanently deletes", body)
-        self.assertIn("plain delete, not a crypto-erase", body)
+        self.assertIn("not a guarantee", body)
         self.assertIn("survive in flash cells", body)
         self.assertIn("Backups also hold", body)
         self.assertIn('action="/remove-plaintext"', body)
@@ -2301,7 +2301,7 @@ class ConsoleTests(unittest.TestCase):
         self.job("succeeded", steps("remove_plaintext", "succeeded", ["persona alpha: plaintext copy removed"]),
                  op="remove_persona_plaintext", name="alpha", message="Completed.")
         _, _, body = self.get(f"/job?id={JOB}")
-        self.assertIn("plain delete, not a crypto-erase", body)
+        self.assertIn("not a guarantee", body)
         self.assertIn("Back to Encryption", body)
         self.assertNotIn("status", [r["op"] for r in self.agent.requests])
         self.job("succeeded", steps("marker", "succeeded", []), op="enable_persona_encryption", name=None,
@@ -2344,18 +2344,41 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
         self.assertIn("Delete one permanently?", body)
         self.assertIn('action="/delete"', body)
-        self.assertIn('name="mode" value="delete" checked', body)
-        self.assertIn('name="mode" value="secure"', body)
+        self.assertNotIn('name="mode"', body)  # no mode choice (#505)
+        self.assertNotIn("Secure delete", body)
         self.assertIn('name="typed"', body)
         self.assertIn("cannot be undone from the Pi", body)
         self.assertIn("Backups still hold this data", body)
-        self.assertIn("not a guarantee", body)
+        self.assertIn("only crypto-erase is a guarantee", body)
+        # The encryption state is unknown here, so both effects are stated.
+        self.assertIn("An encrypted persona or archive is crypto-erased", body)
         self.assertNotIn("is running", body)
         self.assertEqual(self.writes(), [])
         self.agent.replies["status"] = {"ok": True, "result": persona("live")}
         _, _, body = self.get("/delete?persona=live")
         self.assertIn("This persona is running.", body)
         self.assertIn("If that fails, nothing is deleted.", body)
+        self.assertEqual(self.writes(), [])
+
+    def test_delete_confirmation_states_the_effect_for_the_encryption_state(self):
+        # #505: every delete is a secure delete; the page says which kind for this persona.
+        self.bulk_agent()
+        self.agent.replies["encryption_status"] = {"ok": True, "result": {
+            "ready": True, "host": {"cryptography": True, "boot_units": True, "filesystem": True,
+                                    "device_key": True, "marker": "present"},
+            "personas": [self.enc("one", "encrypted"), self.enc("two", "unencrypted"), self.enc("live", "locked")]}}
+        self.agent.replies["status"] = {"ok": True, "result": persona("one", apps=())}
+        _, _, body = self.get("/delete?persona=one")
+        self.assertIn("It is encrypted, so its key is destroyed first (crypto-erase)", body)
+        self.assertNotIn("every file is overwritten once", body)
+        self.agent.replies["status"] = {"ok": True, "result": persona("two", apps=())}
+        _, _, body = self.get("/delete?persona=two")
+        self.assertIn("It is not encrypted, so every file is overwritten once", body)
+        self.assertNotIn("crypto-erase) and", body)
+        self.agent.replies["status"] = {"ok": True, "result": persona("live", apps=())}
+        _, _, body = self.get("/delete?persona=live")  # locked: say both
+        self.assertIn("An encrypted persona or archive is crypto-erased", body)
+        self.assertNotIn('name="mode"', body)
         self.assertEqual(self.writes(), [])
 
     def test_delete_confirmation_refuses_bad_names(self):
@@ -2371,33 +2394,32 @@ class ConsoleTests(unittest.TestCase):
 
     def test_delete_post_sends_one_validated_request(self):
         self.bulk_agent()
-        for mode, secure in (("delete", False), ("secure", True)):
-            status, headers, _ = self.post("/delete", [("persona", "live"), ("confirm", "yes"), ("typed", "live"),
-                                                       ("mode", mode)])
-            self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
-            self.assertEqual(self.writes()[-1], {"op": "delete_persona", "persona": "live", "confirm": "live",
-                                                 "secure": secure, "client": "192.0.2.7"})
+        status, headers, _ = self.post("/delete", [("persona", "live"), ("confirm", "yes"), ("typed", "live")])
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        self.assertEqual(self.writes()[-1], {"op": "delete_persona", "persona": "live", "confirm": "live",
+                                             "client": "192.0.2.7"})
         self.assertNotIn("reauth_until", self.writes()[-1])
 
     def test_delete_post_refuses_a_wrong_name_mode_or_field_before_the_agent(self):
         self.bulk_agent()
-        good = [("persona", "live"), ("confirm", "yes"), ("typed", "live"), ("mode", "delete")]
+        good = [("persona", "live"), ("confirm", "yes"), ("typed", "live")]
         cases = {
-            "mistyped": [("persona", "live"), ("confirm", "yes"), ("typed", "liv"), ("mode", "delete")],
-            "case": [("persona", "live"), ("confirm", "yes"), ("typed", "Live"), ("mode", "delete")],
-            "empty typed": [("persona", "live"), ("confirm", "yes"), ("typed", ""), ("mode", "delete")],
-            "other persona's name": [("persona", "live"), ("confirm", "yes"), ("typed", "one"), ("mode", "delete")],
-            "no typed": [("persona", "live"), ("confirm", "yes"), ("mode", "delete")],
-            "no confirm": [("persona", "live"), ("typed", "live"), ("mode", "delete")],
-            "confirm no": [("persona", "live"), ("confirm", "no"), ("typed", "live"), ("mode", "delete")],
-            "no mode": [("persona", "live"), ("confirm", "yes"), ("typed", "live")],
-            "bad mode": [("persona", "live"), ("confirm", "yes"), ("typed", "live"), ("mode", "rm -rf")],
-            "empty mode": [("persona", "live"), ("confirm", "yes"), ("typed", "live"), ("mode", "")],
-            "repeated mode": good + [("mode", "secure")],
-            "path": [("persona", "../live"), ("confirm", "yes"), ("typed", "../live"), ("mode", "delete")],
-            "reserved": [("persona", "hermes"), ("confirm", "yes"), ("typed", "hermes"), ("mode", "delete")],
-            "canvas": [("persona", "canvas"), ("confirm", "yes"), ("typed", "canvas"), ("mode", "delete")],
-            "hostile": [("persona", HOSTILE), ("confirm", "yes"), ("typed", HOSTILE), ("mode", "delete")],
+            "mistyped": [("persona", "live"), ("confirm", "yes"), ("typed", "liv")],
+            "case": [("persona", "live"), ("confirm", "yes"), ("typed", "Live")],
+            "empty typed": [("persona", "live"), ("confirm", "yes"), ("typed", "")],
+            "other persona's name": [("persona", "live"), ("confirm", "yes"), ("typed", "one")],
+            "no typed": [("persona", "live"), ("confirm", "yes")],
+            "no confirm": [("persona", "live"), ("typed", "live")],
+            "confirm no": [("persona", "live"), ("confirm", "no"), ("typed", "live")],
+            # No mode exists (#505): any mode, even the old "delete", is an unexpected field.
+            "old plain mode": good + [("mode", "delete")],
+            "secure mode": good + [("mode", "secure")],
+            "bad mode": good + [("mode", "rm -rf")],
+            "empty mode": good + [("mode", "")],
+            "path": [("persona", "../live"), ("confirm", "yes"), ("typed", "../live")],
+            "reserved": [("persona", "hermes"), ("confirm", "yes"), ("typed", "hermes")],
+            "canvas": [("persona", "canvas"), ("confirm", "yes"), ("typed", "canvas")],
+            "hostile": [("persona", HOSTILE), ("confirm", "yes"), ("typed", HOSTILE)],
             "extra field": good + [("secure", "true")],
             "archive field": good + [("archive", "live-20261219T120000Z")],
         }
@@ -2411,10 +2433,9 @@ class ConsoleTests(unittest.TestCase):
     def test_delete_posts_refuse_cross_origin_and_csrf_before_the_agent(self):
         self.bulk_agent()
         self.archives_agent(self.listed())
-        forms = {"/delete": [("persona", "live"), ("confirm", "yes"), ("typed", "live"), ("mode", "secure")],
-                 "/delete-archive": [("archive", self.RESTORE_NAME), ("confirm", "yes"), ("typed", self.RESTORE_NAME),
-                                     ("mode", "secure")],
-                 "/bulk-delete": self.bulk_fields(extra=[("mode", "secure")])}
+        forms = {"/delete": [("persona", "live"), ("confirm", "yes"), ("typed", "live")],
+                 "/delete-archive": [("archive", self.RESTORE_NAME), ("confirm", "yes"), ("typed", self.RESTORE_NAME)],
+                 "/bulk-delete": self.bulk_fields()}
         for path, fields in forms.items():
             for kwargs in (dict(origin=None), dict(origin="https://live-files.example.test"), dict(origin="null"),
                            dict(token="u" * 43), dict(token=None), dict(cookie=""),
@@ -2430,20 +2451,26 @@ class ConsoleTests(unittest.TestCase):
         status, headers, body = self.get(f"/delete-archive?archive={self.RESTORE_NAME}")
         self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
         self.assertIn(f"Delete the archive {self.RESTORE_NAME} permanently?", body)
-        self.assertIn("It is encrypted: its key is destroyed first", body)
+        self.assertIn("It is encrypted, so its key is destroyed first (crypto-erase)", body)
+        self.assertNotIn('name="mode"', body)
         self.assertIn('action="/delete-archive"', body)
         self.assertIn("cannot be undone from the Pi", body)
         _, _, body = self.get("/delete-archive?archive=work-20261101T010203Z")
-        self.assertIn("It is not encrypted", body)
+        self.assertIn("every file is overwritten once, the tree is removed, and the filesystem is trimmed", body)
+        self.assertNotIn('name="mode"', body)
         self.assertEqual(self.writes(), [])
         self.agent.replies["delete_persona"] = {"ok": True, "result": {"job": JOB}}
-        for mode, secure in (("delete", False), ("secure", True)):
-            status, headers, _ = self.post("/delete-archive", [("archive", self.RESTORE_NAME), ("confirm", "yes"),
-                                                               ("typed", self.RESTORE_NAME), ("mode", mode)])
-            self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
-            self.assertEqual(self.writes()[-1], {"op": "delete_persona", "archive": self.RESTORE_NAME,
-                                                 "confirm_archive": self.RESTORE_NAME, "secure": secure,
-                                                 "client": "192.0.2.7"})
+        status, headers, _ = self.post("/delete-archive", [("archive", self.RESTORE_NAME), ("confirm", "yes"),
+                                                           ("typed", self.RESTORE_NAME)])
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        self.assertEqual(self.writes()[-1], {"op": "delete_persona", "archive": self.RESTORE_NAME,
+                                             "confirm_archive": self.RESTORE_NAME, "client": "192.0.2.7"})
+        # A mode is refused before the agent, whatever its value.
+        for mode in ("delete", "secure", ""):
+            self.agent.requests.clear()
+            status, _, _ = self.post("/delete-archive", [("archive", self.RESTORE_NAME), ("confirm", "yes"),
+                                                         ("typed", self.RESTORE_NAME), ("mode", mode)])
+            self.assertEqual((status, self.writes()), (400, []), mode)
 
     def test_delete_archive_refuses_unknown_names_and_wrong_typed_names(self):
         self.archives_agent(self.listed())
@@ -2456,12 +2483,11 @@ class ConsoleTests(unittest.TestCase):
                 self.assertNotIn(HOSTILE, body)
         name = self.RESTORE_NAME
         for typed in ("", "test", name.upper(), name + " ", "other-20261219T120000Z"):
-            status, _, _ = self.post("/delete-archive", [("archive", name), ("confirm", "yes"), ("typed", typed),
-                                                         ("mode", "delete")])
+            status, _, _ = self.post("/delete-archive", [("archive", name), ("confirm", "yes"), ("typed", typed)])
             self.assertEqual(status, 400, typed)
         for archive in ("../" + name, name + "/x", "hermes-20261219T120000Z", "canvas-20261219T120000Z"):
             status, _, _ = self.post("/delete-archive", [("archive", archive), ("confirm", "yes"),
-                                                         ("typed", archive), ("mode", "delete")])
+                                                         ("typed", archive)])
             self.assertEqual(status, 400, archive)
         self.assertEqual(self.writes(), [])
 
@@ -2476,29 +2502,29 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(body.count('name="typed.'), 2)
         self.assertIn("ghost was not found, so it was left out.", body)
         self.assertIn("Running personas are stopped first</strong> (live)", body)
-        self.assertIn('name="mode" value="secure"', body)
+        self.assertNotIn('name="mode"', body)
         self.assertIn("Delete 2 personas permanently?", body)
         self.assertEqual(self.writes(), [])
-        fields = self.bulk_fields(["one", "live"], extra=[("mode", "secure")])
+        fields = self.bulk_fields(["one", "live"])
         status, headers, _ = self.post("/bulk-delete", fields)
         self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
-        self.assertEqual(self.writes(), [{"op": "delete_persona", "personas": ["one", "live"], "secure": True,
+        self.assertEqual(self.writes(), [{"op": "delete_persona", "personas": ["one", "live"],
                                           "confirms": ["one", "live"], "client": "192.0.2.7"}])
 
     def test_bulk_delete_one_mistyped_name_refuses_the_whole_batch(self):
         self.bulk_agent()
-        fields = self.bulk_fields(typed=[("typed.one", "one"), ("typed.two", "twp")], extra=[("mode", "delete")])
+        fields = self.bulk_fields(typed=[("typed.one", "one"), ("typed.two", "twp")])
         status, _, body = self.post("/bulk-delete", fields)
         self.assertEqual(status, 400)
         self.assertIn("nothing was deleted", body)
         self.assertIn("Check: two.", body)
         self.assertNotIn("twp", body)
-        for extra in ([], [("mode", "")], [("mode", "shred")], [("mode", "delete"), ("mode", "secure")]):
+        # No mode exists (#505): any mode field is an unexpected field and refused.
+        for extra in ([("mode", "")], [("mode", "shred")], [("mode", "delete")], [("mode", "secure")],
+                      [("mode", "delete"), ("mode", "secure")]):
             self.assertEqual(self.post("/bulk-delete", self.bulk_fields(extra=extra))[0], 400, extra)
-        self.assertEqual(self.post("/bulk-delete", self.bulk_fields(["one", "one"], typed=[("typed.one", "one")],
-                                                                     extra=[("mode", "delete")]))[0], 400)
-        self.assertEqual(self.post("/bulk-delete", self.bulk_fields(["../one"], typed=[("typed.../one", "../one")],
-                                                                     extra=[("mode", "delete")]))[0], 400)
+        self.assertEqual(self.post("/bulk-delete", self.bulk_fields(["one", "one"], typed=[("typed.one", "one")]))[0], 400)
+        self.assertEqual(self.post("/bulk-delete", self.bulk_fields(["../one"], typed=[("typed.../one", "../one")]))[0], 400)
         self.assertEqual(self.writes(), [])
 
     def test_delete_job_pages_show_the_caveats_and_offer_no_app_links(self):
@@ -2507,7 +2533,7 @@ class ConsoleTests(unittest.TestCase):
             status, _, body = self.get(f"/job?id={JOB}")
             self.assertEqual(status, 200)
             self.assertIn("Backups still hold this data", body)
-            self.assertIn("not a guarantee", body)
+            self.assertIn("only crypto-erase is a guarantee", body)
             self.assertIn('href="/personas"', body)
             self.assertNotIn("Open test", body)
         self.assertNotIn("status", [r["op"] for r in self.agent.requests])

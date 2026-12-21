@@ -84,9 +84,9 @@ FORMS = {
     # so by the owner's decision it needs no password re-entry.
     "/restore": ("restore_persona", frozenset({"csrf", "archive", "confirm"})),
     # Delete a persona, or an archive (#410). Posted only from their confirmation pages. "typed" is the
-    # name the owner typed again, "mode" is delete or secure. No password re-entry (owner decision, #492).
-    "/delete": ("delete_persona", frozenset({"csrf", "persona", "confirm", "typed", "mode"})),
-    "/delete-archive": ("delete_persona", frozenset({"csrf", "archive", "confirm", "typed", "mode"})),
+    # name the owner typed again. There is no mode: every delete is a secure delete (#505). No password re-entry (owner decision, #492).
+    "/delete": ("delete_persona", frozenset({"csrf", "persona", "confirm", "typed"})),
+    "/delete-archive": ("delete_persona", frozenset({"csrf", "archive", "confirm", "typed"})),
     # A read: starts one doctor.sh run as a job. No persona, no field but the token.
     "/doctor": ("doctor", frozenset({"csrf"})),
     # Persona encryption (#490). Each is posted only from its confirmation page with the phrase
@@ -100,21 +100,30 @@ FORMS = {
 # also sends one "typed.<persona>" field per persona. No password re-entry (owner decision, #492).
 FORMS["/bulk-disable"] = ("disable_persona", frozenset({"csrf", "persona", "confirm"}))
 FORMS["/bulk-archive"] = ("archive_persona", frozenset({"csrf", "persona", "confirm"}))
-# Bulk delete (#410): one typed name per persona like archive, and the mode once for the batch.
-FORMS["/bulk-delete"] = ("delete_persona", frozenset({"csrf", "persona", "confirm", "mode"}))
+# Bulk delete (#410): one typed name per persona like archive. No mode (#505).
+FORMS["/bulk-delete"] = ("delete_persona", frozenset({"csrf", "persona", "confirm"}))
 BULK_PATHS = ("/bulk-disable", "/bulk-archive", "/bulk-delete")
 BULK_ACTIONS = {"disable": "/bulk-disable", "archive": "/bulk-archive", "delete": "/bulk-delete"}
 BULK_TYPED = ("/bulk-archive", "/bulk-delete")
-DELETE_MODES = ("delete", "secure")
 # The agent's two sentences every delete page and job shows (ADR-0009 "Deleting a persona or an archive").
 DELETE_CAVEATS = ("<p><strong>Delete cannot be undone from the Pi.</strong> Backups still hold this data until "
                   "their retention expires, about six months. Removing it from backups is an owner step on the "
                   f'host: see <a href="{html.escape(ARCHIVE_GUIDE)}" target="_blank" rel="noopener noreferrer">Archive or '
                   "restore a persona</a> in the persona guide.</p>"
-                  "<p><strong>Secure delete on flash storage is not a guarantee.</strong> Overwriting files and "
+                  "<p><strong>On flash storage only crypto-erase is a guarantee.</strong> Overwriting files and "
                   "trimming the filesystem cannot reach cells that wear levelling has already moved. Only an "
                   "encrypted persona is crypto-erased (its key is destroyed), and that covers this Pi, not the "
                   "backups.</p>")
+# What every delete does, by the persona's or archive's encryption state (#505). Always a secure delete.
+DELETE_EFFECT = {
+    "encrypted": "<p>It is encrypted, so its key is destroyed first (crypto-erase) and what is left cannot be "
+                 "read. The remaining files are then removed.</p>",
+    "unencrypted": "<p>It is not encrypted, so every file is overwritten once, the tree is removed, and the "
+                   "filesystem is trimmed. That is a best effort on flash, not a guarantee.</p>",
+    None: "<p>An encrypted persona or archive is crypto-erased: its key is destroyed first. An unencrypted one has "
+          "every file overwritten once, the tree removed and the filesystem trimmed, which is a best effort on "
+          "flash, not a guarantee.</p>",
+}
 ENCRYPTION_PATHS = ("/encryption-enable", "/encrypt", "/remove-plaintext")
 ENCRYPTION_OPS = ("enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext")
 # Their jobs have no app links: turn-on has no persona, and remove-plaintext starts nothing.
@@ -248,13 +257,6 @@ def valid_archive(value):
     return value
 
 
-def valid_mode(value):
-    """True for secure delete, False for delete; or FormError."""
-    if value not in DELETE_MODES:
-        raise FormError("Choose Delete or Secure delete.")
-    return value == "secure"
-
-
 def valid_apps(values, catalog):
     if not values:
         raise FormError("Pick at least one app. Disabling a persona is a separate step.")
@@ -322,8 +324,6 @@ def build_bulk_request(path, fields):
     if one(fields, "confirm") != "yes":
         raise FormError("Confirm the change on its confirmation page.")
     request = {"op": FORMS[path][0], "personas": names}
-    if path == "/bulk-delete":
-        request["secure"] = valid_mode(one(fields, "mode"))
     if typed_names:
         # Never echo what was typed; name only the personas whose field is wrong.
         wrong = [name for name in names if fields.get(f"typed.{name}") != [name]]
@@ -382,8 +382,6 @@ def build_request(path, fields, catalog, current=None):
                         "/delete": "delete it"}.get(path, "archive it")
                 raise FormError(f"The name you typed does not match. Type the persona's name exactly to {what}.")
             request["confirm"] = request["persona"]
-    if "mode" in allowed:
-        request["secure"] = valid_mode(one(fields, "mode"))
     if "app" in allowed:
         request["apps"] = changed_apps(path, one(fields, "app"), catalog, current or [])
     if "apps" in allowed:
@@ -745,17 +743,7 @@ def render_confirm(domain, path, persona, app, csrf, nav=()):
                 heading="Confirm", active="persona", personas=nav, selected=persona)
 
 
-def mode_choices():
-    """The delete-or-secure choice. Plain delete is the default; secure is an explicit extra."""
-    return ('<fieldset><legend>How to delete</legend>'
-            '<p><label><input type="radio" name="mode" value="delete" checked> <strong>Delete</strong>: '
-            'remove the data. An encrypted persona is crypto-erased.</label></p>'
-            '<p><label><input type="radio" name="mode" value="secure"> <strong>Secure delete</strong>: for an '
-            'encrypted persona, crypto-erase; otherwise overwrite every file once, remove the tree, then trim the '
-            'filesystem. Slower.</label></p></fieldset>')
-
-
-def render_delete_confirm(domain, persona, enabled, csrf, nav=()):
+def render_delete_confirm(domain, persona, enabled, csrf, nav=(), state=None):
     """GET /delete: confirm deleting one persona (enabled or disabled). Nothing changes until the POST."""
     fields = hidden("csrf", csrf) + hidden("persona", persona) + hidden("confirm", "yes")
     first = ("<p><strong>This persona is running.</strong> Its apps are stopped first, in the same job. If that "
@@ -764,8 +752,9 @@ def render_delete_confirm(domain, persona, enabled, csrf, nav=()):
         f'<h2>{e(f"Delete {persona} permanently?")}</h2><div class="callout bad">{first}'
         "<p>Its containers, browser route, network, firewall rules and Unix user are removed, and its data "
         "directory and declaration are deleted. It disappears from this console and cannot be rehydrated.</p>"
+        f"{DELETE_EFFECT.get(state, DELETE_EFFECT[None])}"
         f"{DELETE_CAVEATS}</div>"
-        f'<form method="post" action="/delete" class="card">{fields}{mode_choices()}'
+        f'<form method="post" action="/delete" class="card">{fields}'
         '<label for="typed">Type the persona name to confirm</label>'
         '<input id="typed" name="typed" required maxlength="26" autocomplete="off" autocapitalize="none" '
         f'spellcheck="false" pattern="{e(persona)}">'
@@ -776,13 +765,12 @@ def render_delete_confirm(domain, persona, enabled, csrf, nav=()):
 def render_delete_archive_confirm(domain, archive, encrypted, csrf, nav=()):
     """GET /delete-archive: confirm deleting one archive. Nothing changes until the POST."""
     fields = hidden("csrf", csrf) + hidden("archive", archive) + hidden("confirm", "yes")
-    kind = ("It is encrypted: its key is destroyed first, so what is left cannot be read."
-            if encrypted else "It is not encrypted, so its files are removed (overwritten first with Secure delete).")
+    kind = DELETE_EFFECT["encrypted" if encrypted else "unencrypted"]
     return page(domain, "Haven admin: confirm", (
         f'<h2>{e(f"Delete the archive {archive} permanently?")}</h2><div class="callout bad">'
-        f"<p>The archive's data, declaration and summary are deleted. {kind} It cannot be rehydrated afterwards.</p>"
+        f"<p>The archive's data, declaration and summary are deleted. It cannot be rehydrated afterwards.</p>{kind}"
         f"{DELETE_CAVEATS}</div>"
-        f'<form method="post" action="/delete-archive" class="card">{fields}{mode_choices()}'
+        f'<form method="post" action="/delete-archive" class="card">{fields}'
         '<label for="typed">Type the archive name to confirm</label>'
         f'<input id="typed" name="typed" required maxlength="40" autocomplete="off" autocapitalize="none" '
         f'spellcheck="false" pattern="{e(archive)}">'
@@ -1147,8 +1135,9 @@ def render_encryption_confirm(domain, path, persona, csrf, nav=()):
         text = (f"<p>This <strong>permanently deletes</strong> {e(persona)}'s old unencrypted data directory "
                 "(<code>&lt;persona&gt;_data.plaintext</code>). It runs only while the persona is encrypted with its "
                 "key present and its provisioning check passes.</p>"
-                "<p><strong>This is a plain delete, not a crypto-erase.</strong> Data written before the migration "
-                "may survive in flash cells. Backups also hold the persona's data until their retention expires.</p>"
+                "<p>Every file is overwritten once, the tree is removed, and the filesystem is trimmed. "
+                "<strong>On flash storage that is not a guarantee, only a crypto-erase is,</strong> and this data was "
+                "written before the migration, so it may survive in flash cells. Backups also hold the persona's data until their retention expires.</p>"
                 "<p>Check the persona's apps first. The encrypted directory is the only copy afterwards.</p>")
     label = "Type the persona name to confirm"
     return page(domain, "Haven admin: confirm", (
@@ -1177,8 +1166,8 @@ def encryption_job_note(op, state, persona):
         return ("<p>Nothing was replaced, or both directories were kept. Fix the cause and encrypt again: a rerun "
                 f"repeats the checks and resumes. {name}'s apps may be stopped until it succeeds or you re-apply it.</p>")
     if state == "succeeded":
-        return (f"<p>The plaintext copy of {name} was deleted. This was a plain delete, not a crypto-erase: data "
-                "written before the migration may still survive in flash cells.</p>")
+        return (f"<p>The plaintext copy of {name} was overwritten, removed and trimmed. On flash storage that is not a "
+                "guarantee, only a crypto-erase is: data written before the migration may still survive in flash cells.</p>")
     return "<p>The plaintext copy stays unless the delete finished. Fix the cause and try again from the Encryption page.</p>"
 
 
@@ -1230,10 +1219,10 @@ def render_bulk(domain, action, kept, notes, csrf, nav=(), error=None, wrong=())
                 f'<h2>{e(f"Delete {count} permanently?")}</h2><ul>{"".join(f"<li>{e(n)}</li>" for n in names)}</ul>{first}'
                 "<p>For each persona the containers, browser route, network, firewall rules and Unix user are removed, "
                 "and its data directory and declaration are deleted. None of them can be rehydrated.</p>"
-                f"{DELETE_CAVEATS}"
+                f"{DELETE_EFFECT[None]}{DELETE_CAVEATS}"
                 "<p>The batch runs as one job, one persona after another. The whole batch is refused unless every "
                 "name matches. A persona that fails does not stop the others.</p>"
-                f'<form method="post" action="/bulk-delete" class="panel">{fields}{mode_choices()}{"".join(inputs)}'
+                f'<form method="post" action="/bulk-delete" class="panel">{fields}{"".join(inputs)}'
                 f'<p><button type="submit">{e(f"Delete {count}")}</button> <a href="/personas">Cancel</a></p></form>')
             return page(domain, "Haven admin: confirm", "".join(parts), heading="Confirm", active="personas", personas=nav)
         parts.append(
@@ -2060,8 +2049,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.home(persona if PERSONA_NAME.fullmatch(persona) else None, error=str(error), status=400)
         except AgentError as failure:
             return self.home(error=str(failure), status=failure.status)
+        # Only wording depends on the encryption state, so a failed status read shows both cases.
+        state = None
+        try:
+            view = encryption_view(self.agent({"op": "encryption_status"}))
+            state = next((p["state"] for p in (view or {"personas": []})["personas"] if p["persona"] == persona), None)
+        except AgentError:
+            pass
         token, csrf_cookie = self.csrf()
-        return self.respond(200, render_delete_confirm(self.server.domain, persona, enabled, token, self.nav_names()),
+        return self.respond(200, render_delete_confirm(self.server.domain, persona, enabled, token, self.nav_names(),
+                                                       state),
                             "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
 
     def delete_archive_confirm(self, query):

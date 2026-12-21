@@ -79,6 +79,16 @@ cat > "$scratch/bin/rpi-otp-private-key" <<STUB
 #!/usr/bin/env bash
 cat -- "$scratch/otp"
 STUB
+# shred and fstrim record their calls (#505), then do the real work (fstrim is a no-op).
+cat > "$scratch/bin/shred" <<STUB
+#!/usr/bin/env bash
+printf 'shred %s\n' "\$*" | cut -c1-40 >> "$scratch/shred-fstrim.log"
+exec /usr/bin/shred "\$@"
+STUB
+cat > "$scratch/bin/fstrim" <<STUB
+#!/usr/bin/env bash
+printf 'fstrim %s\n' "\${@: -1}" >> "$scratch/shred-fstrim.log"
+STUB
 chmod +x "$scratch/bin/"*
 export PATH="$scratch/bin:$PATH"
 
@@ -240,7 +250,8 @@ encrypt alpha > "$scratch/out" 2>&1
 if grep -qF -- "$secret_text" "$scratch/out" || grep -qiE 'key=|[0-9a-f]{32}' "$scratch/out"; then
   echo 'The migration output shows a secret or key.' >&2; exit 1
 fi
-grep -qF "sudo rm -rf --one-file-system -- $data/alpha_data.plaintext" "$scratch/out"
+grep -qF "persona-encrypt.sh alpha --remove-plaintext" "$scratch/out"
+if grep -qF "rm -rf" "$scratch/out"; then exit 1; fi
 grep -qF 'survive in flash cells' "$scratch/out"
 [[ "$(grep -c . "$scratch/calls.log")" == 2 && "$(sed -n 1p "$scratch/calls.log")" == 'hermes down' &&
    "$(sed -n 2p "$scratch/calls.log")" == 'hermes reconcile' ]]
@@ -402,11 +413,26 @@ HAVEN_APPLY_LOCK_FD=$other reject 'not the persona apply lock' encrypt alpha --r
 [[ "$(plain_sums alpha)" == "$alpha_plain" ]]
 exec {held}>&- {other}>&-
 
+# A device file, or a file hard-linked from outside the leftover, is refused (#505)
+# and nothing is touched: a shred must never overwrite a file that lives on elsewhere.
+: > "$scratch/shred-fstrim.log"
+mknod -m 0600 "$data/alpha_data.plaintext/null" c 1 3
+reject 'device file' encrypt alpha --remove-plaintext
+rm -- "$data/alpha_data.plaintext/null"
+printf 'elsewhere\n' > "$data/elsewhere"
+ln "$data/elsewhere" "$data/alpha_data.plaintext/linked"
+reject 'hard-linked from outside' encrypt alpha --remove-plaintext
+rm -- "$data/alpha_data.plaintext/linked" "$data/elsewhere"
+[[ ! -s "$scratch/shred-fstrim.log" && "$(plain_sums alpha)" == "$alpha_plain" ]]
+
 # Success: only alpha's leftover is removed, and its output says what it was.
 beta_state="$(listing "$data/beta_data")"
 HAVEN_APPLY_LOCK_FD=$mine encrypt alpha --remove-plaintext > "$scratch/out" 2>&1
 exec {mine}>&-
-grep -qF 'plain delete, not a crypto-erase' "$scratch/out"
+grep -qF 'not a guarantee' "$scratch/out"
+# Every regular file was overwritten by shred -n 1 -z -u, then the filesystem was trimmed.
+grep -q '^shred -n 1 -z -u -- ' "$scratch/shred-fstrim.log" && grep -qx "fstrim $data" "$scratch/shred-fstrim.log"
+[[ "$(tail -n 1 "$scratch/shred-fstrim.log")" == "fstrim $data" ]]
 if grep -qF -- "$secret_text" "$scratch/out" || grep -qiE 'key=|[0-9a-f]{32}' "$scratch/out"; then
   echo 'The removal output shows a secret or key.' >&2; exit 1
 fi
