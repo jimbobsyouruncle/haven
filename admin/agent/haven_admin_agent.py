@@ -301,12 +301,7 @@ def make_validators(cfg):
         # The archive name the owner typed. parse_request also requires it to equal archive.
         return archive(value)
 
-    def secure(value):
-        if not isinstance(value, bool):
-            raise Refused("invalid_field", "secure must be true or false.")
-        return value
-
-    return {"phrase": phrase, "password": password, "secure": secure, "confirm_archive": confirm_archive, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
+    return {"phrase": phrase, "password": password, "confirm_archive": confirm_archive, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
             "app": credential_app, "archive": archive, "personas": bulk(valid_persona), "confirms": bulk(confirm)}
 
 
@@ -351,10 +346,11 @@ OPERATIONS = {
     "list_archives": ("read", frozenset(), frozenset()),
     "restore_persona": ("write", frozenset({"archive"}), frozenset({"archive"})),
     # ADR-0009 "Deleting a persona or an archive" (#410): exactly one of persona+confirm,
-    # archive+confirm_archive or personas+confirms (see DELETE_FORMS), each with `secure`.
+    # archive+confirm_archive or personas+confirms (see DELETE_FORMS), and no mode: every delete is a secure
+    # delete (#505), so a request with `mode` or `secure` is refused as an unknown field.
     # Runs only persona-delete.sh with a fixed argv. Not in FRESH_OPS (#492).
     "delete_persona": ("write", frozenset({"persona", "confirm", "archive", "confirm_archive", "personas",
-                                           "confirms", "secure"}), frozenset({"secure"})),
+                                           "confirms"}), frozenset()),
     # ADR-0009 "App credentials" (#352). Kind "secret": answered in the response,
     # never as a job, and audited without the value.
     "app_credential_reveal": ("secret", frozenset({"persona", "app"}), frozenset({"persona", "app"})),
@@ -367,7 +363,7 @@ OPERATIONS = {
 # for archive) or `personas` (with `confirms`), never both. The batch runs as one job.
 BULK_OPS = {"disable_persona": (frozenset({"persona"}), frozenset({"personas"})),
             "archive_persona": (frozenset({"persona", "confirm"}), frozenset({"personas", "confirms"}))}
-# delete_persona takes exactly one of these field sets, plus `secure` (#410).
+# delete_persona takes exactly one of these field sets (#410). There is no mode field (#505).
 DELETE_FORMS = (frozenset({"persona", "confirm"}), frozenset({"archive", "confirm_archive"}),
                 frozenset({"personas", "confirms"}))
 # Metadata any caller may add: the browser address Caddy forwarded.
@@ -419,7 +415,7 @@ def parse_request(cfg, raw):
             raise Refused("bad_request", "Give one persona or a list, not both.")
         else:
             raise Refused("bad_request", "Missing field.")
-    if op == "delete_persona" and (fields - {"secure"}) not in DELETE_FORMS:
+    if op == "delete_persona" and fields not in DELETE_FORMS:
         raise Refused("bad_request", "Give one persona, one archive or a list of personas, each with its typed name.")
     client = request.get("client")
     if client is not None:
@@ -1171,8 +1167,7 @@ class Agent:
             records = [record]
             if bulk:
                 records = [dict(record, args=dict({"persona": group["persona"]},
-                                                  **({"confirm": group["persona"]} if op in ("archive_persona", "delete_persona") else {}),
-                                                  **({"secure": args["secure"]} if op == "delete_persona" else {})))
+                                                  **({"confirm": group["persona"]} if op in ("archive_persona", "delete_persona") else {})))
                            for group in bulk]
             for each in records:
                 each["result"] = f"accepted job={job['id']}"
@@ -1235,7 +1230,7 @@ class Agent:
         """Check preconditions under the lock and stage any new declaration."""
         cfg = self.cfg
         if "personas" in args:
-            return self.plan_bulk(op, args["personas"], args.get("secure"))
+            return self.plan_bulk(op, args["personas"])
         if op == "delete_persona":
             return self.plan_delete(args)
         persona = args.get("persona")
@@ -1293,12 +1288,11 @@ class Agent:
         """Plan delete_persona (#410) for one persona or one archive. Nothing runs here.
 
         An enabled persona is disabled first in the same job; if any of those steps fails the delete
-        step never runs. The delete step is a fixed argv: the script, the form flag, the validated
-        name and, for secure delete, --secure.
+        step never runs. The delete step is a fixed argv: the script, the form flag and the validated
+        name. Every delete is a secure delete (#505); the script has no other mode.
         """
         cfg = self.cfg
         script = str(cfg.scripts / "persona-delete.sh")
-        flag = ["--secure"] if args["secure"] else []
         if "archive" in args:
             archive = args["archive"]
             if cfg.data_dir is None:
@@ -1309,19 +1303,19 @@ class Agent:
                 raise Refused("not_found", "No such archive.") from None
             if not stat.S_ISDIR(st.st_mode):
                 raise Refused("not_found", "No such archive.")
-            return {"steps": [("delete", [script, "--archive", archive] + flag, False)], "stage": None,
+            return {"steps": [("delete", [script, "--archive", archive], False)], "stage": None,
                     "live": None, "persona": ARCHIVE_NAME.fullmatch(archive).group(1), "timeout": DELETE_TIMEOUT}
         persona = args["persona"]
         current = read_declaration(cfg, persona)
         if current is None:
             raise Refused("not_found", "No declaration for that persona.")
-        delete = ("delete", [script, "--persona", persona] + flag, False)
+        delete = ("delete", [script, "--persona", persona], False)
         if not current[2]["apps"]:
             return {"steps": [delete], "stage": None, "live": None, "timeout": DELETE_TIMEOUT}
         group = self.plan("disable_persona", {"persona": persona})
         return dict(group, steps=group["steps"] + [delete], timeout=DELETE_TIMEOUT)
 
-    def plan_bulk(self, op, personas, secure=None):
+    def plan_bulk(self, op, personas):
         """Plan a batch (#478): the single-persona plan for each name, one group each, run in order.
 
         Every precondition is checked now, under the lock. One persona that fails a check refuses
@@ -1330,7 +1324,7 @@ class Agent:
         groups = []
         try:
             for persona in personas:
-                group = self.plan(op, {"persona": persona} if secure is None else {"persona": persona, "secure": secure})
+                group = self.plan(op, {"persona": persona})
                 groups.append(dict(group, persona=persona))
         except BaseException:
             for group in groups:

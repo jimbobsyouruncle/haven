@@ -368,7 +368,7 @@ printf 'leftover-secret-content\n' > "$APPD/alpha_data.plaintext/$LEFT_NAME"
 PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-left "$DECL"
 if [[ "$WARNED" == "$((ENC_BASE_WARNED + 1))" && "$FAILED" == "$ENC_BASE_FAILED" ]] \
    && grep -q 'Persona alpha has a leftover plaintext directory' "$OUT" \
-   && grep -qF -- "sudo rm -rf --one-file-system -- $APPD/alpha_data.plaintext" "$OUT"; then
+   && grep -qF -- "persona-encrypt.sh alpha --remove-plaintext" "$OUT"; then
   pass "leftover plaintext: one warning naming the persona with the removal command"
 else
   fail "leftover plaintext: warning or removal command missing"

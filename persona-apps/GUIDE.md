@@ -182,10 +182,10 @@ Delete is permanent on the Pi. Use **Archive** if you may want the persona back.
 - **For several personas**, tick them on the Personas page and choose **Delete**. Type each name.
   One mistyped name refuses the whole batch.
 
-The confirmation page asks you to type the name and choose **Delete** or **Secure delete**.
-An encrypted persona or archive is crypto-erased either way: its key is destroyed, then the
-ciphertext is removed. For an unencrypted one, **Delete** removes the files and **Secure delete**
-overwrites each file once, removes it, then trims the filesystem. **On flash storage that is not a
+Every delete is a secure delete, and there is no mode to choose. The confirmation page asks you
+to type the name and says what will happen. An encrypted persona or archive is crypto-erased: its
+key is destroyed, then the ciphertext is removed. An unencrypted one has each file overwritten
+once, removed, and the filesystem trimmed. **On flash storage that is not a
 guarantee** (wear levelling can leave the old cells); only crypto-erase is. **Backups still hold the
 data** until their retention expires. The job fails, and says why, if a container or its log is left.
 
@@ -503,7 +503,7 @@ persona's name and UID/GID in `env/persona-identities`, which holds no data.
 The console's **Delete** (see [Delete a persona or an archive](#delete-a-persona-or-an-archive))
 removes the data on the Pi only. It never touches backups, so run the steps above afterwards if the
 data must leave them too. As a root-only command line equivalent, `sudo scripts/persona-delete.sh
---archive NAME [--secure]` or `--persona NAME [--secure]` does the same as the console job.
+--archive NAME` or `--persona NAME` does the same as the console job.
 
 ## Backups and recovery
 
