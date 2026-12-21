@@ -387,9 +387,12 @@ ships in the lane E pull request of #410 as a one-off exception to the cross-lan
   The target is a direct child of `${HAVEN_DATA_DIR}/persona-archive/`, a real directory (not a
   symlink) owned `root:root` with mode `0700`, whose `realpath` equals that path, on the same
   filesystem as `${HAVEN_DATA_DIR}`, with no `.archiving` marker. `${HAVEN_DATA_DIR}` and its
-  ancestors are checked as in `persona-archive.sh`. Nothing in the tree may be a symlink or a
-  special file, a hard-linked regular file, a mount point or on another device. Any failure
-  refuses with nothing deleted.
+  ancestors are checked as in `persona-archive.sh`. Nothing in the tree may be a block or
+  character device, a regular file with a hard link outside the archive, a mount point or on
+  another device. Any failure refuses with nothing deleted. Symlinks, sockets and FIFOs are normal
+  in persona data (Python virtual environments, `node_modules/.bin`, app sockets), so they are
+  allowed: every delete step only unlinks them and never follows one (amended for #502, after
+  the first owner check found the stricter rule refused a real persona).
 - **Delete (`secure` false).** An encrypted archive (a key file or an fscrypt policy) is
   crypto-erased as [ADR-0011](0011-persona-encryption-at-rest.md#delete-388) requires, by
   `persona-keys.py erase-archive` (key removed for all users and confirmed absent, key file
@@ -645,8 +648,9 @@ issue proves its own part before merge, with offline tests at least:
 - `delete_persona` refuses a mistyped name, a name with path characters, a reserved name, an unknown
   persona or archive, a mixed or oversized form and a batch with one mistyped name; runs only
   `persona-delete.sh` with a fixed argument vector; runs no delete step when the disable step of an
-  enabled persona fails; and `persona-delete.sh` refuses a symlink, a special file, a hard link, a
-  mount point and an archive that is still being written, overwrites files before unlinking them
+  enabled persona fails; and `persona-delete.sh` refuses a device file, a hard link to a file outside
+  the archive, a mount point and an archive that is still being written, deletes symlinks, sockets and
+  FIFOs without following them or touching their targets, overwrites files before unlinking them
   in the secure fallback for an unencrypted archive, and checks that no container log is left;
 - `restore_persona` refuses a name with path characters, an unknown archive and
   a persona name already in use, and runs only `persona-restore.sh ARCHIVE_NAME`;

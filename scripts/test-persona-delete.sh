@@ -154,23 +154,22 @@ reject 'No such archive' --archive nobody-20261219T120000Z
 : > "$archives/alpha-20261219T120000Z/.archiving"
 reject 'still being written' --archive alpha-20261219T120000Z
 rm "$archives/alpha-20261219T120000Z/.archiving"
-# A symlink anywhere in the tree (to a file, to a directory outside).
 mkdir -m 0700 "$scratch/outside"; printf 'outside secret\n' > "$scratch/outside/file"
-ln -s "$scratch/outside" "$archives/alpha-20261219T120000Z/alpha_data/projects/link"
-reject 'symlink or a special file' --archive alpha-20261219T120000Z
-rm "$archives/alpha-20261219T120000Z/alpha_data/projects/link"
 # The target itself a symlink to a real archive elsewhere.
 mv "$archives/beta-20261219T120000Z" "$scratch/beta-real"
 ln -s "$scratch/beta-real" "$archives/beta-20261219T120000Z"
 reject 'No such archive' --archive beta-20261219T120000Z
 rm "$archives/beta-20261219T120000Z"; mv "$scratch/beta-real" "$archives/beta-20261219T120000Z"
-# A special file (fifo), a hard link to a file outside, a wrong mode.
-mkfifo "$archives/alpha-20261219T120000Z/alpha_data/fifo"
-reject 'symlink or a special file' --archive alpha-20261219T120000Z
-rm "$archives/alpha-20261219T120000Z/alpha_data/fifo"
+# A device file, a hard link to a file outside (also with a second name
+# inside, so the in-archive count is 2 of 3), a wrong mode.
+mknod -m 0600 "$archives/alpha-20261219T120000Z/alpha_data/null" c 1 3
+reject 'device file' --archive alpha-20261219T120000Z
+rm "$archives/alpha-20261219T120000Z/alpha_data/null"
 ln "$scratch/outside/file" "$archives/alpha-20261219T120000Z/alpha_data/linked"
-reject 'hard-linked file' --archive alpha-20261219T120000Z
-rm "$archives/alpha-20261219T120000Z/alpha_data/linked"
+reject 'hard-linked from outside' --archive alpha-20261219T120000Z
+ln "$scratch/outside/file" "$archives/alpha-20261219T120000Z/alpha_data/projects/linked2"
+reject 'hard-linked from outside' --archive alpha-20261219T120000Z
+rm "$archives/alpha-20261219T120000Z/alpha_data/linked" "$archives/alpha-20261219T120000Z/alpha_data/projects/linked2"
 chmod 0755 "$archives/alpha-20261219T120000Z"
 reject 'No such archive' --archive alpha-20261219T120000Z
 chmod 0700 "$archives/alpha-20261219T120000Z"
@@ -205,6 +204,34 @@ grep -qx 'keys erase-archive alpha-20261219T120000Z '"$archives/alpha-20261219T1
 ! grep -qE '^(shred|fstrim) ' "$log" || { echo 'Plain delete ran shred or fstrim.' >&2; exit 1; }
 [[ -f "$scratch/outside/file" ]]
 printf 'Plain delete passed.\n'
+
+# --- normal persona data: symlinks, a socket, a FIFO, in-archive hard links --
+# They are unlinked, never followed; nothing outside the archive changes.
+links() { # NAME: add what venvs, node_modules and apps leave behind
+  local d="$archives/$1/${1%-*}_data"
+  ln -s "$scratch/outside" "$d/projects/dir-link"
+  ln -s "$scratch/outside/file" "$d/projects/file-link"
+  ln -s python3 "$d/projects/python"
+  ln -s /nonexistent/target "$d/dangling"
+  mkfifo "$d/fifo"
+  python3 -Ic 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$d/app.sock"
+  ln "$d/projects/notes.md" "$d/notes-hardlink.md"
+}
+outside_before="$(cd -- "$scratch/outside" && find . -printf '%p %i %n %s\n' | sort; sha256sum file)"
+make_archive kappa-20261219T120000Z; links kappa-20261219T120000Z
+: > "$log"
+del --archive kappa-20261219T120000Z > "$scratch/output"
+[[ ! -e "$archives/kappa-20261219T120000Z" ]]
+grep -qx 'persona-delete: deleted archive=kappa-20261219T120000Z mode=plain erase=none' "$scratch/output"
+make_archive lambda-20261219T120000Z; links lambda-20261219T120000Z
+: > "$log"
+del --archive lambda-20261219T120000Z --secure > "$scratch/output"
+[[ ! -e "$archives/lambda-20261219T120000Z" ]]
+grep -qx 'persona-delete: deleted archive=lambda-20261219T120000Z mode=secure erase=shred' "$scratch/output"
+if grep -qE 'NOT OVERWRITTEN|overwritten (file|dir-link|file-link|python|dangling|fifo|app.sock)$' "$log"; then exit 1; fi
+[[ "$(cd -- "$scratch/outside" && find . -printf '%p %i %n %s\n' | sort; sha256sum file)" == "$outside_before" ]] ||
+  { echo 'A delete changed a file outside the archive.' >&2; exit 1; }
+printf 'Delete of an archive with symlinks, a socket, a FIFO and hard links passed.\n'
 
 # --- secure delete fallback: shred then fstrim, unencrypted ------------------
 : > "$log"
