@@ -256,6 +256,41 @@ class Store(unittest.TestCase):
             keys.STORE = old
 
 
+class UnprivilegedCaller(unittest.TestCase):
+    """Backup capture runs status as the haven-backup account (#509)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.data = os.path.join(self.tmp, 'alpha_data')
+        os.mkdir(self.data, 0o700)
+        self.old_store = keys.STORE
+        keys.STORE = os.path.join(self.tmp, 'no-store')
+
+    def tearDown(self):
+        keys.STORE = self.old_store
+        shutil.rmtree(self.tmp)
+
+    def test_status_runs_without_root(self):
+        out = io.StringIO()
+        with mock.patch.object(keys.os, 'geteuid', return_value=1000), \
+                mock.patch.object(keys, 'get_policy', return_value=None), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(keys.main(['status', 'alpha', self.data]), 0)
+        self.assertEqual(out.getvalue(), 'unencrypted\n')
+
+    def test_every_other_command_still_needs_root(self):
+        calls = [['create', 'alpha', self.data], ['unlock', self.tmp], ['device'],
+                 ['discard', 'alpha', self.data], ['archive', 'alpha', 'alpha-20201220T101010Z'],
+                 ['restore', 'alpha', 'alpha-20201220T101010Z'], ['erase', 'alpha', self.data],
+                 ['erase-archive', 'alpha-20201220T101010Z', self.data], [], ['bogus']]
+        for argv in calls:
+            with self.subTest(argv=argv), \
+                    mock.patch.object(keys.os, 'geteuid', return_value=1000), \
+                    self.assertRaisesRegex(keys.KeyError_, 'Run as root'):
+                keys.main(argv)
+        self.assertEqual(keys.UNPRIVILEGED, {'status'})
+
+
 class CryptoErase(unittest.TestCase):
     """erase and erase-archive (ADR-0011 Delete). Ownership checks need root, so
     the full-flow tests skip without it; the root fixture is in
