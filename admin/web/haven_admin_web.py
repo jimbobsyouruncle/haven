@@ -658,9 +658,15 @@ def enable_form(name, catalog, csrf):
             'network were kept, and its apps reuse them.</p>'
             '<button type="submit">Re-enable persona</button></form></div>'
             + danger_zone(
-                f'<div class="panel"><p><strong>Archive {e(name)}</strong>: take it out of service and move its '
-                'data into the archive directory. No persona data is deleted.</p>'
-                f'{danger_link("/archive", name, "Archive persona")}</div>', name))
+                archive_panel(name), name))
+
+
+def archive_panel(name, running=False):
+    """The persona page's entry to archive it. A running persona is disabled first, in the same job (#518)."""
+    first = " Its apps are stopped first, in the same job." if running else ""
+    return (f'<div class="panel"><p><strong>Archive {e(name)}</strong>: take it out of service and move its '
+            f'data into the archive directory.{first} No persona data is deleted.</p>'
+            f'{danger_link("/archive", name, "Archive persona")}</div>')
 
 
 def delete_panel(name):
@@ -761,17 +767,19 @@ def edit_forms(entry, catalog, csrf):
             + '</div>'
             + danger_zone(
                 f'<div class="panel"><p><strong>Disable {e(name)}</strong>: stop all its apps. Its data is kept.</p>'
-                f'{danger_link("/disable", name, "Disable persona")}</div>', name))
+                f'{danger_link("/disable", name, "Disable persona")}</div>' + archive_panel(name, True), name))
 
 
-def render_confirm(domain, path, persona, app, csrf, nav=()):
+def render_confirm(domain, path, persona, app, csrf, nav=(), enabled=False):
     """The confirmation step for a disable or archive action, worded to say data is kept."""
     if path == "/archive":
         fields = hidden("csrf", csrf) + hidden("persona", persona) + hidden("confirm", "yes")
         back = persona_href(persona)
         return page(domain, "Haven admin: confirm", (
             f'<h2>{e(f"Archive {persona}?")}</h2><div class="callout warn">'
-            "<p>The persona's stopped containers, browser route, network and firewall rules are removed, and "
+            + ("<p><strong>This persona is running.</strong> Its apps are stopped first, in the same job, and "
+               "nothing is deleted. If that fails, it is not archived and stays as it is.</p>" if enabled else "")
+            + "<p>The persona's stopped containers, browser route, network and firewall rules are removed, and "
             "its Unix user and group too when they are exactly what provisioning created. Its data directory "
             "and declaration move into a new root-only directory, <code>persona-archive/"
             f"{e(persona)}-&lt;UTC time&gt;/</code> in the Haven data directory. The persona disappears from "
@@ -1352,8 +1360,12 @@ def render_bulk(domain, action, kept, notes, csrf, nav=(), error=None, wrong=())
                 f'<form method="post" action="/bulk-delete" class="panel">{fields}{"".join(inputs)}{BACKUP_OPTION}'
                 f'<p><button type="submit">{e(f"Delete {count}")}</button> <a href="/personas">Cancel</a></p></form>')
             return page(domain, "Haven admin: confirm", "".join(parts), heading="Confirm", active="personas", personas=nav)
+        running = [entry["persona"] for entry in kept if entry.get("enabled")]
+        first = (f"<p><strong>Running personas are stopped first</strong> ({e(', '.join(running))}), in the "
+                 "same job, and nothing is deleted. If that fails for one, that persona is not archived and stays "
+                 "as it is.</p>" if running else "")
         parts.append(
-            f'<h2>{e(f"Archive {count}?")}</h2>'
+            f'<h2>{e(f"Archive {count}?")}</h2>{first}'
             "<p>For each persona the stopped containers, browser route, network and firewall rules are removed, and "
             "its Unix user and group too when they are exactly what provisioning created. Its data directory "
             "and declaration move into a new root-only directory, <code>persona-archive/&lt;persona&gt;-&lt;UTC "
@@ -2352,8 +2364,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 notes.append(f"{name} was not found, so it was left out.")
             elif action == "disable" and not entry.get("enabled"):
                 notes.append(f"{name} is already disabled, so it was left out.")
-            elif action == "archive" and entry.get("enabled"):
-                notes.append(f"{name} is enabled: disable it first. It was left out.")
             else:
                 kept.append(entry)
         if not kept and status == 200:
@@ -2476,8 +2486,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             current = self.current_apps(persona)
             if path == "/disable" and not current:
                 raise FormError("That persona is already disabled.")
-            if path == "/archive" and current:
-                raise FormError("Disable the persona before archiving it.")
             if path == "/app-disable":
                 changed_apps(path, app, catalog_apps(self.agent({"op": "catalog"})), current)
         except FormError as error:
@@ -2485,7 +2493,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except AgentError as failure:
             return self.home(error=str(failure), status=failure.status)
         token, csrf_cookie = self.csrf()
-        return self.respond(200, render_confirm(self.server.domain, path, persona, app, token, self.nav_names()),
+        return self.respond(200, render_confirm(self.server.domain, path, persona, app, token, self.nav_names(),
+                                                    bool(current) and path == "/archive"),
                             "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
 
     def do_GET(self):

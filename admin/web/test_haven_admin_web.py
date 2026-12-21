@@ -948,10 +948,18 @@ class ConsoleTests(unittest.TestCase):
 
     ARCHIVE = [("persona", "assistant"), ("confirm", "yes"), ("typed", "assistant")]
 
-    def test_archive_offered_only_for_a_disabled_persona(self):
+    def test_archive_offered_for_an_enabled_persona_and_says_it_stops_first(self):
         self.lifecycle_agent()
         _, _, body = self.get("/persona?name=assistant")
-        self.assertNotIn("/archive?", body)
+        self.assertIn('href="/archive?persona=assistant"', body)
+        self.assertIn("Its apps are stopped first, in the same job.", body)
+        self.assertNotIn('action="/archive"', body)
+        status, _, body = self.get("/archive?persona=assistant", headers={"Cookie": f"__Host-haven_admin_csrf={TOKEN}"})
+        self.assertEqual(status, 200)
+        self.assertIn("This persona is running.", body)
+        self.assertIn("nothing is deleted", body)
+        self.assertIn('name="typed" required', body)
+        self.assertEqual(self.writes(), [])
         self.lifecycle_agent(apps=())
         _, _, body = self.get("/persona?name=assistant")
         self.assertIn('href="/archive?persona=assistant"', body)
@@ -982,10 +990,6 @@ class ConsoleTests(unittest.TestCase):
             status, _, body = self.get(path)
             self.assertEqual(status, 400, path)
             self.assertNotIn('name="typed"', body, path)
-        self.lifecycle_agent()
-        status, _, body = self.get("/archive?persona=assistant")
-        self.assertEqual(status, 400)
-        self.assertIn("Disable the persona before archiving it.", body)
         self.assertEqual(self.writes(), [])
 
     def test_archive_csrf_and_origin_refused_before_the_agent(self):
@@ -2813,11 +2817,13 @@ class ConsoleTests(unittest.TestCase):
         for name in ("one", "two"):
             self.assertIn(f'name="typed.{name}"', body)
             self.assertIn(f'<input type="hidden" name="persona" value="{name}">', body)
-        self.assertEqual(body.count('name="typed.'), 2)
-        self.assertIn("live is enabled: disable it first. It was left out.", body)
+        self.assertEqual(body.count('name="typed.'), 3)
+        self.assertNotIn("disable it first", body)
+        self.assertIn('name="typed.live"', body)
+        self.assertIn("Running personas are stopped first</strong> (live)", body)
         self.assertIn("ghost was not found, so it was left out.", body)
         self.assertIn('action="/bulk-archive"', body)
-        self.assertIn("Archive 2 personas", body)
+        self.assertIn("Archive 3 personas", body)
         self.assertIn("about six months", body)
         self.assertNotIn("password", body.lower().replace("passwords", ""))
         self.assertEqual(self.writes(), [])
