@@ -213,7 +213,8 @@ fi
 send() {
   local host="$1" method="$2"; shift 2
   : > "$WORK/hits"
-  CODE="$(curl -s -o /dev/null -m 10 --path-as-is -D "$WORK/hdrs" -w '%{http_code}' -X "$method" -H "Host: ${host}" "$@" "http://127.0.0.1:${CADDY_PORT}${REQ_PATH:-/x}")"
+  local target=(); [[ -n "${REQ_TARGET:-}" ]] && target=(--request-target "$REQ_TARGET")
+  CODE="$(curl -s -o /dev/null -m 10 --path-as-is -D "$WORK/hdrs" -w '%{http_code}' -X "$method" -H "Host: ${host}" "${target[@]}" "$@" "http://127.0.0.1:${CADDY_PORT}${REQ_PATH:-/x}" || true)"
   LOCATION="$(tr -d '\r' < "$WORK/hdrs" | awk -F': ' 'tolower($1)=="location" {print $2; exit}')"
   sleep 0.15
   AUTH_HITS="$(grep -c '^auth ' "$WORK/hits" || true)"
@@ -357,10 +358,10 @@ redirects "apex /hub/" "${TLS_DOMAIN}" /hub/ "${console}/hub"
 redirects "forged X-Forwarded-Host is ignored" "status.${TLS_DOMAIN}" /status "${console}/status" -H 'X-Forwarded-Host: evil.example'
 redirects "forged Forwarded header is ignored" "${TLS_DOMAIN}" /hub "${console}/hub" -H 'Forwarded: host=evil.example'
 redirects "query string is not copied into the target" "${TLS_DOMAIN}" '/hub?next=https://evil.example' "${console}/hub"
-REQ_PATH="http://evil.example/hub" send "${TLS_DOMAIN}" GET
+REQ_TARGET="http://evil.example/hub" send "${TLS_DOMAIN}" GET
 ok_if "absolute-form request target to another host never redirects off-site" \
   bash -c '[[ -z "$1" || "$1" == "$2"/* ]]' _ "$LOCATION" "$console"
-unset REQ_PATH
+unset REQ_PATH REQ_TARGET
 
 if (( FAILED )); then
   printf '\nsame-origin guard tests FAILED\n' >&2
