@@ -7,7 +7,8 @@ and receives one JSON object. Only UID 0 (the haven-admin CLI) and the admin
 UID may call it, checked with SO_PEERCRED. Write operations run the existing
 persona scripts with fixed argument vectors and a cleared environment, never
 through a shell, one at a time under the host lock that the deploy-time
-persona-reconcile.sh also takes. Every request is appended to a root-only
+persona-reconcile.sh also takes (handed to persona-encrypt.sh as an inherited
+descriptor, which verifies it). Every request is appended to a root-only
 audit log. app_credential_reveal and app_credential_reset (ADR-0009, #352) answer in
 the response and never record the password. Python standard library only.
 """
@@ -46,6 +47,9 @@ DOCTOR_MAX_ITEMS = 300
 DOCTOR_MAX_TEXT = 300
 DOCTOR_TIMEOUT = 900
 STEP_TIMEOUT = 900
+# persona-encrypt.sh copies a persona's whole data directory (#490). A killed run
+# leaves nothing half-done that a rerun cannot resume.
+ENCRYPT_TIMEOUT = 6 * 3600
 READ_TIMEOUT = 60
 CLEAN_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
@@ -134,6 +138,14 @@ class Config:
         self.docker = list(more.pop("docker", None) or ["docker", "--host", "unix:///var/run/docker.sock"])
         # Read-only query of the deploy unit's job results (deploy_status).
         self.journalctl = list(more.pop("journalctl", None) or ["journalctl"])
+        # Persona encryption (#490, ADR-0009/0011): the host marker and the read-only tools
+        # that report readiness. Tests inject their own.
+        self.marker = Path(more.pop("marker", None) or "/etc/haven/persona-encryption")
+        self.systemctl = list(more.pop("systemctl", None) or ["systemctl"])
+        self.findmnt = list(more.pop("findmnt", None) or ["findmnt"])
+        self.dumpe2fs = list(more.pop("dumpe2fs", None) or ["dumpe2fs"])
+        self.crypto_check = list(more.pop("crypto_check", None) or ["python3", "-I", "-c", "import cryptography"])
+        self.install = list(more.pop("install", None) or ["/usr/bin/install"])
         # One doctor run at a time, on its own lock so it never blocks persona changes.
         doctor_lock = more.pop("doctor_lock_path", None)
         self.doctor_lock_path = Path(doctor_lock) if doctor_lock else self.lock_path.with_name("haven-admin-doctor.lock")
@@ -265,9 +277,18 @@ def make_validators(cfg):
             raise Refused("invalid_field", "Use 24 to 64 letters, digits, hyphens or underscores.")
         return value
 
-    return {"password": password, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
+    def phrase(value):
+        # The exact words the owner typed to turn encryption on for new personas.
+        if not isinstance(value, str) or value != ENABLE_PHRASE:
+            raise Refused("invalid_field", "Type the confirmation phrase exactly.")
+        return value
+
+    return {"phrase": phrase, "password": password, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
             "app": credential_app, "archive": archive}
 
+
+ENABLE_PHRASE = "encrypt new personas"
+ENCRYPTION_WRITES = frozenset({"enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext"})
 
 # op -> (kind, allowed fields, required fields)
 OPERATIONS = {
@@ -288,6 +309,14 @@ OPERATIONS = {
     "deploy_status": ("read", frozenset(), frozenset()),
     "backup_status": ("read", frozenset(), frozenset()),
     "reapply_routes": ("write", frozenset({"persona"}), frozenset()),
+    # ADR-0009 "Persona encryption from the console" (#490). The read returns fixed words
+    # only. The writes need the typed phrase or persona name, and by the owner's decision
+    # (#492) no password re-entry: none is in FRESH_OPS. No operation turns encryption off,
+    # runs tune2fs or touches the OTP key.
+    "encryption_status": ("read", frozenset(), frozenset()),
+    "enable_persona_encryption": ("write", frozenset({"phrase"}), frozenset({"phrase"})),
+    "encrypt_persona": ("write", frozenset({"persona", "confirm"}), frozenset({"persona", "confirm"})),
+    "remove_persona_plaintext": ("write", frozenset({"persona", "confirm"}), frozenset({"persona", "confirm"})),
     # ADR-0009 "Archiving a persona": a disabled persona only, with the name
     # the owner typed. Runs only persona-archive.sh PERSONA, which repeats
     # every check and moves data without deleting it.
@@ -421,13 +450,14 @@ def stage_declaration(cfg, persona, apps, internet, mode):
 # Script execution
 # --------------------------------------------------------------------------
 
-def run(cfg, argv, stdin_path=None, timeout=STEP_TIMEOUT, env=None):
+def run(cfg, argv, stdin_path=None, timeout=STEP_TIMEOUT, env=None, pass_fds=()):
     """Run a fixed argv, never through a shell. Return (rc, raw output)."""
     stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
     try:
         proc = subprocess.Popen(
             argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             env=env or {"PATH": CLEAN_PATH, "LC_ALL": "C"}, cwd=str(cfg.app_dir), close_fds=True, start_new_session=True,
+            pass_fds=pass_fds,
         )
         try:
             out, _ = proc.communicate(timeout=timeout)
@@ -781,6 +811,94 @@ def parse_doctor(raw, rc):
 
 
 # --------------------------------------------------------------------------
+# Persona encryption (#490, ADR-0009 and ADR-0011). Fixed words only: no key
+# material, tool output or path beyond the persona name is ever returned.
+# --------------------------------------------------------------------------
+BOOT_UNITS = ("haven-persona-keys.service", "haven-persona-start.service")
+FINDMNT_LINE = re.compile(r"(/dev/[A-Za-z0-9._/-]{1,100}) ext4")
+FEATURES_LINE = re.compile(r"Filesystem features:\s+(.*)")
+READY_ITEMS = ("cryptography", "boot_units", "filesystem", "device_key")
+
+
+def marker_state(cfg):
+    """present, absent or invalid: the root-owned marker file, never a link or a writable file."""
+    try:
+        st = os.lstat(cfg.marker)
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return "invalid"
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != cfg.owner_uid or st.st_mode & 0o022:
+        return "invalid"
+    return "present"
+
+
+def data_filesystem_encrypts(cfg):
+    """True when the data directory is on ext4 with the encrypt feature (doctor.sh's check)."""
+    if cfg.data_dir is None:
+        return False
+    rc, out = run(cfg, cfg.findmnt + ["-no", "SOURCE,FSTYPE", "-T", str(cfg.data_dir)], timeout=READ_TIMEOUT)
+    lines = out.decode(errors="replace").splitlines()
+    match = FINDMNT_LINE.fullmatch(lines[0].strip()) if rc == 0 and lines else None
+    if not match:
+        return False
+    rc, out = run(cfg, cfg.dumpe2fs + ["-h", match.group(1)], timeout=READ_TIMEOUT)
+    for line in out.decode(errors="replace").splitlines():
+        found = FEATURES_LINE.fullmatch(line.strip())
+        if found:
+            return rc == 0 and "encrypt" in found.group(1).split()
+    return False
+
+
+def host_readiness(cfg):
+    """The machine-checkable readiness items, each True or False, and the marker word."""
+    rc, _ = run(cfg, cfg.crypto_check, timeout=READ_TIMEOUT)
+    units = all(run(cfg, cfg.systemctl + ["is-enabled", unit], timeout=READ_TIMEOUT)[0] == 0 for unit in BOOT_UNITS)
+    rc_key, out = run(cfg, ["python3", "-IB", str(cfg.scripts / "persona-keys.py"), "device"], timeout=READ_TIMEOUT)
+    return {"cryptography": rc == 0, "boot_units": units, "filesystem": data_filesystem_encrypts(cfg),
+            "device_key": rc_key == 0 and out.decode(errors="replace").strip() == "programmed",
+            "marker": marker_state(cfg)}
+
+
+def host_ready(host):
+    return all(host[item] is True for item in READY_ITEMS)
+
+
+def persona_encryption(cfg, persona):
+    """(state, leftover): state is encrypted, unencrypted, locked, inconsistent or none."""
+    if cfg.data_dir is None:
+        raise Refused("unavailable", "The Haven data directory is not configured.")
+    state_dir = cfg.data_dir / f"{valid_persona(persona)}_data"
+    leftover = os.path.lexists(cfg.data_dir / f"{persona}_data.plaintext")
+    try:
+        st = os.lstat(state_dir)
+    except FileNotFoundError:
+        return "none", leftover
+    except OSError:
+        return "inconsistent", leftover
+    if not stat.S_ISDIR(st.st_mode):
+        return "inconsistent", leftover
+    rc, out = run(cfg, ["python3", "-IB", str(cfg.scripts / "persona-keys.py"), "status", persona, str(state_dir)],
+                  timeout=READ_TIMEOUT)
+    word = out.decode(errors="replace").strip()
+    if (rc, word) in ((0, "unencrypted"), (0, "encrypted"), (3, "locked")):
+        return word, leftover
+    return "inconsistent", leftover
+
+
+def encryption_status(cfg):
+    host = host_readiness(cfg)
+    names = sorted(entry[:-4] for entry in os.listdir(declarations_dir(cfg)) if entry.endswith(".env"))
+    personas = []
+    for name in names:
+        if not PERSONA_NAME.fullmatch(name) or name in RESERVED_PERSONAS:
+            continue
+        state, leftover = persona_encryption(cfg, name)
+        personas.append({"persona": name, "state": state, "plaintext": leftover})
+    return {"ready": host_ready(host), "host": host, "personas": personas}
+
+
+# --------------------------------------------------------------------------
 # Jobs and the apply lock
 # --------------------------------------------------------------------------
 
@@ -921,6 +1039,8 @@ class Agent:
             return deploy_status(self.cfg)
         if op == "backup_status":
             return backup_status(self.cfg)
+        if op == "encryption_status":
+            return encryption_status(self.cfg)
         if op == "job":
             job = self.jobs.get(args["id"])
             if job is None:
@@ -1054,6 +1174,8 @@ class Agent:
             return {"steps": [("routes", routes, False)], "stage": None, "live": None}
         if op == "restore_persona":
             return self.plan_restore(args["archive"])
+        if op in ENCRYPTION_WRITES:
+            return self.plan_encryption(op, args)
         current = read_declaration(cfg, persona)
         if op == "archive_persona":
             if current is None:
@@ -1091,6 +1213,49 @@ class Agent:
             "live": declarations_dir(cfg, persona),
         }
 
+    def plan_encryption(self, op, args):
+        """Check the state each encryption operation needs, then plan its one fixed step (#490)."""
+        cfg = self.cfg
+        if op == "enable_persona_encryption":
+            host = host_readiness(cfg)
+            if host["marker"] != "absent":
+                raise Refused("conflict", "Encryption is already enabled, or its marker is not a plain root-owned file.")
+            if not host_ready(host):
+                raise Refused("conflict", "A readiness item is not met. Open the Encryption page to see which.")
+            # The directory that will hold the marker must be root-controlled.
+            try:
+                st = os.lstat(cfg.marker.parent)
+            except OSError:
+                raise Refused("unsafe", "The marker directory is not available.") from None
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != cfg.owner_uid or st.st_mode & 0o022:
+                raise Refused("unsafe", "The marker directory must be root-controlled.")
+            # Fixed argv: an empty root-owned 0644 file, as doctor.sh tells the owner to make.
+            return {"steps": [("marker", cfg.install + ["-m", "0644", "-o", str(cfg.owner_uid), "/dev/null",
+                                                        str(cfg.marker)], False)],
+                    "stage": None, "live": None}
+        persona = args["persona"]
+        if read_declaration(cfg, persona) is None:
+            raise Refused("not_found", "No declaration for that persona.")
+        state, leftover = persona_encryption(cfg, persona)
+        script = str(cfg.scripts / "persona-encrypt.sh")
+        if op == "encrypt_persona":
+            if marker_state(cfg) != "present":
+                raise Refused("conflict", "Encryption is not enabled on this host.")
+            if state != "unencrypted":
+                raise Refused("conflict", "Only an unencrypted persona can be encrypted.")
+            # Fixed argv: the script, then the validated name. No other input.
+            return {"steps": [("encrypt", [script, persona], False)], "stage": None, "live": None,
+                    "timeout": ENCRYPT_TIMEOUT, "inherit_lock": True}
+        if state != "encrypted":
+            raise Refused("conflict", "The persona must be encrypted with its key present.")
+        if not leftover:
+            raise Refused("not_found", "That persona has no plaintext copy.")
+        rc, _ = run(cfg, [str(cfg.scripts / "provision-persona.sh"), persona, "--check"], timeout=READ_TIMEOUT)
+        if rc != 0:
+            raise Refused("conflict", "The persona does not pass its provisioning check.")
+        return {"steps": [("remove_plaintext", [script, persona, "--remove-plaintext"], False)],
+                "stage": None, "live": None, "timeout": ENCRYPT_TIMEOUT, "inherit_lock": True}
+
     def plan_restore(self, archive):
         """Refuse an unknown archive or a persona name in use, then plan the one restore step."""
         cfg = self.cfg
@@ -1125,7 +1290,13 @@ class Agent:
                     finally:
                         os.close(directory)
                 self.jobs.set(job["steps"][index], state="running")
-                rc, out = run(self.cfg, argv, stdin_path=stage if from_stage else None)
+                extra = {}
+                if plan.get("inherit_lock"):
+                    # persona-encrypt.sh takes the apply lock itself: hand it this one, which it verifies.
+                    extra = {"env": {"PATH": CLEAN_PATH, "LC_ALL": "C", "HAVEN_APPLY_LOCK_FD": str(lock)},
+                             "pass_fds": (lock,)}
+                rc, out = run(self.cfg, argv, stdin_path=stage if from_stage else None,
+                              timeout=plan.get("timeout", STEP_TIMEOUT), **extra)
                 self.jobs.set(job["steps"][index], state="succeeded" if rc == 0 else "failed", output=redact(out))
                 if rc != 0:
                     failed = True

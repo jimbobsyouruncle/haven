@@ -82,7 +82,20 @@ FORMS = {
     "/restore": ("restore_persona", frozenset({"csrf", "archive", "confirm"})),
     # A read: starts one doctor.sh run as a job. No persona, no field but the token.
     "/doctor": ("doctor", frozenset({"csrf"})),
+    # Persona encryption (#490). Each is posted only from its confirmation page with the phrase
+    # or name typed ("typed"). By the owner's decision (#492) none needs password re-entry.
+    # No path turns encryption off, runs tune2fs or touches the OTP key.
+    "/encryption-enable": ("enable_persona_encryption", frozenset({"csrf", "typed"})),
+    "/encrypt": ("encrypt_persona", frozenset({"csrf", "persona", "confirm", "typed"})),
+    "/remove-plaintext": ("remove_persona_plaintext", frozenset({"csrf", "persona", "confirm", "typed"})),
 }
+ENCRYPTION_PATHS = ("/encryption-enable", "/encrypt", "/remove-plaintext")
+ENCRYPTION_OPS = ("enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext")
+# Their jobs have no app links: turn-on has no persona, and remove-plaintext starts nothing.
+NO_APP_LINK_OPS = ("enable_persona_encryption", "remove_persona_plaintext")
+ENABLE_PHRASE = "encrypt new personas"
+ENCRYPTION_ISSUE = "https://github.com/jimbobsyouruncle/haven/issues/389"
+ENCRYPTION_STATES = ("encrypted", "unencrypted", "locked", "inconsistent", "none")
 # Disable and archive actions are posted only from their confirmation page
 # (GET on the same path), which says what is kept. The POST needs confirm=yes.
 CONFIRM = ("/disable", "/app-disable", "/archive")
@@ -100,6 +113,9 @@ STEP_LABELS = {
     "doctor": "Run doctor.sh",
     "restore": "Move the archive's data and declaration back and check the persona",
     "archive": "Remove containers, route and network, then move the data into the archive",
+    "marker": "Create the encryption marker",
+    "encrypt": "Copy the data into an encrypted directory, check it and swap it in",
+    "remove_plaintext": "Check the persona, then delete its plaintext copy",
 }
 # The owner-only restore and backup removal steps.
 # Shown wherever Hermes meets internet off (#386). Hermes cannot reach a cloud
@@ -272,9 +288,16 @@ def build_request(path, fields, catalog, current=None):
         request["password"] = typed
     if "typed" in allowed:
         # Never echo what was typed.
-        if one(fields, "typed") != request["persona"]:
-            raise FormError("The name you typed does not match. Type the persona's name exactly to archive it.")
-        request["confirm"] = request["persona"]
+        typed = one(fields, "typed")
+        if path == "/encryption-enable":
+            if typed != ENABLE_PHRASE:
+                raise FormError("The phrase you typed does not match. Type it exactly to turn on encryption.")
+            request["phrase"] = typed
+        else:
+            if typed != request["persona"]:
+                what = {"/encrypt": "encrypt it", "/remove-plaintext": "remove its plaintext copy"}.get(path, "archive it")
+                raise FormError(f"The name you typed does not match. Type the persona's name exactly to {what}.")
+            request["confirm"] = request["persona"]
     if "app" in allowed:
         request["apps"] = changed_apps(path, one(fields, "app"), catalog, current or [])
     if "apps" in allowed:
@@ -674,6 +697,7 @@ ICONS = {
     "globe": '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>',
     "archive": '<rect x="3" y="4" width="18" height="4"/><path d="M5 8v11h14V8M10 12h4"/>',
     "check": '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+    "lock": '<rect x="5" y="11" width="14" height="9" rx="1"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
 }
 
 
@@ -705,6 +729,7 @@ def sidebar(personas, active, selected):
         + (f'<li><ul class="nav-sub" aria-label="Personas">{subs}</ul></li>' if subs else "")
         + item("create", "/create", "Create persona", "create")
         + item("archives", "/archives", "Archived personas", "archive")
+        + item("encryption", "/encryption", "Encryption", "lock")
         + item("hub", "/hub", "Hub", "shared")
         + item("system", "/system", "System health", "health")
         + "</ul></nav>")
@@ -715,7 +740,7 @@ def page(domain, title, body, refresh=False, heading=None, active="personas", pe
     # page only, so the browser sends the real Origin on the console's own
     # POSTs (no-referrer makes it "null"). Cross-origin links still send none.
     # `active` is the sidebar item shown as the current page: status, personas, system
-    # persona (the persona named by `selected`), create, archives, hub or system.
+    # persona (the persona named by `selected`), create, archives, encryption, hub or system.
     heading = heading or "Personas"
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -816,6 +841,187 @@ def render_restore_confirm(domain, archive, csrf, nav=()):
         f'<form method="post" action="/restore" class="panel">{fields}'
         f'<button type="submit">Rehydrate {e(persona)}</button> <a href="/archives">Cancel</a></form>'),
         heading="Confirm", active="archives", personas=nav)
+
+
+def encryption_view(result):
+    """The agent's encryption_status, every value checked again. None if it is not usable."""
+    if not isinstance(result, dict) or not isinstance(result.get("host"), dict):
+        return None
+    host = result["host"]
+    marker = host.get("marker")
+    view = {"host": {key: host.get(key) if isinstance(host.get(key), bool) else None
+                     for key in ("cryptography", "boot_units", "filesystem", "device_key")},
+            "marker": marker if marker in ("present", "absent", "invalid") else None, "personas": []}
+    view["ready"] = result.get("ready") is True and all(v is True for v in view["host"].values())
+    for item in result.get("personas") if isinstance(result.get("personas"), list) else []:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("persona")
+        if not isinstance(name, str) or not PERSONA_NAME.fullmatch(name) or name in RESERVED_PERSONAS:
+            continue
+        state = item.get("state")
+        view["personas"].append({"persona": name, "state": state if state in ENCRYPTION_STATES else "inconsistent",
+                                 "plaintext": item.get("plaintext") is True})
+    return view
+
+
+def readiness_row(label, value, ok_text, fix):
+    if value is True:
+        return f"<tr><th scope=\"row\">{e(label)}</th><td>{badge('done', 'ok')}</td><td>{e(ok_text)}</td></tr>"
+    state = badge("not done", "bad") if value is False else badge("unknown", "warn")
+    return f"<tr><th scope=\"row\">{e(label)}</th><td>{state}</td><td>{fix}</td></tr>"
+
+
+STATE_TONES_ENCRYPTION = {"encrypted": "ok", "unencrypted": "muted", "locked": "warn", "inconsistent": "bad", "none": "muted"}
+STATE_HINTS = {
+    "locked": "Its key is not loaded. A host restart or the boot unit loads it; run Doctor from System health.",
+    "inconsistent": "Its key file and data directory disagree. An owner step on the host; no button here.",
+    "none": "It has no data directory yet.",
+}
+
+
+def render_encryption(domain, view, csrf, error=None, nav=()):
+    """The Encryption page: host readiness, the two owner-only steps, and each persona's state."""
+    banner = banner_html(error)
+    if view is None:
+        return page(domain, "Haven admin: encryption", banner + '<p class="empty">Encryption state unavailable.</p>',
+                    heading="Encryption", active="encryption", personas=nav)
+    host, marker = view["host"], view["marker"]
+    guide = f'<a href="{e(ENCRYPTION_ISSUE)}" target="_blank" rel="noopener noreferrer">#389</a>'
+    rows = "".join((
+        readiness_row("python3-cryptography", host["cryptography"], "Importable.",
+                      "Not importable. Run <code>./install.sh</code> as root; it installs the package."),
+        readiness_row("Boot units", host["boot_units"], "Both enabled.",
+                      "Not both enabled. Run <code>./install.sh</code> as root."),
+        readiness_row("Data filesystem", host["filesystem"], "ext4 with the encrypt feature.",
+                      "Not ext4 with the encrypt feature. <strong>Owner step on the host:</strong> enable it with "
+                      f"<code>tune2fs -O encrypt</code> on the unmounted data filesystem, as written on {guide}. "
+                      "This console never runs it and has no button for it."),
+        readiness_row("Device key", host["device_key"], "Programmed.",
+                      "Not programmed or not readable. <strong>Owner step on the host:</strong> program the Pi 5 "
+                      f"OTP key, as written on {guide}. It cannot be undone. This console never runs it and has no "
+                      "button for it."),
+    ))
+    marker_text = {"present": badge("present", "ok"), "absent": badge("absent", "muted"),
+                   "invalid": badge("invalid", "bad"), None: badge("unknown", "warn")}[marker]
+    rows += (f'<tr><th scope="row">Host marker</th><td>{marker_text}</td><td>'
+             + {"present": "New personas are encrypted.", "absent": "New personas are not encrypted yet.",
+                "invalid": "The marker is not a plain root-owned file. An owner step on the host; no button here.",
+                None: "Unknown."}[marker] + "</td></tr>")
+    if marker == "absent" and view["ready"]:
+        action = ('<p><a class="button" href="/encryption-enable">Turn on encryption for new personas</a></p>'
+                  '<p class="hint">It asks for confirmation first.</p>')
+    elif marker == "absent":
+        action = '<p class="hint">Not ready. Finish every item above first; then the turn-on step appears here.</p>'
+    elif marker == "present":
+        action = ('<p>Encryption is on for new personas.</p><p class="hint">There is no turn-off here: removing the '
+                  "marker while encrypted personas exist would leave them locked after a reboot.</p>")
+    else:
+        action = ""
+    entries = []
+    for item in view["personas"]:
+        name, state = item["persona"], item["state"]
+        actions = []
+        if state == "unencrypted" and marker == "present":
+            actions.append(f'<a class="button" href="{e(query_link("/encrypt", persona=name))}">Encrypt</a>')
+        if state == "encrypted" and item["plaintext"]:
+            actions.append(f'<a class="button" href="{e(query_link("/remove-plaintext", persona=name))}">'
+                           "Remove plaintext copy</a>")
+        hint = STATE_HINTS.get(state, "")
+        if state == "unencrypted" and marker != "present":
+            hint = "Turn on encryption first."
+        hint_html = (" " if actions else "") + f'<span class="hint">{e(hint)}</span>' if hint else ""
+        entries.append(
+            f'<tr><th scope="row"><a href="{e(persona_href(name))}">{e(name)}</a></th>'
+            f'<td data-label="State">{badge(state, STATE_TONES_ENCRYPTION[state])}</td>'
+            f'<td data-label="Plaintext copy">{badge("left over", "warn") if item["plaintext"] else badge("none", "muted")}</td>'
+            f'<td data-label="Actions">{" ".join(actions)}{hint_html}</td></tr>')
+    table = ('<p class="empty">No personas are declared yet.</p>' if not entries else
+             '<table class="personas"><thead><tr><th scope="col">Persona</th><th scope="col">State</th>'
+             '<th scope="col">Plaintext copy</th><th scope="col">Actions</th></tr></thead>'
+             f'<tbody>{"".join(entries)}</tbody></table>')
+    return page(domain, "Haven admin: encryption", (
+        f'{banner}<p>Persona data can be encrypted at rest, one persona at a time '
+        f'(<a href="{e(ENCRYPTION_ISSUE)}" target="_blank" rel="noopener noreferrer">#389</a>). '
+        "This page does every step that can be undone safely. Enabling the filesystem feature and programming the "
+        "device key are owner steps on the host.</p>"
+        '<section aria-labelledby="host"><h2 id="host">Host readiness</h2>'
+        '<table class="personas"><thead><tr><th scope="col">Item</th><th scope="col">State</th>'
+        f'<th scope="col">Detail</th></tr></thead><tbody>{rows}</tbody></table>{action}</section>'
+        f'<section aria-labelledby="personas"><h2 id="personas">Personas</h2>{table}</section>'),
+        heading="Encryption", active="encryption", personas=nav)
+
+
+def render_encryption_confirm(domain, path, persona, csrf, nav=()):
+    """The confirmation page for turn-on, encrypt or remove-plaintext. Nothing changes until its POST."""
+    if path == "/encryption-enable":
+        fields = hidden("csrf", csrf)
+        guide = f'<a href="{e(ENCRYPTION_ISSUE)}" target="_blank" rel="noopener noreferrer">#389</a>'
+        return page(domain, "Haven admin: confirm", (
+            "<h2>Turn on encryption for new personas?</h2>"
+            "<p>This creates the root-owned host marker. Every persona created afterwards gets its own encryption "
+            "key, and provisioning fails rather than create a plaintext persona. Existing personas stay as they are "
+            "until you encrypt each one.</p>"
+            "<p><strong>There is no turn-off here.</strong> Removing the marker while encrypted personas exist would "
+            "leave them locked after a reboot.</p>"
+            f"<p>The host cannot verify two owner checks (listed on {guide}). Confirm that you have done both:</p>"
+            "<ul><li>the scratch Pi 5 test of the block size on the 16 KiB page kernel;</li>"
+            "<li>the backup checks on real hardware.</li></ul>"
+            f'<form method="post" action="/encryption-enable" class="panel">{fields}'
+            '<label for="typed">Type <code>encrypt new personas</code> to confirm</label>'
+            '<input id="typed" name="typed" required maxlength="40" autocomplete="off" autocapitalize="none" '
+            'spellcheck="false" pattern="encrypt new personas">'
+            '<p><button type="submit">Turn on encryption</button> <a href="/encryption">Cancel</a></p></form>'),
+            heading="Confirm", active="encryption", personas=nav)
+    fields = hidden("csrf", csrf) + hidden("persona", persona) + hidden("confirm", "yes")
+    if path == "/encrypt":
+        title, button = f"Encrypt {persona}?", f"Encrypt {persona}"
+        text = (f"<p><strong>{e(persona)}'s apps stop while its data is copied</strong> into a new encrypted "
+                "directory with its own key. The copy is compared with the original and then swapped in, and the "
+                "apps are started again. How long that takes depends on the size of its data. Keep this page open "
+                "or return to it from the job link.</p>"
+                "<p>The old plaintext directory is kept as <code>&lt;persona&gt;_data.plaintext</code>. Nothing is "
+                "deleted. Remove it from this page after you have checked the persona.</p>"
+                "<p>The copy needs about as much free space as the persona's data. A failed run removes only its own "
+                "partial copy and leaves the persona as it was, and running it again resumes.</p>")
+    else:
+        title, button = f"Remove the plaintext copy of {persona}?", f"Delete the plaintext copy of {persona}"
+        text = (f"<p>This <strong>permanently deletes</strong> {e(persona)}'s old unencrypted data directory "
+                "(<code>&lt;persona&gt;_data.plaintext</code>). It runs only while the persona is encrypted with its "
+                "key present and its provisioning check passes.</p>"
+                "<p><strong>This is a plain delete, not a crypto-erase.</strong> Data written before the migration "
+                "may survive in flash cells. Backups also hold the persona's data until their retention expires.</p>"
+                "<p>Check the persona's apps first. The encrypted directory is the only copy afterwards.</p>")
+    label = "Type the persona name to confirm"
+    return page(domain, "Haven admin: confirm", (
+        f"<h2>{e(title)}</h2>{text}"
+        f'<form method="post" action="{e(path)}" class="panel">{fields}'
+        f'<label for="typed">{label}</label>'
+        '<input id="typed" name="typed" required maxlength="26" autocomplete="off" autocapitalize="none" '
+        f'spellcheck="false" pattern="{e(persona)}">'
+        f'<p><button type="submit">{e(button)}</button> <a href="/encryption">Cancel</a></p></form>'),
+        heading="Confirm", active="encryption", personas=nav)
+
+
+def encryption_job_note(op, state, persona):
+    """Text for a finished (or running) encryption job. The persona is a validated name or None."""
+    name = e(persona or "the persona")
+    if op == "enable_persona_encryption":
+        if state == "succeeded":
+            return "<p>Encryption is on for new personas. Existing personas are unchanged until you encrypt them.</p>"
+        return "<p>The marker was not created. Fix the cause and try again from the Encryption page.</p>"
+    if op == "encrypt_persona":
+        if state == "running":
+            return f"<p><strong>{name}'s apps stop during the copy</strong> and start again when it is done.</p>"
+        if state == "succeeded":
+            return (f"<p>{name} is encrypted and its apps are reconciled. Open them below and check they work. The "
+                    "old plaintext copy is kept: remove it from the Encryption page when you are satisfied.</p>")
+        return ("<p>Nothing was replaced, or both directories were kept. Fix the cause and encrypt again: a rerun "
+                f"repeats the checks and resumes. {name}'s apps may be stopped until it succeeds or you re-apply it.</p>")
+    if state == "succeeded":
+        return (f"<p>The plaintext copy of {name} was deleted. This was a plain delete, not a crypto-erase: data "
+                "written before the migration may still survive in flash cells.</p>")
+    return "<p>The plaintext copy stays unless the delete finished. Fix the cause and try again from the Encryption page.</p>"
 
 
 def banner_html(error):
@@ -920,6 +1126,9 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
                     active="system", personas=nav)
     archived = job.get("op") == "archive_persona"
+    encryption = job.get("op") in ENCRYPTION_OPS
+    if encryption and state in ("running", "succeeded", "failed"):
+        parts.append(encryption_job_note(job["op"], state, persona))
     if state in ("succeeded", "failed") and job.get("op") in APPLY_OPS:
         parts.append('<p class="hint">The declaration is saved only after provision and reconcile succeed. '
                      'A failure before that leaves the previous working state in place.</p>')
@@ -942,7 +1151,7 @@ def render_job(domain, job, entry=None, error=None, nav=()):
                          'resumes where it stopped.</p>')
     elif state == "succeeded" and job.get("op") == "disable_persona":
         parts.append(f'<p>{e(persona)} is disabled. Its data is kept. Re-enable it from the console.</p>')
-    elif state == "succeeded" and isinstance(entry, dict):
+    elif state == "succeeded" and isinstance(entry, dict) and job.get("op") not in NO_APP_LINK_OPS:
         tiles, _ = app_tiles(entry, domain)
         if "hermes" in (entry.get("apps") or []) and not entry.get("internet"):
             parts.append(HERMES_NOTE)
@@ -959,7 +1168,12 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         back, label = "/create", "Back to Create persona"  # a failed create has no persona page yet
     if job.get("op") == "restore_persona":
         back, label = "/archives", "Back to the console"
+    if encryption:
+        back, label = "/encryption", "Back to Encryption"
     parts.append(f'<p><a href="{e(back)}">{e(label)}</a></p>')
+    if encryption:
+        return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
+                    active="encryption", personas=nav)
     # A persona's job belongs to that persona's sidebar item while it is listed.
     listed = persona in nav
     return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
@@ -1463,7 +1677,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         persona = job.get("persona") if job else None
         # An archived persona has no status and no app links.
         if job and job.get("state") == "succeeded" and isinstance(persona, str) and PERSONA_NAME.fullmatch(persona) \
-                and persona not in RESERVED_PERSONAS and job.get("op") not in ("archive_persona", "restore_persona"):
+                and persona not in RESERVED_PERSONAS and job.get("op") not in ("archive_persona", "restore_persona") + NO_APP_LINK_OPS:
             try:
                 entry = self.agent({"op": "status", "persona": persona})
                 entry = entry if isinstance(entry, dict) else None
@@ -1505,6 +1719,46 @@ class Handler(http.server.BaseHTTPRequestHandler):
         token, csrf_cookie = self.csrf()
         return self.respond(status, render_archives(self.server.domain, archives, in_use, token, error,
                                                     self.nav_names()),
+                            "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
+
+    def encryption_page(self, error=None, status=200):
+        """GET /encryption: host readiness and each persona's state. Reads only."""
+        view = None
+        try:
+            view = encryption_view(self.agent({"op": "encryption_status"}))
+            if view is None:
+                error = error or "The admin agent sent an invalid response."
+        except AgentError as failure:
+            error = error or str(failure)
+        token, csrf_cookie = self.csrf()
+        return self.respond(status, render_encryption(self.server.domain, view, token, error, self.nav_names()),
+                            "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
+
+    def encryption_confirm(self, path, query):
+        """GET: the confirmation page for turn-on, encrypt or remove-plaintext. Nothing changes."""
+        persona = None
+        try:
+            view = encryption_view(self.agent({"op": "encryption_status"}))
+            if view is None:
+                raise FormError("The admin agent sent an invalid response.")
+            if path == "/encryption-enable":
+                if view["marker"] != "absent" or not view["ready"]:
+                    raise FormError("Encryption cannot be turned on now. Check the readiness items.")
+            else:
+                persona = valid_persona(self.single(query, "persona") or "")
+                entry = next((p for p in view["personas"] if p["persona"] == persona), None)
+                if entry is None:
+                    raise FormError("No such persona.")
+                if path == "/encrypt" and (view["marker"] != "present" or entry["state"] != "unencrypted"):
+                    raise FormError("Only an unencrypted persona can be encrypted, and only while encryption is on.")
+                if path == "/remove-plaintext" and not (entry["state"] == "encrypted" and entry["plaintext"]):
+                    raise FormError("Only an encrypted persona that has a plaintext copy can have it removed.")
+        except FormError as error:
+            return self.encryption_page(error=str(error), status=400)
+        except AgentError as failure:
+            return self.encryption_page(error=str(failure), status=failure.status)
+        token, csrf_cookie = self.csrf()
+        return self.respond(200, render_encryption_confirm(self.server.domain, path, persona, token, self.nav_names()),
                             "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
 
     def restore_confirm(self, query):
@@ -1586,6 +1840,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.archives()
         if parsed.path == "/restore":
             return self.restore_confirm(parsed.query)
+        if parsed.path == "/encryption":
+            return self.encryption_page()
+        if parsed.path in ENCRYPTION_PATHS:
+            return self.encryption_confirm(parsed.path, parsed.query)
         if parsed.path == "/credential-set":
             return self.credential_set(parsed.query)
         if parsed.path in CONFIRM:
@@ -1690,12 +1948,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.credential_saved(request["persona"], result)
                 return self.credential(request["persona"], result, path == "/credential-reset")
         except FormError as error:
+            if path in ENCRYPTION_PATHS:
+                return self.encryption_page(error=str(error), status=400)
             if path == "/restore":
                 return self.archives(error=str(error), status=400)
             if path == "/create":
                 return self.create_page(error=str(error), status=400)
             return self.home(error=str(error), status=400)
         except AgentError as failure:
+            if path in ENCRYPTION_PATHS:
+                return self.encryption_page(error=str(failure), status=failure.status)
             if path == "/create":
                 return self.create_page(error=str(failure), status=failure.status)
             if path == "/restore":
@@ -1705,6 +1967,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.home(requested, error=str(failure), status=failure.status)
         job_id = result.get("job") if isinstance(result, dict) else None
         if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
+            if path in ENCRYPTION_PATHS:
+                return self.encryption_page(error="The admin agent sent an invalid response.", status=502)
             if path == "/doctor":
                 return self.system(error="The admin agent sent an invalid response.", status=502)
             if path == "/restore":
