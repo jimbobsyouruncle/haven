@@ -123,6 +123,7 @@
 - docs/haven/MIGRATION.md - Haven platform migration and evidence gates
 - docs/haven/evidence-completion.md - Haven evidence-based issue completion
 - docs/haven/hermes-profile-write-inventory.md - Hermes per-profile write inventory (#365, step 1)
+- docs/haven/rehearsal-userns.md - ADR-0013 option B, stage 1: the userns-remap rehearsal harness
 ## docs/haven/adr
 
 - docs/haven/adr/0001-project-scoped-coder.md - ADR-0001 — Persona-scoped coding access and restricted inference
@@ -262,6 +263,7 @@
 - scripts/provision-persona.sh - Provision and verify a dedicated Haven persona identity and storage as root.
 - scripts/prune-conversations.sh - FILE: scripts/prune-conversations.sh
 - scripts/prune-docker-cache.sh - FILE: scripts/prune-docker-cache.sh
+- scripts/rehearsal-userns.sh - ADR-0013 option B, stage 1 (#535): rehearse Docker userns-remap on a SECOND,
 - scripts/reset-passwords.sh - FILE: scripts/reset-passwords.sh
 - scripts/sandbox-firewall.sh
 - scripts/setup-agent-workspace.sh - FILE: scripts/setup-agent-workspace.sh
@@ -327,6 +329,8 @@
 - scripts/test-prune-conversations.sh - FILE: scripts/test-prune-conversations.sh
 - scripts/test-prune-docker-cache.sh - FILE: scripts/test-prune-docker-cache.sh
 - scripts/test-read-probe.sh - FILE: scripts/test-read-probe.sh
+- scripts/test-rehearsal-helpers.py - Offline tests for the ADR-0013 rehearsal helpers (#535).
+- scripts/test-rehearsal-userns.sh - Offline tests for scripts/rehearsal-userns.sh (ADR-0013 option B, stage 1, #535).
 - scripts/test-repository-identity.sh - Offline selector tests, including refusals before any consumer side effects.
 - scripts/test-reset-passwords.sh - FILE: scripts/test-reset-passwords.sh
 - scripts/test-same-origin-guard.sh - FILE: scripts/test-same-origin-guard.sh
@@ -357,6 +361,8 @@
 - scripts/lib/installer-env-render.sh - Render installer-owned settings to stdout. The installer owns the private
 - scripts/lib/persona-reservations.sh - Shared snapshot and provisioner validation. Records are name:uid:gid.
 - scripts/lib/read-probe.sh - FILE: scripts/lib/read-probe.sh
+- scripts/lib/rehearsal-firewall.py - Run the REAL scripts/persona-firewall.py policy against the rehearsal daemon.
+- scripts/lib/rehearsal-fscrypt.py - Synthetic fscrypt directory for the ADR-0013 rehearsal harness (root only).
 - scripts/lib/repository-identity.sh - Source-only repository identity selection. Process environment only: never
 - scripts/lib/secret-guard-integrity.sh - FILE: scripts/lib/secret-guard-integrity.sh
 - scripts/lib/tailscale-resolve.sh - FILE: scripts/lib/tailscale-resolve.sh

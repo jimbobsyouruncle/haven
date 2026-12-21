@@ -369,6 +369,22 @@ jobs:
         # still exit 0, and the ordering self-check failing loudly.
         run: bash scripts/test-sandbox-firewall.sh
 
+      - name: Rehearsal harness tests (ADR-0013 option B, stage 1)
+        if: steps.components.outputs.full == 'true'
+        # Offline. No Docker, no real iptables or namespaces, no account
+        # changes: ip, docker, dockerd, iptables-save and the user tools are
+        # stubs on PATH and every host path is relocated to a scratch root.
+        # Proves the harness refuses without root and --i-am-the-owner, only
+        # lists the production daemon read-only, never runs firewall commands
+        # in the host namespace, stops when the production chains change or the
+        # second dockerd shares the host namespace, fails a check whose
+        # negative probe succeeds, tears everything down (also after a crash)
+        # and prints sanitized results. The kernel behaviour itself is the
+        # owner's run on the host (docs/haven/rehearsal-userns.md).
+        run: |
+          python3 -B scripts/test-rehearsal-helpers.py
+          sudo -n bash scripts/test-rehearsal-userns.sh
+
       - name: Canvas firewall boundary
         if: steps.components.outputs.full == 'true'
         run: sudo unshare --net -- python3 scripts/test-canvas-firewall.py
