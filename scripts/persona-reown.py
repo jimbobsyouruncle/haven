@@ -5,7 +5,13 @@ calls this; it changes no host data until the owner runs it at the cutover
 (#534) or on the rehearsal tree.
 
   apply   ROOT... --base N --ledger FILE [--direction to-mapped|to-unmapped] [--dry-run]
+  apply-root ROOT... --data-dir DIR --base N --ledger FILE [--dry-run]
   reverse --ledger FILE [--dry-run]
+
+apply-root (#543) moves host-root-owned (0:0) directories to N:N for images that
+run as container root. Only the exact paths DIR/<name>, name in ROOT_OWNED_DIRS,
+are accepted, and every entry in them must be 0:0 (anything else is refused).
+`reverse` restores 0:0 from the ledger.
 
 to-mapped shifts container ids 1..65535 up by N (rootful-era data, or a
 rootful-era snapshot restored into a remapped system). to-unmapped is the
@@ -32,6 +38,14 @@ MAX_ID = 65535
 HEADER = "# haven-reown v1"
 
 
+# Compose bind sources under HAVEN_DATA_DIR written by images that run as
+# container root (ADR-0013 item 5). The only names apply-root accepts. Every
+# other first path component of a compose bind source must be in
+# OTHER_DATA_DIRS (a test checks both against the compose files).
+ROOT_OWNED_DIRS = ("caddy", "hermes_data", "ollama_data", "webui_data")
+OTHER_DATA_DIRS = ("admin-agent", "canvas_data", "status-verifier")
+
+
 class Refused(Exception):
     pass
 
@@ -52,6 +66,17 @@ def _stack_stopped():
         raise Refused("a container is running or the daemon is unreadable; stop the stack first")
 
 
+def _check_root_owned(roots, data_dir):
+    _safe_dir(data_dir)
+    for r in roots:
+        parent, name = os.path.split(os.path.normpath(r))
+        if parent != data_dir or name not in ROOT_OWNED_DIRS:
+            raise Refused(f"not an allowlisted root-owned directory under the data dir: {r}")
+        _safe_dir(r)
+        if os.path.ismount(r):
+            raise Refused(f"mount point: {r}")
+
+
 def _map_id(value, base, direction):
     if value == 0:
         return 0
@@ -64,7 +89,7 @@ def _map_id(value, base, direction):
     return value - base
 
 
-def _scan(roots, base, direction):
+def _scan(roots, base, direction, root_owned=False):
     entries, seen = [], set()
     for root in roots:
         _safe_dir(root)
@@ -88,13 +113,18 @@ def _scan(roots, base, direction):
             if (st.st_dev, st.st_ino) in seen:
                 raise Refused(f"path seen twice: {path}")
             seen.add((st.st_dev, st.st_ino))
-            new = (_map_id(st.st_uid, base, direction), _map_id(st.st_gid, base, direction))
+            if root_owned:
+                if (st.st_uid, st.st_gid) != (0, 0):
+                    raise Refused(f"not owned by 0:0 (mixed or already moved?): {path}")
+                new = (base, base)
+            else:
+                new = (_map_id(st.st_uid, base, direction), _map_id(st.st_gid, base, direction))
             if new != (st.st_uid, st.st_gid):
                 entries.append((path, st, new))
     return entries
 
 
-def apply(roots, base, ledger, direction, dry_run):
+def apply(roots, base, ledger, direction, dry_run, data_dir=None):
     if base < MAX_ID + 1:
         raise Refused("base must be at least 65536 (the first id above the container range)")
     roots = [os.path.normpath(r) for r in roots]
@@ -102,7 +132,9 @@ def apply(roots, base, ledger, direction, dry_run):
         for b in roots:
             if a != b and (b + os.sep).startswith(a + os.sep):
                 raise Refused("roots overlap")
-    entries = _scan(roots, base, direction)
+    if data_dir is not None:
+        _check_root_owned(roots, os.path.normpath(data_dir))
+    entries = _scan(roots, base, direction, data_dir is not None)
     if not dry_run:
         if os.geteuid() != 0:
             raise Refused("must run as root")
@@ -183,14 +215,20 @@ def main(argv=None):
     a.add_argument("roots", nargs="+")
     a.add_argument("--base", type=int, required=True)
     a.add_argument("--direction", choices=("to-mapped", "to-unmapped"), default="to-mapped")
+    ar = sub.add_parser("apply-root")
+    ar.add_argument("roots", nargs="+")
+    ar.add_argument("--data-dir", required=True)
+    ar.add_argument("--base", type=int, required=True)
     r = sub.add_parser("reverse")
-    for s in (a, r):
+    for s in (a, ar, r):
         s.add_argument("--ledger", required=True)
         s.add_argument("--dry-run", action="store_true")
     args = p.parse_args(argv)
     try:
         if args.cmd == "apply":
             n = apply(args.roots, args.base, args.ledger, args.direction, args.dry_run)
+        elif args.cmd == "apply-root":
+            n = apply(args.roots, args.base, args.ledger, "to-mapped", args.dry_run, args.data_dir)
         else:
             n = reverse(args.ledger, args.dry_run)
     except (Refused, OSError) as exc:
