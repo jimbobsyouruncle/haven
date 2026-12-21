@@ -36,6 +36,7 @@ if [ "$name" = provision-persona.sh ] && [ "${2:-}" = --check ]; then
   echo "persona=$id uid=901 gid=901 apps=hermes,files internet=true data_dir=/srv/haven"
 fi
 [ -e "$here/fail-$name" ] && { echo "failed step $name" >&2; exit 3; }
+[ -e "$here/fail-$name.${1:-}" ] && { echo "failed step $name for ${1:-}" >&2; exit 3; }
 [ -e "$here/slow-$name" ] && sleep 2
 exit 0
 """
@@ -582,6 +583,181 @@ class AgentTests(unittest.TestCase):
         finally:
             os.close(fd)
         self.assertEqual(self.calls(), ["persona-archive.sh test"])
+
+    # bulk disable and archive (#478) ----------------------------------------
+
+    def bulk_declare(self, names, apps=""):
+        for name in names:
+            self.declare(name, f"PERSONA_ID={name}\nPERSONA_APPS={apps}\nPERSONA_INTERNET=false\n", mode=0o600)
+
+    def raw_call(self, **request):
+        """A request with no re-entry value at all, as a bulk archive sends it."""
+        return self.raw(json.dumps(request).encode() + b"\n")
+
+    def test_bulk_archive_is_one_job_with_a_group_per_persona(self):
+        self.bulk_declare(["one", "two"])
+        response = self.raw_call(op="archive_persona", personas=["one", "two"], confirms=["one", "two"], client="192.0.2.9")
+        self.assertTrue(response["ok"], response)
+        job = self.wait_job(response["result"]["job"])
+        self.assertEqual((job["state"], job["persona"], job["personas"]), ("succeeded", None, ["one", "two"]))
+        self.assertEqual([(s["name"], s["state"]) for s in job["steps"]],
+                         [("one/archive", "succeeded"), ("two/archive", "succeeded")])
+        self.assertEqual(job["results"], [{"persona": "one", "state": "succeeded"}, {"persona": "two", "state": "succeeded"}])
+        # Each persona's own fixed argv, in order; no stdin, no Docker call by the agent.
+        self.assertEqual(self.calls(), ["persona-archive.sh one", "persona-archive.sh two"])
+        self.assertEqual(self.docker_calls(), [])
+        # One accepted line and one result line per persona.
+        audit = [l for l in self.audit_lines() if l["op"] == "archive_persona"]
+        self.assertEqual([(l["args"]["persona"], l["result"].split(" ")[0]) for l in audit],
+                         [("one", "accepted"), ("two", "accepted"), ("one", "succeeded"), ("two", "succeeded")])
+        for line in audit:
+            self.assertEqual((line["args"]["confirm"], line["client"], line["interface"]), (line["args"]["persona"], "192.0.2.9", "web"))
+        self.assertEqual(self.jobs_latest("one")["id"], job["id"])
+
+    def jobs_latest(self, persona):
+        return self.call(op="status", persona=persona)["result"]["last_apply"]
+
+    def test_bulk_archive_needs_no_reauth_window_but_the_single_form_still_does(self):
+        self.bulk_declare(["one", "two"])
+        for until in (None, 0, int(time.time()) - 5):
+            response = self.raw_call(op="archive_persona", personas=["one"], confirms=["one"], reauth_until=until)
+            self.assertTrue(response["ok"], response)
+            self.wait_job(response["result"]["job"])
+            self.declare("one", "PERSONA_ID=one\nPERSONA_APPS=\n", mode=0o600)
+        self.assertEqual(self.raw_call(op="archive_persona", persona="two", confirm="two")["error"], "reauth_required")
+
+    def test_bulk_archive_refusals_run_nothing(self):
+        self.bulk_declare(["one", "two"])
+        self.declare("live", "PERSONA_ID=live\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")
+        many = [f"p{i}" for i in range(21)]
+        cases = [
+            ({"personas": ["one", "two"], "confirms": ["one", "twp"]}, "invalid_field"),   # a wrong name
+            ({"personas": ["one", "two"], "confirms": ["two", "one"]}, "invalid_field"),   # swapped
+            ({"personas": ["one", "two"], "confirms": ["one"]}, "invalid_field"),          # short
+            ({"personas": ["one"], "confirms": ["one", "two"]}, "invalid_field"),
+            ({"personas": ["one", "two"], "confirms": ["one", ""]}, "invalid_field"),
+            ({"personas": ["one", "two"], "confirms": ["one", "Two"]}, "invalid_field"),
+            ({"personas": ["one", "two"]}, "bad_request"),                                 # no typed names
+            ({"personas": ["one", "two"], "confirms": ["one", "two"], "persona": "one"}, "bad_request"),
+            ({"personas": ["one", "two"], "confirms": ["one", "two"], "confirm": "one"}, "bad_request"),
+            ({"personas": ["one", "two"], "confirm": "one"}, "bad_request"),
+            ({"personas": [], "confirms": []}, "invalid_field"),                           # empty
+            ({"personas": many, "confirms": many}, "invalid_field"),                       # oversize
+            ({"personas": ["one", "one"], "confirms": ["one", "one"]}, "invalid_field"),   # duplicate
+            ({"personas": "one", "confirms": "one"}, "invalid_field"),
+            ({"personas": [["one"]], "confirms": [["one"]]}, "invalid_field"),
+            ({"personas": [1], "confirms": [1]}, "invalid_field"),
+            ({"personas": [None], "confirms": [None]}, "invalid_field"),
+            ({"personas": ["one", "../two"], "confirms": ["one", "../two"]}, "invalid_field"),
+            ({"personas": ["one", "x/y"], "confirms": ["one", "x/y"]}, "invalid_field"),
+            ({"personas": ["one", "two\n"], "confirms": ["one", "two\n"]}, "invalid_field"),
+            ({"personas": ["one", "-rf"], "confirms": ["one", "-rf"]}, "invalid_field"),
+            ({"personas": ["one", "hermes"], "confirms": ["one", "hermes"]}, "invalid_field"),  # reserved
+            ({"personas": ["one", "canvas"], "confirms": ["one", "canvas"]}, "invalid_field"),
+            ({"personas": ["one", "ghost"], "confirms": ["one", "ghost"]}, "not_found"),
+            ({"personas": ["one", "live"], "confirms": ["one", "live"]}, "conflict"),       # enabled
+            ({"personas": ["one", "two"], "confirms": ["one", "two"], "path": "/srv"}, "bad_request"),
+        ]
+        for fields, code in cases:
+            with self.subTest(fields=fields):
+                response = self.raw_call(op="archive_persona", **fields)
+                self.assertEqual((response["ok"], response["error"]), (False, code))
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.docker_calls(), [])
+        self.assertEqual(sorted(p.name for p in self.decl.iterdir()), ["live.env", "one.env", "two.env"])
+        self.assertNotIn("../two", self.cfg.audit_log.read_text())
+        # A request that is not valid JSON, or has a repeated key, is refused as before.
+        self.assertEqual(self.raw(b'{"op":"archive_persona","personas":["one"],"personas":["two"],"confirms":["one"]}\n')["error"],
+                         "bad_request")
+
+    def test_bulk_archive_accepts_exactly_the_cap(self):
+        names = [f"p{i}" for i in range(20)]
+        self.bulk_declare(names)
+        response = self.raw_call(op="archive_persona", personas=names, confirms=names)
+        self.assertTrue(response["ok"], response)
+        job = self.wait_job(response["result"]["job"])
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual(self.calls(), [f"persona-archive.sh {n}" for n in names])
+
+    def test_bulk_archive_partial_failure_reports_each_persona(self):
+        self.bulk_declare(["one", "two", "three"])
+        (self.scripts / "fail-persona-archive.sh.two").touch()
+        response = self.raw_call(op="archive_persona", personas=["one", "two", "three"], confirms=["one", "two", "three"])
+        job = self.wait_job(response["result"]["job"])
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("2 of 3", job["message"])
+        self.assertEqual([(s["name"], s["state"]) for s in job["steps"]],
+                         [("one/archive", "succeeded"), ("two/archive", "failed"), ("three/archive", "succeeded")])
+        self.assertEqual([(r["persona"], r["state"]) for r in job["results"]],
+                         [("one", "succeeded"), ("two", "failed"), ("three", "succeeded")])
+        # The batch went on after the failure.
+        self.assertEqual(self.calls(), ["persona-archive.sh one", "persona-archive.sh two", "persona-archive.sh three"])
+        final = {l["args"]["persona"]: l["result"].split(" ")[0]
+                 for l in self.audit_lines() if l["op"] == "archive_persona" and not l["result"].startswith("accepted")}
+        self.assertEqual(final, {"one": "succeeded", "two": "failed", "three": "succeeded"})
+
+    def test_bulk_archive_busy_runs_nothing(self):
+        self.bulk_declare(["one", "two"])
+        fd = os.open(self.cfg.lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.assertEqual(self.raw_call(op="archive_persona", personas=["one", "two"], confirms=["one", "two"])["error"], "busy")
+        finally:
+            os.close(fd)
+        self.assertEqual(self.calls(), [])
+
+    def test_bulk_disable_runs_the_apply_sequence_per_persona_in_one_job(self):
+        self.bulk_declare(["one", "two"], apps="hermes")
+        response = self.call(op="disable_persona", personas=["one", "two"], client="192.0.2.9")
+        self.assertTrue(response["ok"], response)
+        job = self.wait_job(response["result"]["job"])
+        self.assertEqual((job["state"], job["persona"], job["personas"]), ("succeeded", None, ["one", "two"]))
+        self.assertEqual([s["name"] for s in job["steps"]],
+                         [f"{p}/{s}" for p in ("one", "two") for s in ("provision", "reconcile", "routes")])
+        self.assertEqual(self.calls(), ["provision-persona.sh --declaration", "persona-hermes.sh reconcile", "persona-routes.sh one",
+                                        "provision-persona.sh --declaration", "persona-hermes.sh reconcile", "persona-routes.sh two"])
+        for name in ("one", "two"):
+            self.assertEqual((self.decl / f"{name}.env").read_text(), f"PERSONA_ID={name}\nPERSONA_APPS=\nPERSONA_INTERNET=false\n")
+        self.assertEqual(sorted(p.name for p in self.decl.iterdir()), ["one.env", "two.env"])  # no staged file left
+        audit = [l for l in self.audit_lines() if l["op"] == "disable_persona"]
+        self.assertEqual([(l["args"], l["result"].split(" ")[0]) for l in audit],
+                         [({"persona": "one"}, "accepted"), ({"persona": "two"}, "accepted"),
+                          ({"persona": "one"}, "succeeded"), ({"persona": "two"}, "succeeded")])
+
+    def test_bulk_disable_refusals_and_partial_failure(self):
+        self.bulk_declare(["one", "two"], apps="hermes")
+        self.declare("off", "PERSONA_ID=off\nPERSONA_APPS=\n")
+        many = [f"p{i}" for i in range(21)]
+        for fields, code in (({"personas": []}, "invalid_field"), ({"personas": many}, "invalid_field"),
+                             ({"personas": ["one", "one"]}, "invalid_field"), ({"personas": ["one", "../two"]}, "invalid_field"),
+                             ({"personas": ["one", "hermes"]}, "invalid_field"), ({"personas": "one"}, "invalid_field"),
+                             ({"personas": ["one", "ghost"]}, "not_found"), ({"personas": ["one", "off"]}, "conflict"),
+                             ({"personas": ["one"], "persona": "two"}, "bad_request"),
+                             ({"personas": ["one"], "confirms": ["one"]}, "bad_request"), ({}, "bad_request")):
+            with self.subTest(fields=fields):
+                response = self.call(op="disable_persona", **fields)
+                self.assertEqual((response["ok"], response["error"]), (False, code))
+        self.assertEqual(self.calls(), [])
+        # Nothing was staged by a refused batch.
+        self.assertEqual(sorted(p.name for p in self.decl.iterdir()), ["off.env", "one.env", "two.env"])
+        # A reconcile that fails for one persona leaves its declaration alone and the next persona still runs.
+        (self.scripts / "fail-persona-hermes.sh.reconcile").touch()
+        job = self.wait_job(self.call(op="disable_persona", personas=["one", "two"])["result"]["job"])
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual([(s["name"], s["state"]) for s in job["steps"]],
+                         [("one/provision", "succeeded"), ("one/reconcile", "failed"), ("one/routes", "skipped"),
+                          ("two/provision", "succeeded"), ("two/reconcile", "failed"), ("two/routes", "skipped")])
+        self.assertEqual(sorted(p.name for p in self.decl.iterdir()), ["off.env", "one.env", "two.env"])
+        self.assertIn("hermes", (self.decl / "one.env").read_text())
+
+    def test_bulk_disable_partial_failure_keeps_the_other_persona_disabled(self):
+        self.bulk_declare(["one", "two"], apps="hermes")
+        (self.scripts / "fail-persona-routes.sh.one").touch()
+        job = self.wait_job(self.call(op="disable_persona", personas=["one", "two"])["result"]["job"])
+        self.assertEqual([(r["persona"], r["state"]) for r in job["results"]], [("one", "failed"), ("two", "succeeded")])
+        self.assertIn("1 of 2", job["message"])
+        self.assertIn("PERSONA_APPS=\n", (self.decl / "two.env").read_text())
+
 
     # archives (#445) --------------------------------------------------------
     ARCHIVE = "test-20261219T120000Z"

@@ -36,6 +36,8 @@ from pathlib import Path
 
 MAX_REQUEST = 4096
 MAX_APPS = 16
+# Bulk disable and archive (#478): at most this many personas in one request and one job.
+MAX_BULK = 20
 MAX_JOBS = 64
 MAX_CONNECTIONS = 16
 MAX_OUTPUT_BYTES = 64 * 1024
@@ -283,8 +285,19 @@ def make_validators(cfg):
             raise Refused("invalid_field", "Type the confirmation phrase exactly.")
         return value
 
+    def bulk(check):
+        # A bounded list, each name checked by the single-persona rule, each once (#478).
+        def validate(value):
+            if not isinstance(value, list) or not 1 <= len(value) <= MAX_BULK:
+                raise Refused("invalid_field", f"Give 1 to {MAX_BULK} personas.")
+            names = [check(item) for item in value]
+            if len(set(names)) != len(names):
+                raise Refused("invalid_field", "Name each persona once.")
+            return names
+        return validate
+
     return {"phrase": phrase, "password": password, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
-            "app": credential_app, "archive": archive}
+            "app": credential_app, "archive": archive, "personas": bulk(valid_persona), "confirms": bulk(confirm)}
 
 
 ENABLE_PHRASE = "encrypt new personas"
@@ -302,7 +315,8 @@ OPERATIONS = {
     "set_internet": ("write", frozenset({"persona", "internet"}), frozenset({"persona", "internet"})),
     # Disable empties PERSONA_APPS as the CLI guide does: containers stop,
     # storage, identity and network stay. Enable restores an app list.
-    "disable_persona": ("write", frozenset({"persona"}), frozenset({"persona"})),
+    # With `personas` (#478) the same op takes a bounded list instead of `persona`; see BULK_OPS.
+    "disable_persona": ("write", frozenset({"persona", "personas"}), frozenset()),
     "enable_persona": ("write", frozenset({"persona", "apps"}), frozenset({"persona", "apps"})),
     # ADR-0009 reads. doctor runs doctor.sh --no-cloud as a job, one at a time.
     "doctor": ("doctor", frozenset(), frozenset()),
@@ -320,7 +334,8 @@ OPERATIONS = {
     # ADR-0009 "Archiving a persona": a disabled persona only, with the name
     # the owner typed. Runs only persona-archive.sh PERSONA, which repeats
     # every check and moves data without deleting it.
-    "archive_persona": ("write", frozenset({"persona", "confirm"}), frozenset({"persona", "confirm"})),
+    # With `personas` and `confirms` (#478) it takes a bounded list and one typed name per persona.
+    "archive_persona": ("write", frozenset({"persona", "confirm", "personas", "confirms"}), frozenset()),
     # ADR-0009 "Restoring an archive" (#445). The list runs persona-restore.sh --list;
     # restore runs persona-restore.sh ARCHIVE_NAME. Neither deletes anything.
     "list_archives": ("read", frozenset(), frozenset()),
@@ -333,6 +348,10 @@ OPERATIONS = {
     "app_credential_set": ("secret", frozenset({"persona", "app", "password"}),
                            frozenset({"persona", "app", "password"})),
 }
+# ADR-0009 "Bulk disable and archive" (#478): these two ops take either one `persona` (with `confirm`
+# for archive) or `personas` (with `confirms`), never both. The batch runs as one job.
+BULK_OPS = {"disable_persona": (frozenset({"persona"}), frozenset({"personas"})),
+            "archive_persona": (frozenset({"persona", "confirm"}), frozenset({"personas", "confirms"}))}
 # Metadata any caller may add: the browser address Caddy forwarded.
 META_FIELDS = frozenset({"op", "client", "reauth_until"})
 # #425: web callers need an open password re-entry window for these. The agent
@@ -365,13 +384,23 @@ def parse_request(cfg, raw, need_fresh=False):
         raise Refused("unknown_op", "Unknown operation.")
     kind, allowed, required = OPERATIONS[op]
     until = request.get("reauth_until")
-    if need_fresh and op in FRESH_OPS and (type(until) is not int or not time.time() < until <= time.time() + 900):
+    # Bulk archive (#478) needs no re-entry window, as the issue records (owner decision of
+    # 2026-12-20, #492). The single form keeps its check until #492 removes it.
+    if need_fresh and op in FRESH_OPS and "personas" not in request and (type(until) is not int or not time.time() < until <= time.time() + 900):
         raise Refused("reauth_required", "Confirm your password again, then retry.")
     fields = set(request) - META_FIELDS
     if fields - allowed:
         raise Refused("bad_request", "Unexpected field.")
     if required - fields:
         raise Refused("bad_request", "Missing field.")
+    if op in BULK_OPS:
+        single, many = BULK_OPS[op]
+        if fields == many or fields == single:
+            pass
+        elif fields & many and fields & single:
+            raise Refused("bad_request", "Give one persona or a list, not both.")
+        else:
+            raise Refused("bad_request", "Missing field.")
     client = request.get("client")
     if client is not None:
         try:
@@ -384,6 +413,9 @@ def parse_request(cfg, raw, need_fresh=False):
     args = {name: validators[name](request[name]) for name in sorted(fields)}
     if "confirm" in args and args["confirm"] != args["persona"]:
         raise Refused("invalid_field", "The typed name does not match the persona.")
+    if "confirms" in args and args["confirms"] != args["personas"]:
+        # One typed name per persona, in the same order: refuses the whole batch.
+        raise Refused("invalid_field", "A typed name does not match its persona.")
     return op, kind, args, client
 
 
@@ -923,10 +955,14 @@ class Jobs:
         self._lock = threading.Lock()
         self._jobs = collections.OrderedDict()
 
-    def create(self, op, args, steps):
+    def create(self, op, args, steps, personas=None):
         job = {"id": secrets.token_hex(16), "op": op, "persona": args.get("persona"),
                "state": "running", "created": time.strftime(UTCNOW, time.gmtime()), "finished": None, "message": None,
                "steps": [{"name": name, "state": "pending", "output": []} for name in steps]}
+        if personas:
+            # A bulk job (#478): no single persona; one result per persona, filled in as each ends.
+            job["personas"] = list(personas)
+            job["results"] = [{"persona": name, "state": "pending"} for name in personas]
         with self._lock:
             self._jobs[job["id"]] = job
             while len(self._jobs) > MAX_JOBS:
@@ -953,7 +989,7 @@ class Jobs:
         """
         with self._lock:
             for job in reversed(self._jobs.values()):
-                if job["persona"] == persona:
+                if job["persona"] == persona or persona in job.get("personas", ()):
                     return {key: job[key] for key in ("id", "op", "state", "created", "finished", "message")}
         return None
 
@@ -1105,17 +1141,26 @@ class Agent:
         plan = None
         try:
             plan = self.plan(op, args)
+            bulk = plan.get("bulk")
             job = self.jobs.create(op, dict(args, persona=plan.get("persona", args.get("persona"))),
-                                   [name for name, _, _ in plan["steps"]])
-            record["result"] = f"accepted job={job['id']}"
-            # Fail closed: nothing runs unless the request is on record.
-            self.audit(record)
+                                   [name for name, _, _ in plan["steps"]],
+                                   personas=[group["persona"] for group in bulk] if bulk else None)
+            # Fail closed: nothing runs unless the request is on record. A batch has one line per persona.
+            records = [record]
+            if bulk:
+                records = [dict(record, args=dict({"persona": group["persona"]},
+                                                  **({"confirm": group["persona"]} if op == "archive_persona" else {})))
+                           for group in bulk]
+            for each in records:
+                each["result"] = f"accepted job={job['id']}"
+                self.audit(each)
         except BaseException:
-            if plan is not None and plan["stage"] is not None:
-                plan["stage"].unlink(missing_ok=True)
+            for group in (plan.get("bulk") or [plan]) if plan is not None else ():
+                if group["stage"] is not None:
+                    group["stage"].unlink(missing_ok=True)
             os.close(lock)
             raise
-        done = dict(record)
+        done = [dict(each) for each in records]
         threading.Thread(target=self.run_job, args=(job, plan, lock, done), daemon=True).start()
         return {"ok": True, "result": {"job": job["id"]}}
 
@@ -1166,6 +1211,8 @@ class Agent:
     def plan(self, op, args):
         """Check preconditions under the lock and stage any new declaration."""
         cfg = self.cfg
+        if "personas" in args:
+            return self.plan_bulk(op, args["personas"])
         persona = args.get("persona")
         routes = [str(cfg.scripts / "persona-routes.sh")] + ([persona] if persona else [])
         if op == "reapply_routes":
@@ -1212,6 +1259,26 @@ class Agent:
             "stage": stage,
             "live": declarations_dir(cfg, persona),
         }
+
+    def plan_bulk(self, op, personas):
+        """Plan a batch (#478): the single-persona plan for each name, one group each, run in order.
+
+        Every precondition is checked now, under the lock. One persona that fails a check refuses
+        the whole batch and nothing is staged or run. The steps are named <persona>/<step>.
+        """
+        groups = []
+        try:
+            for persona in personas:
+                group = self.plan(op, {"persona": persona})
+                groups.append(dict(group, persona=persona))
+        except BaseException:
+            for group in groups:
+                if group["stage"] is not None:
+                    group["stage"].unlink(missing_ok=True)
+            raise
+        steps = [(f"{group['persona']}/{name}", argv, from_stage)
+                 for group in groups for name, argv, from_stage in group["steps"]]
+        return {"steps": steps, "stage": None, "live": None, "bulk": groups}
 
     def plan_encryption(self, op, args):
         """Check the state each encryption operation needs, then plan its one fixed step (#490)."""
@@ -1274,11 +1341,13 @@ class Agent:
         return {"steps": [("restore", [str(cfg.scripts / "persona-restore.sh"), archive], False)],
                 "stage": None, "live": None, "persona": persona}
 
-    def run_job(self, job, plan, lock, record):
-        stage, live = plan["stage"], plan["live"]
+    def run_group(self, job, group, offset, lock, bulk):
+        """Run one persona's steps (or the whole single-persona plan). Return (failed, replaced)."""
+        stage, live = group["stage"], group["live"]
         failed = replaced = False
+        step = offset
         try:
-            for index, (name, argv, from_stage) in enumerate(plan["steps"]):
+            for step, (name, argv, from_stage) in enumerate(group["steps"], offset):
                 if not from_stage and stage is not None and not replaced:
                     # Provision and reconcile succeeded: replace the live file
                     # atomically before the route step reads the live directory.
@@ -1289,15 +1358,15 @@ class Agent:
                         os.fsync(directory)
                     finally:
                         os.close(directory)
-                self.jobs.set(job["steps"][index], state="running")
+                self.jobs.set(job["steps"][step], state="running")
                 extra = {}
-                if plan.get("inherit_lock"):
+                if group.get("inherit_lock"):
                     # persona-encrypt.sh takes the apply lock itself: hand it this one, which it verifies.
                     extra = {"env": {"PATH": CLEAN_PATH, "LC_ALL": "C", "HAVEN_APPLY_LOCK_FD": str(lock)},
                              "pass_fds": (lock,)}
                 rc, out = run(self.cfg, argv, stdin_path=stage if from_stage else None,
-                              timeout=plan.get("timeout", STEP_TIMEOUT), **extra)
-                self.jobs.set(job["steps"][index], state="succeeded" if rc == 0 else "failed", output=redact(out))
+                              timeout=group.get("timeout", STEP_TIMEOUT), **extra)
+                self.jobs.set(job["steps"][step], state="succeeded" if rc == 0 else "failed", output=redact(out))
                 if rc != 0:
                     failed = True
                     break
@@ -1306,9 +1375,37 @@ class Agent:
         finally:
             if stage is not None and not replaced:
                 stage.unlink(missing_ok=True)
+        if failed and bulk:
+            # The persona's later steps never run; the next persona's do.
+            for later in job["steps"][step + 1:offset + len(group["steps"])]:
+                self.jobs.set(later, state="skipped")
+        return failed, replaced
+
+    def run_job(self, job, plan, lock, records):
+        groups = plan.get("bulk")
+        bulk = groups is not None
+        outcomes, offset = [], 0
+        try:
+            for group in groups or [plan]:
+                outcome = self.run_group(job, group, offset, lock, bulk)
+                outcomes.append(outcome)
+                offset += len(group["steps"])
+                if bulk:
+                    self.jobs.set(job["results"][len(outcomes) - 1], state="failed" if outcome[0] else "succeeded")
+        finally:
+            for group in groups or [plan]:
+                if group["stage"] is not None:
+                    group["stage"].unlink(missing_ok=True)
             os.close(lock)
+        failed = any(f for f, _ in outcomes) or len(outcomes) < len(groups or [plan])
+        replaced = any(r for _, r in outcomes)
+        stage = None if bulk else plan["stage"]
         if not failed:
             message = "Completed."
+        elif bulk:
+            ok = sum(1 for f, _ in outcomes if not f)
+            message = (f"{ok} of {len(groups)} personas completed. The others failed: each persona's result is "
+                       "listed below. The rest of the batch still ran.")
         elif stage is not None and not replaced:
             message = "A step failed. The declaration was not changed."
         elif replaced:
@@ -1316,11 +1413,14 @@ class Agent:
         else:
             message = "A step failed."
         self.jobs.set(job, state="failed" if failed else "succeeded", finished=time.strftime(UTCNOW, time.gmtime()), message=message)
-        record.update(time=time.strftime(UTCNOW, time.gmtime()), result=f"{'failed' if failed else 'succeeded'} job={job['id']}")
-        try:
-            self.audit(record)
-        except Exception:
-            print("haven-admin-agent: could not write a job result to the audit log", file=sys.stderr, flush=True)
+        for index, record in enumerate(records):
+            one_failed = outcomes[index][0] if bulk and index < len(outcomes) else failed
+            record.update(time=time.strftime(UTCNOW, time.gmtime()),
+                          result=f"{'failed' if one_failed else 'succeeded'} job={job['id']}")
+            try:
+                self.audit(record)
+            except Exception:
+                print("haven-admin-agent: could not write a job result to the audit log", file=sys.stderr, flush=True)
 
 
 # --------------------------------------------------------------------------
