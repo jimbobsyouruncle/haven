@@ -7,6 +7,7 @@ writes to it, so no root, chown, Docker or host path is involved. Run by CI.
 import importlib.util
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -65,7 +66,6 @@ def tree(tmp, name):
 
 
 with tempfile.TemporaryDirectory() as tmp:
-    os.chmod(tmp, 0o700)
     tmp = os.path.realpath(tmp)
     owners[tmp] = (0, 0)
     root = tree(tmp, "t1")
@@ -124,7 +124,7 @@ with tempfile.TemporaryDirectory() as tmp:
     n, err = run(reown.apply, [root], BASE, os.path.join(tmp, "l-neg"), "to-mapped", True)
     check("a special file is refused", err is not None and "special" in err)
     os.unlink(root + "/fifo")
-    os.chmod(root + "/g", 0o4755)
+    os.chmod(root + "/g", stat.S_ISUID | stat.S_IRUSR | stat.S_IWUSR)
     n, err = run(reown.apply, [root], BASE, os.path.join(tmp, "l-neg"), "to-mapped", True)
     check("a setuid file is refused", err is not None and "setuid" in err)
     os.chmod(root + "/g", 0o600)
