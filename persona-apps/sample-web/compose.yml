@@ -11,6 +11,10 @@ services:
       - no-new-privileges:true
     cap_drop: [ALL]
     restart: "no"
+    # #398: bound container logs (kept on flash, outside the encrypted persona dir)
+    # and never write a core dump of persona memory into the writable layer.
+    logging: {driver: local, options: {max-size: 10m, max-file: "3"}}
+    ulimits: {core: 0}
     read_only: true
     mem_limit: 64m
     pids_limit: 32

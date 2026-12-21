@@ -1410,6 +1410,10 @@
 - rd_state()
 - rd_expect()
 - rd_absent()
+- hs_has()
+- hs_lacks()
+- hs_run()
+- hs_warn()
 
 ## scripts/test-doctor-proxy-b77.sh
 - pass()
