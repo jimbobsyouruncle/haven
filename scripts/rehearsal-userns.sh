@@ -306,6 +306,7 @@ leftovers() { # prints what remains; returns 1 when anything does (R12)
 # Teardown, then the post-teardown evidence (R12 leftovers, R1 final), then the report.
 conclude() {
   set +e
+  DAEMON_LOG="$(daemon_log_tail)" # teardown removes the log
   teardown
   finish_teardown_results
   rm -rf -- "$SNAPS"
@@ -359,7 +360,7 @@ PY
 preflight() {
   local cmd
   for cmd in ip iptables-save dockerd docker useradd usermod userdel getent python3 flock \
-             timeout tar awk sed cmp setpriv; do need "$cmd"; done
+             timeout tar awk sed cmp setpriv unshare mount; do need "$cmd"; done
   [[ -S "$PROD_SOCK" ]] || die "The production Docker socket is not available; R1 needs it for its read-only before/after comparison. Not running."
   pd ps -a --format '{{.ID}}' >/dev/null 2>&1 || die "The production daemon is not queryable; R1 cannot be compared. Not running."
   [[ "$(cat "$R/proc/sys/user/max_user_namespaces" 2>/dev/null || echo 0)" -gt 0 ]] ||
@@ -439,12 +440,34 @@ write_config() {
 JSON
 }
 
+# The daemon's private mount namespace, in two steps, because `ip netns exec`
+# replaces /sys with a fresh sysfs that has no cgroup mount ("Devices cgroup
+# isn't mounted"). Step 1 keeps a bind of the host's cgroup tree; step 2, inside
+# the network namespace, puts it back. It is a bind, not a new cgroup2 mount: a
+# new mount would reset the host-wide cgroup2 options (nsdelegate and so on).
+# Step 2 also hides the host's /run/containerd: dockerd adopts a containerd it
+# finds there, and that is production's. Hidden, it starts its own under EXEC_ROOT.
+# shellcheck disable=SC2016 # both expand in the shells they are passed to
+DAEMON_STEP1='set -e
+mount --rbind "$3" "$4"
+exec ip netns exec "$1" bash -c "$2" _ "$4" "$3" "$5" "$6"'
+# shellcheck disable=SC2016
+DAEMON_STEP2='set -e
+mount --rbind "$1" "$2"
+if [[ -d "$3" ]]; then mount -t tmpfs -o mode=0711 tmpfs "$3"; fi
+exec dockerd --config-file "$4"'
+
 start_daemon() {
+  local _ launcher
   : > "$RUN/dockerd.log"
-  setsid ip netns exec "$NS" dockerd --config-file "$CFG" >> "$RUN/dockerd.log" 2>&1 < /dev/null &
-  local _
+  mkdir -p "$RUN/cgroup"
+  setsid unshare --mount --propagation private -- bash -c "$DAEMON_STEP1" _ \
+    "$NS" "$DAEMON_STEP2" "$R/sys/fs/cgroup" "$RUN/cgroup" "$R/run/containerd" "$CFG" \
+    >> "$RUN/dockerd.log" 2>&1 < /dev/null &
+  launcher=$! # every step execs, so this is dockerd itself
   for _ in $(seq 1 120); do
     [[ -S "$SOCK" ]] && rd version >/dev/null 2>&1 && break
+    kill -0 "$launcher" 2>/dev/null || { note "dockerd exited during startup"; return 1; }
     sleep 0.5
   done
   rd version >/dev/null 2>&1 || { note "dockerd did not become ready"; return 1; }
@@ -479,7 +502,11 @@ build_image() {
   for app in sh httpd nc ps id touch ls cat sleep echo stat wget test true cp mkdir; do
     ln -sf busybox "$root/bin/$app"
   done
+  # umask 077 would leave / and /bin at 0700, closed to every persona uid.
+  chmod 0755 "$root" "$root/bin"
   chmod 1777 "$root/tmp"
+  echo ok > "$root/www/index.html"
+  chmod 0644 "$root/www/index.html"
   # The R4 responder: reports the source address the container observed.
   # shellcheck disable=SC2016 # the CGI script text is literal; it expands in the container
   printf '#!/bin/busybox sh\necho "Content-Type: text/plain"\necho\necho "$REMOTE_ADDR"\n' > "$root/www/cgi-bin/ip"
@@ -496,10 +523,12 @@ probe() { # ID UID GID [docker run args] -- command...
   local -a extra=()
   while (( $# )) && [[ "$1" != -- ]]; do extra+=("$1"); shift; done
   shift
+  # No network unless the probe names one; Docker refuses "none" plus another.
+  [[ " ${extra[*]} " == *" --network "* ]] || extra+=(--network none)
   local rc=0
   timeout 90 "${RDC[@]}" run --rm --pull never \
-    --label "dev.haven.rehearsal.probe=$id" --user "$uid:$gid" --network none --cap-drop ALL \
-    --security-opt no-new-privileges:true --pids-limit 64 --memory 64m "${extra[@]}" "$IMG" "$@" >/dev/null 2>&1 || rc=$?
+    --label "dev.haven.rehearsal.probe=$id" --user "$uid:$gid" --cap-drop ALL \
+    --security-opt no-new-privileges=true --pids-limit 64 --memory 64m "${extra[@]}" "$IMG" "$@" >/dev/null 2>> "$RUN/dockerd.log" || rc=$?
   return "$rc"
 }
 
@@ -560,15 +589,15 @@ start_persona() {
   local state
   state="$(python3 -IB "$FS_HELPER" status "$DATA/${PA}_data" "$RUN/$PA.key" 2>/dev/null)" || return 3
   [[ "$state" != locked ]] || return 3
-  compose_a up -d --pull never >/dev/null 2>&1
+  compose_a up -d --pull never >/dev/null 2>> "$RUN/dockerd.log"
 }
 
 # ---- the checks -------------------------------------------------------------
 # Inside a check, `ok` and `detail` are the caller's locals. want/refuse run a
 # command and record which outcome was expected; nothing is hidden in && || chains.
 add() { detail+="${detail:+; }$1"; }
-want() { local good="$1" bad="$2"; shift 2; if "$@"; then add "$good"; else ok=0; add "$bad"; fi; }
-refuse() { local good="$1" bad="$2"; shift 2; if "$@"; then ok=0; add "$bad"; else add "$good"; fi; }
+want() { local good="$1" bad="$2"; shift 2; if "$@" >/dev/null; then add "$good"; else ok=0; add "$bad"; fi; }
+refuse() { local good="$1" bad="$2"; shift 2; if "$@" >/dev/null; then ok=0; add "$bad"; else add "$good"; fi; }
 # A probe the persona must NOT manage. Docker's own errors (125 to 127) are not a
 # denial, so an unusable image or mount can never look like a pass.
 # shellcheck disable=SC2329 # these helpers are passed by name to want and refuse
@@ -581,7 +610,7 @@ eq() { [[ "$1" == "$2" ]]; }
 check_r2() {
   local ok=1 detail='' cid pid
   if ! cid="$(rd run -d --pull never --user "$UA:$UA" --network none --read-only --cap-drop ALL \
-      -v "$DATA/${PA}_data/persona:/w" "$IMG" "$BB" sleep 120 2>/dev/null)"; then
+      -v "$DATA/${PA}_data/persona:/w" "$IMG" "$BB" sleep 120 2>> "$RUN/dockerd.log")"; then
     result R2 FAIL "container did not start under remap"
     return
   fi
@@ -612,11 +641,14 @@ check_r3() {
     persona_chains_present "$bridge"
   # Positive control first, so a dead network cannot pass the negatives.
   want "same-persona control reachable" "same-persona control unreachable" \
-    probe r3-ctl "$UA" "$UA" --network "haven-persona-$PA" -- "$BB" wget -q -T 4 -O - "http://$PERSONA_IP:8000/"
+    probe r3-ctl "$UA" "$UA" --network "haven-persona-$PA" -- "$BB" wget -q -T 4 -O - "http://$PERSONA_IP:8000/index.txt"
   rd rm -f "haven-rehearsal-$PB-server" >/dev/null 2>&1
   want "second persona server up" "second persona server not up" \
     rd run -d --pull never --name "haven-rehearsal-$PB-server" --user "$UB:$UB" --network "haven-persona-$PB" \
-      --ip "$PERSONA_IP_B" "$IMG" "$BB" httpd -f -p 8000 -h /tmp
+      --ip "$PERSONA_IP_B" "$IMG" "$BB" httpd -f -p 8000 -h /www
+  # Its own network must get an answer, or a dead server would look like a block.
+  want "second persona control reachable" "second persona control unreachable" \
+    probe r3-ctl-b "$UB" "$UB" --network "haven-persona-$PB" -- "$BB" wget -q -T 4 -O - "http://$PERSONA_IP_B:8000/"
   want "persona-to-persona blocked" "persona-to-persona REACHED" \
     probe_denied r3-p2p "$UA" "$UA" --network "haven-persona-$PA" -- "$BB" wget -q -T 4 -O - "http://$PERSONA_IP_B:8000/"
   gw="$(rd network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "haven-persona-$PA" 2>/dev/null)"
@@ -701,7 +733,7 @@ check_r7() {
     return
   fi
   if ! cid="$(rd run -d --pull never --user "$UA:$UA" --network none --cap-drop ALL --memory 64m --cpus 0.5 --pids-limit 32 \
-      -v "$DATA/${PA}_data/persona:/w" "$IMG" "$BB" sh -c "$ticker" 2>/dev/null)"; then
+      -v "$DATA/${PA}_data/persona:/w" "$IMG" "$BB" sh -c "$ticker" 2>> "$RUN/dockerd.log")"; then
     result R7 FAIL "container did not start"
     return
   fi
@@ -869,7 +901,7 @@ check_r12_locked() {
 }
 
 # ---- reporting ---------------------------------------------------------------
-R12_LOCKED='' R12_TEAR='' ISOLATION='' REMAP_BASE='' DOCKER_GID='' DOCKER_VERSION='' STORAGE_DRIVER=''
+DAEMON_LOG='' R12_LOCKED='' R12_TEAR='' ISOLATION='' REMAP_BASE='' DOCKER_GID='' DOCKER_VERSION='' STORAGE_DRIVER=''
 declare -A FSCRYPT=()
 FSCRYPT_OK=no
 BB_HOST=''
@@ -890,6 +922,21 @@ finish_teardown_results() {
   if [[ "$state" == FAIL || "$tear" == FAIL ]]; then result R12 FAIL "${joined#* }; ${R12_TEAR#* }"
   elif [[ "$state" == SKIP ]]; then result R12 SKIP "${joined#* }; ${R12_TEAR#* }"
   else result R12 PASS "${joined#* }; ${R12_TEAR#* }"; fi
+}
+
+# The end of the second daemon's log, for a failed run's report. The report is
+# pasted into a public ADR, so addresses and the host name are masked.
+daemon_log_tail() {
+  [[ -s "$RUN/dockerd.log" ]] || return 0
+  tail -n 60 "$RUN/dockerd.log" | python3 -I -c '
+import re, sys
+host = sys.argv[1]
+for line in sys.stdin.buffer.read().decode("ascii", "replace").splitlines():
+    line = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "<ip>", line)
+    line = re.sub(r"(?<![\w:])(?=[0-9A-Fa-f:]*(?:::|(?::[0-9A-Fa-f]+){4}))[0-9A-Fa-f:]{3,}(?![\w:])", "<ip>", line)
+    if host:
+        line = re.sub(r"(?<!\w)" + re.escape(host) + r"(?!\w)", "<host>", line)
+    print(re.sub(r"[^\x20-\x7e]|`", "?", line)[:400])' "$(uname -n)"
 }
 
 print_report() {
@@ -915,6 +962,10 @@ print_report() {
       FAIL) printf ' (see FAIL rows; the owner may stop and stay on option D)' ;;
     esac
     printf '\n'
+    if [[ "$overall" == FAIL && -n "$DAEMON_LOG" ]]; then
+      # shellcheck disable=SC2016 # the backticks are a Markdown fence
+      printf '\nEnd of the second daemon and probe log (addresses and host name masked):\n\n```text\n%s\n```\n' "$DAEMON_LOG"
+    fi
   )"
   printf '%s\n' "$text"
   if [[ -n "$report" ]]; then ( umask 077; printf '%s\n' "$text" > "$report" ); fi

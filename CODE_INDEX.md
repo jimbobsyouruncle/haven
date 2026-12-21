@@ -1294,6 +1294,7 @@
 - check_r11()
 - check_r12_locked()
 - finish_teardown_results()
+- daemon_log_tail()
 - print_report()
 - snap_compare()
 
@@ -1926,9 +1927,14 @@
 - three_ok()
 - twelve_rows()
 - dockerd_in_ns()
+- cgroup_restored()
+- containerd_hidden()
+- mounts_are_private()
 - no_prod_paths()
 - prod_socket_guarded()
 - dockerd_only_in_ns()
+- image_dirs_open()
+- one_network_per_probe()
 
 ## scripts/test-repository-identity.sh
 - (no symbols)
