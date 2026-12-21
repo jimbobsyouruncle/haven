@@ -420,6 +420,20 @@ To harden: enable **R2 Object Lock** on the bucket, and issue the Pi a token tha
 
 Worth doing if this data matters to you. Not necessary on day one.
 
+### Removing a persona from backups
+
+The admin console (and `scripts/persona-delete.sh` callers) can ask for a deleted or archived persona to be removed from the backups too ([ADR-0009](../docs/haven/adr/0009-web-admin-console.md#removing-a-persona-from-backups)). The agent never holds the restic password or R2 keys. It writes the persona names to a root-owned request file, `/var/lib/haven-backup/forget-request` (one name per line, 1 to 20 names), and starts `haven-backup-forget.service`. That unit loads the credentials itself (`LoadCredential=`, as the upload unit does) and runs `backup.sh --forget-personas`, which calls `backup/backup-forget-persona.sh`:
+
+1. It validates every name (the persona rule; `canvas` and reserved names refused), reads and deletes the request file, and refuses a persona whose `<persona>_data` directory still exists.
+2. It refuses to run while the capture, upload or check unit is active, and while another removal runs. restic's own exclusive repository lock is the second guard. Either way the result is `busy`, nothing changes and the request can be sent again.
+3. `restic rewrite --forget --host <this host> --tag haven --tag hybrid-ai --exclude '/**/files/personas/<persona>'` for each persona, then `restic prune`. Snapshots hold no archive directory, so no archive path is excluded.
+
+It writes `/var/lib/haven-backup/forget-result` (no credential, URL, path or restic output): one `persona=<name> status=<removed|blocked_object_lock|busy|failed> reason=<code>` line per persona. `doctor.sh` shows the last result. Exit codes: `0` removed, `1` failed, `2` request refused, `4` blocked by Object Lock or a token that cannot delete, `75` busy.
+
+**Object Lock.** With [R2 Object Lock](#ransomware-resistance), or a token that cannot delete, the rewrite or prune is denied and the result is `blocked_object_lock` (exit 4). The data stays in R2 until its lock expires, so run the persona guide's steps ("Remove an archived persona from backups") from the trusted retention machine. The delete on the Pi is never undone by a failed removal. A denied rewrite can leave an extra rewritten snapshot beside the original; nightly retention clears it.
+
+Snapshots keep the persona's name and UID/GID in `env/persona-identities`, which holds no data.
+
 ### Second copy
 
 R2 is one provider. For genuinely important data, run a second repository to a local USB disk:
@@ -658,6 +672,8 @@ A failed upload probe aborts with backup exit 1 and records Restic’s exit stat
 | `cold_copy_failed` | A database could not be captured even with its container stopped (so it failed `quick_check` cold too) | It is left out of the snapshot and the run is marked INCOMPLETE (exit 3). A retry will not fix it: investigate why that database cannot be read, then run again |
 | Backup never runs overnight | Linger not enabled | `sudo loginctl enable-linger $USER` |
 | `repository is already locked` | A previous run was killed | `restic unlock` after confirming nothing is running |
+| `status=busy` / exit 75 in `forget-result` | A persona removal was refused because the nightly backup or check was running or held the repository | Nothing changed. Ask for the removal again after the backup finishes |
+| `status=blocked_object_lock` / exit 4 in `forget-result` | The bucket's Object Lock, or a token that cannot delete, denied the rewrite or prune | Expected with Object Lock. Run the persona guide's removal steps from the trusted retention machine |
 | Integrity check fails | Repository corruption | Do not prune. Try `restic repair index`, and treat existing snapshots as suspect |
 | Backup is slow | First run uploads everything | Subsequent runs are incremental and typically finish in seconds |
 | `wrong password or no key found` | Wrong repository password | There is no recovery. This is why it goes in a password manager |

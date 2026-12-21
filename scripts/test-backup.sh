@@ -157,6 +157,11 @@ EOF
 
 cat > "$STUB/systemctl" <<'EOF'
 #!/usr/bin/env bash
+# `show -p ActiveState --value UNIT` answers FAKE_UNIT_STATE (default inactive);
+# every other call succeeds silently.
+for a in "$@"; do
+  if [[ "$a" == show ]]; then echo "${FAKE_UNIT_STATE:-inactive}"; exit 0; fi
+done
 exit 0
 EOF
 
@@ -1573,6 +1578,228 @@ if [[ ${1:-} == --canvas-root ]]; then
     "$(sudo -n bash -c 'source "$1"; hermes_data_ownership_counts "$2" 24568' _ "$OWN/counts.sh" "$RH")" = "1 4"
   sudo -n rm -rf -- "$RD"
 fi
+
+
+# ---------------------------------------------------------------------------
+# Forget (#507): remove named personas from the repository on request.
+# backup.sh --forget-personas loads credentials as the upload does, then hands
+# off to backup-forget-persona.sh. restic is a stub that models a repository as
+# one directory per snapshot holding a list of paths, so "no snapshot lists the
+# persona's files" can be asserted. Credentials here are distinctive so any leak
+# into output, the log or the result file is caught.
+# ---------------------------------------------------------------------------
+FSTUB="$TMPROOT/fstub"; FREPO="$TMPROOT/frepo"; FWORK="$TMPROOT/fwork"; FDATA="$TMPROOT/fdata"
+FCONF="$TMPROOT/fconf"; FLOG="$TMPROOT/frestic.log"
+mkdir -p "$FSTUB" "$FWORK" "$FDATA" "$FCONF"; chmod 700 "$FCONF"
+SECRET_KEY="SECRETKEYVALUE9f3a"; SECRET_URL="forget-bucket-9f3a.invalid"
+printf 'RESTIC_REPOSITORY=s3:https://%s/bucket\nAWS_ACCESS_KEY_ID=ACCESSIDVALUE9f3a\nAWS_SECRET_ACCESS_KEY=%s\n' "$SECRET_URL" "$SECRET_KEY" > "$FCONF/r2.env"
+printf 'REPOPASSWORD9f3a\n' > "$FCONF/repo-password"; chmod 600 "$FCONF/r2.env" "$FCONF/repo-password"
+cat > "$FSTUB/restic" <<'RESTIC_STUB'
+#!/usr/bin/env bash
+# Fixture repository: $FREPO/<snapshot>/paths, one absolute path per line.
+printf '%s\n' "$*" >> "$FLOG"
+case "$1" in
+  rewrite)
+    [[ "${FAKE_RESTIC_LOCK:-}" == 1 ]] && { echo "repository is already locked (synthetic-lock-detail ${RESTIC_REPOSITORY:-})" >&2; exit 11; }
+    if [[ "${FAKE_RESTIC_DENY:-}" == rewrite ]]; then
+      echo "Fatal: AccessDenied: Access Denied. status code: 403, request id: synthetic ${AWS_SECRET_ACCESS_KEY:-} ${RESTIC_REPOSITORY:-}" >&2; exit 1
+    fi
+    [[ "${FAKE_RESTIC_FAIL:-}" == rewrite ]] && { echo "synthetic unknown failure ${RESTIC_REPOSITORY:-}" >&2; exit 1; }
+    pats=(); prev=""
+    for a in "$@"; do [[ "$prev" == --exclude ]] && pats+=("$a"); prev="$a"; done
+    for d in "$FREPO"/*/; do
+      for pat in "${pats[@]}"; do
+        persona="${pat##*/}"
+        grep -vE "/files/personas/${persona}(/|\$)" "${d}paths" > "${d}paths.new" || true
+        mv -f "${d}paths.new" "${d}paths"
+      done
+    done
+    echo "rewrote snapshots ${RESTIC_REPOSITORY:-}"; exit 0 ;;
+  prune)
+    [[ "${FAKE_RESTIC_DENY:-}" == prune ]] && { echo "Fatal: Object Lock retention: DeleteObject AccessDenied ${AWS_SECRET_ACCESS_KEY:-}" >&2; exit 1; }
+    touch "$FREPO/.pruned"; echo "pruned ${RESTIC_REPOSITORY:-}"; exit 0 ;;
+  version) echo "restic 0.0.0 (forget stub)"; exit 0 ;;
+  snapshots) exit 0 ;;
+  *) exit 1 ;;
+esac
+RESTIC_STUB
+chmod +x "$FSTUB/restic"
+export FREPO FLOG
+
+STAGEKEEP="$FWORK/.backup-staging"
+mkfrepo() {  # fresh fixture repository with two snapshots and several personas
+  rm -rf "$FREPO"; mkdir -p "$FREPO/s1" "$FREPO/s2"; : > "$FLOG"
+  local d base=/var/lib/haven-backup/.backup-staging
+  for d in s1 s2; do
+    {
+      printf '%s\n' "$base/env/persona-identities" "$base/files/hermes/state.db"
+      printf '%s\n' "$base/files/personas/alpha/files/a.txt" "$base/files/personas/alpha/hermes/x.db"
+      printf '%s\n' "$base/files/personas/alpha-two/files/keep.txt" "$base/files/personas/beta/files/b.txt"
+    } > "$FREPO/$d/paths"
+  done
+}
+frepo_lists() { grep -qE "/files/personas/$1(/|\$)" "$FREPO"/*/paths; }
+forget_request() {  # forget_request <names...> : a request file the script will trust (test owner)
+  rm -f "$FWORK/forget-request"; printf '%s\n' "$@" > "$FWORK/forget-request"; chmod 640 "$FWORK/forget-request"
+}
+run_forget() {  # run_forget <extra env K=V...>; sets RUN_RC
+  run_backup_env BACKUP_CONF_DIR="$FCONF" HAVEN_WORK_DIR="$FWORK" HAVEN_DATA_DIR="$FDATA" \
+    PATH="$FSTUB:$PATH" HAVEN_FORGET_TEST=1 "$@" -- --forget-personas
+}
+no_leak() {  # nothing credential-shaped or restic-shaped in the output, log or result file
+  ! grep -rqE "$SECRET_KEY|ACCESSIDVALUE9f3a|REPOPASSWORD9f3a|$SECRET_URL|synthetic" "$TMPROOT/out" "$LOG" "$FWORK/forget-result" 2>/dev/null
+}
+mkdir -p "$STAGEKEEP"; echo staged > "$STAGEKEEP/marker"
+
+# F1: success. alpha is gone from every snapshot, others intact, prune ran.
+mkfrepo; forget_request alpha
+run_forget
+check "forget: success exits 0" 0 "$RUN_RC"
+assert "forget: no snapshot lists alpha" bash -c "! grep -rqE '/files/personas/alpha/' '$FREPO'/*/paths"
+assert "forget: alpha-two (same prefix) intact" frepo_lists alpha-two
+assert "forget: beta intact" frepo_lists beta
+assert "forget: env/persona-identities and shared files intact" bash -c "grep -q 'env/persona-identities' '$FREPO/s1/paths' && grep -q 'hermes/state.db' '$FREPO/s2/paths'"
+assert "forget: prune ran after the rewrite" bash -c "[[ -e '$FREPO/.pruned' ]] && [[ \"\$(head -1 '$FLOG' | cut -d' ' -f1)\" == rewrite ]]"
+assert "forget: rewrite is scoped to this host and the haven tags" grep -qE '^rewrite --forget --host .+ --tag haven --tag hybrid-ai --exclude /\*\*/files/personas/alpha$' "$FLOG"
+assert "forget: result file says removed" grep -qx 'persona=alpha status=removed reason=rewrite_and_prune_ok' "$FWORK/forget-result"
+assert "forget: result file is world-readable, not writable" test "$(stat -c %a "$FWORK/forget-result")" = 644
+assert "forget: request file consumed" test ! -e "$FWORK/forget-request"
+assert "forget: staging directory untouched" test -f "$STAGEKEEP/marker"
+assert "forget: result event logged" log_has 'forget_result'
+assert "forget: nothing from credentials or restic is printed" no_leak
+
+# F2: several personas in one request.
+mkfrepo; forget_request alpha beta
+run_forget
+check "forget: two personas exit 0" 0 "$RUN_RC"
+assert "forget: both removed, alpha-two kept" bash -c "! grep -rqE '/files/personas/(alpha|beta)/' '$FREPO'/*/paths && grep -q 'alpha-two' '$FREPO/s1/paths'"
+assert "forget: both reported" bash -c "grep -qx 'persona=alpha status=removed reason=rewrite_and_prune_ok' '$FWORK/forget-result' && grep -qx 'persona=beta status=removed reason=rewrite_and_prune_ok' '$FWORK/forget-result'"
+
+# F3: restic holds the repository (nightly backup mid-upload): refuse, change nothing.
+mkfrepo; forget_request alpha
+run_forget FAKE_RESTIC_LOCK=1
+check "forget: locked repository exits 75 (busy)" 75 "$RUN_RC"
+assert "forget: busy result recorded" grep -q 'persona=alpha status=busy reason=repository_locked_rewrite' "$FWORK/forget-result"
+assert "forget: nothing rewritten while locked" frepo_lists alpha
+assert "forget: no prune while locked" test ! -e "$FREPO/.pruned"
+assert "forget: lock detail not leaked" no_leak
+
+# F4: the nightly backup, upload or check unit is active (or its state cannot be
+# read): never starts restic.
+for st in active activating reloading unreadable-state; do
+  mkfrepo; forget_request alpha
+  run_forget FAKE_UNIT_STATE="$st"
+  check "forget: unit state '$st' exits 75 (busy)" 75 "$RUN_RC"
+  assert "forget: unit state '$st' ran no restic command" test ! -s "$FLOG"
+  assert "forget: unit state '$st' recorded nightly_backup_active" grep -q 'status=busy reason=nightly_backup_active' "$FWORK/forget-result"
+done
+
+# F5: Object Lock / delete-denied token on rewrite and on prune.
+mkfrepo; forget_request alpha
+run_forget FAKE_RESTIC_DENY=rewrite
+check "forget: Object Lock denial on rewrite exits 4" 4 "$RUN_RC"
+assert "forget: distinct blocked result" grep -qx 'persona=alpha status=blocked_object_lock reason=delete_denied_rewrite' "$FWORK/forget-result"
+assert "forget: nothing printed from credentials on denial" no_leak
+assert "forget: denial prunes nothing" test ! -e "$FREPO/.pruned"
+mkfrepo; forget_request alpha
+run_forget FAKE_RESTIC_DENY=prune
+check "forget: Object Lock denial on prune exits 4" 4 "$RUN_RC"
+assert "forget: prune denial is blocked, naming the stage" grep -qx 'persona=alpha status=blocked_object_lock reason=delete_denied_prune' "$FWORK/forget-result"
+assert "forget: nothing printed from credentials on prune denial" no_leak
+
+# F6: any other restic failure fails closed.
+mkfrepo; forget_request alpha
+run_forget FAKE_RESTIC_FAIL=rewrite
+check "forget: unknown restic failure exits 1" 1 "$RUN_RC"
+assert "forget: failed result" grep -qx 'persona=alpha status=failed reason=rewrite_failed' "$FWORK/forget-result"
+assert "forget: failure output not leaked" no_leak
+
+# F7: bad requests never reach restic.
+bad_request() {  # bad_request <label> <expected rc> <names...>
+  local label="$1" want="$2"; shift 2
+  mkfrepo; forget_request "$@"
+  run_forget
+  check "forget: $label exits $want" "$want" "$RUN_RC"
+  assert "forget: $label ran no restic command" test ! -s "$FLOG"
+  assert "forget: $label left the repository alone" frepo_lists alpha
+}
+bad_request "path traversal name" 2 '../alpha'
+bad_request "uppercase name" 2 'Alpha'
+bad_request "reserved name" 2 'backup'
+bad_request "canvas" 2 'canvas'
+bad_request "option-looking name" 2 '-alpha'
+bad_request "glob name" 2 'al*'
+bad_request "duplicate name" 2 alpha alpha
+bad_request "empty line" 2 alpha ''
+bad_request "empty request" 2
+mkfrepo; names=(); for i in $(seq 1 21); do names+=("p$i"); done; forget_request "${names[@]}"
+run_forget; check "forget: 21 names exits 2" 2 "$RUN_RC"
+assert "forget: 21 names ran no restic command" test ! -s "$FLOG"
+assert "forget: bad request is recorded as refused" grep -q 'request=refused status=failed reason=bad_request' "$FWORK/forget-result"
+
+# F8: an untrusted request file is refused (symlink, group-writable, wrong owner).
+mkfrepo; rm -f "$FWORK/forget-request"; printf 'alpha\n' > "$FWORK/real-request"; ln -s "$FWORK/real-request" "$FWORK/forget-request"
+run_forget; check "forget: symlinked request exits 2" 2 "$RUN_RC"
+assert "forget: symlinked request ran no restic command" test ! -s "$FLOG"
+assert "forget: symlinked request reported untrusted" grep -q 'reason=request_untrusted' "$FWORK/forget-result"
+rm -f "$FWORK/real-request"
+mkfrepo; forget_request alpha; chmod 660 "$FWORK/forget-request"
+run_forget; check "forget: group-writable request exits 2" 2 "$RUN_RC"
+assert "forget: group-writable request ran no restic command" test ! -s "$FLOG"
+if [[ "$(id -u)" != 0 ]]; then
+  mkfrepo; forget_request alpha
+  run_forget HAVEN_FORGET_TEST=0
+  check "forget: request not owned by root exits 2" 2 "$RUN_RC"
+  assert "forget: foreign-owned request ran no restic command" test ! -s "$FLOG"
+  assert "forget: foreign-owned request is removed, never replayed" test ! -e "$FWORK/forget-request"
+else
+  echo "SKIP: forget wrong-owner case cannot be exercised as root"
+fi
+mkfrepo; rm -f "$FWORK/forget-request"
+run_forget; check "forget: no request file exits 2" 2 "$RUN_RC"
+
+# F9: a persona that still has live data is never removed from backups.
+mkfrepo; forget_request alpha; mkdir -p "$FDATA/alpha_data"
+run_forget; check "forget: live persona exits 2" 2 "$RUN_RC"
+assert "forget: live persona ran no restic command" test ! -s "$FLOG"
+assert "forget: live persona reported" grep -q 'persona=alpha status=failed reason=persona_still_present' "$FWORK/forget-result"
+rmdir "$FDATA/alpha_data"
+
+# F10: missing credentials fail closed before restic runs.
+mkfrepo; forget_request alpha
+EMPTYF="$TMPROOT/fempty"; mkdir -p "$EMPTYF"; chmod 700 "$EMPTYF"
+run_backup_env BACKUP_CONF_DIR="$EMPTYF" HAVEN_WORK_DIR="$FWORK" HAVEN_DATA_DIR="$FDATA" PATH="$FSTUB:$PATH" HAVEN_FORGET_TEST=1 -- --forget-personas
+check "forget: missing credentials exit 1" 1 "$RUN_RC"
+assert "forget: missing credentials ran no restic command" test ! -s "$FLOG"
+mkfrepo; forget_request alpha
+RUN_RC=0; env -i PATH="$FSTUB:$PATH" HOME="$TMPROOT" HAVEN_WORK_DIR="$FWORK" HAVEN_DATA_DIR="$FDATA" HAVEN_FORGET_TEST=1 \
+  bash "$REPO/backup/backup-forget-persona.sh" alpha > "$TMPROOT/out" 2>&1 || RUN_RC=$?
+check "forget: script run without credentials in its environment exits 1" 1 "$RUN_RC"
+assert "forget: no-credentials run ran no restic command" test ! -s "$FLOG"
+
+# F11: a second removal while one runs is refused, not queued.
+mkfrepo; forget_request alpha
+( exec 9> "$FWORK/forget.lock"; flock 9; sleep 4 ) & HOLD=$!
+sleep 1
+run_forget; check "forget: a concurrent removal exits 75" 75 "$RUN_RC"
+assert "forget: concurrent removal ran no restic command" test ! -s "$FLOG"
+wait "$HOLD" || true
+
+# F12: the owner CLI form (names as arguments) validates the same way.
+forget_cli() {  # forget_cli <names...> : script run directly with credentials in its environment
+  RUN_RC=0
+  env HAVEN_WORK_DIR="$FWORK" HAVEN_DATA_DIR="$FDATA" PATH="$FSTUB:$PATH" BACKUP_LOG="$LOG" \
+    RESTIC_REPOSITORY="s3:https://$SECRET_URL/bucket" AWS_ACCESS_KEY_ID=ACCESSIDVALUE9f3a AWS_SECRET_ACCESS_KEY="$SECRET_KEY" \
+    RESTIC_PASSWORD_FILE="$FCONF/repo-password" \
+    bash "$REPO/backup/backup-forget-persona.sh" "$@" > "$TMPROOT/out" 2>&1 || RUN_RC=$?
+}
+mkfrepo; forget_cli alpha
+check "forget: names as arguments exit 0" 0 "$RUN_RC"
+assert "forget: argument form removed alpha" bash -c "! grep -rqE '/files/personas/alpha/' '$FREPO'/*/paths"
+mkfrepo; forget_cli 'alpha;touch /tmp/x'
+check "forget: a shell-looking name exits 2" 2 "$RUN_RC"
+assert "forget: shell-looking name ran no restic command" test ! -s "$FLOG"
+assert "forget: staging directory still untouched at the end" test -f "$STAGEKEEP/marker"
 
 # ---------------------------------------------------------------------------
 if [[ "$FAILURES" -ne 0 ]]; then

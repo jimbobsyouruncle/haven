@@ -134,6 +134,9 @@
 #   ./backup.sh --non-interactive  compatibility flag used by the systemd timer
 #   ./backup.sh --stage-only       capture only (capture unit); load no credentials
 #   ./backup.sh --upload-only      upload only (upload unit); read no data tree
+#   ./backup.sh --forget-personas  remove the personas named in the root-owned
+#                                  request file from every snapshot, then prune
+#                                  (haven-backup-forget.service; backup-forget-persona.sh)
 # ---------------------------------------------------------------------------
 set -Eeuo pipefail
 
@@ -200,8 +203,9 @@ for arg in "$@"; do
     --dry-run)         MODE="dryrun" ;;
     --stage-only)      RUN_PHASE="stage" ;;
     --upload-only)     RUN_PHASE="upload" ;;
+    --forget-personas) MODE="forget"; RUN_PHASE="forget" ;;
     --non-interactive) ;;
-    -h|--help) sed -n '2,133p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,136p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -812,6 +816,17 @@ if [[ "$MODE" == "init" ]]; then
 
 MSG
   exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# --forget-personas: credentials and cache are loaded above exactly as for an
+# upload. Hand off to the removal script with them in the environment. RUN_PHASE
+# is "forget", so no staging directory (an upload may be waiting on it) is ever
+# touched by this mode.
+# ---------------------------------------------------------------------------
+if [[ "$MODE" == "forget" ]]; then
+  export BACKUP_HOST
+  exec bash "${HAVEN_APP_DIR}/backup/backup-forget-persona.sh"
 fi
 
 # ---------------------------------------------------------------------------

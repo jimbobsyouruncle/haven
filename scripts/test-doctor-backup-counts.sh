@@ -312,6 +312,31 @@ else
   pass "check: the warn never reports the line count (4)"
 fi
 
+# --- (5) the last backup-removal result (#507) -----------------------------
+# doctor.sh reads ${HAVEN_WORK_DIR}/forget-result (fixed format, no secrets).
+printf 'time=%s exit=0\npersona=alpha status=removed reason=rewrite_and_prune_ok\n' "$TS_OK" > "$APPD/forget-result"
+run_doctor forget-ok "$LOG_CLEAN"
+if grep -q "Last backup removal (${TS_OK}): 1 removed, 0 blocked by Object Lock, 0 busy, 0 failed" "$OUT"; then
+  pass "forget: a removed result is shown"
+else
+  fail "forget: no removed result line"
+fi
+printf 'time=%s exit=4\npersona=alpha status=blocked_object_lock reason=delete_denied_rewrite\n' "$TS_OK" > "$APPD/forget-result"
+run_doctor forget-blocked "$LOG_CLEAN"
+if grep -q "Last backup removal (${TS_OK}): 0 removed, 1 blocked by Object Lock" "$OUT" &&
+   grep -q "stays in R2 until its Object Lock expires" "$OUT" && [[ "$WARNED" == "$((BASE_WARNED + 1))" ]]; then
+  pass "forget: an Object Lock block is a warning that names the manual steps"
+else
+  fail "forget: Object Lock block not reported as one warning"
+fi
+rm -f "$APPD/forget-result"
+run_doctor forget-none "$LOG_CLEAN"
+if grep -q "Last backup removal" "$OUT"; then
+  fail "forget: a result line appeared with no result file"
+else
+  pass "forget: nothing shown when no removal was ever requested"
+fi
+
 echo "---"
 if (( FAILURES != 0 )); then
   echo "FAILURES: ${FAILURES}" >&2
