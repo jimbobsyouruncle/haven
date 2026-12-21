@@ -39,7 +39,7 @@ or verified on a host yet.
 - Its only backend is the agent socket (`/run/haven-admin/agent.sock`, the
   read-only bind of `${HAVEN_DATA_DIR}/admin-agent`). It sends the reads
   `list`, `catalog`, `status`, `job`, `deploy_status` and `backup_status`, the
-  `doctor` read job, and the writes `create_persona`,
+  `doctor` read job, the read `deploy_log` (`GET /deploy-log`, the redacted tail of the latest deploy's run log, #429), the write `backup_run` (`POST /backup-run` from its confirmation page `GET /backup-run`, no field, #429), and the writes `create_persona`,
   `set_apps`, `set_internet`, `disable_persona`, `enable_persona` and
   `archive_persona` and `restore_persona`, the read `list_archives`, the read `encryption_status` and the writes
   `enable_persona_encryption`, `encrypt_persona` and `remove_persona_plaintext` (#490), and the secret operations `app_credential_reveal` and
@@ -48,7 +48,7 @@ or verified on a host yet.
   with the browser address Caddy forwarded as `client` for the audit log.
 - `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps`,
   `/internet`, `/enable`, `/disable`, `/app-enable`, `/app-disable` and
-  `/archive`, `/restore` (rehydrate an archive; no re-entry window, by the owner's decision), `/credential-reveal`, `/credential-reset`, `/credential-set` (typed password; a form on `GET /credential-set`, linked after an apply that leaves `files` enabled; these four need no re-entry window (#492) and answer with the password page, never a redirect), and `/doctor` (a read job, with only the CSRF field), and `/encryption-enable`, `/encrypt` and `/remove-plaintext` (#490: each from its confirmation page with the typed phrase or persona name; no re-entry window, by the owner's decision on #492). Every
+  `/archive`, `/restore` (rehydrate an archive; no re-entry window, by the owner's decision), `/credential-reveal`, `/credential-reset`, `/credential-set` (typed password; a form on `GET /credential-set`, linked after an apply that leaves `files` enabled; these four need no re-entry window (#492) and answer with the password page, never a redirect), `/doctor` (a read job, with only the CSRF field), `/backup-run` (starts one backup; from its confirmation page, with only the CSRF and confirm fields), and `/encryption-enable`, `/encrypt` and `/remove-plaintext` (#490: each from its confirmation page with the typed phrase or persona name; no re-entry window, by the owner's decision on #492). Every
   other method gets `405`. Before anything reaches the agent, a `POST` must
   have:
   - an `Origin` that equals `https://admin.<TLS_DOMAIN>` exactly, and no
