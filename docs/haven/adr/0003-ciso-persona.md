@@ -1,6 +1,6 @@
 # ADR-0003 — Independent CISO persona
 
-**Status:** Proposed implementation of recorded CISO continuity requirement; runtime profile unverified.
+**Status:** Deferred by the owner, 2026-12-21: the daily digest stays in the existing Hermes CISO profile; revisit if the owner wants it moved. Not ratified; the text below is kept for later and authorizes no implementation. (Earlier status: proposed implementation of recorded CISO continuity requirement; runtime profile unverified.)
 
 ## Context and proposed decision
 
