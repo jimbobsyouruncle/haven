@@ -27,7 +27,7 @@ tr.current th{border-left:3px solid var(--accent)}
 @media (max-width:40rem){thead{display:none}table,tbody,tr,th,td{display:block}
 tr{border-bottom:1px solid var(--line)}td{border:0;padding:.2rem .65rem}
 td::before{content:attr(data-label) ": ";color:var(--muted)}td.select{padding-bottom:0}}
-.panel{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.75rem;margin:0 0 .75rem}
+.panel,.card{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.75rem;margin:0 0 .75rem}
 fieldset{border:1px solid var(--line);border-radius:.4rem;margin:.75rem 0;padding:.5rem .75rem}
 label{display:block;font-weight:600}.check{font-weight:400;padding:.35rem 0;min-height:2.25rem}
 input[type=text],input:not([type]){font:inherit;width:100%;max-width:20rem;padding:.45rem;border:1px solid var(--line);
@@ -87,3 +87,23 @@ main{max-width:64rem;margin:0 auto;padding:0 var(--space-4) 2rem}main:focus{outl
 details{margin:var(--space-2) 0}summary{cursor:pointer;min-height:2.75rem;display:flex;align-items:center}
 .bulkbar{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:0 0 .75rem}
 td.select{width:2.5rem}
+.card{padding:var(--space-3) var(--space-4);margin:var(--space-4) 0}.card>h2,.card>h3:first-child{margin-top:0}
+.card .panel{background:var(--bg)}.card .tiles{margin:var(--space-3) 0}
+.cards{display:grid;gap:0 var(--space-4);grid-template-columns:repeat(auto-fit,minmax(16rem,1fr))}
+.callout{border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:var(--radius-s);background:var(--card);
+padding:var(--space-1) var(--space-3);margin:var(--space-3) 0}.callout p{margin:var(--space-2) 0}
+.callout.warn{border-left-color:var(--warn)}.callout.bad{border-left-color:var(--bad)}.callout.ok{border-left-color:var(--ok)}
+details.callout>summary{font-weight:600}
+.danger-zone{border-color:var(--bad)}.danger-zone>h2{color:var(--bad)}
+.danger-zone .panel{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-2) var(--space-4)}
+.danger-zone .panel p{margin:0;flex:1 1 16rem}
+a.button.danger,button.danger{display:inline-flex;align-items:center;gap:var(--space-2);border:2px solid var(--bad);
+background:transparent;color:var(--bad);font-weight:600;text-decoration:none}
+button.danger{line-height:inherit}
+.timeline{list-style:none;padding:0;margin:var(--space-3) 0}
+.timeline .step{display:flex;gap:var(--space-3);margin:0;padding:var(--space-2) 0 var(--space-3);position:relative}
+.timeline .step:not(:last-child)::before{content:"";position:absolute;left:.95rem;top:2.4rem;bottom:0;border-left:2px solid var(--line)}
+.timeline .step>div{min-width:0;flex:1}.step-icon{flex:none;width:1.9rem;height:1.9rem;border:2px solid currentColor;
+border-radius:50%;display:inline-flex;align-items:center;justify-content:center}
+.step-icon .icon{width:1rem;height:1rem}
+a.button.danger::before,button.danger::before{content:"\26A0\FE0E"}

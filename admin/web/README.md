@@ -119,6 +119,17 @@ style attribute is used.
   value. Old `/?persona=<name>` and `/personas?persona=<name>` links answer 303 to this page.
   The `haven_admin_persona` last-selected cookie is **dropped**: routing no longer needs it,
   and the console no longer sets or reads it (an existing one is ignored).
+- **Restyle of the persona page and the other pages (#442).** Presentation only: routes, CSRF,
+  Origin, confirmation pages, typed-name checks and agent operations are unchanged. The persona
+  page shows an **Apps** card (tiles with container state and the live probe badge), a **Change**
+  card (apps, internet, FileBrowser password) and a separate **Danger zone** card (Disable or
+  Archive, and Delete). Danger buttons carry a warning glyph and their own label, so they differ
+  from normal actions by more than colour; this card has room for further destructive actions.
+  The Hermes-without-internet warning is a callout. The create form and the confirmation forms are
+  cards, and the explanation on each confirmation page is a warning (disable, archive) or danger
+  (delete) callout. A job is a step timeline with a state icon per step; it still refreshes while
+  running and names the failed step. System health shows Latest deploy and Latest backup cards;
+  doctor results are fail, warn and pass callouts. All of it is escaped as before.
 - **Status (#440).** `GET /` and `GET /status` show what `status.<TLS_DOMAIN>`
   shows, in the console's own look: the overall banner, services with their
   response times, system checks, scheduled jobs with staleness, recent errors,

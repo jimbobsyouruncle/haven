@@ -147,7 +147,7 @@ STEP_LABELS = {
 # provider or the host's Ollama through the persona firewall's default drop.
 HERMES_NEEDS_INTERNET = ("Hermes needs internet to reach any model provider. "
                          "With internet off it can't use cloud models or the host's Ollama.")
-HERMES_NOTE = f'<p class="hint warn" role="note" data-hermes-warning>{html.escape(HERMES_NEEDS_INTERNET)}</p>'
+HERMES_NOTE = f'<p class="callout warn" role="note" data-hermes-warning>{html.escape(HERMES_NEEDS_INTERNET)}</p>'
 
 # Shared Haven services, each on its existing route.
 SHARED = (
@@ -538,8 +538,10 @@ def persona_body(entry, domain, catalog=None, csrf=None):
     elif entry.get("identity") != "verified":
         notes.append(f'<li>Identity check: {e(entry.get("identity"))}. Routes are listed only for a verified identity.</li>')
     return (
-            (f'<ul class="tiles">{"".join(tiles)}</ul>' if tiles else "")
+            '<section class="card" aria-labelledby="p-apps"><h2 id="p-apps">Apps</h2>'
+            + (f'<ul class="tiles">{"".join(tiles)}</ul>' if tiles else "")
             + (f'<ul class="notes">{"".join(notes)}</ul>' if notes else "")
+            + '</section>'
             + edit_forms(entry, catalog, csrf))
 
 
@@ -578,25 +580,37 @@ def app_actions(name, apps, catalog, csrf):
             '<code>projects</code> files are kept, and enabling it again reuses them.</p></div>')
 
 
+def danger_link(path, name, label):
+    """A Danger zone action. It is a link to a confirmation page, marked by a warning glyph (CSS) and its label, not only by colour."""
+    return (f'<a class="button danger" href="{e(query_link(path, persona=name))}">'
+            f"{e(label)}</a>")
+
+
 def enable_form(name, catalog, csrf):
     """Re-enable a disabled persona with the apps the owner picks."""
-    return (f'<h3>Re-enable {e(name)}</h3>'
+    return (f'<div class="card"><h3>Re-enable {e(name)}</h3>'
             f'<form method="post" action="/enable" class="panel" data-need-app>{hidden("csrf", csrf)}'
             f'{hidden("persona", name)}<fieldset><legend>Apps to start</legend>{app_choices(catalog, ())}</fieldset>'
             '<p class="hint">This persona is disabled. Its data, <code>projects</code> files, identity and '
             'network were kept, and its apps reuse them.</p>'
-            '<button type="submit">Re-enable persona</button></form>'
-            f'<div class="panel"><p><strong>Archive {e(name)}</strong>: take it out of service and move its data '
-            'into the archive directory. No persona data is deleted.</p>'
-            f'<a class="button" href="{e(query_link("/archive", persona=name))}">Archive persona</a></div>'
-            + delete_panel(name))
+            '<button type="submit">Re-enable persona</button></form></div>'
+            + danger_zone(
+                f'<div class="panel"><p><strong>Archive {e(name)}</strong>: take it out of service and move its '
+                'data into the archive directory. No persona data is deleted.</p>'
+                f'{danger_link("/archive", name, "Archive persona")}</div>', name))
 
 
 def delete_panel(name):
     """The persona page's entry to delete it, beside Archive (#410). The page it opens asks for the name."""
     return (f'<div class="panel"><p><strong>Delete {e(name)}</strong>: remove its data permanently. An enabled '
             'persona is disabled first. This cannot be undone from the Pi.</p>'
-            f'<a class="button" href="{e(query_link("/delete", persona=name))}">Delete persona</a></div>')
+            f'{danger_link("/delete", name, "Delete persona")}</div>')
+
+
+def danger_zone(actions, name):
+    """The persona page's separate Danger zone card. Further destructive actions get a slot here."""
+    return ('<section class="card danger-zone" aria-labelledby="p-danger"><h2 id="p-danger">Danger zone</h2>'
+            f'{actions}{delete_panel(name)}</section>')
 
 
 def password_link(name):
@@ -670,7 +684,7 @@ def edit_forms(entry, catalog, csrf):
     warn = HERMES_NOTE if "hermes" in apps else ""
     dropped = (f'<p class="hint">Not in the reviewed catalog, removed on apply: {e(", ".join(unknown))}.</p>'
                if unknown else "")
-    return (f'<h3>Change {e(name)}</h3>'
+    return (f'<div class="card"><h3>Change {e(name)}</h3>'
             f'<form method="post" action="/apps" class="panel" data-need-app>{hidden("csrf", csrf)}'
             f'{hidden("persona", name)}<fieldset><legend>Apps</legend>{app_choices(catalog, apps)}</fieldset>'
             f'{dropped}<p class="hint">Persona data is never deleted.</p>'
@@ -681,9 +695,10 @@ def edit_forms(entry, catalog, csrf):
             f'<button type="submit">Turn internet {"off" if internet else "on"}</button></form>'
             + app_actions(name, apps, catalog, csrf)
             + (credential_forms(name, csrf) if "files" in apps else "")
-            + f'<div class="panel"><p><strong>Disable {e(name)}</strong>: stop all its apps. Its data is kept.</p>'
-            f'<a class="button" href="{e(query_link("/disable", persona=name))}">Disable persona</a></div>'
-            + delete_panel(name))
+            + '</div>'
+            + danger_zone(
+                f'<div class="panel"><p><strong>Disable {e(name)}</strong>: stop all its apps. Its data is kept.</p>'
+                f'{danger_link("/disable", name, "Disable persona")}</div>', name))
 
 
 def render_confirm(domain, path, persona, app, csrf, nav=()):
@@ -692,7 +707,7 @@ def render_confirm(domain, path, persona, app, csrf, nav=()):
         fields = hidden("csrf", csrf) + hidden("persona", persona) + hidden("confirm", "yes")
         back = persona_href(persona)
         return page(domain, "Haven admin: confirm", (
-            f'<h2>{e(f"Archive {persona}?")}</h2>'
+            f'<h2>{e(f"Archive {persona}?")}</h2><div class="callout warn">'
             "<p>The persona's stopped containers, browser route, network and firewall rules are removed, and "
             "its Unix user and group too when they are exactly what provisioning created. Its data directory "
             "and declaration move into a new root-only directory, <code>persona-archive/"
@@ -702,13 +717,13 @@ def render_confirm(domain, path, persona, app, csrf, nav=()):
             "<p><strong>Backups still hold this persona's data</strong> until their retention expires, about "
             "six months. Removing it from backups is also an owner step on the host. See "
             f'<a href="{e(ARCHIVE_GUIDE)}" target="_blank" rel="noopener noreferrer">Archive or restore a '
-            "persona</a> in the persona guide.</p>"
+            "persona</a> in the persona guide.</p></div>"
             +
-            f'<form method="post" action="/archive" class="panel">{fields}'
+            f'<form method="post" action="/archive" class="card">{fields}'
             '<label for="typed">Type the persona name to confirm</label>'
             '<input id="typed" name="typed" required maxlength="26" autocomplete="off" autocapitalize="none" '
             f'spellcheck="false" pattern="{e(persona)}">'
-            f'<p><button type="submit">Archive {e(persona)}</button> <a href="{e(back)}">Cancel</a></p></form>'),
+            f'<p><button type="submit" class="danger">Archive {e(persona)}</button> <a href="{e(back)}">Cancel</a></p></form>'),
             heading="Confirm", active="persona", personas=nav, selected=persona)
     if path == "/disable":
         title = f"Disable {persona}?"
@@ -723,9 +738,9 @@ def render_confirm(domain, path, persona, app, csrf, nav=()):
         button = f"Disable {app}"
     fields = hidden("csrf", csrf) + hidden("persona", persona) + (hidden("app", app) if app else "")
     back = persona_href(persona)
-    return page(domain, "Haven admin: confirm", f'<h2>{e(title)}</h2><p>{text}</p>'
-                f'<p><strong>Nothing is deleted.</strong></p>'
-                f'<form method="post" action="{e(path)}" class="panel">{fields}{hidden("confirm", "yes")}'
+    return page(domain, "Haven admin: confirm", f'<h2>{e(title)}</h2><div class="callout warn"><p>{text}</p>'
+                f'<p><strong>Nothing is deleted.</strong></p></div>'
+                f'<form method="post" action="{e(path)}" class="card">{fields}{hidden("confirm", "yes")}'
                 f'<button type="submit">{e(button)}</button> <a href="{e(back)}">Cancel</a></form>',
                 heading="Confirm", active="persona", personas=nav, selected=persona)
 
@@ -746,15 +761,15 @@ def render_delete_confirm(domain, persona, enabled, csrf, nav=()):
     first = ("<p><strong>This persona is running.</strong> Its apps are stopped first, in the same job. If that "
              "fails, nothing is deleted.</p>" if enabled else "")
     return page(domain, "Haven admin: confirm", (
-        f'<h2>{e(f"Delete {persona} permanently?")}</h2>{first}'
+        f'<h2>{e(f"Delete {persona} permanently?")}</h2><div class="callout bad">{first}'
         "<p>Its containers, browser route, network, firewall rules and Unix user are removed, and its data "
         "directory and declaration are deleted. It disappears from this console and cannot be rehydrated.</p>"
-        f"{DELETE_CAVEATS}"
-        f'<form method="post" action="/delete" class="panel">{fields}{mode_choices()}'
+        f"{DELETE_CAVEATS}</div>"
+        f'<form method="post" action="/delete" class="card">{fields}{mode_choices()}'
         '<label for="typed">Type the persona name to confirm</label>'
         '<input id="typed" name="typed" required maxlength="26" autocomplete="off" autocapitalize="none" '
         f'spellcheck="false" pattern="{e(persona)}">'
-        f'<p><button type="submit">Delete {e(persona)}</button> <a href="{e(persona_href(persona))}">Cancel</a></p></form>'),
+        f'<p><button type="submit" class="danger">Delete {e(persona)}</button> <a href="{e(persona_href(persona))}">Cancel</a></p></form>'),
         heading="Confirm", active="persona", personas=nav, selected=persona)
 
 
@@ -764,14 +779,14 @@ def render_delete_archive_confirm(domain, archive, encrypted, csrf, nav=()):
     kind = ("It is encrypted: its key is destroyed first, so what is left cannot be read."
             if encrypted else "It is not encrypted, so its files are removed (overwritten first with Secure delete).")
     return page(domain, "Haven admin: confirm", (
-        f'<h2>{e(f"Delete the archive {archive} permanently?")}</h2>'
+        f'<h2>{e(f"Delete the archive {archive} permanently?")}</h2><div class="callout bad">'
         f"<p>The archive's data, declaration and summary are deleted. {kind} It cannot be rehydrated afterwards.</p>"
-        f"{DELETE_CAVEATS}"
-        f'<form method="post" action="/delete-archive" class="panel">{fields}{mode_choices()}'
+        f"{DELETE_CAVEATS}</div>"
+        f'<form method="post" action="/delete-archive" class="card">{fields}{mode_choices()}'
         '<label for="typed">Type the archive name to confirm</label>'
         f'<input id="typed" name="typed" required maxlength="40" autocomplete="off" autocapitalize="none" '
         f'spellcheck="false" pattern="{e(archive)}">'
-        f'<p><button type="submit">Delete {e(archive)}</button> <a href="/archives">Cancel</a></p></form>'),
+        f'<p><button type="submit" class="danger">Delete {e(archive)}</button> <a href="/archives">Cancel</a></p></form>'),
         heading="Confirm", active="archives", personas=nav)
 
 
@@ -790,7 +805,7 @@ def create_form(personas, catalog, csrf, preselect=None):
              '<p class="hint"><a href="/create?with=hermes">Start with Hermes</a> '
              '(internet defaults to on).</p>')
     rule = "1 to 26 lowercase letters, digits or hyphens, starting with a letter."
-    return (f'<form method="post" action="/create" class="panel" data-create data-need-app '
+    return (f'<form method="post" action="/create" class="card" data-create data-need-app '
             f'data-reserved="{e(" ".join(RESERVED_PERSONAS))}" data-taken="{e(taken)}">{hidden("csrf", csrf)}'
             '<label for="new-persona">Name</label>'
             '<input id="new-persona" name="persona" required maxlength="26" pattern="[a-z][a-z0-9\\-]{0,25}" '
@@ -836,6 +851,11 @@ ICONS = {
     "globe": '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>',
     "archive": '<rect x="3" y="4" width="18" height="4"/><path d="M5 8v11h14V8M10 12h4"/>',
     "check": '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+    "x": '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6M15 9l-6 6"/>',
+    "clock": '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+    "dot": '<circle cx="12" cy="12" r="3"/>',
+    "alert": '<path d="M12 3 2.5 20h19z"/><path d="M12 10v4M12 17v.5"/>',
+    "trash": '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',
     "lock": '<rect x="5" y="11" width="14" height="9" rx="1"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
 }
 
@@ -956,7 +976,7 @@ def render_archives(domain, archives, in_use, csrf, error=None, nav=()):
                 f'<td data-label="Size">{e(human_size(item["size"]))}</td>'
                 f'<td data-label="Encrypted">{badge("encrypted", "ok") if item["encrypted"] else badge("not encrypted", "muted")}</td>'
                 f'<td data-label="Actions">{rehydrate} '
-                f'<a class="button" href="/delete-archive?archive={e(urllib.parse.quote(name))}">Delete permanently</a></td></tr>')
+                f'<a class="button danger" href="/delete-archive?archive={e(urllib.parse.quote(name))}">Delete permanently</a></td></tr>')
         body = ('<table class="personas"><thead><tr><th scope="col">Persona</th><th scope="col">Archived</th>'
                 '<th scope="col">Size</th><th scope="col">Encrypted</th><th scope="col">Actions</th></tr></thead>'
                 f'<tbody>{"".join(rows)}</tbody></table>')
@@ -971,12 +991,12 @@ def render_restore_confirm(domain, archive, csrf, nav=()):
     persona = ARCHIVE_NAME.fullmatch(archive).group(1)
     fields = hidden("csrf", csrf) + hidden("archive", archive) + hidden("confirm", "yes")
     return page(domain, "Haven admin: confirm", (
-        f'<h2>{e(f"Rehydrate {persona}?")}</h2>'
+        f'<h2>{e(f"Rehydrate {persona}?")}</h2><div class="callout">'
         f"<p>The archive <code>{e(archive)}</code> is renamed back into place, with its owners and modes kept, "
         "and its declaration returns. Provisioning then checks the persona.</p>"
         f"<p>{e(persona)} comes back <strong>disabled</strong>: no app runs until you re-enable it from its page. "
-        "<strong>Nothing is deleted</strong>, and a failure leaves the archive where it is so you can retry.</p>"
-        f'<form method="post" action="/restore" class="panel">{fields}'
+        "<strong>Nothing is deleted</strong>, and a failure leaves the archive where it is so you can retry.</p></div>"
+        f'<form method="post" action="/restore" class="card">{fields}'
         f'<button type="submit">Rehydrate {e(persona)}</button> <a href="/archives">Cancel</a></form>'),
         heading="Confirm", active="archives", personas=nav)
 
@@ -1342,9 +1362,11 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         output = [line for line in step.get("output") or [] if isinstance(line, str)]
         detail = (f'<details{" open" if step_state == "failed" else ""}><summary>Output</summary>'
                   f'<pre>{e(chr(10).join(output))}</pre></details>' if output else "")
-        items.append(f'<li><strong>{e(step_label(step.get("name")))}</strong> '
-                     f'{badge(step_state, step_tone)}{detail}</li>')
-    parts.append(f'<ol class="steps">{"".join(items)}</ol>')
+        glyph = {"succeeded": "check", "running": "clock", "pending": "dot", "skipped": "dot"}.get(step_state, "x")
+        items.append(f'<li class="step {step_tone}"><span class="step-icon {step_tone}">{icon(glyph)}</span>'
+                     f'<div><strong>{e(step_label(step.get("name")))}</strong> '
+                     f'{badge(step_state, step_tone)}{detail}</div></li>')
+    parts.append(f'<ol class="steps timeline" aria-label="Steps">{"".join(items)}</ol>')
     if job.get("op") == "doctor":
         parts.append(render_doctor(job.get("result")))
         parts.append('<p><a href="/system">Back to system health</a></p>')
@@ -1504,7 +1526,8 @@ def render_doctor(result):
             continue
         rows = "".join(f'<li><span class="host">{shown(i.get("section"), 80)}</span> {shown(i.get("text"))}</li>'
                        for i in items)
-        parts.append(f'<details class="doctor-{level}"{"" if level == "pass" else " open"}>'
+        tone = {"fail": "bad", "warn": "warn", "pass": "ok"}[level]
+        parts.append(f'<details class="callout {tone} doctor-{level}"{"" if level == "pass" else " open"}>'
                      f'<summary>{e(title)} ({len(items)})</summary><ul>{rows}</ul></details>')
     remedies = [r for r in result.get("remedies") or [] if isinstance(r, dict)][:MAX_SHOWN]
     if remedies:
@@ -1519,9 +1542,11 @@ def render_doctor(result):
 def render_system(domain, deploy, backup, csrf, error=None, nav=()):
     banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
     return page(domain, "Haven admin: system health", f"""{banner}
-<section aria-labelledby="deploy"><h2 id="deploy">Latest deploy</h2>{render_deploy(deploy)}</section>
-<section aria-labelledby="backup"><h2 id="backup">Latest backup</h2>{render_backup(backup)}</section>
-<section aria-labelledby="doctor"><h2 id="doctor">Doctor</h2>
+<div class="cards">
+<section class="card" aria-labelledby="deploy"><h2 id="deploy">Latest deploy</h2>{render_deploy(deploy)}</section>
+<section class="card" aria-labelledby="backup"><h2 id="backup">Latest backup</h2>{render_backup(backup)}</section>
+</div>
+<section class="card" aria-labelledby="doctor"><h2 id="doctor">Doctor</h2>
 <form method="post" action="/doctor">{hidden("csrf", csrf)}<button type="submit">Run doctor</button></form>
 <p class="hint">Runs doctor.sh on the host, one run at a time. It can take a minute.</p></section>""",
                 heading="System health", active="system", personas=nav)
