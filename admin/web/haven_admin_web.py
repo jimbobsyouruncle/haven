@@ -1500,9 +1500,9 @@ def status_rows(items):
 
 
 def read_status(target):
-    """Fetch /status/api and return (clean dict, None) or (None, reason). Never raises."""
+    """Fetch /status/full and return (clean dict, None) or (None, reason). Never raises."""
     try:
-        _, kind, body = status_call(target, "GET", "/status/api")
+        _, kind, body = status_call(target, "GET", "/status/full")
         if kind != "application/json":
             raise StatusError("The status service sent an invalid response.")
         data = json.loads(body.decode("utf-8"))

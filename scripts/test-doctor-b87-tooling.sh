@@ -175,6 +175,7 @@ case "$me" in
       *":80/openwebui") printf '302'; exit 0 ;;
       *":80/health") printf '200'; exit 0 ;;
       *":80/hub") printf '200'; exit 0 ;;
+      *":80/status/full") printf '404'; exit 0 ;;
       *":80/app/") printf '200'; exit 0 ;;
       *":3001/"*) exit 0 ;;
       *) exit 7 ;;

@@ -133,7 +133,7 @@ style attribute is used.
   "unknown" in its widget and the rest still renders. A page load makes one
   call to the status service and one per agent read; the sidebar reuses the
   `list` result.
-  - *Data source.* `GET http://status:8088/status/api` (`HAVEN_ADMIN_STATUS`,
+  - *Data source.* `GET http://status:8088/status/full` (`HAVEN_ADMIN_STATUS`,
     default `status:8088`), read server-side with a 3 second timeout and a 1 MiB
     cap, no redirects and no proxy. The status container joins `admin-net` in the
     overlay (ADR-0009, "Status page data source"). The JSON is untrusted: each
