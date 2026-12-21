@@ -44,6 +44,7 @@ rc_not() { [[ "$RC" != "$1" ]]; }
 out_has() { grep -q -e "$1" "$W/out"; }
 out_lacks() { ! grep -q -e "$1" "$W/out"; }
 err_has() { grep -q -e "$1" "$W/err"; }
+err_lacks() { ! grep -q -e "$1" "$W/err"; }
 calls_has() { grep -q -e "$1" "$STUB/calls"; }
 calls_lacks() { ! grep -q -e "$1" "$STUB/calls"; }
 result_is() { [[ "$(result_of "$1")" == "$2" ]]; }
@@ -285,7 +286,15 @@ case "$1" in
   wget)
     url="${*: -1}"
     if [[ "$url" == *cgi-bin/ip ]]; then
-      if [[ -e "$STUB/masquerade" ]]; then echo 10.238.0.1; else cat "$STUB/route-src"; fi
+      if [[ -e "$STUB/masquerade" ]]; then echo 10.238.0.1; else
+        src="$(cat "$STUB/route-src")"
+        case "$(cat "$STUB/ip-form" 2>/dev/null)" in
+          mapped) echo "[::ffff:$src]" ;;
+          plain6) echo "::ffff:$src" ;;
+          garbage) echo "not-an-address" ;;
+          *) echo "$src" ;;
+        esac
+      fi
     fi
     exit 0 ;;
   httpd) exit 0 ;;
@@ -498,6 +507,22 @@ negatives
 touch "$STUB/masquerade"
 run_harness
 check "a changed source address makes R4 FAIL" result_is R4 FAIL
+new_world r4mapped
+negatives
+echo mapped > "$STUB/ip-form"
+run_harness
+check "a bracketed IPv4-mapped peer address still gives R4 PASS" result_is R4 PASS
+new_world r4plain6
+negatives
+echo plain6 > "$STUB/ip-form"
+run_harness
+check "an unbracketed IPv4-mapped peer address gives R4 PASS" result_is R4 PASS
+new_world r4garbage
+negatives
+echo garbage > "$STUB/ip-form"
+run_harness
+check "an unparseable peer address makes R4 FAIL" result_is R4 FAIL
+check "and it does not crash" err_lacks Traceback
 new_world oldsock
 negatives
 echo 0 > "$STUB/rc-r11-old"
