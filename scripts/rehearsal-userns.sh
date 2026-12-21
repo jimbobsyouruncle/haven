@@ -663,13 +663,31 @@ check_r3() {
   finish R3
 }
 
+# The responder may report the peer as 1.2.3.4, [::ffff:1.2.3.4] or ::ffff:1.2.3.4. Print the
+# plain address; anything that is not a valid IPv4 or IPv6 address fails with no output.
+# shellcheck disable=SC2329
+norm_ip() {
+  python3 -I -c '
+import ipaddress, sys
+a = sys.argv[1].strip()
+if a.startswith("[") and a.endswith("]"): a = a[1:-1]
+try:
+    ip = ipaddress.ip_address(a)
+except ValueError:
+    sys.exit(1)
+print(getattr(ip, "ipv4_mapped", None) or ip)' "$1" 2>/dev/null
+}
 # shellcheck disable=SC2329
 trusted_model() { # RANGES TRUSTED UNTRUSTED: the Caddyfile.tmpl trusted_only decision
   python3 -I -c '
 import ipaddress, sys
-nets = [ipaddress.ip_network(t, strict=False) for t in sys.argv[1].split()]
-def trusted(a): return any(ipaddress.ip_address(a) in n for n in nets)
-sys.exit(0 if trusted(sys.argv[2]) and not trusted(sys.argv[3]) else 1)' "$@"
+try:
+    nets = [ipaddress.ip_network(t, strict=False) for t in sys.argv[1].split()]
+    t, u = ipaddress.ip_address(sys.argv[2]), ipaddress.ip_address(sys.argv[3])
+except ValueError:
+    sys.exit(1)
+def trusted(a): return any(a in n for n in nets if a.version == n.version)
+sys.exit(0 if nets and trusted(t) and not trusted(u) else 1)' "$@" 2>/dev/null
 }
 check_r4() {
   local ok=1 detail='' seen_t seen_u ranges
@@ -683,6 +701,8 @@ check_r4() {
   seen_t="$(nsc "$BB_HOST" wget -q -T 4 -O - "http://$SRV_HOST:8080/cgi-bin/ip" 2>/dev/null | tr -d '\r\n ')"
   nsc ip route replace "$SRV_HOST" dev hrcl0 src "$CLIENT_UNTRUSTED"
   seen_u="$(nsc "$BB_HOST" wget -q -T 4 -O - "http://$SRV_HOST:8080/cgi-bin/ip" 2>/dev/null | tr -d '\r\n ')"
+  seen_t="$(norm_ip "$seen_t")" || seen_t=invalid
+  seen_u="$(norm_ip "$seen_u")" || seen_u=invalid
   want "source address survives DNAT for a trusted and an untrusted client" "DNAT changed the source address" \
     eq "$seen_t,$seen_u" "$CLIENT_TRUSTED,$CLIENT_UNTRUSTED"
   ranges="$(grep -m1 'not remote_ip' "$repo_dir/status/Caddyfile.tmpl" | sed 's/.*not remote_ip//')"
