@@ -30,6 +30,8 @@ cd "$SCRIPT_DIR" || exit 1
 # resolved paths are exactly today's.
 # shellcheck source=scripts/lib/haven-env.sh
 source "${SCRIPT_DIR}/scripts/lib/haven-env.sh"
+# shellcheck source=scripts/lib/userns-base.sh
+source "${SCRIPT_DIR}/scripts/lib/userns-base.sh"
 # Resolving the pod's MagicDNS name to an address happens in ONE place, shared
 # with collect-diagnostics.sh and install.sh.
 # shellcheck source=scripts/lib/tailscale-resolve.sh
@@ -673,7 +675,17 @@ fi
 # ---------------------------------------------------------------------------
 section "Containers"
 
-for svc in ollama open-webui haven-status haven-proxy; do
+# Runtime mode (ADR-0013 B, #532): reported only; nothing here changes the checks.
+if ! USERNS_BASE="$(haven_userns_base)"; then
+  warn "HAVEN_USERNS_BASE is not a valid mapped-ID offset" "Unset it, or set the first ID of the daemon's remap range."
+elif [[ "$(docker info --format '{{.SecurityOptions}}' 2>/dev/null)" == *userns* ]]; then
+  if (( USERNS_BASE != 0 )); then info "Runtime mode: userns-remap (mapped-ID base ${USERNS_BASE})"
+  else warn "Docker runs userns-remap but HAVEN_USERNS_BASE is unset" "Set it to the remap range's first ID, or Haven treats IDs as unmapped."; fi
+elif (( USERNS_BASE != 0 )); then
+  warn "HAVEN_USERNS_BASE is set but Docker is not running userns-remap" "Unset it until the daemon is remapped."
+else info "Runtime mode: rootful (no userns-remap)"; fi
+
+for svc in ollama open-webui haven-status haven-docker-proxy haven-proxy; do
   STATE="$(docker inspect -f '{{.State.Status}}' "$svc" 2>/dev/null)"
   case "$STATE" in
     running)

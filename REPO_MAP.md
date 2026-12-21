@@ -348,6 +348,7 @@
 - scripts/test-tls-dry-run-renewal.sh - FILE: scripts/test-tls-dry-run-renewal.sh
 - scripts/test-tls-installer-render.sh - FILE: scripts/test-tls-installer-render.sh
 - scripts/test-uninstall.sh - FILE: scripts/test-uninstall.sh
+- scripts/test-userns-base.sh - Offline tests for the single mapped-offset reader (ADR-0013 B, #532).
 - scripts/tls-alert.sh - FILE: scripts/tls-alert.sh
 - scripts/tls-audit.sh - FILE: scripts/tls-audit.sh
 - scripts/tls-check.sh - FILE: scripts/tls-check.sh
@@ -371,6 +372,7 @@
 - scripts/lib/secret-guard-integrity.sh - FILE: scripts/lib/secret-guard-integrity.sh
 - scripts/lib/tailscale-resolve.sh - FILE: scripts/lib/tailscale-resolve.sh
 - scripts/lib/tls.sh - FILE: scripts/lib/tls.sh
+- scripts/lib/userns-base.sh - ADR-0013 option B, stage 2 (#532). Source it; do not run it.
 ## status
 
 - status/.dockerignore
@@ -379,8 +381,10 @@
 - status/Dockerfile
 - status/README.md - status/ — Status Page
 - status/app.py - FILE: status/app.py
+- status/docker_proxy.py - Read-only Docker API proxy for the status service (ADR-0013 B, #532).
 - status/test_backup_probe.py - FILE: status/test_backup_probe.py
 - status/test_backup_socket.py - Real Unix-socket integration; synthetic logs, no Docker.
+- status/test_docker_proxy.py - Offline tests for status/docker_proxy.py: real Unix sockets, a fake Docker.
 - status/test_hub_urls.py - FILE: status/test_hub_urls.py
 - status/test_pod_probe.py - FILE: status/test_pod_probe.py
 ## tests/qualification

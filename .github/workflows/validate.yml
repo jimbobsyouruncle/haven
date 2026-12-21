@@ -115,6 +115,10 @@ jobs:
         # offline: restic, docker and systemctl are stubbed on PATH.
         run: bash scripts/test-backup.sh --canvas-root
 
+      - name: Mapped-ID offset reader tests
+        if: steps.components.outputs.full == 'true'
+        run: bash scripts/test-userns-base.sh
+
       - name: Persona provisioning and Canvas setup fixtures
         if: steps.components.outputs.full == 'true'
         run: |
@@ -240,6 +244,12 @@ jobs:
         # Real local Unix socket, no Docker or external network. Tests least
         # privilege, endpoint scope, stale socket recovery and verifier curl.
         run: python3 status/test_backup_socket.py
+
+      - name: Read-only Docker proxy tests
+        if: steps.components.outputs.full == 'true' || steps.components.outputs.status == 'true'
+        # Real local Unix sockets and a fake Docker: allowlist, refused verbs,
+        # paths, queries, upgrade and request-smuggling attempts.
+        run: python3 status/test_docker_proxy.py
 
       - name: Admin agent tests
         if: steps.components.outputs.full == 'true'

@@ -216,7 +216,7 @@ check "remnants: exit 0" "0" "$RC"
 have "remnants: reports remnants only" "$OUT" "remnants only"
 EVLOG="$(cat "$EV")"
 have "remnants: removes by name (ollama ... haven-openhands)" "$EVLOG" \
-  "docker rm -f ollama open-webui haven-status haven-proxy hermes-agent haven-openhands"
+  "docker rm -f ollama open-webui haven-status haven-docker-proxy haven-proxy hermes-agent haven-openhands"
 have "remnants: sweeps the sandboxes by filter" "$EVLOG" "docker ps -aq --filter name=oh-agent-server"
 have_not "remnants: NO compose call" "$EVLOG" "compose"
 

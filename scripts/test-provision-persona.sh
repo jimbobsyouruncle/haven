@@ -103,6 +103,17 @@ chown 999:998 "$data/canvas_data/persona"
 reject 'Unsafe persona child directory' canvas
 [[ "$(stat -c '%u:%g' "$data/canvas_data/persona")" == 999:998 ]]
 chown 997:997 "$data/canvas_data/persona"
+# userns-remap (#532): with an offset, children must be owned by the mapped ID,
+# the old unmapped owner fails closed, and an invalid offset is refused.
+HAVEN_USERNS_BASE=165536 reject 'Unsafe persona child directory' canvas --check
+HAVEN_USERNS_BASE=165536 reject 'Unsafe persona child directory' canvas
+for bad in 12 abc 0x10000 4294901760 -1; do
+  HAVEN_USERNS_BASE="$bad" reject 'not a valid mapped-ID offset' canvas --check
+done
+chown 166533:166533 "$data/canvas_data/persona" "$data/canvas_data/projects"
+HAVEN_USERNS_BASE=165536 provision canvas --check >/dev/null
+reject 'Unsafe persona child directory' canvas --check
+chown 997:997 "$data/canvas_data/persona" "$data/canvas_data/projects"
 touch "$data/canvas_data/.unexpected"
 reject 'Unexpected entry' canvas --check
 rm -- "$data/canvas_data/.unexpected"

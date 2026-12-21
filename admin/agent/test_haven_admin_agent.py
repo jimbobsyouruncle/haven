@@ -2733,6 +2733,45 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(agent.STEP_TIMEOUT < agent.ENCRYPT_TIMEOUT <= 24 * 3600)
 
 
+class MappedPeerTests(unittest.TestCase):
+    """ADR-0013 B (#532): the peer set is exact, and fails closed."""
+
+    def cfg(self, **more):
+        return agent.Config("/app", "/decl", "/s/sock", "/s/audit", "/s/lock", **more)
+
+    def test_rootful_unchanged(self):
+        self.assertEqual(self.cfg(admin_uid=1000).allowed_uids, {0, 1000})
+        self.assertEqual(self.cfg(admin_uid=1000, userns_base=0).allowed_uids, {0, 1000})
+        self.assertEqual(self.cfg().allowed_uids, {0})
+
+    def test_mapped_exact_set(self):
+        cfg = self.cfg(admin_uid=1000, admin_gid=1000, userns_base=165536)
+        self.assertEqual(cfg.allowed_uids, {0, 1000, 166536})
+        for other in (165536, 166535, 166537, 231072 + 1000, 999, 1001):
+            self.assertNotIn(other, cfg.allowed_uids)
+
+    def test_no_admin_uid_no_mapped_member(self):
+        self.assertEqual(self.cfg(userns_base=165536).allowed_uids, {0})
+
+    def test_invalid_offset_refused(self):
+        for bad in ("12", "abc", "-1", "1.5", "0x10000", "4294901760", "99999999999", 12, 65535, 4294901760, -5, 1.5, True, None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(RuntimeError):
+                    self.cfg(admin_uid=1000, userns_base=bad)
+
+    def test_ids_must_fit_the_range(self):
+        for kw in ({"admin_uid": 65536}, {"admin_gid": 70000}):
+            with self.assertRaises(RuntimeError):
+                self.cfg(userns_base=165536, **kw)
+
+    def test_environment_reader(self):
+        self.assertEqual(agent.validated_userns_base(""), 0)
+        self.assertEqual(agent.validated_userns_base("0"), 0)
+        self.assertEqual(agent.validated_userns_base("165536"), 165536)
+        with self.assertRaises(RuntimeError):
+            agent.validated_userns_base("0165536")
+
+
 class UnitTests(unittest.TestCase):
     def test_redaction(self):
         text = ("password=hunter2 token: abc Authorization: Bearer abcdefghijklmnop\n"

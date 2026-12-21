@@ -141,6 +141,9 @@ class Config:
         self.backup_log = Path(backup_log) if backup_log else None
         self.admin_uid = more.pop("admin_uid", None)
         self.admin_gid = more.pop("admin_gid", None)
+        # ADR-0013 option B (#532): first ID of the userns-remap range, from
+        # HAVEN_USERNS_BASE only. 0 is the rootful runtime and changes nothing.
+        self.userns_base = validated_userns_base(more.pop("userns_base", 0))
         # HAVEN_DATA_DIR, where <persona>_data/.secrets holds the root-only records.
         data_dir = more.pop("data_dir", None)
         self.data_dir = Path(data_dir) if data_dir else None
@@ -175,7 +178,13 @@ class Config:
         if more:
             raise TypeError("unknown Config option")
         # UID 0 is the CLI; the admin UID, when configured, is the web console.
+        # Under remap the console presents EXACTLY base + admin_uid: an exact
+        # member, never a range, and only when an admin UID is configured.
         self.allowed_uids = {0} | ({self.admin_uid} if self.admin_uid is not None else set())
+        if self.userns_base and any(i is not None and not 0 < i < 65536 for i in (self.admin_uid, self.admin_gid)):
+            raise RuntimeError("admin IDs must lie inside the 65536-ID remap range")
+        if self.userns_base and self.admin_uid is not None:
+            self.allowed_uids.add(self.userns_base + self.admin_uid)
 
 
 def _resolve(app_dir, names):
@@ -197,6 +206,21 @@ def resolve_layout(app_dir):
     """Resolve HAVEN_DATA_DIR and BACKUP_LOG with the one shared resolver."""
     data_dir, backup_log = _resolve(app_dir, ("HAVEN_DATA_DIR", "BACKUP_LOG"))
     return data_dir, backup_log
+
+
+def validated_userns_base(value):
+    """0 (rootful) or a plain int 65536..4294901759. Anything else is an error."""
+    if isinstance(value, str):
+        if value in ("", "0"):
+            return 0
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", value):
+            raise RuntimeError("HAVEN_USERNS_BASE must be a decimal mapped-ID offset")
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise RuntimeError("HAVEN_USERNS_BASE must be a decimal mapped-ID offset")
+    if value != 0 and not 65536 <= value <= 4294901759:
+        raise RuntimeError("HAVEN_USERNS_BASE is outside the valid mapped-ID range")
+    return value
 
 
 def config_from_environment():
@@ -223,6 +247,7 @@ def config_from_environment():
         deploy_log_dir=os.path.join(log_dir, "deploy"),
         admin_uid=optional_id("HAVEN_ADMIN_UID"),
         admin_gid=optional_id("HAVEN_ADMIN_GID"),
+        userns_base=os.environ.get("HAVEN_USERNS_BASE", ""),
     )
 
 
@@ -2021,7 +2046,8 @@ def serve(cfg, ready=None):
         # ADR-0009: the dedicated admin group needs write permission to
         # connect; other users get nothing, and the 0750 directory and
         # SO_PEERCRED check still gate every caller.
-        os.chown(cfg.socket_path, cfg.owner_uid, cfg.admin_gid)
+        # Under remap the console's group is the mapped GID (rootful: unchanged).
+        os.chown(cfg.socket_path, cfg.owner_uid, cfg.admin_gid + cfg.userns_base)
         os.chmod(cfg.socket_path, 0o660)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
     server.server_activate()
     if ready is not None:

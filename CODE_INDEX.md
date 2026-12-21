@@ -54,6 +54,7 @@
   - def __init__(app_dir, declarations, socket_path, audit_log, lock_path, **more)
 - def _resolve(app_dir, names)
 - def resolve_layout(app_dir)
+- def validated_userns_base(value)
 - def config_from_environment()
 - def valid_persona(value)
 - def reviewed_apps(cfg)
@@ -157,6 +158,8 @@
   - def encryption(ready, marker)
   - def enc_persona(name, state, leftover, data)
   - def jobs_started()
+- class MappedPeerTests(TestCase)
+  - def cfg(**more)
 - class UnitTests(TestCase)
 
 ## admin/docker-compose.admin.yml
@@ -542,6 +545,7 @@
 - ollama
 - open-webui
 - status
+- docker-proxy
 - proxy
 
 ## docs/haven/identity/inventory.py
@@ -1058,6 +1062,9 @@
 - tls_print_ca_caution()
 - tls_check_dns()
 - tls_load_env_file_values()
+
+## scripts/lib/userns-base.sh
+- haven_userns_base()
 
 ## scripts/persona-app-check.py
 - class Rejected(ValueError)
@@ -2096,6 +2103,8 @@
 - write_data_dirs()
 - write_siblings()
 
+## scripts/test-userns-base.sh
+
 ## scripts/tls-alert.sh
 - usage()
 - die_usage()
@@ -2219,6 +2228,21 @@
 - def backup_verifier_socket(path)
 - def main()
 
+## status/docker_proxy.py
+- class Refused(Exception)
+  - def __init__(code, reason)
+- def valid_target(target)
+- def parse_request(head)
+- def read_head(conn)
+- def reply(conn, code, reason)
+- def forward(conn, path)
+- class Handler(BaseRequestHandler)
+  - def handle()
+- class Server(ThreadingMixIn, UnixStreamServer)
+  - def server_bind()
+- def prepare(listen)
+- def main()
+
 ## status/test_backup_probe.py
 - def ok(msg)
 - def bad(msg)
@@ -2234,6 +2258,16 @@
   - def setUp()
   - def request(path, method)
   - def write_success(age)
+
+## status/test_docker_proxy.py
+- class FakeDocker(Thread)
+  - def __init__(path)
+  - def run()
+- class ProxyTests(TestCase)
+  - def setUp()
+  - def send(raw)
+  - def get(target, version, extra)
+  - def assertRefused(out)
 
 ## status/test_hub_urls.py
 - def ok(msg)
