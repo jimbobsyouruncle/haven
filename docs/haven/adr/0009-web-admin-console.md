@@ -30,7 +30,10 @@ admin agent may request removal of named personas from backups
 see [Removing a persona from backups](#removing-a-persona-from-backups). Amended on 2026-12-21
 to add `backup_run` and `deploy_log` ([#429](https://github.com/jimbobsyouruncle/haven/issues/429),
 approved by the owner the same day); see
-[Starting a backup and reading the deploy log](#starting-a-backup-and-reading-the-deploy-log).
+[Starting a backup and reading the deploy log](#starting-a-backup-and-reading-the-deploy-log). Amended on
+2026-12-21 so `archive_persona` accepts an enabled persona and disables it first in the same job
+([#518](https://github.com/jimbobsyouruncle/haven/issues/518), on the owner's request of the same day); see
+[Archiving a running persona](#archiving-a-running-persona).
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0006](0006-installation-root.md),
 [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294) and the
@@ -90,7 +93,7 @@ scripts.
 | `disable_persona` | write | Sets `PERSONA_APPS=` as the CLI guide does. Storage, identity and network stay. Takes one `persona`, or `personas`; see [Bulk disable and archive](#bulk-disable-and-archive) |
 | `enable_persona` | write | `set_apps` with an app list the owner confirms |
 | `app_credential_reveal`, `app_credential_reset` | secret | FileBrowser's admin password only; see [App credentials](#app-credentials-reveal-and-reset) |
-| `archive_persona` | write | `persona-archive.sh PERSONA` for a disabled persona whose name the owner typed; see [Archiving a persona](#archiving-a-persona). Takes one `persona` with `confirm`, or `personas` with `confirms`; see [Bulk disable and archive](#bulk-disable-and-archive) |
+| `archive_persona` | write | `persona-archive.sh PERSONA` for a persona whose name the owner typed; an enabled persona is disabled first in the same job (#518); see [Archiving a persona](#archiving-a-persona) and [Archiving a running persona](#archiving-a-running-persona). Takes one `persona` with `confirm`, or `personas` with `confirms`; see [Bulk disable and archive](#bulk-disable-and-archive) |
 | `delete_persona` | write | `persona-delete.sh` for a persona or an archive whose name the owner typed; see [Deleting a persona or an archive](#deleting-a-persona-or-an-archive). Takes one `persona`, one `archive`, `personas` or `archives`, each with its typed name and no mode: every delete is a secure delete |
 | `list_archives` | read | `persona-restore.sh --list`; see [Restoring an archive](#restoring-an-archive) |
 | `restore_persona` | write | `persona-restore.sh ARCHIVE_NAME` for a validated archive name; see [Restoring an archive](#restoring-an-archive). Takes one `archive`, or `archives`; see [Bulk rehydrate and delete of archives](#bulk-rehydrate-and-delete-of-archives) |
@@ -621,6 +624,32 @@ allowlist's schema for two existing operations. It adds no operation and no scri
   persona on archive. Delete is added by #410; see
   [Deleting a persona or an archive](#deleting-a-persona-or-an-archive).
 
+### Archiving a running persona
+
+Amendment of 2026-12-21 (#518, owner request of the same day: "choosing archive on a running persona
+should disable and archive it, similar to delete disabling and deleting it"). This changes the
+preconditions of one existing operation. It adds no operation, no script, no field, no socket and no
+egress, and `persona-archive.sh` is unchanged: it still refuses an enabled persona, because the agent
+disables the persona before it runs.
+
+- **Single and list forms.** `archive_persona` with `persona` and with `personas` accept an enabled
+  persona. The agent no longer refuses it as `conflict`. The plan for an enabled persona is the
+  disable steps `disable_persona` runs (`provision`, `reconcile`, `routes`), then the one archive step,
+  all in one job under the persona-change lock, as `delete_persona` does ([#410](https://github.com/jimbobsyouruncle/haven/issues/410)).
+- **Failed disable.** If any disable step of a persona fails, that persona's archive step never runs
+  (`skipped`) and the persona is left as the failed step left it, never half-archived. In a batch the
+  failure ends only that persona's group. The others go on, and the job reports a result for each persona.
+- **Preconditions and audit.** The batch checks every persona under the lock before it stages or runs
+  anything, as before. An unknown persona still refuses the whole batch. Audit lines are unchanged: one per
+  persona when accepted and one when the job ends.
+- **Intent check.** The typed name stays the intent check, entry for entry, with CSRF and Origin as
+  before. Nothing else is loosened: every check of [Archiving a persona](#archiving-a-persona) and of
+  `persona-archive.sh` stays, and the archive still deletes no data. There is no `remove_from_backups`
+  option on archive.
+- **Console.** The Archive button appears on an enabled persona's Danger zone and in the Personas bulk bar
+  for running personas. The confirmation says its apps stop first and nothing is deleted. The "disable it
+  first" exclusion for archive is removed. Nothing else is excluded.
+
 ### Bulk rehydrate and delete of archives
 
 Amendment of 2026-12-21 (#506, owner request of the same day: "a multi select to delete archives or
@@ -842,8 +871,9 @@ issue proves its own part before merge, with offline tests at least:
 - state changes are refused without the exact `Origin` or a valid CSRF token;
 - a held lock returns `busy`;
 - audit lines contain no secret-shaped values;
-- `archive_persona` refuses an enabled persona, a mistyped confirmation and a
-  name with path characters, and runs only `persona-archive.sh PERSONA`;
+- `archive_persona` refuses a mistyped confirmation and a name with path characters, and runs only
+  `persona-archive.sh PERSONA` after, for an enabled persona, the disable steps (#518); it runs no archive step
+  when the disable of that persona fails;
 - `delete_persona` refuses a mistyped name, a name with path characters, a reserved name, an unknown
   persona or archive, a mixed or oversized form and a batch with one mistyped name; runs only
   `persona-delete.sh` with a fixed argument vector; runs no delete step when the disable step of an
