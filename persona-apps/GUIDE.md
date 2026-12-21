@@ -169,8 +169,9 @@ To bring an archive back, open **Archived personas** in the sidebar and choose
 **Rehydrate** on its row. A confirmation page follows, then a job. The persona
 returns **disabled**: open its page and choose **Re-enable** to start its apps,
 with its data intact. Rehydrate is disabled while a persona of that name
-exists. The console has no way to remove the persona from backups, which stays an owner step on
-the host, in [step 8](#8-archive-or-restore-a-persona).
+exists. Archiving never touches backups. To remove the data from them too, delete the archive with
+**Also remove from backups** ticked, see [Delete a persona or an archive](#delete-a-persona-or-an-archive), or follow
+[step 8](#8-archive-or-restore-a-persona) on the host.
 
 ### Delete a persona or an archive
 
@@ -182,12 +183,22 @@ Delete is permanent on the Pi. Use **Archive** if you may want the persona back.
 - **From Archived personas**, select **Delete permanently** on a row.
 - **For several personas**, tick them on the Personas page and choose **Delete**. Type each name.
   One mistyped name refuses the whole batch.
+- **For several archives**, tick them on Archived personas and choose **Delete permanently**. Type each name.
+
+Each of these pages has an **Also remove from backups** box, **unticked by default**. Ticked, the job first
+deletes on the Pi and then, once for the whole batch, asks the backup unit to rewrite every snapshot without
+those personas and prune ([step 8](#8-archive-or-restore-a-persona) says how it works). That is slow on a Pi, runs after
+the delete, and keeps the job open until it ends. The job page shows each persona's result apart from the delete:
+**removed**, **blocked by Object Lock** (the data stays in the bucket until its lock expires; use the steps in
+[step 8](#8-archive-or-restore-a-persona)), busy (the nightly backup was running; nothing changed) or failed. A backup
+problem never marks the delete as failed. It is skipped for a persona whose delete failed. Unticked, backups keep
+the data for about six months.
 
 Every delete is a secure delete, and there is no mode to choose. The confirmation page asks you
 to type the name and says what will happen. An encrypted persona or archive is crypto-erased: its
 key is destroyed, then the ciphertext is removed. An unencrypted one has each file overwritten
 once, removed, and the filesystem trimmed. **On flash storage that is not a
-guarantee** (wear levelling can leave the old cells); only crypto-erase is. **Backups still hold the
+guarantee** (wear levelling can leave the old cells); only crypto-erase is. **Unless you tick Also remove from backups, backups still hold the
 data** until their retention expires. The job fails, and says why, if a container or its log is left.
 
 ### Check system health
@@ -481,8 +492,8 @@ is written afterwards. If a run fails before the renames, the same command
 removes its own staging directory and key and starts again. After the renames,
 the same command repeats the check and reconcile. It prints no secrets or keys.
 
-**Remove an archived persona from backups.** The console's "also remove from backups" option on
-delete does this (it ships with #508; until then use the steps below). See
+**Remove an archived persona from backups.** The console's **Also remove from backups** option on
+delete does this (the steps below are the fallback). See
 [Delete a persona or an archive](#delete-a-persona-or-an-archive). The admin agent never holds
 the backup password or the R2 keys; it asks `haven-backup-forget.service` to rewrite every snapshot
 without the persona and prune ([how it works](../backup/README.md#removing-a-persona-from-backups)).
@@ -506,7 +517,8 @@ Run the dry run first and check that it lists only the persona's files. Prune is
 Pause the backup timers on the Pi while this runs.
 
 The console's **Delete** (see [Delete a persona or an archive](#delete-a-persona-or-an-archive))
-removes the data on the Pi only. It never touches backups (the console's remove-from-backups option ships with #508), so run the steps above afterwards if the
+removes the data on the Pi, and from backups only when **Also remove from backups** is ticked. The command line below never touches
+backups, so run the steps above afterwards if the
 data must leave them too. As a root-only command line equivalent, `sudo scripts/persona-delete.sh
 --archive NAME` or `--persona NAME` does the same as the console job.
 
