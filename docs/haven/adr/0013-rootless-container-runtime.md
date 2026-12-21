@@ -1,15 +1,21 @@
 # ADR-0013 — Rootless container runtime: options and feasibility
 
-**Status: Proposed.** No owner decision has been made. This document compares
-options and recommends one, and it lists the decisions the owner must make
-(see [Owner decisions needed](#owner-decisions-needed)). It changes no code,
-`install.sh`, Compose file, deploy unit or host path, and **nothing here is
-implemented, deployed or runtime-verified**. Nothing was run on a Pi 5 or
-against any container runtime for this document: every verdict below comes from
-reading the source named beside it, plus general knowledge of the runtimes,
-and is a claim to be tested by the scratch-Pi gate, not evidence.
+**Status: Approved by the owner: option B (`userns-remap`); implementation not
+started.** The owner chose B on 2026-12-21 (see
+[Owner decision 2026-12-21](#owner-decision-2026-12-21)). The options analysis
+below is kept as the record of how the choice was made; the ranking in
+[Recommendation (ranked)](#recommendation-ranked) is history, superseded by that
+decision. This document changes no code, `install.sh`, Compose file, deploy unit
+or host path, and **nothing here is implemented, deployed or runtime-verified**.
+Nothing was run on a Pi 5 or against any container runtime for this document:
+every verdict and every B-plan claim comes from reading the source named beside
+it, plus general knowledge of Docker, and is a prediction to be tested by the
+[second-daemon rehearsal](#second-daemon-rehearsal), not evidence. Claims that
+could not be grounded in source are listed as
+[open questions](#open-questions-not-verifiable-from-source).
 **Issue:** [#522](https://github.com/jimbobsyouruncle/haven/issues/522)
-(owner request 2026-12-21).
+(owner request 2026-12-21); decision recorded by
+[#529](https://github.com/jimbobsyouruncle/haven/issues/529).
 **Related:** HAVEN-INF-008 in the [decision register](../DECISIONS.md) (target:
 rootless workers, PoC pending), [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0009](0009-web-admin-console.md),
@@ -18,6 +24,26 @@ rootless workers, PoC pending), [ADR-0008](0008-persona-runtime-isolation.md),
 [migration gates](../MIGRATION.md) ("validate isolation, networking, Caddy
 reachability, volumes and recovery on ARM64 before replacing the existing
 runtime. Preserve the existing deployment until its replacement is verified").
+
+## Owner decision 2026-12-21
+
+1. **Option B, Docker `userns-remap`, is chosen** in place of A. Reason: there is
+   no spare Pi 5 for the scratch-Pi gate that option A needs. The ranking below
+   (A gated, then D, then B, then C) is kept as history and is superseded.
+2. **Accepted residual risk.** Under B the Docker daemon and its socket stay
+   root. A leaked or abused `/var/run/docker.sock` is still root on the host,
+   exactly as today (ADR-0009 already records the status container's read-only
+   mount as root-equivalent). The gain is narrower: a container breakout lands
+   as an unprivileged mapped host UID, not host root.
+3. **Test approach.** A **second, isolated `dockerd` on Jarvis** (its own
+   data-root, socket, bridge and subnet, `userns-remap` on) runs one throwaway
+   persona stack for rehearsal. The production daemon is not touched during
+   rehearsal. Cutover of the production daemon is a later, separate stage with
+   its own owner approval and rollback (rootful config kept, re-ownership
+   reversible).
+4. **Not decided here.** The remaining owner decisions are listed under
+   [Owner decisions](#owner-decisions-needed). Stages are not filed.
+   HAVEN-INF-008 is unchanged.
 
 ## Context
 
@@ -297,6 +323,8 @@ namespace) all behave on Jarvis's OS image is **not verified**. That is gate G1.
 
 ## Recommendation (ranked)
 
+*History, superseded by the [owner decision](#owner-decision-2026-12-21): the owner chose B.*
+
 1. **Option A, Docker rootless, as the target, conditional on a scratch-Pi
    gate; stay on D until the gate passes.** It is the only option that removes
    root from both the escape path and the socket, it keeps the Compose files
@@ -322,102 +350,343 @@ namespace) all behave on Jarvis's OS image is **not verified**. That is gate G1.
 
 The ranking is a recommendation, not a decision.
 
-## Staged migration plan (proposed; follow-up issues are not filed)
+## Option B plan (approved direction; stages not filed)
 
-At most four follow-ups, one lane each. Each states its own rollback. The
-rootful deployment stays installed and runnable throughout.
+Everything in this section is source analysis plus Docker's documented
+`userns-remap` behavior. It is a plan to be proven by the rehearsal, not a
+record of anything that works. Haven today is Docker Compose on a Raspberry Pi 5
+(per-persona Compose projects, a root host agent that calls `docker` directly,
+fscrypt-encrypted persona data under `$HAVEN_DATA_DIR`).
 
-1. **Scratch-Pi feasibility gate (lane B/operations, no Jarvis).** On a
-   separate Pi 5 with the same OS image, install Docker rootless and record
-   sanitized evidence for: **G1** Docker version and ARM64 support, cgroup v2
-   delegation of `memory`, `cpu`, `pids`, unprivileged ports 80/443 bound by
-   Caddy; **G2** a request from an untrusted address *not* in the allowlist is
-   refused by `trusted_only` through the chosen port path, and a trusted
-   tailnet address is still seen as itself; **G3** a host-level or in-namespace
-   firewall rule takes effect: a persona container cannot reach another
-   persona, the host gateway, or (with internet off) the public internet;
-   **G4** two containers reach each other on a user network and a fixed
-   address pin holds; **G5** a volume is owned by the expected mapped UID and a
-   persona with the traversal change cannot read another persona's data;
-   **G6** an fscrypt directory unlocks before the daemon starts it, using a
-   system unit ordered after `haven-persona-keys.service`; **G7** `pause` and
-   `unpause` work; **G8** backup capture and a restore into the mapped
-   ownership both complete. Output: pass/fail per gate. Exit: all pass, or the
-   owner picks D (or B).
-   *Rollback:* none needed, nothing on Jarvis changes.
-2. **Runtime-neutral seams on the existing rootful runtime (lane A or C).** One
-   variable for the socket path replacing the seven literals and the bare
-   `docker` calls, a firewall-entry abstraction that can target a named
-   namespace, the ownership/traversal model written down and checked by
-   `provision-persona.sh --check`, and `doctor.sh` checks of the active
-   runtime. No behaviour change on rootful; shipped by the normal owner-merge
-   deployment. *Rollback:* revert the PR (ADR-0006).
-3. **Full-stack conformance on the scratch Pi (lane B).** The whole Compose
-   stack, persona create, start, archive, delete, restore, the admin console
-   and agent, the backup timers and Canvas, on rootless, including every
-   negative test in ADR-0008/0009/0011 and an ARM64 CI job for what can run
-   in CI. *Rollback:* none on Jarvis.
-4. **Jarvis cutover (operations, separate owner approval).** Direct
-   production operation under ADR-0006: take and verify a backup, stop the
-   rootful stack, install the rootless runtime and its system unit, apply the
-   recorded ownership mapping, start Caddy first, verify G2 and G3 on the live
-   host, then personas. Rootful Docker stays installed but disabled; the
-   previous images, the rendered `docker-compose.yml` and the ownership ledger
-   are kept. *Rollback:* stop the rootless unit, reverse the ownership map from
-   the ledger, enable and start rootful Docker and the previous units; if data
-   is damaged, restore from the encrypted backup by owner decision (ADR-0006).
-   The window includes downtime and re-pull or rebuild of images.
+### What `userns-remap` does here
 
-## What would break (summary)
+The daemon, its socket and `iptables` handling stay root and in the host network
+namespace. With `"userns-remap": "default"` (or a named user) in
+`/etc/docker/daemon.json`, container UID/GID `N` runs as host UID/GID
+`<base>+N`, where `<base>` and the range size come from the remap user's
+`/etc/subuid` and `/etc/subgid` entries. Container root becomes host UID
+`<base>`. The mapping is **one range for the whole daemon**: there is no
+per-persona range. Per Docker's documentation (not verified on Jarvis), the
+daemon keeps images, containers and volumes for a remapped daemon in a separate
+`<data-root>/<base>.<base>/` tree, so the images, containers and anonymous
+volumes of the current unmapped daemon are not visible after enabling it.
+Haven's stack uses digest-pinned registry images plus locally built ones
+(`status`, `haven-admin`, `hermes` via `build:`), so cutover implies re-pull and
+rebuild.
 
-- Docker socket users: `status` (group and socket path), the seven scripts, the
-  backup pause/resume helper, `install.sh` and the Canvas supervisor.
-- The admin agent: socket path and the Docker-root cleanup claims in
-  ADR-0009.
-- Caddy: low-port binding, and the client IP the allowlist and `forward_auth`
-  rely on.
-- Backups: ownership metadata and restore mapping.
-- fscrypt ordering: a user-manager daemon can start before unlock.
-- ADR-0008 wording: "distinct non-reused host UID" must be reinterpreted for a
-  single daemon user with mapped ranges. This ADR does not change ADR-0008.
+### What does not change
 
-## Feasibility evidence
+- **No client-IP, port-driver or firewall rewrite.** Containers stay on host
+  bridges, Docker's DNAT keeps the source address, and the host `iptables`
+  state is still the daemon's. `status/Caddyfile.tmpl` (`trusted_only`,
+  `forward_auth`), `docker-compose.yml` (`proxy` `80:80`),
+  `docker-compose.yml.tmpl` (`443`), `scripts/persona-firewall.py`,
+  `scripts/canvas-firewall.py`, `scripts/sandbox-firewall.sh` and
+  `deploy/haven-firewall.service` need no change by design. The rehearsal still
+  proves it (criteria R3, R4).
+- No low-port sysctl (Caddy publishes through the root daemon).
+- The seven hard-coded `unix:///var/run/docker.sock` literals and the bare
+  `docker`/`docker compose` calls in `backup/backup-containers.sh`,
+  `scripts/canvas-runtime.sh` and `install.sh` keep working: the daemon and its
+  socket are the same root-owned socket.
+- The admin agent's allowlist and the root-host-agent design (ADR-0009) are
+  unchanged apart from the peer-UID item below.
+- fscrypt keys, key custody and crypto-erase (ADR-0011) are unchanged: key
+  handling is root-only on the host and not visible to the runtime.
+- Option A's gates G1-G8 are not used. Their relevant parts (pause/unpause,
+  restore, ownership, fscrypt ordering) are re-expressed as the rehearsal
+  criteria below.
 
-The issue's optional step 4 (a CI or local script that starts a rootless runtime
-on ARM64 and demonstrates Caddy on 80/443, container-to-container networking, a
-firewall rule taking effect and a mapped-UID volume) was **not run and not
-added**. It needs a workflow or a scratch host and belongs to follow-up stage 1;
-adding it would also be lane B. Recorded state: the author's workstation has no
-container runtime and is not ARM64, so nothing was executed; all verdicts above
-are source analysis.
+### What changes
+
+**1. Persona and volume ownership (the main migration).**
+Persona containers run as `user: PERSONA_UID:PERSONA_GID` with
+`PERSONA_UID/GID` chosen in 100..999 by `scripts/provision-persona.sh`
+(candidate loop from 999 down to 100). Under remap those container IDs are
+host IDs `<base>+uid`. Bind-mounted state must therefore be owned by the mapped
+IDs for the containers to write it. Affected, by source:
+
+| Path (source) | Today | Under B |
+| --- | --- | --- |
+| `$HAVEN_DATA_DIR/<p>_data` (`provision-persona.sh`, `persona-encrypt.sh`) | `0:0:700` | expected unchanged (see 2) |
+| `<p>_data/<app>` children (`provision-persona.sh:231,290`) | `<uid>:<gid>:700` | `<base+uid>:<base+gid>:700` |
+| `<p>_data` secrets (`files-config.yaml` etc., `provision-persona.sh:223`) | `<uid>:<gid>:400`, `0:0:600` | mapped owner for the container-read ones; root-owned ones unchanged |
+| Canvas `canvas_data/persona`, `canvas_data/projects` (`docker-compose.yml.tmpl`, `backup/restore.sh` `CANVAS_IDS`) | `CANVAS_UID:CANVAS_GID` | mapped |
+| `ollama_data`, `webui_data`, `caddy` (`docker-compose.yml`) | owned by whatever the root-running images created (root or the image user) | mapped from the image's container UID |
+| `status-verifier` socket dir | `HAVEN_UID`-owned | mapped (see 4) |
+
+Re-ownership is a recorded, reversible operation: a **ledger** of
+`path, old uid:gid, new uid:gid` written root-only before any `chown`, applied
+with a no-dereference, one-filesystem `chown -R` (`--no-dereference`, never
+across mount points) while the persona is stopped and its fscrypt key is
+loaded, and reversed from the ledger (or by subtracting `<base>`) on rollback.
+The host account of record (`haven-<persona>`) keeps its reserved UID/GID in
+`/etc/passwd` and the reservations ledger; it no longer owns the files. The
+reservation scripts (`scripts/lib/persona-reservations.sh`) are unchanged: the
+mapped IDs are derived, not reserved. Open: the `/etc/subuid` range must be
+large enough for every container UID in use, including `HAVEN_UID`,
+`HAVEN_ADMIN_UID`, `CANVAS_UID` and any ID above 65535 (default range size
+65536); the actual values are host-specific and not in the repo.
+
+**2. `0:0:700` parents and the checks that assert them.**
+`<p>_data` is `root:root 0700` so no other host user can traverse it. The
+container process never traverses that path: the daemon (host root) resolves and
+bind-mounts the child source, and the container sees only the mounted
+directory. So the expectation is that the `0:0:700` parent, the key store, the
+archives directory and the ledger stay exactly as they are, and **ADR-0008 and
+ADR-0011's `0:0:700` requirement still holds**. This is the opposite of option
+A's traversal problem and is the largest simplification B has over A. It is an
+expectation, not a fact: rehearsal criterion R5 proves it. What does change is
+the child ownership assertion `<uid>:<gid>:700` (and the `400`/`600` secret
+rows), which must accept the mapped IDs. By source, assertions to update in the
+later implementation stage:
+
+- `scripts/provision-persona.sh` (`--check`, lines 198-231, 283-310);
+- `scripts/persona-reconcile.sh`, `scripts/persona-encrypt.sh`,
+  `scripts/persona-archive.sh`, `scripts/persona-delete.sh`,
+  `scripts/persona-restore.sh` and `scripts/persona-keys.py` for any child-owner
+  comparison (their `0:0:700` parent checks do not change);
+- `doctor.sh` persona checks and the tests that encode the layout
+  (`scripts/test-doctor-personas.sh`, `scripts/test-persona-*`).
+
+Which of those compare children against the reserved UID rather than only the
+parent was not exhaustively traced here; that audit is the first task of
+stage 2.
+
+**3. ADR wording.** ADR-0008 says "distinct, non-reused host UID/GID". Under B
+the persona's *container* UID maps to a distinct host UID inside one daemon-wide
+range, so numerically distinct and never reused still holds and filesystem
+isolation between personas is unchanged, but the account named `haven-<p>` is no
+longer the file owner. This ADR does not edit ADR-0008 or ADR-0011; an owner
+decision (below) covers whether a clarifying amendment is made, and by which PR.
+
+**4. Docker socket and peer-UID items under remap.**
+- **Status container** (`docker-compose.yml:297`, `user:
+  "${HAVEN_UID}:${DOCKER_GID}"`, `DOCKER_GID` from `install.sh:566`): the
+  socket stays `root:docker 0660` on the host. Container GID `DOCKER_GID` maps
+  to `<base>+DOCKER_GID`, which is not the host `docker` group, so the status
+  container is expected to **lose socket access** and need a different
+  arrangement. Options (to decide in stage 2, none chosen now): a
+  host-side read-only proxy of the same GET-only subset, giving status a
+  narrower socket than the Docker one (this would reduce the ADR-0009 caveat),
+  or running status in the host user namespace (see incompatibilities). Until
+  decided this is the main open design item.
+- **Admin console** (`admin/docker-compose.admin.yml`, bind of
+  `/run/haven-admin`): the root agent authorizes callers by `SO_PEERCRED` UID
+  (`admin/agent/haven_admin_agent.py:1317,1923`, `HAVEN_ADMIN_UID`). A
+  connection from the remapped container will present `<base>+HAVEN_ADMIN_UID`,
+  so `allowed_uids` and the socket directory ownership (`root:<admin GID>
+  0750`) need the mapped IDs. Whether `SO_PEERCRED` reports the mapped host UID
+  here is the expectation from how credentials are translated across user
+  namespaces; confirm in rehearsal.
+- **`persona-delete.sh:169-172`** reads `DockerRootDir` and checks
+  `<root>/containers/<id>` is gone to support the crypto-erase claim. With
+  remap, container directories live under the remapped sub-root, so the path
+  check must be re-pointed (a false pass otherwise); needs a negative test.
+
+**5. Images that run as root.** `ollama`, `open-webui` and `proxy` (Caddy) run
+as container root. Under remap that is an unprivileged host UID `<base>` with
+full capabilities inside the container's user namespace only. Their data
+directories need mapped ownership (item 1). Read-only repo bind mounts
+(`./status/Caddyfile`, `./status/app.py`, `./openwebui`) are read as "other" by
+mapped IDs and must stay world-readable; this is true today for the repo files
+by mode, not verified for every file.
+
+### `userns-remap` incompatibilities
+
+| Feature | Present in Haven source? | Effect |
+| --- | --- | --- |
+| `privileged: true` | No. `persona-app-check.py` rejects it (`test-persona-app-check.py`), as it does `cap_add`, `devices` and `network_mode: host` | Docker refuses privileged containers with remap unless `userns_mode: host`; none are needed. Keep the rejection. |
+| `--userns=host` / `userns_mode: host` | No | Not used. If a service ever needs it (the status socket question), it opts that one container out of the protection and needs the security escalation in AGENTS.md. |
+| `network_mode: host` | No in the stack files searched (persona apps reject it) | Incompatible with remap; not needed. Canvas and status use bridge networks. |
+| Host path bind mounts | Yes: all persona and stack state, `./status/*`, `./openwebui`, `/run/haven-canvas/firewall-ready`, status's `/data/*` read-only mounts, `/run/haven-admin` | Work, but ownership and mode must suit the mapped IDs (items 1, 4, 5). The `/run/haven-canvas/firewall-ready` marker's mode and the status measured mounts are checked in rehearsal (R6). |
+| Docker socket mounts | One: `status` (read-only). None for persona apps (ADR-0008 forbids), none for admin console | See item 4. |
+| `pid: host`, `ipc: host`, device mounts, `cap_add` | Not found in the Compose files searched | Not used. |
+| Bind-mounted host Unix sockets | `status-verifier` dir, `/run/haven-admin` | Same peer-UID and ownership issues (item 4). |
+| `docker pause`/`unpause`, cgroup limits (`mem_limit`, `cpus`, `pids_limit`) | Yes (`backup/backup-containers.sh`, Compose) | Unrelated to userns; the root daemon keeps cgroup control. Verified in rehearsal (R7), not assumed. |
+| Fixed addresses and named bridges | Yes (`haven-canvas-eg`, `haven-files-in`, `haven-admin`) | Unchanged on the host namespace; verified in R3. |
+
+### Fscrypt unlock ordering and start units
+
+Unchanged in structure. `haven-persona-keys.service` already runs
+`Before=haven-persona-start.service`; `haven-persona-start.service` already
+`After=` keys, firewall and `docker.service`; the daemon stays a system unit
+that does not touch persona data until `persona-reconcile.sh` starts the
+persona projects. Remap does not change when plaintext is visible, since the
+key is in the filesystem keyring. Two checks:
+
+- The `chown` migration (item 1) and its reversal must run only with the
+  persona's key loaded: on a locked directory names are ciphertext and new
+  files cannot be created; a `chown` over locked content would be wrong or fail.
+  The migration therefore runs inside the stop-the-persona, key-present window,
+  as root, using the existing unlock command.
+- Enabling `userns-remap` requires restarting the daemon, which restarts the
+  stack and, through `BindsTo=docker.service`, `haven-canvas.service`
+  (`deploy/haven-canvas.service`). Order is: stop persona starts, change, then
+  start; a drop-in cannot make persona starts race the firewall
+  (`haven-firewall.service` is `After=docker.service`).
+
+### Backups and restore mapping
+
+- Capture reads host paths as the unprivileged `haven-backup` account with no
+  Docker socket (`backup/system/*.service`, `InaccessiblePaths=-/var/run/docker.sock`)
+  and the pause/resume path uses `docker pause` (`backup/backup-containers.sh`),
+  both unchanged. Whether the capture account can still **read** persona files
+  now owned by `<base>+uid` is a real question: today it reads through a
+  mechanism recorded in `backup/README.md` and `scripts/lib/read-probe.sh`,
+  which was not traced against a mapped owner here. Open question; rehearsal
+  criterion R8 reads a mapped-owner file as the capture account.
+- Existing snapshots carry rootful-era owner metadata (the persona UID or `0`).
+  After the migration the live files carry `<base>+uid`. A restore into a
+  mapped system must apply the same mapping (`rsync --chown`, as
+  `backup/restore.sh:257` already does for Canvas via `CANVAS_IDS`) or the
+  persona cannot open its files. A restore into an unmapped (rolled-back)
+  system must apply the inverse. Snapshots taken during the mapped period must
+  be restorable on an unmapped system and vice versa; no snapshot is rewritten.
+  Mapping is therefore a **restore-time step**, not a snapshot change, and
+  needs the restore rehearsal (R9). Existing backups and the R2 repository are
+  not touched. ADR-0011 already says a restore creates fresh keys.
+
+### Second-daemon rehearsal
+
+A second `dockerd` on Jarvis, with the production daemon untouched:
+
+- its own `--data-root` (a new directory on the same flash), `--host
+  unix:///run/haven-rehearsal/docker.sock`, `--pidfile`, `--exec-root`;
+- its own bridge (`--bridge` or a named network) and non-overlapping
+  `--bip`/default address pool, so it cannot collide with the production
+  bridges, the `10.231.64.0/18` persona route range, `10.231.32.2` or
+  `172.28.250.0` (`scripts/persona-firewall.py:21-22`,
+  `admin/docker-compose.admin.yml`);
+- `--iptables` handling that cannot alter production chains. This is the
+  central risk: two daemons both programming `DOCKER-USER`, `FORWARD` and NAT
+  chains on one host can conflict, and the second daemon's iptables behavior was
+  **not verified**. Choose `--iptables=false` for the rehearsal daemon with
+  explicit throwaway rules only if the throwaway stack can run that way, or run
+  it in a separate network namespace; decision for the owner/operator before
+  the rehearsal, with the chosen option recorded;
+- `--userns-remap` with a dedicated remap user and its own subuid/subgid range
+  (not overlapping with any account in `/etc/subuid` or `/etc/passwd`);
+- one throwaway persona stack: a synthetic persona (new reservation, own
+  fscrypt directory, no real data), the `sample-web` or `files` app from
+  `persona-apps/`, plus Caddy and the `haven-admin` console pair for the socket
+  checks. No real persona data, no production secrets, no R2 access.
+
+Success criteria (each a sanitized pass/fail line):
+
+- **R1** The second daemon starts with remap on and the production daemon's
+  containers, networks and `iptables` rules are unchanged (compare before and
+  after).
+- **R2** Images pull/build on the rehearsal data-root; a container runs as the
+  expected host UID `<base>+uid` (`ps` on the host) and cannot write outside its
+  mounts.
+- **R3** Bridge and fixed-address pins hold; persona-to-persona and
+  host-gateway egress are still blocked by an adapted `persona-firewall.py`
+  run against the rehearsal bridge names (negative tests).
+- **R4** A request from an address outside `trusted_only` is refused by Caddy
+  and a trusted one is seen as itself (source address survives DNAT).
+- **R5** The `0:0:700` parent stays and the mapped-owner child is writable by
+  the container; a second synthetic persona's mapped child is not readable.
+- **R6** All bind mounts used by the stack work (read-only, `create_host_path:
+  false`, the firewall-ready marker, the status measured mounts).
+- **R7** `pause`/`unpause`, `mem_limit`/`cpus` and `pids_limit` take effect.
+- **R8** The capture account reads a mapped-owner file; backup capture
+  completes.
+- **R9** A restore of that capture into the mapped layout (with the mapping
+  step) and into an unmapped layout (inverse) both yield files the persona can
+  open.
+- **R10** Re-ownership then reversal restores the original `uid:gid` for every
+  ledger entry (byte-for-byte listing diff).
+- **R11** The status-socket arrangement (item 4) and the admin-agent peer-UID
+  check work, and the old arrangement is shown to fail closed.
+- **R12** After a locked boot (key absent), starting the throwaway persona
+  fails cleanly rather than creating files over ciphertext; after unlock it
+  starts. Teardown leaves no rehearsal process, socket, bridge, rule or data.
+
+Exit: all pass, or the owner chooses to stop (stay on D). Rollback: stop and
+remove the second daemon and its data-root; the production daemon was never
+changed.
+
+### Follow-up stages (at most four; **not filed**)
+
+Each stage is one lane, owner-merged, with its own rollback. The rootful
+configuration stays installed and runnable throughout.
+
+1. **Rehearsal harness and run (operations, owner-run on Jarvis).** The
+   second-daemon recipe above as a script that is idempotent and tears itself
+   down, and its sanitized R1-R12 results. *Rollback:* tear down the second
+   daemon; nothing else changed.
+2. **Runtime-neutral seams on rootful (implementation).** Audit and relax the
+   child-owner assertions to accept an optional mapped offset read from one
+   source, the status-socket arrangement, the admin-agent mapped-peer
+   `allowed_uids`, the `DockerRootDir` re-point in `persona-delete.sh`,
+   `doctor.sh` checks of the active mode, and tests. No behavior change on
+   rootful. Normal owner-merge deployment. *Rollback:* revert the PR (ADR-0006).
+3. **Re-ownership and restore tooling (implementation).** The ledger-based
+   `chown` migration and its reversal, and the restore mapping step, each with
+   a dry run and a negative test, exercised on the rehearsal stack. *Rollback:*
+   revert the PR; no host data changed by merging.
+4. **Jarvis cutover (operations, separate owner approval, ADR-0006).** Verified
+   backup first; stop the stack; write `userns-remap` to `daemon.json` keeping
+   the rootful file; restart; re-own with the ledger; re-pull and rebuild
+   images; start Caddy, then personas; verify R2-R12 live. *Rollback:* stop the
+   stack, revert `daemon.json`, restart, reverse ownership from the ledger,
+   start the previous images/units; if data is damaged, restore from the
+   encrypted backup by owner decision (ADR-0006). The window includes downtime
+   and image rebuild.
+
+### Open questions (not verifiable from source)
+
+- Whether the child owner comparisons beyond `provision-persona.sh` assume the
+  reserved UID (audit in stage 2).
+- Whether bind mount of a `root:root 0700` parent works for the mapped
+  container as expected (R5).
+- Whether `SO_PEERCRED` shows the mapped UID to the root agent (R11).
+- How a second `dockerd` on the same host coexists with the production
+  `iptables`/`DOCKER-USER` chains, and which isolation option is safe.
+- The subuid/subgid range available on Jarvis and whether it covers every
+  `HAVEN_UID`, `HAVEN_ADMIN_UID`, `CANVAS_UID` and persona UID.
+- How the `haven-backup` capture account reads files owned by mapped IDs.
+- The exact Docker 29.x build's `userns-remap` behavior on the Pi 5 16K-page
+  kernel (unverified in this repository).
+- Whether Caddy (container root, no `cap_drop`) binds 80/443 as mapped root
+  (expected, since Docker publishes through the host daemon).
 
 ## Owner decisions needed
 
-The issue records none of these. They are not made here.
+Of the eight decisions listed when this ADR was proposed:
 
-1. **Option.** Choose the direction: A (gated), D (stay, accept risk), B, or C.
-   Recommended: A gated by the scratch Pi, with D until then.
-2. **Scratch hardware.** Approve use of a separate Pi 5 for stage 1, and who
-   runs it (the gate is operational, not agent work on Jarvis).
-3. **Client-IP policy.** If a source-preserving path cannot be verified, choose
-   between abandoning A, a rootful-edge-only mixed mode, or accepting that the
-   allowlist is bypassed (not recommended; it would be a security regression
-   needing the security escalation under AGENTS.md).
-4. **Single daemon user.** Accept one daemon user for all personas (with mapped
-   subordinate ranges) as satisfying ADR-0008, or require per-persona daemons
-   (A′), or require that ADR-0008 be amended first.
-5. **Directory modes.** Whether the persona data layout may change from
-   `root:root 0700` parents to a layout the daemon user can traverse
-   (ADR-0008 and ADR-0011 verify `0:0:700` today).
-6. **Low-port sysctl.** Accept a host-wide `ip_unprivileged_port_start=80`, or
-   require a narrower mechanism.
-7. **Backup compatibility.** Accept that restoring pre-migration snapshots
-   needs a mapping step, or require a compatibility rehearsal first.
-8. **Follow-ups.** Approve filing the four stages (not filed here) and their
-   order, and whether this ADR is ratified, amended or deferred. HAVEN-INF-008
-   is unchanged by this proposal.
+- **No longer apply under B:** 2 (scratch hardware: replaced by the
+  second-daemon rehearsal, which needs no extra Pi), 3 (client-IP policy: no
+  userspace port path), 4 (single daemon user versus per-persona daemons: B has
+  one daemon-wide range, the question is replaced by decision 2 below) and 6
+  (low-port sysctl). Decision 1 (option) is **made: B**.
+- **Still apply:** 5 (directory modes, now narrower: expected to need no change
+  to the `0:0:700` parents, child ownership changes), 7 (backup compatibility
+  and restore rehearsal) and 8 (filing the stages, and ratifying this ADR).
+
+The exact remaining decisions:
+
+1. **Ratify this amendment** (merging the PR that carries it).
+2. **ADR-0008/ADR-0011 wording:** accept "distinct host UID" as satisfied by a
+   distinct *mapped* host UID inside one daemon-wide range, and say whether a
+   clarifying amendment to ADR-0008 and ADR-0011 is made (and in which PR), or
+   this ADR alone governs.
+3. **Directory modes:** confirm that persona child directories may be owned by
+   the mapped UID/GID rather than the reserved account, with the `0:0:700`
+   parent unchanged.
+4. **Status container socket arrangement:** the narrower read-only proxy, or an
+   explicit exception to `userns-remap` for status, or dropping the Docker-backed
+   tiles (affects ADR-0009's caveat).
+5. **Second-daemon firewall isolation:** which of the options in the
+   rehearsal section is acceptable for the rehearsal daemon.
+6. **Backup compatibility:** accept that restoring pre-migration snapshots needs
+   the mapping step, and require the restore rehearsal (R9) before cutover.
+7. **File the follow-up stages:** approve filing stages 1-4 in the order above.
+   Stage 4 needs its own separate cutover approval.
 
 ## Not changed by this ADR
 
 Runtime on Jarvis, `install.sh`, Compose files, deploy units, firewall rules,
-backups, the status of ADR-0001 through ADR-0012, and the HAVEN-INF-008 row.
+backups, other ADRs (ADR-0001 through ADR-0012, including ADR-0008 and
+ADR-0011 wording), AGENTS.md, and the HAVEN-INF-008 row.
