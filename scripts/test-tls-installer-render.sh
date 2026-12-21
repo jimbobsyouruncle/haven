@@ -316,13 +316,14 @@ done
 # per site -- site level only when the block has no handle/handle_path children,
 # per handle otherwise. (auth) follows the same rule for uniformity.
 check_named_matcher_placement() {  # FILE
-  local file="$1" out name handles snippet site nested problems=""
+  local file="$1" out name handles snippet site nested routes problems=""
   out="$(awk '
     BEGIN { n = split("trusted_only auth", S, " ") }
     /^https?:\/\// {
       inblock = 1
       name = $1
       handles = 0
+      routes = 0
       split("", site)
       split("", nested)
       next
@@ -332,25 +333,28 @@ check_named_matcher_placement() {  # FILE
       match(line, /^\t*/)
       tabs = RLENGTH
       if (line ~ /(^|[ \t])handle(_path)?[ \t]/) handles++
+      # #479: a single top-level `route {` also holds the per-site imports (it
+      # keeps the written order, which handle would not), once, at one level.
+      if (line ~ /^\troute[ \t]*\{/) routes++
       if (line ~ /^[ \t]*import (trusted_only|auth)$/) {
         if (tabs == 1) site[$NF]++
         else if (tabs >= 2) nested[$NF]++
       }
       if (line ~ /^}/) {
         for (i = 1; i <= n; i++) {
-          printf "%s|%d|%s|%d|%d\n", name, handles, S[i], site[S[i]] + 0, nested[S[i]] + 0
+          printf "%s|%d|%s|%d|%d|%d\n", name, handles, S[i], site[S[i]] + 0, nested[S[i]] + 0, routes
         }
         inblock = 0
       }
     }
   ' "$file")"
-  while IFS='|' read -r name handles snippet site nested; do
+  while IFS='|' read -r name handles snippet site nested routes; do
     [[ -z "$name" ]] && continue
     if (( site > 0 && nested > 0 )); then
       problems+=" ${name} defines ${snippet} twice (site level and per handle);"
     elif (( handles > 0 && site > 0 )); then
       problems+=" ${name} imports ${snippet} at site level but has handles;"
-    elif (( handles == 0 && nested > 0 )); then
+    elif (( handles == 0 && routes == 0 && nested > 0 )); then
       problems+=" ${name} imports ${snippet} per handle but has no handle;"
     fi
   done <<< "$out"

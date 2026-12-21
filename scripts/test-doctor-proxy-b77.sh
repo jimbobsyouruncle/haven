@@ -132,6 +132,7 @@ case "$me" in
             # The legacy port-80 probe (Host is the loopback literal).
             case "$path" in
               /status/healthz) code="${FIX_PORT80_LOOPBACK_STATUS:-${FIX_PORT80_LOOPBACK:-200}}" ;;
+              /status/full)    code="${FIX_PORT80_FULL:-404}" ;;
               *)               code="${FIX_PORT80_LOOPBACK_OTHER:-200}" ;;
             esac ;;
           *)
@@ -159,6 +160,8 @@ case "$me" in
       "https://${FIX_TLS_DOMAIN}/openwebui")       fin="${FIX_HTTPS_APEX_OPENWEBUI:-200}" ;;
       "https://${FIX_TLS_DOMAIN}/")                fin="${FIX_HTTPS_APEX_ROOT:-200}" ;;
       "https://status.${FIX_TLS_DOMAIN}/status/healthz") fin="${FIX_HTTPS_STATUS:-200}" ;;
+      "https://${FIX_TLS_DOMAIN}/status/full")     fin="${FIX_HTTPS_APEX_FULL:-404}" ;;
+      "https://status.${FIX_TLS_DOMAIN}/status/full") fin="${FIX_HTTPS_STATUS_FULL:-404}" ;;
       "https://hermes.${FIX_TLS_DOMAIN}/")         fin="${FIX_HTTPS_HERMES:-200}" ;;
       "https://admin.${FIX_TLS_DOMAIN}/")          fin="${FIX_HTTPS_ADMIN:-200}" ;;
     esac
@@ -813,6 +816,64 @@ else
   fail "admin: a leftover console without the login did not warn"
 fi
 EXTRA_ENV="" write_env_tls yes
+
+# --- (viii) #479: /hub redirects to the console; /status/full is never served
+run_doctor hub-console "$APPD/doctor.sh" "${HEALTHY_HTTPS[@]}" \
+  FIX_HTTPS_APEX_HUB=302 FIX_HTTPS_LOC="https://admin.${TLS_DOMAIN_FIX}/hub"
+if grep -q 'Proxy: /hub -> hub page over HTTPS (HTTP 302 to the admin console)' "$OUT" &&
+   ! grep -qE '✗ Proxy: /hub' "$OUT"; then
+  pass "#479: a 302 from /hub to exactly the console hub page passes"
+else
+  fail "#479: a 302 from /hub to the console hub page did not pass"
+fi
+run_doctor hub-offsite "$APPD/doctor.sh" "${HEALTHY_HTTPS[@]}" \
+  FIX_HTTPS_APEX_HUB=302 FIX_HTTPS_LOC="https://evil.example.test/hub"
+if grep -q 'Proxy: /hub over HTTPS returned a redirect (HTTP 302)' "$OUT" &&
+   ! grep -q 'HTTP 302 to the admin console' "$OUT"; then
+  pass "#479: a /hub redirect to any other host fails"
+else
+  fail "#479: a /hub redirect to another host was accepted"
+fi
+run_doctor hub-wrongpage "$APPD/doctor.sh" "${HEALTHY_HTTPS[@]}" \
+  FIX_HTTPS_APEX_HUB=302 FIX_HTTPS_LOC="https://admin.${TLS_DOMAIN_FIX}/status"
+if ! grep -q 'HTTP 302 to the admin console' "$OUT"; then
+  pass "#479: a /hub redirect to a different console page fails"
+else
+  fail "#479: a /hub redirect to /status was accepted"
+fi
+run_doctor full-404 "$APPD/doctor.sh" "${HEALTHY_HTTPS[@]}"
+if grep -q "Proxy: https://${TLS_DOMAIN_FIX}/status/full is not served (HTTP 404)" "$OUT" &&
+   grep -q "Proxy: https://status.${TLS_DOMAIN_FIX}/status/full is not served (HTTP 404)" "$OUT"; then
+  pass "#479: /status/full is probed on the apex and the status host and is 404"
+else
+  fail "#479: /status/full was not probed on both hosts"
+fi
+run_doctor full-served-apex "$APPD/doctor.sh" "${HEALTHY_HTTPS[@]}" FIX_HTTPS_APEX_FULL=200
+if grep -q "Proxy: https://${TLS_DOMAIN_FIX}/status/full was served (HTTP 200)" "$OUT" && (( FAILED > 0 )); then
+  pass "#479: /status/full served on the apex FAILS"
+else
+  fail "#479: /status/full served on the apex did not fail"
+fi
+run_doctor full-served-status "$APPD/doctor.sh" "${HEALTHY_HTTPS[@]}" FIX_HTTPS_STATUS_FULL=200
+if grep -q "Proxy: https://status.${TLS_DOMAIN_FIX}/status/full was served (HTTP 200)" "$OUT" && (( FAILED > 0 )); then
+  pass "#479: /status/full served on the status host FAILS"
+else
+  fail "#479: /status/full served on the status host did not fail"
+fi
+write_env_tls no
+run_doctor full-off "$APPD/doctor.sh" FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" FIX_PORT80_LOOPBACK=200 FIX_PORT80_APP=200
+if grep -q 'Proxy: /status/full is not served (HTTP 404)' "$OUT"; then
+  pass "#479: TLS off: /status/full is probed on port 80 and is 404"
+else
+  fail "#479: TLS off: /status/full was not probed"
+fi
+run_doctor full-off-served "$APPD/doctor.sh" FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" FIX_PORT80_LOOPBACK=200 FIX_PORT80_APP=200 FIX_PORT80_FULL=200
+if grep -q 'Proxy: /status/full returned HTTP 200, expected 404' "$OUT" && (( FAILED > 0 )); then
+  pass "#479: TLS off: /status/full served on port 80 FAILS"
+else
+  fail "#479: TLS off: /status/full served on port 80 did not fail"
+fi
+write_env_tls yes
 
 # --- fail-before: the same assertions against the unpatched doctor --------
 # Only possible when the caller points this harness at a real base file, so

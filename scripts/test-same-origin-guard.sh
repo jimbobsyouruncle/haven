@@ -114,6 +114,23 @@ for host in status canvas; do
 done
 (( other_sites )) || pass "no other site imports the guard"
 
+# #479, offline: every proxy line to the status service sits behind a path
+# allowlist matcher, and no render names the internal paths at all.
+render "off" "$WORK/off.Caddyfile"
+for variant in auth noauth off; do
+  f="$WORK/${variant}.Caddyfile"
+  # The one unmatched proxy is /health, which rewrites to the health summary.
+  bare="$(awk '/reverse_proxy +status:8088/ && prev !~ /rewrite \* \/status\/health-summary/ {print} {prev=$0}' "$f")"
+  ok_if "[$variant] every status:8088 proxy is behind an allowlist matcher (bar /health)" test -z "$bare"
+  ok_if "[$variant] no route names /status/full or /status/diagnostic" \
+    bash -c '! grep -v "^[[:space:]]*#" "$1" | grep -Eq "status/(full|diagnostic)"' _ "$f"
+  ok_if "[$variant] the status allowlist names no internal path" \
+    bash -c '! grep -E "@status_open +path" "$1" | grep -Eq "full|diagnostic"' _ "$f"
+done
+ok_if "[off] TLS off has no console redirect" bash -c '! grep -q "admin\.{\$TLS_DOMAIN}/status\|https://admin\." "$1"' _ "$WORK/off.Caddyfile"
+ok_if "[auth] TLS on redirects /status and /hub to the console, built from TLS_DOMAIN" \
+  bash -c 'grep -q "redir @status_page https://admin.test.example/status 302" "$1" || grep -q "redir @status_page https://admin.{\$TLS_DOMAIN}/status 302" "$1"' _ "$WORK/auth.Caddyfile"
+
 # --- Part 2: real Caddy -------------------------------------------------------
 run_mode=''
 if [[ -n "${CADDY_BIN:-}" ]]; then run_mode=bin
@@ -127,7 +144,7 @@ if [[ -z "$run_mode" ]]; then
 fi
 
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
-CADDY_PORT="$(free_port)"; AUTH_PORT="$(free_port)"; APP_PORT="$(free_port)"
+CADDY_PORT="$(free_port)"; AUTH_PORT="$(free_port)"; APP_PORT="$(free_port)"; STATUS_PORT="$(free_port)"
 
 cat > "$WORK/stub.py" <<'EOF'
 import http.server, sys
@@ -150,6 +167,8 @@ EOF
 : > "$WORK/hits"
 python3 -I "$WORK/stub.py" auth "$AUTH_PORT" "$WORK/hits" & PIDS+=($!)
 python3 -I "$WORK/stub.py" app "$APP_PORT" "$WORK/hits" & PIDS+=($!)
+# #479: the status service gets its own stub so a hit on it is told apart.
+python3 -I "$WORK/stub.py" status "$STATUS_PORT" "$WORK/hits" & PIDS+=($!)
 
 mkdir -p "$WORK/routes"
 printf 'import persona_app alpha hermes 127.0.0.1 %s\nimport persona_app beta files 127.0.0.1 %s\n' \
@@ -163,7 +182,8 @@ printf 'import persona_app alpha hermes 127.0.0.1 %s\nimport persona_app beta fi
     grep -v '^[[:space:]]*import tls_dns$' |
     sed -E -e 's#^https://#http://#' \
       -e "s#auth:8080#127.0.0.1:${AUTH_PORT}#g" \
-      -e "s#(hermes:8501|haven-admin:8090|open-webui:8080|status:8088|ollama:11434)#127.0.0.1:${APP_PORT}#g" \
+      -e "s#(hermes:8501|haven-admin:8090|open-webui:8080|ollama:11434)#127.0.0.1:${APP_PORT}#g" \
+      -e "s#status:8088#127.0.0.1:${STATUS_PORT}#g" \
       -e "s#/data/persona-files/#${WORK}/routes/#"
 } > "$WORK/test.Caddyfile"
 export TLS_DOMAIN LOCAL_DOMAIN ACME_EMAIL ACME_CA
@@ -188,14 +208,18 @@ if (( ! up )); then
   exit 1
 fi
 
-# send HOST METHOD [curl header args...]  -> sets CODE, AUTH_HITS, APP_HITS
+# send HOST METHOD [curl header args...]  -> sets CODE, LOCATION, AUTH_HITS,
+# APP_HITS, STATUS_HITS. REQ_PATH (default /x) is sent exactly as written.
 send() {
   local host="$1" method="$2"; shift 2
   : > "$WORK/hits"
-  CODE="$(curl -s -o /dev/null -m 10 -w '%{http_code}' -X "$method" -H "Host: ${host}" "$@" "http://127.0.0.1:${CADDY_PORT}/x")"
+  local target=(); [[ -n "${REQ_TARGET:-}" ]] && target=(--request-target "$REQ_TARGET")
+  CODE="$(curl -s -o /dev/null -m 10 --path-as-is -D "$WORK/hdrs" -w '%{http_code}' -X "$method" -H "Host: ${host}" "${target[@]}" "$@" "http://127.0.0.1:${CADDY_PORT}${REQ_PATH:-/x}" || true)"
+  LOCATION="$(tr -d '\r' < "$WORK/hdrs" | awk -F': ' 'tolower($1)=="location" {print $2; exit}')"
   sleep 0.15
   AUTH_HITS="$(grep -c '^auth ' "$WORK/hits" || true)"
   APP_HITS="$(grep -c '^app ' "$WORK/hits" || true)"
+  STATUS_HITS="$(grep -c '^status ' "$WORK/hits" || true)"
 }
 refused() {  # DESC HOST METHOD [headers...]
   local desc="$1"; shift
@@ -267,8 +291,77 @@ ok_if "unrouted persona host GET still falls through to 404" test "$CODE" = 404
 # Everything else is unchanged: no Sec-Fetch-Site or Origin needed.
 passes "admin console POST is outside the guard (#411 handling kept)" "admin.${TLS_DOMAIN}" POST
 ok_if "admin still makes both forward_auth calls (#411)" test "$AUTH_HITS" = 2
-passes "status site POST is unaffected" "status.${TLS_DOMAIN}" POST
+REQ_PATH=/status/api send "status.${TLS_DOMAIN}" POST
+ok_if "status site POST to an allowed path is unaffected by the guard" test "$CODE$STATUS_HITS" = 2001
 passes "apex POST is unaffected" "${TLS_DOMAIN}" POST
+
+# --- #479: the status service is a small health API ---------------------------
+# /status/full (and the console's /status/diagnostic) must never reach the
+# status service through Caddy, on any host, and /status, /hub and the status
+# host's / redirect to the console built from the configured domain only.
+hosts=("${TLS_DOMAIN}" "status.${TLS_DOMAIN}" "hermes.${TLS_DOMAIN}" "admin.${TLS_DOMAIN}"
+  "alpha-hermes.${TLS_DOMAIN}" "gamma-app.${TLS_DOMAIN}" "unknown.example" "127.0.0.1")
+tricks=(/status/full /status/full/ /status/FULL /STATUS/full //status/full /status//full
+  /status/./full /status/api/../full /status%2Ffull /status%2ffull /status/%66ull
+  '/status/full?x=1' /status/full%00 /status/full%20 /status/diagnostic /status/diagnostic/
+  /status/api/ /status/api/full /status/healthz/full /statusfull /status/)
+for host in "${hosts[@]}"; do
+  for trick in "${tricks[@]}"; do
+    for method in GET POST; do
+      REQ_PATH="$trick" send "$host" "$method"
+      if [[ "$STATUS_HITS" != 0 ]]; then
+        fail "[$host] $method $trick reached the status service (code $CODE)"
+      fi
+      # Where the host's own /status* handle (apex) or catch-all route (status
+      # host) must answer, Caddy itself answers 404. An encoded or doubled
+      # slash may fall through to the apex's Open WebUI catch-all instead,
+      # which is a different service; the status stub is never hit either way.
+      if [[ "$trick" == *[fFdD][uUiI][lLaA]* ]]; then
+        if [[ "$host" == "status.${TLS_DOMAIN}" ]] ||
+          [[ "$host" == "${TLS_DOMAIN}" && "${trick,,}" == /status/* && "$trick" != *%66* ]]; then
+          [[ "$CODE" == 404 ]] || fail "[$host] $method $trick: want 404 from Caddy, got $CODE"
+        fi
+      fi
+    done
+  done
+done
+pass "no host routes /status/full or /status/diagnostic (any case, slash, dot, encoding) to the status service"
+for host in "${TLS_DOMAIN}" "status.${TLS_DOMAIN}"; do
+  for path in /status/full /status/full/ /STATUS/FULL /status/diagnostic; do
+    REQ_PATH="$path" send "$host" GET
+    ok_if "[$host] GET $path is 404" test "$CODE" = 404
+  done
+done
+for path in /status/healthz /status/health-summary /status/api; do
+  for host in "${TLS_DOMAIN}" "status.${TLS_DOMAIN}"; do
+    REQ_PATH="$path" send "$host" GET
+    ok_if "[$host] GET $path reaches the status service" test "$CODE$STATUS_HITS" = 2001
+  done
+done
+REQ_PATH=/health send "${TLS_DOMAIN}" GET
+ok_if "apex /health still reaches the status service" test "$STATUS_HITS" = 1
+
+console="https://admin.${TLS_DOMAIN}"
+redirects() {  # DESC HOST PATH WANT_LOCATION [curl header args...]
+  local desc="$1" host="$2" path="$3" want="$4"; shift 4
+  REQ_PATH="$path" send "$host" GET "$@"
+  if [[ "$CODE" == 302 && "$LOCATION" == "$want" && "$STATUS_HITS" == 0 ]]; then pass "302 to $want: $desc"
+  else fail "$desc: want 302 to $want; got $CODE ${LOCATION:-no Location} (status hits $STATUS_HITS)"; fi
+}
+redirects "status host /" "status.${TLS_DOMAIN}" / "${console}/status"
+redirects "status host /status" "status.${TLS_DOMAIN}" /status "${console}/status"
+redirects "status host /status/" "status.${TLS_DOMAIN}" /status/ "${console}/status"
+redirects "apex /status" "${TLS_DOMAIN}" /status "${console}/status"
+redirects "apex /hub" "${TLS_DOMAIN}" /hub "${console}/hub"
+redirects "apex /hub/" "${TLS_DOMAIN}" /hub/ "${console}/hub"
+# The target comes from the configured domain only, never from request headers.
+redirects "forged X-Forwarded-Host is ignored" "status.${TLS_DOMAIN}" /status "${console}/status" -H 'X-Forwarded-Host: evil.example'
+redirects "forged Forwarded header is ignored" "${TLS_DOMAIN}" /hub "${console}/hub" -H 'Forwarded: host=evil.example'
+redirects "query string is not copied into the target" "${TLS_DOMAIN}" '/hub?next=https://evil.example' "${console}/hub"
+REQ_TARGET="http://evil.example/hub" send "${TLS_DOMAIN}" GET
+ok_if "absolute-form request target to another host never redirects off-site" \
+  bash -c '[[ -z "$1" || "$1" == "$2"/* ]]' _ "$LOCATION" "$console"
+unset REQ_PATH REQ_TARGET
 
 if (( FAILED )); then
   printf '\nsame-origin guard tests FAILED\n' >&2

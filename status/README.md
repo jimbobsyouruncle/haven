@@ -13,15 +13,19 @@ The `http://{$LOCAL_DOMAIN}` block:
 
 | Path | Serves | Access |
 |---|---|---|
-| `/status*` | Health, **job history**, errors, log tails, diagnostics, and `/status/api` as JSON | LAN + tailnet |
-| `/hub*` | Directory of all services with live health | LAN + tailnet |
+| `/status/healthz` | `ok` while the service runs | LAN + tailnet |
+| `/status/health-summary` | `ok` / `warn` / `fail`, HTTP 200 or 503 | LAN + tailnet |
+| `/status/api` | Small JSON summary: `generated`, `overall`, and each service, check and job with its `name` and `state`. No detail, hint, log or error text | LAN + tailnet |
+| `/status`, `/status/` | TLS on: 302 to `https://admin.<TLS_DOMAIN>/status`. TLS off: a short plain-text note | LAN + tailnet |
+| `/hub`, `/hub/` | TLS on: 302 to `https://admin.<TLS_DOMAIN>/hub`. TLS off: a short plain-text note | LAN + tailnet |
+| everything else under `/status*` and `/hub*` (including `/status/full` and `/status/diagnostic`) | 404 from Caddy | n/a |
 | `/health` | One word: `ok` / `warn` / `fail` (rewritten to `/status/health-summary`) | open |
 | `/ollama/*` | Ollama REST API (prefix stripped) | LAN + tailnet |
 | `/openwebui*` | 302 to the site root (deep links preserved) | open |
 | `/chat*` | 302 to the site root (deep links preserved) | open |
 | anything else | Open WebUI, proxied straight through | open |
 
-Two more site blocks: `http://status.{$LOCAL_DOMAIN}` redirects `/` to `/status` with a 302 and proxies to `status:8088`; `http://hermes.{$LOCAL_DOMAIN}` proxies to `hermes:8501`. Both import the same allowlist and the same response-header snippet. The `/openwebui` and `/chat` aliases redirect to the site root; they carry no allowlist, because their only target is the open catch-all below, which has its own login.
+Two more site blocks: `http://status.{$LOCAL_DOMAIN}` proxies only `/`, `/status` and the three health paths above to `status:8088` and answers 404 for everything else (with TLS on, `https://status.<TLS_DOMAIN>` redirects `/` and `/status` to the console and answers the same three paths); `http://hermes.{$LOCAL_DOMAIN}` proxies to `hermes:8501`. Both import the same allowlist and the same response-header snippet. The `/openwebui` and `/chat` aliases redirect to the site root; they carry no allowlist, because their only target is the open catch-all below, which has its own login.
 
 ### Why Open WebUI is served at the root
 
@@ -35,22 +39,22 @@ The Ollama API is a plain REST API with no asset loading, so it *is* served prop
 
 ## What it is
 
-```
-http://<your-pi>/status
-```
+A small health API (#479). The Status and Hub **pages** live in the admin console (`https://admin.<TLS_DOMAIN>/status` and `/hub`; #440, #477), and `/status` and `/hub` here only redirect to them. With **TLS off there is no admin console**, so `/`, `/status` and `/hub` answer a short plain-text note pointing to `/health` and `/status/api`.
 
-A single page showing whether everything is working, what recently went wrong, and a button that builds a diagnostic bundle you can download and share. It exists for the moment when something is broken and you would rather look at a screen than SSH in and start typing commands.
+Redirect targets are built from the configured `TLS_DOMAIN` only, never from the `Host` or any forwarding header, so they cannot be steered to another site.
 
-It shows:
+### Internal only: `/status/full` and `/status/diagnostic`
+
+The admin console reads the full data (`GET /status/full`) and builds the diagnostic bundle (`POST /status/diagnostic`) directly at `http://status:8088` on the internal `haven-admin` network. Caddy routes **neither on any host**: every Caddy path to the status service is an explicit allowlist, so these are a 404, whatever the case, trailing slash, `//` or `%2F` spelling. As defence in depth the service itself answers 404 to them when the request carries a forwarding header (`X-Forwarded-For` and friends, which Caddy's `reverse_proxy` always adds). `doctor.sh` probes `/status/full` over HTTPS on the apex and the status host and fails on any 2xx.
+
+The full data covers:
 
 - **Services** — Open WebUI, Ollama, Hermes Agent, and the GPU pod, with response times
 - **Scheduled jobs** — the last outcome of every backup, integrity check, restore rehearsal, retention prune and install, with staleness detection
 - **System checks** — container states, disk, memory, installed models, backup freshness, database health
 - **Recent errors** — filtered from the last 120 log lines of each service
 - **Log tails** — collapsible, last 40 lines per service
-- **Download diagnostic** — one click, no terminal
-
-The page auto-refreshes every 60 seconds, and pauses refreshing while a download is in progress or the tab is hidden.
+- **Diagnostic bundle** — built for the console's download button
 
 `http://<your-pi>/` now serves Open WebUI through the same proxy. Port `3000` stays published, so existing bookmarks keep working.
 
@@ -64,7 +68,7 @@ The page auto-refreshes every 60 seconds, and pauses refreshing while a download
 
 ## Security
 
-This page reveals service state, log excerpts, and offers a downloadable bundle. That is useful to you and useful to an attacker, so it is locked down deliberately.
+The full data reveals service state and log excerpts, and the diagnostic is a downloadable bundle; both are reachable only inside the container network. That is useful to you and useful to an attacker, so it is locked down deliberately.
 
 ### It holds no secrets
 

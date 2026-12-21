@@ -6,9 +6,9 @@ Start with [Diagnostic triage](#diagnostic-triage) to find which layer is failin
 
 ## Start here
 
-**In a browser:** `http://<your-pi>/status`
+**In a browser:** `https://admin.<TLS_DOMAIN>/status` (the admin console; `/status` on the apex and status host redirect there). TLS off: `curl http://<your-pi>/status/api` for the small summary
 
-Service health, **last run status for every scheduled job**, recent errors, log tails, and a one-click diagnostic download. Usually the fastest way to see what is wrong. `http://<your-pi>/hub` lists every service with live health.
+Service health, **last run status for every scheduled job**, recent errors, log tails, and a one-click diagnostic download. Usually the fastest way to see what is wrong. `https://admin.<TLS_DOMAIN>/hub` lists every service.
 
 > **TLS on:** port 80 is redirect-only. Every request to `http://<your-pi>/…`,
 > `http://hermes.<your-pi>/…` and `http://status.<your-pi>/…` answers `308` and

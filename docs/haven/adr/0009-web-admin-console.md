@@ -406,7 +406,7 @@ agent.
 
 - **Network.** The `status` service joins `admin-net` in the admin overlay. The
   console's only network peers become Caddy and the status service. The
-  console reads `GET http://status:8088/status/api` (the JSON the status
+  console reads `GET http://status:8088/status/full` (the JSON the status
   service has already redacted) and posts `POST /status/diagnostic`, nothing
   else. No other route, method or service is added, there is still no Docker
   socket in the console, and `admin-net` stays `internal`, so there is still no

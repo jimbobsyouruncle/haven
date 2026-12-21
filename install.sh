@@ -3002,10 +3002,17 @@ else
   url_scheme="http"
   url_domain="${LOCAL_DOMAIN}"
 fi
-printf '\n    Service Hub  : %s://%s/hub\n' "${url_scheme}" "${url_domain}"
+# #479: with TLS on, the hub and status pages are in the admin console; the
+# status host is only a small health API. With TLS off there is no console.
+if tls_is_on; then
+  printf '\n    Service Hub  : https://admin.%s/hub  (admin console)\n' "${url_domain}"
+  printf '    Status Page  : https://admin.%s/status  (admin console)\n' "${url_domain}"
+else
+  printf '\n    Health       : %s://%s/health  (plain-text notes at /status and /hub)\n' "${url_scheme}" "${url_domain}"
+fi
 printf '    Open WebUI   : %s://%s\n' "${url_scheme}" "${url_domain}"
 printf '    Hermes Agent : %s://hermes.%s\n' "${url_scheme}" "${url_domain}"
-printf '    Status Page  : %s://status.%s\n' "${url_scheme}" "${url_domain}"
+printf '    Status API   : %s://status.%s/status/api\n' "${url_scheme}" "${url_domain}"
 printf '    Ollama API   : %s://%s/ollama/\n' "${url_scheme}" "${url_domain}"
 printf '    vLLM peer    : http://%s:%s/v1  (on demand)\n\n' "${RUNPOD_HOST:-<unresolved>}" "${VLLM_PORT:-8000}"
 tls_print_ca_caution
@@ -3042,4 +3049,8 @@ unset _rep_marker
 printf '\n  Next steps:\n'
 printf '    1. Open %s://%s and log in / set up admin\n' "${url_scheme}" "${url_domain}"
 printf '    2. Open %s://hermes.%s to view persistent memories and skills\n' "${url_scheme}" "${url_domain}"
-printf '    3. Check stack health at %s://status.%s or run ./doctor.sh\n\n' "${url_scheme}" "${url_domain}"
+if tls_is_on; then
+  printf '    3. Check stack health at https://admin.%s/status or run ./doctor.sh\n\n' "${url_domain}"
+else
+  printf '    3. Check stack health at %s://%s/health or run ./doctor.sh\n\n' "${url_scheme}" "${url_domain}"
+fi
