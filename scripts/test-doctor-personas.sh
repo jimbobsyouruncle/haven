@@ -400,6 +400,100 @@ else
 fi
 rm -f "$MARKER"
 
+# (10) ADR-0011 readiness block (#489): while the marker does not exist, one
+# information line per remaining step; "Ready" only when every machine-checkable
+# step is done. Stubs: findmnt and dumpe2fs (answers from files), the key tool
+# (device), systemctl (units-enabled) and python3 (CRYPTO_OK for the import).
+rm -f "$MARKER"
+export HAVEN_PERSONA_ENCRYPTION="$MARKER" RD_DIR="$WORK/rd"
+mkdir -p "$RD_DIR"
+# findmnt is a symlink to the shared stub: replace the link, never write through it.
+cat > "$BIN/findmnt.new" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in *"-no SOURCE,FSTYPE"*) cat "$RD_DIR/fs" 2>/dev/null; exit 0 ;; esac
+echo '/dev/nvme0n1p2'
+EOF
+cat > "$BIN/dumpe2fs" <<'EOF'
+#!/usr/bin/env bash
+cat "$RD_DIR/features" 2>/dev/null
+echo "${PK_SENTINEL:-}" >&2
+EOF
+cat > "$BIN/python3" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in *"import cryptography"*) [[ -e "$RD_DIR/crypto" ]] && exit 0; exit 1 ;; esac
+exec /usr/bin/python3 "$@"
+EOF
+chmod +x "$BIN/findmnt.new" "$BIN/dumpe2fs" "$BIN/python3"
+mv -f "$BIN/findmnt.new" "$BIN/findmnt"
+rd_state() { # <crypto yes|no> <fs ext4|xfs> <encrypt yes|no> <device programmed|unprogrammed> <units yes|no>
+  rm -f "$RD_DIR/crypto" "$PK_DIR/units-enabled"
+  [[ "$1" == yes ]] && : > "$RD_DIR/crypto"
+  printf '/dev/sda1 %s\n' "$2" > "$RD_DIR/fs"
+  if [[ "$3" == yes ]]; then echo 'Filesystem features:      has_journal extent encrypt metadata_csum' > "$RD_DIR/features"
+  else echo 'Filesystem features:      has_journal extent metadata_csum' > "$RD_DIR/features"; fi
+  if [[ "$4" == programmed ]]; then pk device '0:programmed'; else pk device '1:'"$SENTINEL"; fi
+  [[ "$5" == yes ]] && : > "$PK_DIR/units-enabled"
+  return 0
+}
+rd_expect() { # <label> <pattern>
+  if grep -qF -- "$2" "$OUT"; then pass "readiness $1: '$2'"; else fail "readiness $1: missing '$2'"; fi
+}
+rd_absent() {
+  if grep -qF -- "$2" "$OUT"; then fail "readiness $1: unexpected '$2'"; else pass "readiness $1: no '$2'"; fi
+}
+PERSONA_RUNNING='' run_doctor rd-base "$WORK/absent"
+RD_BASE_W=$WARNED; RD_BASE_F=$FAILED
+
+rd_state no ext4 no unprogrammed no
+PERSONA_RUNNING='' run_doctor rd-none "$WORK/absent"
+rd_expect none "Persona encryption readiness"
+rd_expect none "1. python3-cryptography: not importable"
+rd_expect none "2. Data filesystem: not ext4 with the encrypt feature"
+rd_expect none "3. Device key: not programmed"
+rd_expect none "4. Boot units: not both enabled"
+rd_expect none "5. Owner checks doctor cannot read"
+rd_expect none "Not ready"
+rd_absent none "Ready: create the marker"
+if [[ "$WARNED" == "$RD_BASE_W" && "$FAILED" == "$RD_BASE_F" ]]; then pass "readiness is information only"; else fail "readiness changed warning or failure counts"; fi
+if grep -qF -- "$SENTINEL" "$OUT"; then fail "readiness output carries tool output"; else pass "readiness output carries no tool output"; fi
+
+rd_state yes ext4 no unprogrammed yes
+PERSONA_RUNNING='' run_doctor rd-crypto "$WORK/absent"
+rd_expect crypto-units "1. python3-cryptography: importable (done)"
+rd_expect crypto-units "4. Boot units: both enabled (done)"
+rd_expect crypto-units "2. Data filesystem: not ext4 with the encrypt feature"
+rd_absent crypto-units "Ready: create the marker"
+
+rd_state yes xfs yes programmed yes
+PERSONA_RUNNING='' run_doctor rd-xfs "$WORK/absent"
+rd_expect not-ext4 "2. Data filesystem: not ext4 with the encrypt feature"
+rd_absent not-ext4 "Ready: create the marker"
+
+rd_state yes ext4 yes unprogrammed yes
+PERSONA_RUNNING='' run_doctor rd-nokey "$WORK/absent"
+rd_expect fs-done "2. Data filesystem: ext4 with the encrypt feature (done)"
+rd_expect fs-done "3. Device key: not programmed"
+rd_absent fs-done "Ready: create the marker"
+
+rd_state yes ext4 yes programmed no
+PERSONA_RUNNING='' run_doctor rd-nounits "$WORK/absent"
+rd_expect no-units "3. Device key: programmed (done)"
+rd_expect no-units "4. Boot units: not both enabled"
+rd_absent no-units "Ready: create the marker"
+
+rd_state yes ext4 yes programmed yes
+PERSONA_RUNNING='' run_doctor rd-ready "$WORK/absent"
+rd_expect ready "Ready: create the marker"
+rd_expect ready "5. Owner checks doctor cannot read"
+rd_absent ready "Not ready"
+if [[ "$WARNED" == "$RD_BASE_W" && "$FAILED" == "$RD_BASE_F" ]]; then pass "ready state is information only"; else fail "ready state changed counts"; fi
+
+# With the marker present the readiness block is gone.
+: > "$MARKER"
+PERSONA_RUNNING='' run_doctor rd-marked "$WORK/absent"
+rd_absent marked "Persona encryption readiness"
+rm -f "$MARKER"
+
 echo "---"
 if (( FAILURES != 0 )); then
   echo "FAILURES: ${FAILURES}" >&2

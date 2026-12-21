@@ -270,22 +270,56 @@ if ! docker info >/dev/null 2>&1; then
   die "Cannot talk to the Docker daemon. Is it running, and is $USER in the 'docker' group?"
 fi
 
-# ADR-0011: once persona encryption is in use (host marker or key store), the
-# root key tool needs python3-cryptography. Fail before changing anything: a
-# host that cannot unwrap its keys would reboot with every persona locked. Hosts
-# without the marker and key store are unchanged. The path overrides are honoured
-# only with the test-only flag, as in scripts/persona-keys.py.
+# ADR-0011: persona encryption needs python3-cryptography for the root key
+# tool. The deploy path installs it from the distro repositories when it is not
+# importable, on every host. A failed install only warns while no marker or key
+# store exists. Once encryption is in use, a missing package stops the install
+# before anything else changes: a host that cannot unwrap its keys would reboot
+# with every persona locked. The path overrides are honoured only with the
+# test-only flag, as in scripts/persona-keys.py. Never sudo: without root the
+# install is skipped. `tune2fs -O encrypt` and the OTP key are owner host steps
+# that this script never runs (ADR-0011).
 _enc_marker=/etc/haven/persona-encryption
 _enc_keys=/etc/haven/persona-keys
 if [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]]; then
   _enc_marker="${HAVEN_PERSONA_ENCRYPTION:-$_enc_marker}"
   _enc_keys="${HAVEN_PERSONA_KEYS:-$_enc_keys}"
 fi
-if [[ -e "$_enc_marker" || -L "$_enc_marker" || -e "$_enc_keys" || -L "$_enc_keys" ]] &&
-   ! python3 -I -c 'import cryptography' >/dev/null 2>&1; then
-  die "Persona encryption is in use but python3-cryptography is missing. Install it: sudo apt-get install -y python3-cryptography"
+_enc_in_use=0
+if [[ -e "$_enc_marker" || -L "$_enc_marker" || -e "$_enc_keys" || -L "$_enc_keys" ]]; then
+  _enc_in_use=1
 fi
-unset _enc_marker _enc_keys
+_apt_install() { # <package>: best effort, non-interactive, distro repositories only
+  [[ "$(id -u)" == "0" ]] && command -v apt-get >/dev/null 2>&1 || return 1
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$1" >/dev/null 2>&1
+}
+if ! python3 -I -c 'import cryptography' >/dev/null 2>&1; then
+  log "Installing python3-cryptography (persona encryption key tool)..."
+  if _apt_install python3-cryptography && python3 -I -c 'import cryptography' >/dev/null 2>&1; then
+    ok "python3-cryptography installed"
+    event "persona_package_installed" "package=python3-cryptography"
+  elif (( _enc_in_use )); then
+    die "Persona encryption is in use but python3-cryptography is missing. Install it: sudo apt-get install -y python3-cryptography"
+  else
+    warn "Could not install python3-cryptography (needs root and apt). Persona encryption stays unavailable; install it before enabling encryption: sudo apt-get install -y python3-cryptography"
+    event "persona_package_failed" "package=python3-cryptography"
+  fi
+fi
+# Pi 5 only: the OTP key reader. Raspberry Pi OS ships it in rpi-eeprom. A
+# failure here only warns; doctor reports the device key state.
+_pi_model=/proc/device-tree/model
+[[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]] && _pi_model="${HAVEN_PI_MODEL_FILE:-$_pi_model}"
+if grep -aqs 'Raspberry Pi 5' "$_pi_model" && ! command -v rpi-otp-private-key >/dev/null 2>&1; then
+  if _apt_install rpi-eeprom && command -v rpi-otp-private-key >/dev/null 2>&1; then
+    ok "rpi-otp-private-key installed (rpi-eeprom)"
+    event "persona_package_installed" "package=rpi-eeprom"
+  else
+    warn "Could not install rpi-otp-private-key (package rpi-eeprom). Needed to read the device key: sudo apt-get install -y rpi-eeprom"
+    event "persona_package_failed" "package=rpi-eeprom"
+  fi
+fi
+unset _enc_marker _enc_keys _enc_in_use _pi_model
+unset -f _apt_install
 
 ok "docker $(docker version --format '{{.Server.Version}}' 2>/dev/null || echo '?')"
 ok "compose $(docker compose version --short 2>/dev/null || echo '?')"
@@ -2991,6 +3025,19 @@ if ((${#MISSING_DNS[@]} > 0)); then
 else
   ok "All required local hostnames resolve successfully via local DNS!"
 fi
+
+# ADR-0011: until the owner creates the marker, list what is left for persona
+# encryption. Information only: this script never runs these steps.
+_rep_marker=/etc/haven/persona-encryption
+[[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]] && _rep_marker="${HAVEN_PERSONA_ENCRYPTION:-$_rep_marker}"
+if [[ ! -e "$_rep_marker" && ! -L "$_rep_marker" ]]; then
+  printf '\n  Persona encryption (optional, off until you create the host marker). Installed by this run: python3-cryptography, the boot units. Left for you, in order:\n'
+  printf '    1. Scratch Pi 5 test of the block size on the 16 KiB page kernel, and the backup checks on real hardware (see #389).\n'
+  printf '    2. Enable the ext4 encrypt feature on the data filesystem (tune2fs -O encrypt, unmounted). Cannot be done by a script.\n'
+  printf '    3. Program the Pi 5 OTP key. This cannot be undone. Cannot be done by a script.\n'
+  printf '    4. Create the marker /etc/haven/persona-encryption. Run ./doctor.sh as root: it says "Ready" when steps 2 and 3 are done.\n'
+fi
+unset _rep_marker
 
 printf '\n  Next steps:\n'
 printf '    1. Open %s://%s and log in / set up admin\n' "${url_scheme}" "${url_domain}"
