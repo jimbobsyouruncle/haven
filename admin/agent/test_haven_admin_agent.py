@@ -166,6 +166,24 @@ case "$2" in
 esac
 """
 
+# Fake systemctl for the backup removal (#508). `show` answers like the backup fake; `start` plays the unit:
+# it takes the request file, records what it saw, and writes result.body (with @NOW@ filled in) as the result.
+FAKE_SYSTEMCTL_FORGET = """#!/bin/sh
+here="$(dirname "$0")"
+{ for a in "$@"; do printf '%s ' "$a"; done; printf '\\n'; } >> "$here/systemctl.log"
+case "$2" in
+  show) unit="$4"; load=loaded; [ -e "$here/not-installed" ] && load=not-found
+        active=inactive; [ -e "$here/active" ] && active="$(cat "$here/active")"
+        printf 'LoadState=%s\\nActiveState=%s\\n' "$load" "$active" ;;
+  start) env > "$here/start.env"
+         req="$here/state/forget-request"
+         if [ -e "$req" ]; then cp "$req" "$here/request.seen"; stat -c '%a %g' "$req" > "$here/request.stat"; rm -f "$req"; fi
+         [ -e "$here/sleep" ] && sleep 3
+         [ -e "$here/result.body" ] && sed "s/@NOW@/$(date -u +%Y-%m-%dT%H:%M:%SZ)/" "$here/result.body" > "$here/state/forget-result"
+         exit "$(cat "$here/start.rc" 2>/dev/null || echo 0)" ;;
+esac
+"""
+
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
 
@@ -828,6 +846,321 @@ class AgentTests(unittest.TestCase):
         self.assertEqual([r["state"] for r in job["results"]], ["failed", "succeeded"])
         self.assertNotIn("persona-delete.sh --persona alpha", self.calls())
         self.assertIn("persona-delete.sh --persona beta", self.calls())
+
+    # remove_from_backups (#508) ---------------------------------------------
+
+    def forget_setup(self, body=None, rc=0):
+        """Install the fake systemctl and a state directory. `body` is the result the fake unit writes."""
+        path = self.root / "systemctl"
+        path.write_text(FAKE_SYSTEMCTL_FORGET)
+        path.chmod(0o755)
+        self.cfg.systemctl = [str(path)]
+        state = self.root / "state"
+        state.mkdir(mode=0o755, exist_ok=True)
+        state.chmod(0o755)
+        self.cfg.forget_dir, self.cfg.forget_gid = state, os.getgid()
+        if body is not None:
+            (self.root / "result.body").write_text(body)
+        (self.root / "start.rc").write_text(str(rc))
+        return state
+
+    @staticmethod
+    def forget_body(names, status="removed", code=0, reason="rewrite_and_prune_ok"):
+        return f"time=@NOW@ exit={code}\n" + "".join(f"persona={n} status={status} reason={reason}\n" for n in names)
+
+    def forget_starts(self):
+        return [l for l in self.calls(self.root / "systemctl.log") if " start " in l]
+
+    def delete_backup(self, **fields):
+        response = self.call(op="delete_persona", **fields)
+        self.assertTrue(response["ok"], response)
+        return self.wait_job(response["result"]["job"])
+
+    def backups(self, job):
+        return {b["persona"]: (b["state"], b["reason"]) for b in job["backup"]}
+
+    def test_delete_with_remove_from_backups_writes_the_request_and_starts_the_unit_once(self):
+        state = self.forget_setup(self.forget_body(["test"]))
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        job = self.delete_backup(persona="test", confirm="test", remove_from_backups=True, client="192.0.2.9")
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual(self.backups(job), {"test": ("removed", "rewrite_and_prune_ok")})
+        self.assertEqual(self.calls(), ["persona-delete.sh --persona test"])
+        # The request is exactly what backup-forget-persona.sh reads: one name per line, 0640, group haven-backup.
+        self.assertEqual((self.root / "request.seen").read_text(), "test\n")
+        self.assertEqual((self.root / "request.stat").read_text().split(), ["640", str(os.getgid())])
+        self.assertEqual(self.forget_starts(), ["--system start haven-backup-forget.service "])
+        self.assertEqual(sorted(p.name for p in state.iterdir()), ["forget-result"])  # no temp file, request consumed
+        env = dict(l.split("=", 1) for l in (self.root / "start.env").read_text().splitlines() if "=" in l)
+        self.assertEqual(set(env) - {"PWD", "SHLVL", "_", "OLDPWD"}, {"PATH", "LC_ALL"})
+        audit = [(l["args"], l["result"]) for l in self.audit_lines() if l["op"] == "delete_persona"]
+        flagged = {"persona": "test", "confirm": "test", "remove_from_backups": True}
+        self.assertEqual(audit[0], (flagged, f"accepted job={job['id']}"))
+        self.assertEqual(audit[1], (flagged, f"succeeded job={job['id']}"))
+        self.assertEqual(audit[2:], [({"persona": "test", "remove_from_backups": True}, f"backup=requested job={job['id']}"),
+                                     ({"persona": "test", "remove_from_backups": True},
+                                      f"backup=removed reason=rewrite_and_prune_ok job={job['id']}")])
+
+    def test_delete_without_the_box_starts_no_backup_unit(self):
+        self.forget_setup(self.forget_body(["test"]))
+        for index, extra in enumerate(({}, {"remove_from_backups": False})):
+            with self.subTest(extra=extra):
+                name = f"test{index}"
+                self.declare(name, f"PERSONA_ID={name}\nPERSONA_APPS=\n")
+                job = self.delete_backup(persona=name, confirm=name, **extra)
+                self.assertEqual(job["state"], "succeeded")
+                self.assertNotIn("backup", job)
+        self.assertEqual(self.calls(self.root / "systemctl.log"), [])
+        self.assertEqual(list((self.root / "state").iterdir()), [])
+        self.assertFalse(any("backup=" in l["result"] for l in self.audit_lines()))
+
+    def test_bulk_delete_with_the_box_starts_one_run_for_the_whole_batch(self):
+        self.forget_setup(self.forget_body(["alpha", "beta"]))
+        self.declare("alpha", "PERSONA_ID=alpha\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")
+        self.declare("beta", "PERSONA_ID=beta\nPERSONA_APPS=\n")
+        job = self.delete_backup(personas=["alpha", "beta"], confirms=["alpha", "beta"], remove_from_backups=True)
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual(self.backups(job), {"alpha": ("removed", "rewrite_and_prune_ok"),
+                                             "beta": ("removed", "rewrite_and_prune_ok")})
+        self.assertEqual((self.root / "request.seen").read_text(), "alpha\nbeta\n")
+        self.assertEqual(self.forget_starts(), ["--system start haven-backup-forget.service "])
+        accepted = [l for l in self.audit_lines() if l["result"].startswith("accepted")]
+        self.assertEqual(sorted((l["args"]["persona"], l["args"]["remove_from_backups"]) for l in accepted),
+                         [("alpha", True), ("beta", True)])
+        per_persona = [l for l in self.audit_lines() if "backup=" in l["result"]]
+        self.assertEqual(len(per_persona), 4)  # requested + outcome for each
+
+    def test_archive_forms_request_the_archives_persona_once(self):
+        self.forget_setup(self.forget_body(["test"]))
+        self.make_archive()
+        job = self.delete_backup(archive=self.DELETE_ARCHIVE, confirm_archive=self.DELETE_ARCHIVE, remove_from_backups=True)
+        self.assertEqual(self.backups(job), {"test": ("removed", "rewrite_and_prune_ok")})
+        self.assertEqual((self.root / "request.seen").read_text(), "test\n")
+        (self.root / "result.body").write_text(self.forget_body(["test", "other"]))
+        names = self.bulk_archives(["test-20261219T120000Z", "test-20261220T120000Z", "other-20261219T120000Z"])
+        job = self.delete_backup(archives=names, confirm_archives=names, remove_from_backups=True)
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual(self.backups(job), {"test": ("removed", "rewrite_and_prune_ok"),
+                                             "other": ("removed", "rewrite_and_prune_ok")})
+        self.assertEqual((self.root / "request.seen").read_text(), "test\nother\n")
+        self.assertEqual(len(self.forget_starts()), 2)
+
+    def test_remove_from_backups_must_be_a_boolean_and_belongs_to_delete_only(self):
+        self.forget_setup()
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        for value in ("true", "false", 1, 0, None, "yes", [], {}):
+            with self.subTest(value=value):
+                response = self.call(op="delete_persona", persona="test", confirm="test", remove_from_backups=value)
+                self.assertEqual((response["ok"], response["error"]), (False, "invalid_field"))
+        for fields in ({"op": "disable_persona", "persona": "test"}, {"op": "archive_persona", "persona": "test", "confirm": "test"},
+                       {"op": "restore_persona", "archive": self.DELETE_ARCHIVE}):
+            with self.subTest(fields=fields):
+                response = self.call(remove_from_backups=True, **fields)
+                self.assertEqual((response["ok"], response["error"]), (False, "bad_request"))
+        # The flag does not complete or mix forms.
+        for fields in ({}, {"persona": "test"}, {"persona": "test", "confirm": "test", "archive": self.DELETE_ARCHIVE}):
+            response = self.call(op="delete_persona", remove_from_backups=True, **fields)
+            self.assertEqual((response["ok"], response["error"]), (False, "bad_request"))
+        self.assertEqual((self.calls(), self.forget_starts()), ([], []))
+
+    def test_a_failed_delete_writes_no_request(self):
+        state = self.forget_setup(self.forget_body(["test"]))
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        (self.scripts / "fail-persona-delete.sh").touch()
+        job = self.delete_backup(persona="test", confirm="test", remove_from_backups=True)
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual(self.backups(job), {"test": ("skipped", "delete_failed")})
+        self.assertEqual((self.calls(self.root / "systemctl.log"), list(state.iterdir())), ([], []))
+
+    def test_partial_batch_requests_only_the_personas_that_were_deleted(self):
+        self.forget_setup(self.forget_body(["beta"]))
+        self.declare("alpha", "PERSONA_ID=alpha\nPERSONA_APPS=hermes\n")
+        self.declare("beta", "PERSONA_ID=beta\nPERSONA_APPS=\n")
+        (self.scripts / "fail-persona-hermes.sh").touch()  # alpha's disable fails, so it is not deleted
+        job = self.delete_backup(personas=["alpha", "beta"], confirms=["alpha", "beta"], remove_from_backups=True)
+        self.assertEqual(job["state"], "failed")  # alpha's delete failed
+        self.assertEqual([r["state"] for r in job["results"]], ["failed", "succeeded"])
+        self.assertEqual(self.backups(job), {"alpha": ("skipped", "delete_failed"),
+                                             "beta": ("removed", "rewrite_and_prune_ok")})
+        self.assertEqual((self.root / "request.seen").read_text(), "beta\n")
+
+    def test_backup_problems_never_fail_the_delete(self):
+        cases = [("blocked_object_lock", 4, "delete_denied_rewrite", "blocked"), ("busy", 75, "nightly_backup_active", "busy"),
+                 ("failed", 1, "rewrite_failed", "failed"), ("failed", 2, "persona_still_present", "failed")]
+        for index, (status, code, reason, state) in enumerate(cases):
+            with self.subTest(status=status, code=code):
+                name = f"test{index}"
+                self.forget_setup(self.forget_body([name], status, code, reason), rc=code)
+                self.declare(name, f"PERSONA_ID={name}\nPERSONA_APPS=\n")
+                job = self.delete_backup(persona=name, confirm=name, remove_from_backups=True)
+                self.assertEqual(job["state"], "succeeded")
+                self.assertEqual([s["state"] for s in job["steps"]], ["succeeded"])
+                self.assertEqual(self.backups(job), {name: (state, reason)})
+                self.assertIn(f"persona-delete.sh --persona {name}", self.calls())
+                ended = [l["result"] for l in self.audit_lines() if l["args"] == {"persona": name, "confirm": name, "remove_from_backups": True}]
+                self.assertEqual(ended, [f"accepted job={job['id']}", f"succeeded job={job['id']}"])
+                # A refused or busy unit leaves nothing for the next start to replay.
+                self.assertEqual([p.name for p in (self.root / "state").iterdir() if p.name != "forget-result"], [])
+
+    def test_hostile_result_files_are_never_believed(self):
+        ok = self.forget_body(["test"])
+        old = "time=2020-01-01T00:00:00Z exit=0\npersona=test status=removed reason=rewrite_and_prune_ok\n"
+        hostile = {
+            "missing": None,
+            "empty": "",
+            "stale time": old,
+            "no trailing newline": ok.rstrip("\n"),
+            "extra line": ok + "persona=test status=removed reason=rewrite_and_prune_ok\n",
+            "extra persona": ok + "persona=other status=removed reason=rewrite_and_prune_ok\n",
+            "other persona only": self.forget_body(["other"]),
+            "unknown status": self.forget_body(["test"], "success"),
+            "removed with a failure code": self.forget_body(["test"], "removed", 1),
+            "failed with a success code": self.forget_body(["test"], "failed", 0),
+            "blocked with the wrong code": self.forget_body(["test"], "blocked_object_lock", 1),
+            "busy with the wrong code": self.forget_body(["test"], "busy", 4),
+            "reason with a path": self.forget_body(["test"], reason="/etc/shadow"),
+            "reason with uppercase": self.forget_body(["test"], reason="Rewrite_OK"),
+            "reason with a secret": self.forget_body(["test"], reason="AWS_SECRET_ACCESS_KEY=abc123"),
+            "carriage return": ok.replace("\n", "\r\n"),
+            "non-ascii": ok.replace("removed", "removéd"),
+            "header only": "time=@NOW@ exit=0\n",
+            "junk line": ok + "https://r2.example/bucket restic output\n",
+            "refused with success": "time=@NOW@ exit=0\nrequest=refused status=failed reason=bad_request\n",
+            "huge": ok + "x" * 8192 + "\n",
+            "nul byte": ok.replace("test", "te\0st"),
+        }
+        for label, body in hostile.items():
+            with self.subTest(label=label):
+                self.forget_setup(body)
+                if body is None:
+                    (self.root / "result.body").unlink(missing_ok=True)
+                self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+                job = self.delete_backup(persona="test", confirm="test", remove_from_backups=True)
+                self.assertEqual(job["state"], "succeeded")  # the delete still stands
+                self.assertEqual(self.backups(job), {"test": ("failed", "result_unreadable")})
+                for text in ("shadow", "AWS_SECRET", "r2.example", "removéd"):
+                    self.assertNotIn(text, json.dumps(job))
+
+    def test_a_result_that_says_the_request_was_refused_is_reported_as_failed(self):
+        self.forget_setup("time=@NOW@ exit=2\nrequest=refused status=failed reason=bad_request\n", rc=2)
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        job = self.delete_backup(persona="test", confirm="test", remove_from_backups=True)
+        self.assertEqual((job["state"], self.backups(job)), ("succeeded", {"test": ("failed", "bad_request")}))
+
+    def test_a_stale_result_from_an_earlier_run_is_not_believed(self):
+        state = self.forget_setup()
+        (state / "forget-result").write_text(self.forget_body(["test"]).replace("@NOW@", time.strftime(agent.UTCNOW, time.gmtime())))
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        job = self.delete_backup(persona="test", confirm="test", remove_from_backups=True)
+        self.assertEqual(self.backups(job), {"test": ("failed", "result_unreadable")})
+
+    def test_a_persona_whose_data_directory_is_present_is_never_requested(self):
+        self.forget_setup(self.forget_body(["test"]))
+        for kind in ("directory", "symlink"):
+            with self.subTest(kind=kind):
+                path = self.root / "data/test_data"
+                if kind == "directory":
+                    path.mkdir()
+                else:
+                    path.rmdir()
+                    path.symlink_to(self.root / "nowhere")
+                self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+                job = self.delete_backup(persona="test", confirm="test", remove_from_backups=True)
+                self.assertEqual((job["state"], self.backups(job)), ("succeeded", {"test": ("skipped", "persona_present")}))
+        self.assertEqual(self.calls(self.root / "systemctl.log"), [])
+        self.assertEqual(list((self.root / "state").iterdir()), [])
+
+    def test_a_request_already_waiting_or_a_symlink_in_its_place_is_never_overwritten_or_followed(self):
+        state = self.forget_setup(self.forget_body(["test"]))
+        target = self.root / "victim"
+        target.write_text("keep\n")
+        (state / "forget-request").symlink_to(target)
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        job = self.delete_backup(persona="test", confirm="test", remove_from_backups=True)
+        self.assertEqual((job["state"], self.backups(job)), ("succeeded", {"test": ("busy", "request_pending")}))
+        self.assertEqual((target.read_text(), (state / "forget-request").is_symlink()), ("keep\n", True))
+        self.assertEqual(self.forget_starts(), [])
+
+    def test_a_symlinked_or_writable_state_directory_is_refused(self):
+        state = self.forget_setup(self.forget_body(["test"]))
+        real = self.root / "real-state"
+        real.mkdir()
+        self.cfg.forget_dir = self.root / "link-state"
+        self.cfg.forget_dir.symlink_to(real)
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        job = self.delete_backup(persona="test", confirm="test", remove_from_backups=True)
+        self.assertEqual(self.backups(job), {"test": ("failed", "state_dir_unavailable")})
+        self.cfg.forget_dir = state
+        state.chmod(0o777)
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        job = self.delete_backup(persona="test", confirm="test", remove_from_backups=True)
+        self.assertEqual(self.backups(job), {"test": ("failed", "state_dir_unsafe")})
+        self.assertEqual((list(real.iterdir()), self.forget_starts()), ([], []))
+
+    def test_a_missing_or_busy_unit_starts_nothing(self):
+        self.forget_setup(self.forget_body(["test"]))
+        for flag, content, expected in (("not-installed", "", ("failed", "unit_missing")), ("active", "active", ("busy", "unit_active")),
+                                        ("active", "activating", ("busy", "unit_active"))):
+            with self.subTest(flag=flag, content=content):
+                (self.root / flag).write_text(content)
+                self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+                job = self.delete_backup(persona="test", confirm="test", remove_from_backups=True)
+                (self.root / flag).unlink()
+                self.assertEqual((job["state"], self.backups(job)), ("succeeded", {"test": expected}))
+        self.assertEqual((self.forget_starts(), list((self.root / "state").iterdir())), ([], []))
+
+    def test_a_second_removal_from_this_agent_is_busy_not_queued(self):
+        self.forget_setup(self.forget_body(["test"]))
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        self.assertTrue(self.server.agent._forget_lock.acquire(blocking=False))
+        try:
+            job = self.delete_backup(persona="test", confirm="test", remove_from_backups=True)
+        finally:
+            self.server.agent._forget_lock.release()
+        self.assertEqual(self.backups(job), {"test": ("busy", "removal_running")})
+        self.assertEqual(self.forget_starts(), [])
+
+    def test_the_request_is_not_written_if_its_audit_line_cannot_be_written(self):
+        state = self.forget_setup(self.forget_body(["test"]))
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        real = self.server.agent.audit
+
+        def audit(record):
+            if "backup=requested" in record["result"]:
+                raise OSError("disk full")
+            return real(record)
+
+        self.server.agent.audit = audit
+        try:
+            job = self.delete_backup(persona="test", confirm="test", remove_from_backups=True)
+        finally:
+            self.server.agent.audit = real
+        self.assertEqual((job["state"], self.backups(job)), ("succeeded", {"test": ("failed", "audit")}))
+        self.assertEqual((self.forget_starts(), list(state.iterdir())), ([], []))
+
+    def test_a_unit_that_outlives_the_wait_is_reported_failed_and_its_request_is_left_alone(self):
+        self.forget_setup(self.forget_body(["test"]))
+        (self.root / "sleep").touch()
+        self.cfg.forget_timeout = 1
+        self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
+        job = self.delete_backup(persona="test", confirm="test", remove_from_backups=True)
+        self.assertEqual((job["state"], self.backups(job)), ("succeeded", {"test": ("failed", "timeout")}))
+
+    def test_read_forget_result_is_strict_about_the_file_itself(self):
+        state = self.forget_setup()
+        body = self.forget_body(["test"]).replace("@NOW@", time.strftime(agent.UTCNOW, time.gmtime()))
+        (state / "real").write_text(body)
+        (state / "forget-result").symlink_to(state / "real")
+        with self.assertRaises(ValueError):
+            agent.read_forget_result(self.cfg, ["test"], int(time.time()))
+        (state / "forget-result").unlink()
+        os.mkfifo(state / "forget-result")
+        with self.assertRaises(ValueError):
+            agent.read_forget_result(self.cfg, ["test"], int(time.time()))
+        (state / "forget-result").unlink()
+        (state / "forget-result").write_text(body)
+        self.assertEqual(agent.read_forget_result(self.cfg, ["test"], int(time.time())),
+                         {"test": ("removed", "rewrite_and_prune_ok")})
 
     def test_delete_script_is_rooted_in_the_scripts_directory(self):
         self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
