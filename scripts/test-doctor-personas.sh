@@ -508,10 +508,13 @@ rm -f "$MARKER"
 export -n HAVEN_PERSONA_ENCRYPTION_TEST
 PERSONA_RUNNING='hermes\nnotes\n' run_doctor hs-base "$DECL"
 HS_BASE_W=$WARNED; HS_BASE_F=$FAILED
-hs_has() { grep -q -- "$2" "$OUT" && pass "host storage $1: '$2'" || fail "host storage $1: missing '$2'"; }
-hs_lacks() { grep -q -- "$2" "$OUT" && fail "host storage $1: unexpected '$2'" || pass "host storage $1: no '$2'"; }
+hs_has() { if grep -q -- "$2" "$OUT"; then pass "host storage $1: '$2'"; else fail "host storage $1: missing '$2'"; fi; }
+hs_lacks() { if grep -q -- "$2" "$OUT"; then fail "host storage $1: unexpected '$2'"; else pass "host storage $1: no '$2'"; fi; }
 hs_run() { PERSONA_RUNNING='hermes\nnotes\n' run_doctor "$1" "$DECL"; }
-hs_warn() { [[ "$WARNED" == "$((HS_BASE_W + $2))" && "$FAILED" == "$HS_BASE_F" ]] && pass "host storage $1: $2 extra warning(s), no failure" || fail "host storage $1: warnings ${WARNED}/${HS_BASE_W} failures ${FAILED}/${HS_BASE_F}"; }
+hs_warn() {
+  if [[ "$WARNED" == "$((HS_BASE_W + $2))" && "$FAILED" == "$HS_BASE_F" ]]; then pass "host storage $1: $2 extra warning(s), no failure"
+  else fail "host storage $1: warnings ${WARNED}/${HS_BASE_W} failures ${FAILED}/${HS_BASE_F}"; fi
+}
 hs_has base "Swap is off"
 hs_has base "dumps are discarded"
 export HS_ULIMIT=0
@@ -540,7 +543,7 @@ HS_PATTERN='core' HS_ULIMIT=0 hs_run core-limit0; hs_has core-limit0 "core limit
 mkdir -p "$WORK/hs/dumps"; : > "$WORK/hs/dumps/core.secret-name.zst"
 HS_DIR="$WORK/hs/dumps" hs_run stored; hs_has stored "1 stored core dump file"; hs_warn stored 1
 hs_lacks stored "secret-name"
-[[ -e "$WORK/hs/dumps/core.secret-name.zst" ]] && pass "doctor removes no core dump" || fail "doctor removed a core dump"
+if [[ -e "$WORK/hs/dumps/core.secret-name.zst" ]]; then pass "doctor removes no core dump"; else fail "doctor removed a core dump"; fi
 rm -f "$WORK/hs/dumps"/*; HS_DIR="$WORK/hs/dumps" hs_run empty-dir; hs_has empty-dir "No stored core dumps"
 run_doctor hs-none "$WORK/absent"
 hs_lacks no-persona "Persona plaintext outside encrypted storage"
