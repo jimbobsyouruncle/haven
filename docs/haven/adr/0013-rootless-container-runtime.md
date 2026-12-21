@@ -2,7 +2,9 @@
 
 **Status: Approved by the owner: option B (`userns-remap`); implementation not
 started.** The owner chose B on 2026-12-21 (see
-[Owner decision 2026-12-21](#owner-decision-2026-12-21)). The options analysis
+[Owner decision 2026-12-21](#owner-decision-2026-12-21)) and decided the
+remaining questions the same day (see
+[Owner decisions 2026-12-21 (remaining questions)](#owner-decisions-2026-12-21-remaining-questions)). The options analysis
 below is kept as the record of how the choice was made; the ranking in
 [Recommendation (ranked)](#recommendation-ranked) is history, superseded by that
 decision. This document changes no code, `install.sh`, Compose file, deploy unit
@@ -41,9 +43,69 @@ runtime. Preserve the existing deployment until its replacement is verified").
    rehearsal. Cutover of the production daemon is a later, separate stage with
    its own owner approval and rollback (rootful config kept, re-ownership
    reversible).
-4. **Not decided here.** The remaining owner decisions are listed under
-   [Owner decisions](#owner-decisions-needed). Stages are not filed.
+4. **Remaining decisions** were made later the same day and are recorded in
+   [Owner decisions 2026-12-21 (remaining questions)](#owner-decisions-2026-12-21-remaining-questions).
    HAVEN-INF-008 is unchanged.
+
+## Owner decisions 2026-12-21 (remaining questions)
+
+Recorded from the owner's comment on
+[#529](https://github.com/jimbobsyouruncle/haven/issues/529); PR #530, which
+carries this ADR, was merged (decision 1). The decisions below replace the
+former "Owner decisions needed" list. They record choices; **nothing here is
+implemented, deployed or runtime-verified.**
+
+- **Decision 2, ADR-0008/ADR-0011 wording.** Accept one daemon-wide mapped range:
+  "distinct host UID" means a distinct **mapped** UID inside it. Accepted cost:
+  slightly less isolation between personas than separate host user IDs, because
+  all personas' container IDs are offsets in one subordinate range owned by one
+  remap user, and the host account `haven-<persona>` no longer owns the files.
+  ADR-0008 and ADR-0011 are amended by dated sections in
+  [#531](https://github.com/jimbobsyouruncle/haven/issues/531) so the records do
+  not contradict this ADR. This ADR governs where they differ.
+- **Decision 3, directory modes.** Accepted. Persona child directories may be
+  owned by the mapped UID/GID. The `0:0:700` parents (`<p>_data`, key store,
+  archives, ledger) stay unchanged. This still rests on rehearsal criterion R5.
+- **Decision 4, status container.** The owner's order of preference is: drop the
+  status container's Docker-backed tiles if the console already shows that data
+  (least new attack surface); else a read-only proxy; an explicit userns
+  exception is the weakest. **Verified against source: the console does not
+  already show that data independently, so the first option's condition is not
+  met and the read-only proxy applies**, subject to stage 2 design and
+  rehearsal criterion R11.
+  - The console's Status page only renders the status service's own JSON:
+    `GET http://status:8088/status/full` (`admin/web/README.md` "Status
+    (#440)", ADR-0009 "Status page data source"); it has no Docker socket and no
+    other source for it.
+  - The Docker-backed data is produced inside the status container:
+    `probe_containers()` (`status/app.py:253`, the `WATCHED` list at
+    `status/app.py:135`: ollama, open-webui, hermes-agent, haven-status,
+    haven-proxy) and `container_logs()` (`status/app.py:224`, used at
+    `status/app.py:733`), both through `docker_get()` (`status/app.py:193`). The
+    console shows those as the `containers`/`logs` parts of `/status/full`, so
+    dropping the tiles from the status container would remove them from the
+    console too.
+  - The only container state the console gets another way is per-persona app
+    state from the host agent (`admin/agent/haven_admin_agent.py:756-767`,
+    `docker ps` filtered to `haven-persona-<p>`). It does not cover the stack
+    containers above.
+  - Dropping those tiles therefore needs a separate owner decision to lose that
+    information. It is not decided here.
+- **Decision 5, rehearsal daemon firewall.** The second daemon is kept as
+  isolated as the live one, with its own firewall rules, so the rehearsal tests
+  the real setup. Accepted cost: more setup work. This replaces the open choice
+  between `--iptables=false`, a separate network namespace and similar options
+  in the [second-daemon rehearsal](#second-daemon-rehearsal).
+- **Decision 6, backup compatibility.** Accepted: restoring pre-migration
+  snapshots needs the mapping step. The restore rehearsal (R9) is **required
+  before cutover**; it pairs with the restore test in
+  [#523](https://github.com/jimbobsyouruncle/haven/issues/523).
+- **Decision 7, stages.** The stages are filed in order:
+  [#535](https://github.com/jimbobsyouruncle/haven/issues/535) (stage 1),
+  [#532](https://github.com/jimbobsyouruncle/haven/issues/532) (stage 2),
+  [#533](https://github.com/jimbobsyouruncle/haven/issues/533) (stage 3) and
+  [#534](https://github.com/jimbobsyouruncle/haven/issues/534) (stage 4).
+  **Stage 4, the Jarvis cutover, still needs its own separate owner approval.**
 
 ## Context
 
@@ -350,7 +412,7 @@ namespace) all behave on Jarvis's OS image is **not verified**. That is gate G1.
 
 The ranking is a recommendation, not a decision.
 
-## Option B plan (approved direction; stages not filed)
+## Option B plan (approved direction; stages filed, none started)
 
 Everything in this section is source analysis plus Docker's documented
 `userns-remap` behavior. It is a plan to be proven by the rehearsal, not a
@@ -457,8 +519,8 @@ stage 2.
 the persona's *container* UID maps to a distinct host UID inside one daemon-wide
 range, so numerically distinct and never reused still holds and filesystem
 isolation between personas is unchanged, but the account named `haven-<p>` is no
-longer the file owner. This ADR does not edit ADR-0008 or ADR-0011; an owner
-decision (below) covers whether a clarifying amendment is made, and by which PR.
+longer the file owner. Decision 2 (above) accepts this reading; the clarifying amendments to
+ADR-0008 and ADR-0011 are made in #531.
 
 **4. Docker socket and peer-UID items under remap.**
 - **Status container** (`docker-compose.yml:297`, `user:
@@ -466,11 +528,11 @@ decision (below) covers whether a clarifying amendment is made, and by which PR.
   socket stays `root:docker 0660` on the host. Container GID `DOCKER_GID` maps
   to `<base>+DOCKER_GID`, which is not the host `docker` group, so the status
   container is expected to **lose socket access** and need a different
-  arrangement. Options (to decide in stage 2, none chosen now): a
+  arrangement. Per decision 4 the arrangement is a
   host-side read-only proxy of the same GET-only subset, giving status a
-  narrower socket than the Docker one (this would reduce the ADR-0009 caveat),
-  or running status in the host user namespace (see incompatibilities). Until
-  decided this is the main open design item.
+  narrower socket than the Docker one (this would reduce the ADR-0009 caveat);
+  dropping the tiles needs a separate owner decision and running status in the
+  host user namespace is the weakest option. The proxy's design is stage 2 work.
 - **Admin console** (`admin/docker-compose.admin.yml`, bind of
   `/run/haven-admin`): the root agent authorizes callers by `SO_PEERCRED` UID
   (`admin/agent/haven_admin_agent.py:1317,1923`, `HAVEN_ADMIN_UID`). A
@@ -558,13 +620,12 @@ A second `dockerd` on Jarvis, with the production daemon untouched:
   bridges, the `10.231.64.0/18` persona route range, `10.231.32.2` or
   `172.28.250.0` (`scripts/persona-firewall.py:21-22`,
   `admin/docker-compose.admin.yml`);
-- `--iptables` handling that cannot alter production chains. This is the
-  central risk: two daemons both programming `DOCKER-USER`, `FORWARD` and NAT
-  chains on one host can conflict, and the second daemon's iptables behavior was
-  **not verified**. Choose `--iptables=false` for the rehearsal daemon with
-  explicit throwaway rules only if the throwaway stack can run that way, or run
-  it in a separate network namespace; decision for the owner/operator before
-  the rehearsal, with the chosen option recorded;
+- its own firewall rules, as isolated as the live daemon's (decision 5), that
+  cannot alter production chains. This is the central risk: two daemons both
+  programming `DOCKER-USER`, `FORWARD` and NAT chains on one host can conflict,
+  and the second daemon's iptables behavior was **not verified**. The mechanism
+  that achieves this without touching production chains is stage 1 design work
+  and must be recorded with the rehearsal results;
 - `--userns-remap` with a dedicated remap user and its own subuid/subgid range
   (not overlapping with any account in `/etc/subuid` or `/etc/passwd`);
 - one throwaway persona stack: a synthetic persona (new reservation, own
@@ -607,26 +668,26 @@ Exit: all pass, or the owner chooses to stop (stay on D). Rollback: stop and
 remove the second daemon and its data-root; the production daemon was never
 changed.
 
-### Follow-up stages (at most four; **not filed**)
+### Follow-up stages (four; filed, none started)
 
 Each stage is one lane, owner-merged, with its own rollback. The rootful
 configuration stays installed and runnable throughout.
 
-1. **Rehearsal harness and run (operations, owner-run on Jarvis).** The
+1. **Rehearsal harness and run (operations, owner-run on Jarvis; [#535](https://github.com/jimbobsyouruncle/haven/issues/535)).** The
    second-daemon recipe above as a script that is idempotent and tears itself
    down, and its sanitized R1-R12 results. *Rollback:* tear down the second
    daemon; nothing else changed.
-2. **Runtime-neutral seams on rootful (implementation).** Audit and relax the
+2. **Runtime-neutral seams on rootful (implementation; [#532](https://github.com/jimbobsyouruncle/haven/issues/532)).** Audit and relax the
    child-owner assertions to accept an optional mapped offset read from one
    source, the status-socket arrangement, the admin-agent mapped-peer
    `allowed_uids`, the `DockerRootDir` re-point in `persona-delete.sh`,
    `doctor.sh` checks of the active mode, and tests. No behavior change on
    rootful. Normal owner-merge deployment. *Rollback:* revert the PR (ADR-0006).
-3. **Re-ownership and restore tooling (implementation).** The ledger-based
+3. **Re-ownership and restore tooling (implementation; [#533](https://github.com/jimbobsyouruncle/haven/issues/533)).** The ledger-based
    `chown` migration and its reversal, and the restore mapping step, each with
    a dry run and a negative test, exercised on the rehearsal stack. *Rollback:*
    revert the PR; no host data changed by merging.
-4. **Jarvis cutover (operations, separate owner approval, ADR-0006).** Verified
+4. **Jarvis cutover (operations, separate owner approval, ADR-0006; [#534](https://github.com/jimbobsyouruncle/haven/issues/534)).** Requires the R9 restore rehearsal first. Verified
    backup first; stop the stack; write `userns-remap` to `daemon.json` keeping
    the rootful file; restart; re-own with the ledger; re-pull and rebuild
    images; start Caddy, then personas; verify R2-R12 live. *Rollback:* stop the
@@ -652,41 +713,19 @@ configuration stays installed and runnable throughout.
 - Whether Caddy (container root, no `cap_drop`) binds 80/443 as mapped root
   (expected, since Docker publishes through the host daemon).
 
-## Owner decisions needed
+## Owner decisions still open
 
-Of the eight decisions listed when this ADR was proposed:
+None of the former "Owner decisions needed" remains open: all are recorded in
+[Owner decisions 2026-12-21 (remaining questions)](#owner-decisions-2026-12-21-remaining-questions).
+Still to be decided later, each by the owner:
 
-- **No longer apply under B:** 2 (scratch hardware: replaced by the
-  second-daemon rehearsal, which needs no extra Pi), 3 (client-IP policy: no
-  userspace port path), 4 (single daemon user versus per-persona daemons: B has
-  one daemon-wide range, the question is replaced by decision 2 below) and 6
-  (low-port sysctl). Decision 1 (option) is **made: B**.
-- **Still apply:** 5 (directory modes, now narrower: expected to need no change
-  to the `0:0:700` parents, child ownership changes), 7 (backup compatibility
-  and restore rehearsal) and 8 (filing the stages, and ratifying this ADR).
-
-The exact remaining decisions:
-
-1. **Ratify this amendment** (merging the PR that carries it).
-2. **ADR-0008/ADR-0011 wording:** accept "distinct host UID" as satisfied by a
-   distinct *mapped* host UID inside one daemon-wide range, and say whether a
-   clarifying amendment to ADR-0008 and ADR-0011 is made (and in which PR), or
-   this ADR alone governs.
-3. **Directory modes:** confirm that persona child directories may be owned by
-   the mapped UID/GID rather than the reserved account, with the `0:0:700`
-   parent unchanged.
-4. **Status container socket arrangement:** the narrower read-only proxy, or an
-   explicit exception to `userns-remap` for status, or dropping the Docker-backed
-   tiles (affects ADR-0009's caveat).
-5. **Second-daemon firewall isolation:** which of the options in the
-   rehearsal section is acceptable for the rehearsal daemon.
-6. **Backup compatibility:** accept that restoring pre-migration snapshots needs
-   the mapping step, and require the restore rehearsal (R9) before cutover.
-7. **File the follow-up stages:** approve filing stages 1-4 in the order above.
-   Stage 4 needs its own separate cutover approval.
+- **Stage 4 cutover approval** ([#534](https://github.com/jimbobsyouruncle/haven/issues/534)),
+  after stages 1 to 3 and a passing rehearsal including R9.
+- **Dropping the status container's Docker-backed tiles**, only if the owner
+  chooses to lose that information (decision 4).
 
 ## Not changed by this ADR
 
 Runtime on Jarvis, `install.sh`, Compose files, deploy units, firewall rules,
-backups, other ADRs (ADR-0001 through ADR-0012, including ADR-0008 and
-ADR-0011 wording), AGENTS.md, and the HAVEN-INF-008 row.
+backups, AGENTS.md, and the HAVEN-INF-008 row. The ADR-0008 and ADR-0011
+amendments are made separately (#531).
