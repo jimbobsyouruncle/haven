@@ -71,6 +71,7 @@
 
 - backup/README.md - backup/ — Encrypted Offsite Backups
 - backup/backup-containers.sh - FILE: backup/backup-containers.sh
+- backup/backup-forget-persona.sh - FILE: backup/backup-forget-persona.sh
 - backup/backup.sh - FILE: backup/backup.sh
 - backup/haven-backup.service
 - backup/haven-backup.timer
@@ -83,6 +84,7 @@
 - backup/system/haven-backup-capture.timer
 - backup/system/haven-backup-check.service
 - backup/system/haven-backup-check.timer
+- backup/system/haven-backup-forget.service
 - backup/system/haven-backup-upload.service
 ## caddy
 

@@ -1580,6 +1580,29 @@ if [[ -f "${BACKUP_CONF}/r2.env" && -f "${BACKUP_CONF}/repo-password" ]]; then
     fi
   fi
 
+  # --- Last "remove a persona from backups" result (#507) -------------------
+  # Reads only the fixed-format result file backup-forget-persona.sh writes (no
+  # credential, URL, path or restic output). Absent = never requested. Every
+  # field is matched against a fixed word list before it is shown.
+  FORGET_RESULT="${HAVEN_WORK_DIR}/forget-result"
+  if [[ -f "$FORGET_RESULT" && ! -L "$FORGET_RESULT" ]]; then
+    F_TIME="$(sed -n '1s/^time=\([0-9TZ:-]*\) .*/\1/p' "$FORGET_RESULT" 2>/dev/null | head -c 20)"
+    F_REMOVED="$(grep -c '^persona=[a-z0-9-]* status=removed reason=' "$FORGET_RESULT" 2>/dev/null || true)"
+    F_BLOCKED="$(grep -c '^persona=[a-z0-9-]* status=blocked_object_lock reason=' "$FORGET_RESULT" 2>/dev/null || true)"
+    F_BUSY="$(grep -c '^persona=[a-z0-9-]* status=busy reason=' "$FORGET_RESULT" 2>/dev/null || true)"
+    F_FAILED="$(grep -c '^\(persona=[a-z0-9-]*\|request=refused\) status=failed reason=' "$FORGET_RESULT" 2>/dev/null || true)"
+    F_SUMMARY="${F_REMOVED:-0} removed, ${F_BLOCKED:-0} blocked by Object Lock, ${F_BUSY:-0} busy, ${F_FAILED:-0} failed"
+    if (( ${F_BLOCKED:-0} > 0 )); then
+      warn "Last backup removal (${F_TIME:-unknown time}): ${F_SUMMARY}" \
+           "The data stays in R2 until its Object Lock expires. Run the persona guide's 'Remove an archived persona from backups' steps from the trusted retention machine."
+    elif (( ${F_FAILED:-0} > 0 || ${F_BUSY:-0} > 0 )); then
+      warn "Last backup removal (${F_TIME:-unknown time}): ${F_SUMMARY}" \
+           "Nothing was lost. Request it again, or see: journalctl -u haven-backup-forget.service -n 20"
+    else
+      pass "Last backup removal (${F_TIME:-unknown time}): ${F_SUMMARY}"
+    fi
+  fi
+
   if (( ! NO_CLOUD )); then
     # RESTIC_PASSWORD_FILE is resolved here with backup.sh's precedence (a
     # CREDENTIALS_DIRECTORY from systemd wins, else ${BACKUP_CONF}) so all three

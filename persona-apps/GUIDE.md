@@ -38,7 +38,8 @@ separate admin password, so treat the Haven login as the key to every
 persona. Disabling a persona or app and archiving a persona each show a
 confirmation page first, but that guards against a slip, not against another
 signed-in user. The console deletes persona data only through
-**Delete** on a persona or an archive (below), never a backup, and cannot run
+**Delete** on a persona or an archive (below), and a backup only when the delete form's
+backup option is ticked, and cannot run
 arbitrary commands or start apps outside the reviewed catalog. ADR-0009
 records this trust model and the accepted risk.
 
@@ -470,12 +471,20 @@ is written afterwards. If a run fails before the renames, the same command
 removes its own staging directory and key and starts again. After the renames,
 the same command repeats the check and reconcile. It prints no secrets or keys.
 
-**Remove an archived persona from backups.** Only the owner can do this, from
-the command line. The console and the admin agent never hold the backup
-password or the R2 keys. Pause the backup timers, load the restic repository
-environment as in [recovering a single file](../backup/README.md#recovering-a-single-file)
-(a system-mode host keeps it in `/etc/credstore/haven-backup/`), then rewrite
-every snapshot without the persona and prune:
+**Remove an archived persona from backups.** The console's "also remove from backups" option on
+delete does this (it ships with #508; until then use the steps below). See
+[Delete a persona or an archive](#delete-a-persona-or-an-archive). The admin agent never holds
+the backup password or the R2 keys; it asks `haven-backup-forget.service` to rewrite every snapshot
+without the persona and prune ([how it works](../backup/README.md#removing-a-persona-from-backups)).
+The job page shows the result for each persona: removed, busy (the nightly backup was running; ask
+again), or **blocked by Object Lock**. Snapshots keep the persona's name and UID/GID in
+`env/persona-identities`, which holds no data.
+
+If the bucket uses [R2 Object Lock](../backup/README.md#ransomware-resistance), the Pi's token
+cannot delete, so the console reports `blocked by Object Lock`: the data stays in R2 until its lock
+expires. Do it by hand from the trusted machine that runs retention. Load the restic repository
+environment as in [recovering a single file](../backup/README.md#recovering-a-single-file), then
+rewrite every snapshot without the persona and prune:
 
 ```bash
 restic rewrite --dry-run --exclude '/**/files/personas/research'
@@ -483,16 +492,12 @@ restic rewrite --forget --exclude '/**/files/personas/research'
 restic prune
 ```
 
-Run the dry run first and check that it lists only the persona's files. Prune
-is slow on a Pi. If the bucket uses
-[R2 Object Lock](../backup/README.md#ransomware-resistance), the Pi's token
-cannot delete, so run these from the trusted machine that runs retention. The
-locked objects stay in R2 until their lock expires. Snapshots keep the
-persona's name and UID/GID in `env/persona-identities`, which holds no data.
+Run the dry run first and check that it lists only the persona's files. Prune is slow on a Pi.
+Pause the backup timers on the Pi while this runs.
 
 The console's **Delete** (see [Delete a persona or an archive](#delete-a-persona-or-an-archive))
-removes the data on the Pi only. It never touches backups, so run the steps above afterwards if the
-data must leave them too. As a root-only command line equivalent, `sudo scripts/persona-delete.sh
+removes the data on the Pi. It removes backups only when you also tick the backup option (or run
+the steps above), so tick it if the data must leave them too. As a root-only command line equivalent, `sudo scripts/persona-delete.sh
 --archive NAME [--secure]` or `--persona NAME [--secure]` does the same as the console job.
 
 ## Backups and recovery

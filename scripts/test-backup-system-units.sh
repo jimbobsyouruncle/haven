@@ -72,8 +72,9 @@ UP="${UNITS}/haven-backup-upload.service"
 CTIMER="${UNITS}/haven-backup-capture.timer"
 CHECK="${UNITS}/haven-backup-check.service"
 CHECKTIMER="${UNITS}/haven-backup-check.timer"
+FORGET="${UNITS}/haven-backup-forget.service"
 
-for f in "$CAP" "$UP" "$CTIMER" "$CHECK" "$CHECKTIMER"; do
+for f in "$CAP" "$UP" "$CTIMER" "$CHECK" "$CHECKTIMER" "$FORGET"; do
   [[ -f "$f" ]] || { bad "missing unit file ${f}"; }
 done
 if (( FAIL > 0 )); then
@@ -144,6 +145,31 @@ has_line "$UP" 'RestartPreventExitStatus=3'          "upload never retries an in
 # Staging read-only except its own removal: strict filesystem plus ONE write path.
 has_line "$UP" 'ReadWritePaths=-/var/lib/haven-backup' "upload may only write the staging root (to remove it)"
 hasnt_regex "$UP" '^(AmbientCapabilities|CapabilityBoundingSet)=[^ ]' "upload grants no capability"
+
+# ---------------------------------------------------------------------------
+# forget unit (#507): started on demand by the admin agent, which never reads the
+# credentials; this unit loads them. Upload-shaped hardening, no retry, no timer.
+# ---------------------------------------------------------------------------
+echo "== forget unit =="
+has_line "$FORGET" 'User=haven-backup'               "forget runs as haven-backup"
+has_line "$FORGET" 'Group=haven-backup'              "forget group is haven-backup"
+has_line "$FORGET" 'Type=oneshot'                    "forget is Type=oneshot"
+has_line "$FORGET" 'ExecStart=/opt/haven/backup/backup.sh --forget-personas' "forget runs the forget-personas mode"
+has_line "$FORGET" 'LoadCredential=r2.env:/etc/credstore/haven-backup/r2.env' "forget loads r2.env itself"
+has_line "$FORGET" 'LoadCredential=repo-password:/etc/credstore/haven-backup/repo-password' "forget loads repo-password itself"
+has_line "$FORGET" 'CapabilityBoundingSet='          "forget has an empty capability set"
+has_line "$FORGET" 'NoNewPrivileges=yes'             "forget sets NoNewPrivileges=yes"
+has_line "$FORGET" 'ProtectSystem=strict'            "forget protects system"
+has_line "$FORGET" 'ProtectHome=yes'                 "forget protects home"
+has_line "$FORGET" 'PrivateTmp=yes'                  "forget has a private tmp"
+has_line "$FORGET" 'InaccessiblePaths=-/run/docker.sock'     "forget cannot reach /run/docker.sock"
+has_line "$FORGET" 'InaccessiblePaths=-/var/run/docker.sock' "forget cannot reach /var/run/docker.sock"
+has_line "$FORGET" 'StateDirectory=haven-backup'     "forget has the state directory (request, result, lock)"
+has_line "$FORGET" 'CacheDirectory=haven-backup'     "forget shares the restic cache directory"
+hasnt_regex "$FORGET" '^(Restart|OnSuccess|WantedBy)=' "forget is never retried, chained or enabled at boot"
+hasnt_regex "$FORGET" '^(AmbientCapabilities|CapabilityBoundingSet)=[^ ]' "forget grants no capability"
+if [[ ! -e "${UNITS}/haven-backup-forget.timer" ]]; then ok "forget has no timer"; else bad "forget must have no timer"; fi
+has_line "$CAP" 'InaccessiblePaths=-/run/credentials/haven-backup-forget.service' "capture cannot access forget credentials"
 
 # ---------------------------------------------------------------------------
 # timers and the monthly check

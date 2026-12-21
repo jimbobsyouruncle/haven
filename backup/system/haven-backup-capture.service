@@ -88,6 +88,7 @@ InaccessiblePaths=-/run/docker.sock
 InaccessiblePaths=-/var/run/docker.sock
 InaccessiblePaths=-/etc/credstore/haven-backup
 InaccessiblePaths=-/run/credentials/haven-backup-upload.service
+InaccessiblePaths=-/run/credentials/haven-backup-forget.service
 
 # Filesystem: read-only except the staging, runtime and log directories systemd
 # hands this unit by name.
