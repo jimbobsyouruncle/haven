@@ -318,12 +318,20 @@ FRESH = "X-Haven-Reauth-Until"
 
 
 class ReauthTests(ServerCase):
-    """#411: POST /auth/reauth and the freshness header on /verify."""
+    """#411: POST /auth/reauth and the server-side freshness window.
+
+    Since #492 the window is read only by GET /auth/admin-session (the password at console
+    sign-in). No response carries X-Haven-Reauth-Until.
+    """
 
     overrides = {"HAVEN_AUTH_RATE_LIMIT": "3", "HAVEN_AUTH_RATE_WINDOW": "60"}
 
     def cookie(self, exp=None):
         return self.signed(exp or int(time.time()) + 3600)
+
+    def fresh_until(self, value):
+        """The auth service's own record of the window, read straight from its store."""
+        return self.server.RequestHandlerClass.fresh.until(value)
 
     def reauth(self, value, password=None, origin=APEX, next_url=None):
         if password is None:
@@ -355,7 +363,8 @@ class ReauthTests(ServerCase):
         self.assertNotIn("Set-Cookie", headers)
         status, headers, _ = self.verify(value)
         self.assertEqual(status, 200)
-        until = int(headers[FRESH])
+        self.assertNotIn(FRESH, headers)  # #492: the window is never sent to Caddy
+        until = self.fresh_until(value)
         self.assertGreaterEqual(until, before + 300)
         self.assertLessEqual(until, int(time.time()) + 300)
 
@@ -365,7 +374,7 @@ class ReauthTests(ServerCase):
     def test_window_never_outlives_session(self):
         value = self.cookie(int(time.time()) + 60)
         self.assertEqual(self.reauth(value)[0], 302)
-        until = int(self.verify(value)[1][FRESH])
+        until = self.fresh_until(value)
         self.assertLessEqual(until, int(time.time()) + 60)
 
     def test_wrong_password(self):
@@ -377,24 +386,24 @@ class ReauthTests(ServerCase):
                 self.assertNotIn("Location", headers)
                 self.assertNotIn("Set-Cookie", headers)
                 self.assertIn(SEEN, body)
-        self.assertNotIn(FRESH, self.verify(value)[1])
+        self.assertIsNone(self.fresh_until(value))
 
     def test_expired_window(self):
         value = self.cookie()
         self.assertEqual(self.reauth(value)[0], 302)
         real = time.time
         with mock.patch.object(app.time, "time", lambda: real() + 299):
-            self.assertIn(FRESH, self.verify(value)[1])
+            self.assertIsNotNone(self.fresh_until(value))
         with mock.patch.object(app.time, "time", lambda: real() + 301):
-            self.assertNotIn(FRESH, self.verify(value)[1])
+            self.assertIsNone(self.fresh_until(value))
 
     def test_not_replayable_across_sessions(self):
         mine = self.cookie(int(time.time()) + 3600)
         other = self.cookie(int(time.time()) + 3601)
         self.assertEqual(self.reauth(mine)[0], 302)
-        self.assertIn(FRESH, self.verify(mine)[1])
+        self.assertIsNotNone(self.fresh_until(mine))
         # A different valid session never inherits the window.
-        self.assertNotIn(FRESH, self.verify(other)[1])
+        self.assertIsNone(self.fresh_until(other))
         # A forged cookie (bad signature) neither verifies nor sees it.
         forged = str(int(time.time()) + 3600) + "." + "0" * 64
         status, headers, _ = self.verify(forged)
@@ -412,7 +421,7 @@ class ReauthTests(ServerCase):
         value = self.cookie()
         self.reauth(value)
         self.server.RequestHandlerClass.fresh._until.clear()
-        self.assertNotIn(FRESH, self.verify(value)[1])
+        self.assertIsNone(self.fresh_until(value))
 
     def test_origin_required_and_exact(self):
         value = self.cookie()
@@ -431,7 +440,7 @@ class ReauthTests(ServerCase):
                 status, headers, _ = self.reauth(value, origin=origin)
                 self.assertEqual(status, 403)
                 self.assertNotIn("Location", headers)
-        self.assertNotIn(FRESH, self.verify(value)[1])
+        self.assertIsNone(self.fresh_until(value))
 
     def test_forged_origin_does_not_burn_rate_limit(self):
         value = self.cookie()
@@ -462,7 +471,7 @@ class ReauthTests(ServerCase):
         status, headers, _ = self.reauth(value)
         self.assertEqual(status, 429)
         self.assertNotIn("Location", headers)
-        self.assertNotIn(FRESH, self.verify(value)[1])
+        self.assertIsNone(self.fresh_until(value))
         # The login limiter is the same one: it is exhausted too.
         self.assertEqual(self.post(USER, PASSWORD)[0], 429)
 
@@ -595,6 +604,16 @@ class AdminSessionTests(ServerCase):
         self.assertEqual((status, headers["Location"]), (302, ADMIN + "/job?id=1"))
         self.assertTrue(headers["Set-Cookie"].startswith(self.NAME + "="))
 
+    def test_issue_after_the_window_closes_asks_for_the_password_again(self):
+        """#492: the password is asked at sign-in. A closed window sends the browser to the form."""
+        haven = self.haven()
+        self.make_fresh(haven)
+        with self.at(301):
+            status, headers, _ = self.issue(haven)
+        self.assertEqual(status, 302)
+        self.assertNotIn("Set-Cookie", headers)
+        self.assertEqual(urllib.parse.urlsplit(headers["Location"]).path, "/auth/reauth")
+
     def test_issue_needs_haven_auth(self):
         for sent in (None, "garbage", self.signed(int(time.time()) - 5)):
             status, headers, _ = self.issue(sent)
@@ -634,11 +653,11 @@ class AdminSessionTests(ServerCase):
             location = self.issue(haven, query="?next=" + urllib.parse.quote(hostile, safe=""))[1]["Location"]
             self.assertEqual(location, ADMIN + "/", hostile)
 
-    def test_both_cookies_pass_and_carry_freshness(self):
+    def test_both_cookies_pass_and_carry_no_freshness_header(self):
         haven, admin = self.session()
         status, headers, _ = self.gate(haven, admin)
         self.assertEqual(status, 200)
-        self.assertGreater(int(headers[FRESH]), time.time())
+        self.assertNotIn(FRESH, headers)  # #492: no freshness header is sent to the console
         self.make_fresh(self.haven(int(time.time()) + 3 * 86400 + 1))
         # Another Haven login (another cookie value) does not carry the session.
         other = self.haven(int(time.time()) + 3 * 86400 + 1)
