@@ -7,7 +7,9 @@ Commands:
                        root-owned DIR. Undone completely if any step fails.
   status PERSONA DIR   Print "unencrypted" or "encrypted". Exit 3 if DIR is
                        encrypted and its key is not present, 1 if the key file
-                       and the directory policy disagree.
+                       and the directory policy disagree. The only command
+                       that runs without root: the haven-backup capture account
+                       reads the store and DIR through CAP_DAC_READ_SEARCH.
   unlock DATA_DIR      Unwrap and add the key of every stored persona whose
                        DATA_DIR/<persona>_data uses it. Used at boot.
   device               Print "programmed" if the Pi OTP device key is readable and
@@ -671,8 +673,13 @@ def erase_archive(name, path):
     return crypto_erase(name, persona, path, os.path.join(archived, f'{name}.key'))
 
 
+# Read-only commands. Backup capture runs as the unprivileged haven-backup
+# account (#509); every command that writes or changes a key stays root-only.
+UNPRIVILEGED = {'status'}
+
+
 def main(argv):
-    if os.geteuid() != 0:
+    if os.geteuid() != 0 and (not argv or argv[0] not in UNPRIVILEGED):
         fail('Run as root.')
     os.umask(0o077)
     commands = {'create': (create, 2), 'status': (status, 2),
