@@ -1,6 +1,6 @@
 # ADR-0005 — Evidence-based issue completion
 
-**Status:** Proposed operating decision; no merge, closure or deployment authorization.
+**Status:** Approved by the owner, 2026-12-21, as written. The approval is of the operating decision only; it authorizes no merge, closure or deployment.
 
 ## Context and proposed decision
 
