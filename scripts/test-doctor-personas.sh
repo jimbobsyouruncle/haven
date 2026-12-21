@@ -310,12 +310,13 @@ capture "$TS_NEW" complete alpha
 pk alpha '0:unencrypted'
 PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-base "$DECL"
 # Baseline including the stub tool, with no marker: information only.
-ENC_BASE_FAILED=$FAILED; ENC_BASE_WARNED=$WARNED
+# The no-marker baseline carries one warning (#504: personas cannot be created); runs with the marker do not.
+ENC_BASE_FAILED=$FAILED; ENC_BASE_WARNED=$((WARNED - 1))
 pk alpha '0:unencrypted'
 PERSONA_RUNNING='hermes\nnotes\n' HAVEN_PERSONA_ENCRYPTION="$MARKER" run_doctor enc-none "$DECL"
 if grep -q 'Persona alpha is unencrypted\.' "$OUT"; then pass "no marker: persona reported unencrypted"; else fail "no marker: persona not reported unencrypted"; fi
-if [[ "$FAILED" == "$ENC_BASE_FAILED" && "$WARNED" == "$ENC_BASE_WARNED" ]]; then
-  pass "no marker: no new warning or failure"; else fail "no marker: counts changed"; fi
+if [[ "$FAILED" == "$ENC_BASE_FAILED" && "$WARNED" == "$((ENC_BASE_WARNED + 1))" ]]; then
+  pass "no marker: only the missing-marker warning"; else fail "no marker: counts changed"; fi
 if ! grep -q 'survive in flash storage\|leftover plaintext' "$OUT"; then pass "unencrypted host: no flash note and no leftover warning"; else fail "unencrypted host: unexpected flash note or leftover warning"; fi
 
 : > "$MARKER"
@@ -451,6 +452,7 @@ RD_BASE_W=$WARNED; RD_BASE_F=$FAILED
 rd_state no ext4 no unprogrammed no
 PERSONA_RUNNING='' run_doctor rd-none "$WORK/absent"
 rd_expect none "Persona encryption readiness"
+rd_expect none "personas cannot be created until the marker exists"
 rd_expect none "1. python3-cryptography: not importable"
 rd_expect none "2. Data filesystem: not ext4 with the encrypt feature"
 rd_expect none "3. Device key: not programmed"
@@ -492,9 +494,10 @@ rd_expect ready "5. Owner checks doctor cannot read"
 rd_absent ready "Not ready"
 if [[ "$WARNED" == "$RD_BASE_W" && "$FAILED" == "$RD_BASE_F" ]]; then pass "ready state is information only"; else fail "ready state changed counts"; fi
 
-# With the marker present the readiness block is gone.
+# With the marker present the readiness block and its warning are gone.
 : > "$MARKER"
 PERSONA_RUNNING='' run_doctor rd-marked "$WORK/absent"
+rd_absent marked "personas cannot be created until the marker exists"
 rd_absent marked "Persona encryption readiness"
 rm -f "$MARKER"
 

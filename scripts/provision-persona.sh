@@ -103,6 +103,15 @@ if exists "$marker"; then
     die "The persona encryption marker must be a root-owned regular file."
   encrypt_new=1
 fi
+# Encryption is mandatory for every new persona (#504, ADR-0011 as amended). A
+# missing marker refuses before anything is created: no account, reservation,
+# directory, key or network change. Only the test fixtures, which run on
+# filesystems without ext4 encryption, may create plaintext, and only with the
+# test flag. Existing personas, --check and rehydrate (restore) are unchanged.
+if [[ -z "$check" && -z "$encrypt_new" && "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" != 1 ]] &&
+   ! exists "$state"; then
+  die "Persona encryption is not turned on for this host. Finish the host steps and turn it on (console Encryption page or ADR-0011), then create the persona."
+fi
 encryption=''
 require_unmounted() {
   local result=0

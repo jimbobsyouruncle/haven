@@ -5,6 +5,9 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 scratch="$(mktemp -d)"
 export HAVEN_ENV_FILE="$scratch/haven.env"
+# #504: new personas need the host marker; this runner fixture has no ext4 encryption,
+# so it uses the test-only plaintext fixture flag.
+export HAVEN_PERSONA_ENCRYPTION_TEST=1
 persona="hermes-ci"
 project="haven-persona-$persona"
 declaration="$scratch/persona.env"

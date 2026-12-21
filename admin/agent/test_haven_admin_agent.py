@@ -191,6 +191,9 @@ class AgentTests(unittest.TestCase):
         sockdir = root / "data/admin-agent"
         sockdir.mkdir(parents=True, mode=0o750)
         sockdir.chmod(0o750)
+        # A root-owned marker by default (#504): a persona cannot be created without one.
+        (root / "marker").touch(mode=0o644)
+        (root / "marker").chmod(0o644)
         self.cfg = agent.Config(
             app_dir=root / "app", declarations=self.decl,
             socket_path=sockdir / "agent.sock", audit_log=root / "data/admin-audit/audit.log",
@@ -198,6 +201,7 @@ class AgentTests(unittest.TestCase):
             admin_uid=os.getuid(), admin_gid=os.getgid(), owner_uid=os.getuid(),
             docker=[str(docker)], data_dir=root / "data", journalctl=[str(journalctl)], doctor_lock_path=root / "doctor.lock",
         )
+        self.cfg.marker = root / "marker"
         self.start_server()
 
     def start_server(self):
@@ -367,6 +371,22 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     # writes ---------------------------------------------------------------
+
+    def test_create_refused_without_the_encryption_marker(self):
+        """#504: nothing is staged, run or declared when the marker is absent or unsafe."""
+        marker = self.cfg.marker
+        for prepare in (lambda: marker.unlink(missing_ok=True), lambda: marker.symlink_to(self.root / "elsewhere"),
+                        lambda: (marker.unlink(missing_ok=True), marker.touch(mode=0o666), marker.chmod(0o666))):
+            prepare()
+            response = self.call(op="create_persona", persona="research", apps=["files"], internet=False)
+            self.assertFalse(response["ok"])
+            self.assertIn("encryption", response["message"].lower())
+            self.assertFalse((self.decl / "research.env").exists())
+            self.assertEqual(self.calls(), [])
+            marker.unlink(missing_ok=True)
+        # Other writes on existing personas do not need the marker.
+        self.declare("old", "PERSONA_ID=old\nPERSONA_APPS=files\n")
+        self.assertTrue(self.call(op="disable_persona", persona="old")["ok"])
 
     def test_create_job_lifecycle(self):
         response = self.call(op="create_persona", persona="research", apps=["hermes", "files"], internet=False)
@@ -1696,10 +1716,10 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.call(op="encryption_status")["result"]["host"]["marker"], "present")
         marker.chmod(0o666)
         self.assertEqual(self.call(op="encryption_status")["result"]["host"]["marker"], "invalid")
-        marker.unlink()
+        marker.unlink(missing_ok=True)
         marker.symlink_to(self.root / "elsewhere")
         self.assertEqual(self.call(op="encryption_status")["result"]["host"]["marker"], "invalid")
-        marker.unlink()
+        marker.unlink(missing_ok=True)
         self.assertEqual(self.call(op="encryption_status")["result"]["host"]["marker"], "absent")
 
     def test_encryption_ops_refuse_bad_requests_and_run_nothing(self):
@@ -1803,7 +1823,7 @@ class AgentTests(unittest.TestCase):
         self.encryption(marker=True)
         self.cfg.marker.chmod(0o666)  # present but not a plain root-owned file
         self.assertEqual(self.call(op="enable_persona_encryption", phrase="encrypt new personas")["error"], "conflict")
-        self.cfg.marker.unlink()
+        self.cfg.marker.unlink(missing_ok=True)
         self.cfg.marker.parent.chmod(0o777)
         self.assertEqual(self.call(op="enable_persona_encryption", phrase="encrypt new personas")["error"], "unsafe")
         self.assertFalse(self.cfg.marker.exists())
