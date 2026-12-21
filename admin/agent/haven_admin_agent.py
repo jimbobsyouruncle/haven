@@ -1571,11 +1571,14 @@ class Agent:
         if op == "archive_persona":
             if current is None:
                 raise Refused("not_found", "No declaration for that persona.")
-            if current[2]["apps"]:
-                raise Refused("conflict", "That persona is enabled. Disable it before archiving it.")
             # Fixed argv: the script, then the validated name. No other input.
-            return {"steps": [("archive", [str(cfg.scripts / "persona-archive.sh"), persona], False)],
-                    "stage": None, "live": None}
+            archive = ("archive", [str(cfg.scripts / "persona-archive.sh"), persona], False)
+            if not current[2]["apps"]:
+                return {"steps": [archive], "stage": None, "live": None}
+            # An enabled persona is disabled first in the same job (#518, as delete_persona does). If any
+            # disable step fails, the archive step never runs and the persona is left as it was.
+            group = self.plan("disable_persona", {"persona": persona})
+            return dict(group, steps=group["steps"] + [archive])
         if op == "create_persona":
             if current is not None:
                 raise Refused("exists", "That persona already has a declaration.")

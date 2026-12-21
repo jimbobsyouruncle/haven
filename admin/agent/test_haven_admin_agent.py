@@ -578,7 +578,6 @@ class AgentTests(unittest.TestCase):
         self.declare("live", "PERSONA_ID=live\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")
         self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
         cases = [
-            ({"persona": "live", "confirm": "live"}, "conflict"),      # enabled persona
             ({"persona": "ghost", "confirm": "ghost"}, "not_found"),
             ({"persona": "test", "confirm": "tset"}, "invalid_field"),  # mistyped
             ({"persona": "test", "confirm": "Test"}, "invalid_field"),
@@ -610,6 +609,68 @@ class AgentTests(unittest.TestCase):
         # Only delete_persona deletes (#410); these are not operations.
         for op in ("secure_delete_persona", "purge_persona"):
             self.assertEqual(self.call(op=op, persona="test", confirm="test")["error"], "unknown_op")
+
+    # archive of a running persona (#518) -------------------------------------
+
+    DISABLE_CALLS = ["provision-persona.sh --declaration", "persona-hermes.sh reconcile"]
+
+    def test_archive_enabled_persona_disables_first_then_archives(self):
+        live = self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=hermes,files\nPERSONA_INTERNET=false\n", mode=0o600)
+        response = self.call(op="archive_persona", persona="test", confirm="test")
+        self.assertTrue(response["ok"], response)
+        job = self.wait_job(response["result"]["job"])
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual([s["name"] for s in job["steps"]], ["provision", "reconcile", "routes", "archive"])
+        self.assertEqual(self.calls(), self.DISABLE_CALLS + ["persona-routes.sh test", "persona-archive.sh test"])
+        self.assertEqual(live.read_text(), "PERSONA_ID=test\nPERSONA_APPS=\nPERSONA_INTERNET=false\n")
+
+    def test_archive_failed_disable_leaves_the_persona_and_skips_the_archive(self):
+        original = "PERSONA_ID=test\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n"
+        live = self.declare("test", original)
+        for failing in ("provision-persona.sh", "persona-hermes.sh"):
+            with self.subTest(failing=failing):
+                (self.scripts / f"fail-{failing}").touch()
+                job = self.wait_job(self.call(op="archive_persona", persona="test", confirm="test")["result"]["job"])
+                (self.scripts / f"fail-{failing}").unlink()
+                self.assertEqual(job["state"], "failed")
+                self.assertEqual(job["steps"][-1]["state"], "pending")
+                self.assertNotIn("persona-archive.sh test", self.calls())
+                if failing == "provision-persona.sh":
+                    self.assertEqual(live.read_text(), original)
+
+    def test_bulk_archive_mixes_enabled_and_disabled(self):
+        self.declare("live", "PERSONA_ID=live\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")
+        self.bulk_declare(["off"])
+        job = self.wait_job(self.raw_call(op="archive_persona", personas=["live", "off"],
+                                          confirms=["live", "off"])["result"]["job"])
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual([s["name"] for s in job["steps"]],
+                         ["live/provision", "live/reconcile", "live/routes", "live/archive", "off/archive"])
+        self.assertEqual(self.calls(), self.DISABLE_CALLS + ["persona-routes.sh live", "persona-archive.sh live",
+                                                            "persona-archive.sh off"])
+        self.assertEqual([(r["persona"], r["state"]) for r in job["results"]], [("live", "succeeded"), ("off", "succeeded")])
+
+    def test_bulk_archive_failed_disable_skips_only_that_archive(self):
+        self.declare("live", "PERSONA_ID=live\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")
+        self.bulk_declare(["off"])
+        (self.scripts / "fail-persona-hermes.sh").touch()
+        job = self.wait_job(self.raw_call(op="archive_persona", personas=["live", "off"],
+                                          confirms=["live", "off"])["result"]["job"])
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual([(r["persona"], r["state"]) for r in job["results"]], [("live", "failed"), ("off", "succeeded")])
+        self.assertNotIn("persona-archive.sh live", self.calls())
+        self.assertIn("persona-archive.sh off", self.calls())
+
+    def test_bulk_archive_with_an_enabled_persona_refuses_on_mistyped_name_or_hostile_input(self):
+        self.declare("live", "PERSONA_ID=live\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")
+        many = [f"p{i}" for i in range(21)]
+        for fields in ({"personas": ["live"], "confirms": ["lve"]},
+                       {"personas": ["live", "live"], "confirms": ["live", "live"]},
+                       {"personas": ["live", "../x"], "confirms": ["live", "../x"]},
+                       {"personas": many, "confirms": many}):
+            with self.subTest(fields=fields):
+                self.assertFalse(self.raw_call(op="archive_persona", **fields)["ok"])
+        self.assertEqual(self.calls(), [])
 
     def test_archive_failure_and_lock(self):
         self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n")
@@ -1233,7 +1294,6 @@ class AgentTests(unittest.TestCase):
             ({"personas": ["one", "hermes"], "confirms": ["one", "hermes"]}, "invalid_field"),  # reserved
             ({"personas": ["one", "canvas"], "confirms": ["one", "canvas"]}, "invalid_field"),
             ({"personas": ["one", "ghost"], "confirms": ["one", "ghost"]}, "not_found"),
-            ({"personas": ["one", "live"], "confirms": ["one", "live"]}, "conflict"),       # enabled
             ({"personas": ["one", "two"], "confirms": ["one", "two"], "path": "/srv"}, "bad_request"),
         ]
         for fields, code in cases:
@@ -1243,6 +1303,10 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.docker_calls(), [])
         self.assertEqual(sorted(p.name for p in self.decl.iterdir()), ["live.env", "one.env", "two.env"])
+        # An enabled persona is no longer refused (#518), but a mistyped name still refuses the whole batch.
+        response = self.raw_call(op="archive_persona", personas=["one", "live"], confirms=["one", "liv"])
+        self.assertEqual((response["ok"], response["error"]), (False, "invalid_field"))
+        self.assertEqual(self.calls(), [])
         self.assertNotIn("../two", self.cfg.audit_log.read_text())
         # A request that is not valid JSON, or has a repeated key, is refused as before.
         self.assertEqual(self.raw(b'{"op":"archive_persona","personas":["one"],"personas":["two"],"confirms":["one"]}\n')["error"],
