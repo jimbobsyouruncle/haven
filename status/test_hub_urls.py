@@ -48,15 +48,15 @@ FAIL = 0
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP_PATH = os.path.join(REPO_ROOT, "status", "app.py")
 
-SECRET_LINE = "Traceback: secret-token-in-log"
+LEAK_MARK = "Traceback: probe-line-in-log"
 FULL = {
     "generated": "2026-01-01 00:00:00 UTC",
     "overall": "warn",
     "services": [{"name": "Open WebUI", "state": "ok", "detail": "up 12ms", "hint": "docker logs x"}],
     "checks": [{"name": "Backups", "state": "warn", "detail": "stale 40h", "hint": "run backup"}],
     "jobs": [{"name": "Backup", "state": "ok", "detail": "ok", "hint": ""}],
-    "logs": {"open-webui": [SECRET_LINE]},
-    "errors": [{"source": "open-webui", "line": SECRET_LINE}],
+    "logs": {"open-webui": [LEAK_MARK]},
+    "errors": [{"source": "open-webui", "line": LEAK_MARK}],
 }
 
 
@@ -126,7 +126,7 @@ try:
           sorted({k for rows in (data["services"], data["checks"], data["jobs"]) for r in rows for k in r}),
           ["name", "state"])
     check("/status/api keeps the names and states", data["checks"], [{"name": "Backups", "state": "warn"}])
-    for needle in (SECRET_LINE, "stale 40h", "docker logs", "up 12ms", "run backup", "Traceback"):
+    for needle in (LEAK_MARK, "stale 40h", "docker logs", "up 12ms", "run backup", "Traceback"):
         check(f"/status/api has no {needle!r}", needle in body.decode(), False)
     check("/status/api has no logs or errors key", ("logs" in data, "errors" in data), (False, False))
 
@@ -144,13 +144,13 @@ try:
         for path in ("/status/full", "/status/full/", "/status/full?x=1", "//status/full"):
             code, _, body = srv.request("GET", path, fwd)
             check(f"{name}: GET {path} is 404 and leaks nothing",
-                  (code, SECRET_LINE in body.decode()), (404, False))
+                  (code, LEAK_MARK in body.decode()), (404, False))
         check(f"{name}: POST /status/diagnostic is 404",
               srv.request("POST", "/status/diagnostic", fwd)[0], 404)
     for path in ("/status/FULL", "/STATUS/full", "/status//full", "/status%2Ffull",
                  "/status/full%00", "/status/api/full", "/status/healthz/full"):
         code, _, body = srv.request("GET", path)
-        check(f"GET {path} is not the full data", (code, SECRET_LINE in body.decode()), (404, False))
+        check(f"GET {path} is not the full data", (code, LEAK_MARK in body.decode()), (404, False))
 
     check("/status/healthz is ok", srv.request("GET", "/status/healthz")[::2], (200, b"ok"))
     check("/status/health-summary reports the overall state with 503 for warn",
