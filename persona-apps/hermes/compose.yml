@@ -14,6 +14,10 @@ services:
       - ALL
     # Restart is operator-gated so a daemon/host restart cannot race the firewall.
     restart: "no"
+    # #398: bound container logs (kept on flash, outside the encrypted persona dir)
+    # and never write a core dump of persona memory into the writable layer.
+    logging: {driver: local, options: {max-size: 10m, max-file: "3"}}
+    ulimits: {core: 0}
     dns:
       - 1.1.1.1
       - 1.0.0.1

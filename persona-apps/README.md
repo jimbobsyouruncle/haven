@@ -73,3 +73,30 @@ the persona root. See [declaring a persona](../deploy/README.md#declaring-an-add
 
 `sample-web` is a minimal synthetic app that shows the pattern: one reviewed
 definition, a pinned image and a read-only bind of the shared folder.
+
+## Writable paths and host plaintext (#398)
+
+fscrypt (ADR-0011) covers only `<persona>_data`. Anything an app writes
+elsewhere lands unencrypted on the host. Each reviewed app lists where it
+writes. Durable state belongs only in the mounted persona directories.
+
+| App | Root filesystem | Durable state (mounted, encrypted with the persona) | Other writable paths | Status |
+| --- | --- | --- | --- | --- |
+| `sample-web` | read-only (`read_only: true`) | none; `projects` is mounted read-only | none (no bytecode: `PYTHONDONTWRITEBYTECODE`) | Done |
+| `files` (FileBrowser Quantum) | writable | `projects` at `/folder`, `files` at `/home/filebrowser/data` | the image's own paths (temp files, and its database if the config places it outside `/home/filebrowser/data`) | **Exception**: not made read-only. A read-only root plus `tmpfs` needs a run of the pinned image to find every path; this was not shown offline, so it is not guessed. |
+| `hermes` | writable | `persona` at `/root/.hermes`, `projects` at `/root/workspace` | caches and temp files outside those mounts; see [the Hermes write inventory](../docs/haven/hermes-profile-write-inventory.md) for what it writes under its profile | **Exception**: same reason. The WebUI and terminal write in many places. |
+
+Every reviewed app also sets, in its `compose.yml`:
+
+- `logging: {driver: local, options: {max-size: 10m, max-file: "3"}}`, so
+  container logs under `/var/lib/docker` keep at most about 30 MB each.
+  Docker removes a container's log with the container. Persona delete (#410)
+  must also confirm that no log remains.
+- `ulimits: {core: 0}`, so a crashing app writes no core dump into its
+  container layer.
+
+A new app should do the same and should prefer `read_only: true` with `tmpfs`
+for scratch paths once a run of its pinned image shows which paths it needs.
+`doctor.sh` reports swap type and core-dump storage on the host; it changes
+nothing. Host steps (swap off or zram only, `Storage=none` in
+`coredump.conf`) stay with the owner.
