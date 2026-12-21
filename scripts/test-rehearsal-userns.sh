@@ -61,11 +61,17 @@ mkdir -p "$W"
 if [[ -z "${FAKEROOTKEY:-}" ]]; then
   RC=0
   if (( EUID == 0 )); then
-    setpriv --reuid=65534 --regid=65534 --clear-groups -- bash "$harness" run --i-am-the-owner > "$W/out" 2>&1 || RC=$?
+    # The unprivileged account may not be able to read the checkout; the root
+    # check happens before anything else is read, so a copy of the script is enough.
+    mkdir -p "$scratch/copy"
+    install -m 0755 "$harness" "$scratch/copy/rehearsal-userns.sh"
+    chmod 0755 "$scratch/copy" "$W"
+    setpriv --reuid=65534 --regid=65534 --clear-groups -- bash "$scratch/copy/rehearsal-userns.sh" run --i-am-the-owner > "$W/out" 2>&1 || RC=$?
   else
     bash "$harness" run --i-am-the-owner > "$W/out" 2>&1 || RC=$?
   fi
   check "refuses to run as a non-root user" both rc_is_one out_root_message
+  if ! out_root_message; then printf '  (exit %s) %s\n' "$RC" "$(head -c 300 "$W/out")"; fi
   if (( EUID != 0 )); then
     command -v fakeroot >/dev/null || { echo "SKIP: fakeroot (or root) is needed for the fixtures"; exit "$(( failures ? 1 : 0 ))"; }
     rc=0
