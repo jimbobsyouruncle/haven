@@ -24,7 +24,10 @@ add `encryption_status`, `enable_persona_encryption`, `encrypt_persona` and
 ([#478](https://github.com/jimbobsyouruncle/haven/issues/478)); see
 [Bulk disable and archive](#bulk-disable-and-archive). Amended on 2026-12-21 to add
 `delete_persona` ([#410](https://github.com/jimbobsyouruncle/haven/issues/410)); see
-[Deleting a persona or an archive](#deleting-a-persona-or-an-archive).
+[Deleting a persona or an archive](#deleting-a-persona-or-an-archive). Amended on 2026-12-21
+to add `backup_run` and `deploy_log` ([#429](https://github.com/jimbobsyouruncle/haven/issues/429),
+approved by the owner the same day); see
+[Starting a backup and reading the deploy log](#starting-a-backup-and-reading-the-deploy-log).
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0006](0006-installation-root.md),
 [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294) and the
@@ -95,6 +98,8 @@ scripts.
 | `reapply_routes` | write | `persona-routes.sh [PERSONA]` |
 | `doctor` | read | `doctor.sh` |
 | `deploy_status`, `backup_status` | read | The last deployment unit result and the backup state that `doctor.sh` already reads |
+| `backup_run` | write | Starts the fixed system backup unit and nothing else; see [Starting a backup and reading the deploy log](#starting-a-backup-and-reading-the-deploy-log). Takes no field |
+| `deploy_log` | read | The redacted tail of one deploy run log, chosen by a validated 40-hex commit SHA; see the same section. Takes one `sha` |
 | `app_logs` | read | A bounded, redacted log subcommand added to the persona launcher in its child issue |
 
 The apply sequence is the deploy-time one: stage the declaration, validate it,
@@ -320,6 +325,62 @@ Removing a persona from backups is an owner-run CLI step
 never holds the restic password or R2 credentials, and the console offers no
 backup removal. The console says that backups still hold an archived persona's
 data until retention expires.
+
+### Starting a backup and reading the deploy log
+
+Amendment of 2026-12-21 (owner approval on #429, split from #353). It lets the console
+trigger two more things through the root agent, so it widens what a signed-in console
+holder on an allowed network can do. Per-action password re-entry was dropped
+(#492): the console's confirmation page is the intent check, and the usual Origin and
+CSRF checks apply.
+
+- `backup_run` is a write with **no field**. The agent runs exactly
+  `systemctl --system start --no-block haven-backup-capture.service`, a fixed argument
+  vector with a cleared environment (`PATH` and `LC_ALL` only) and no shell. No unit
+  name, option or path comes from the request. That unit is the capture half of the
+  system-mode backup (`backup/system/`): it runs as the unprivileged `haven-backup`
+  account with no network and no credentials, and on success systemd starts the upload
+  unit (`OnSuccess=`), the only unit that receives the R2 and repository credentials,
+  through `LoadCredential=`. **The agent never reads, receives or passes a backup
+  credential.** It does not start the per-user backup unit: in per-user mode, or when
+  either system unit is not installed, it returns `unavailable` and starts nothing.
+- **One run at a time.** Before starting, the agent asks systemd for the load and
+  active state of both system units. It refuses with `busy` while either is
+  `active`, `activating`, `reloading` or `deactivating`, which also covers the
+  nightly run, and fails closed (`unavailable`/`busy`) on any answer it cannot parse.
+  It also takes, without waiting, its own backup lock and the persona-change lock that
+  `persona-reconcile.sh` shares, and returns `busy` if either is held, so a manual
+  start cannot interleave with a persona change or a second request. Both locks are
+  held only while the units are checked and the start is queued, not for the whole
+  backup; a persona change that begins during a long backup overlaps it exactly as it
+  does the nightly run.
+- **Audit.** One line per request, written before the unit is started (fail closed):
+  operation `backup_run`, no arguments, result `accepted`, or the refusal code. The
+  run's own result is not in the audit log; it is in the backup log and journal and is
+  shown by `backup_status`. A start that systemd then rejects is reported to the caller
+  as `failed`.
+- `deploy_log` is a read with one field, `sha`, which must match `[0-9a-f]{40}`. It
+  reads `deploy/<sha>.log` under the deploy log directory (`$HAVEN_LOG_DIR/deploy`,
+  resolved by the shared resolver), the run log the deploy unit writes. Every path
+  component is opened `O_NOFOLLOW`; the log root and `deploy` directory must be owned
+  by root and not group- or world-writable; the file must be a regular file with one
+  link, owned by root and not group- or world-writable. Anything else is `unsafe`, a
+  missing file is `not_found`, and no path appears in an answer. The agent reads at most
+  the last 64 KiB, drops a partial first line, masks secret-shaped values with the
+  `app_logs` rules plus credentials inside URLs and private-key headers, and returns at
+  most 200 lines and 64 KiB. Masking is best-effort, so the output stays owner-only and
+  is never stored; the audit line records the `sha` and the result, never log text.
+  The console passes the commit it reads from `deploy_status` and masks and escapes
+  every line again before showing it.
+- **Not added:** no other unit, log or file can be started or read; no stop, restart,
+  restore, forget or prune of backups; no credential read; no new network egress or
+  Docker access for the agent or the console. Starting a backup uploads what the
+  nightly timer would upload to the repository the host already uses.
+- **Residual risk (accepted by the owner on #429).** Anyone who controls
+  `haven-admin`, or holds a valid `haven_auth` session and a live admin session from
+  an allowed network, can start a backup (at most one at a time, a load and an upload of
+  the usual size) and read the redacted tail of deploy logs. Backup capture may briefly
+  pause some services while it copies data, as the nightly run does.
 
 ### Restoring an archive
 
@@ -668,6 +729,11 @@ issue proves its own part before merge, with offline tests at least:
   or `secure` request field, and checks that no container log is left;
 - `restore_persona` refuses a name with path characters, an unknown archive and
   a persona name already in use, and runs only `persona-restore.sh ARCHIVE_NAME`;
+- `backup_run` refuses any field, a held persona-change or backup lock, a running capture or upload unit
+  and a host without the system units, starts only the fixed capture unit, and writes one audit line
+  before it starts; `deploy_log` refuses an invalid SHA, a symlink, a non-regular, hard-linked,
+  non-root-owned or group- or world-writable file or directory, never returns more than 200 lines and
+  64 KiB, masks secret-shaped values, and never puts log text in the audit log;
 - each persona encryption operation refuses unknown fields, invalid or reserved
   names, a wrong typed name and a wrong state, and runs only its fixed argument
   vector.
