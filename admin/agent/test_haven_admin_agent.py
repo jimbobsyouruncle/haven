@@ -231,9 +231,6 @@ class AgentTests(unittest.TestCase):
         return json.loads(data)
 
     def call(self, **request):
-        if request.get("op") in ("archive_persona", "app_credential_reveal", "app_credential_reset",
-                                   "app_credential_set"):  # #425: an open re-entry window unless the test says otherwise
-            request.setdefault("reauth_until", int(time.time()) + 300)
         return self.raw(json.dumps(request).encode() + b"\n")
 
     def audit_lines(self):
@@ -504,31 +501,23 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(len(self.docker_calls()), 1)
         self.assertTrue(self.docker_calls()[0].startswith("ps --all --filter label=com.docker.compose.project="))
 
-    def test_archive_needs_a_fresh_reauth_window(self):
-        """#425: the console's value is checked for shape and recency; the agent cannot verify it further."""
+    def test_archive_needs_no_reauth_window_only_the_typed_name(self):
+        """#492: no re-entry window. A stale reauth_until is ignored, and the typed name still decides."""
+        self.assertEqual(agent.FRESH_OPS, frozenset())
         self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n", mode=0o600)
-        now = int(time.time())
-        for until in (None, 0, now - 1, now + 901, now + 10**12, True, "9999999999", float(now + 60), [now + 60], -1):
-            with self.subTest(until=until):
-                response = self.call(op="archive_persona", persona="test", confirm="test", reauth_until=until)
-                self.assertEqual((response["ok"], response["error"]), (False, "reauth_required"))
-        # Absent altogether is refused too.
-        raw = json.dumps({"op": "archive_persona", "persona": "test", "confirm": "test"}).encode() + b"\n"
-        self.assertEqual(self.raw(raw)["error"], "reauth_required")
+        for wrong in ("", "tes", "TEST", "other"):
+            response = self.call(op="archive_persona", persona="test", confirm=wrong)
+            self.assertFalse(response["ok"], wrong)
+            self.assertNotEqual(response["error"], "reauth_required")
+        self.assertEqual(self.raw(json.dumps({"op": "archive_persona", "persona": "test"}).encode() + b"\n")["error"], "bad_request")
         self.assertEqual(self.calls(), [])
-        # An open window passes; the same value is refused once the window has closed.
-        until = int(time.time()) + 2
-        response = self.call(op="archive_persona", persona="test", confirm="test", reauth_until=until)
-        self.assertTrue(response["ok"], response)
-        self.wait_job(response["result"]["job"])
-        self.assertEqual(self.calls(), ["persona-archive.sh test"])
-        time.sleep(max(0, until - time.time()) + 0.2)
-        self.assertEqual(self.call(op="archive_persona", persona="test", confirm="test",
-                                   reauth_until=until)["error"], "reauth_required")
-        self.assertEqual(self.calls(), ["persona-archive.sh test"])
-        # Other operations never need it, and the value is not an argument.
-        self.assertTrue(self.call(op="list")["ok"])
-        self.assertTrue(self.call(op="list", reauth_until=until)["ok"])
+        # No value, a stale one and a junk one all pass the same: nothing reads reauth_until.
+        for extra in ({}, {"reauth_until": 1}, {"reauth_until": "junk"}):
+            self.declare("test", "PERSONA_ID=test\nPERSONA_APPS=\n", mode=0o600)
+            response = self.call(op="archive_persona", persona="test", confirm="test", **extra)
+            self.assertTrue(response["ok"], response)
+            self.wait_job(response["result"]["job"])
+        self.assertEqual(self.calls(), ["persona-archive.sh test"] * 3)
         self.assertNotIn("reauth_until", self.cfg.audit_log.read_text())
 
     def test_archive_refusals_run_nothing(self):
@@ -617,14 +606,18 @@ class AgentTests(unittest.TestCase):
     def jobs_latest(self, persona):
         return self.call(op="status", persona=persona)["result"]["last_apply"]
 
-    def test_bulk_archive_needs_no_reauth_window_but_the_single_form_still_does(self):
+    def test_bulk_and_single_archive_need_no_reauth_window(self):
         self.bulk_declare(["one", "two"])
         for until in (None, 0, int(time.time()) - 5):
             response = self.raw_call(op="archive_persona", personas=["one"], confirms=["one"], reauth_until=until)
             self.assertTrue(response["ok"], response)
             self.wait_job(response["result"]["job"])
             self.declare("one", "PERSONA_ID=one\nPERSONA_APPS=\n", mode=0o600)
-        self.assertEqual(self.raw_call(op="archive_persona", persona="two", confirm="two")["error"], "reauth_required")
+        # The single form needs no window either (#492), but still its typed name.
+        self.assertEqual(self.raw_call(op="archive_persona", persona="two", confirm="nope")["ok"], False)
+        response = self.raw_call(op="archive_persona", persona="two", confirm="two")
+        self.assertTrue(response["ok"], response)
+        self.wait_job(response["result"]["job"])
 
     def test_bulk_archive_refusals_run_nothing(self):
         self.bulk_declare(["one", "two"])
@@ -920,25 +913,14 @@ class AgentTests(unittest.TestCase):
         self.assertEqual((lines[0]["interface"], lines[0]["client"]), ("web", "192.0.2.9"))
         self.assertNotIn(self.OLD, self.everything_written())
 
-    def test_credential_ops_need_a_fresh_window(self):
+    def test_credential_ops_need_no_fresh_window(self):
+        """#492: reveal works with no window and with a stale one; the schema checks still apply."""
         self.credential_persona()
-        now = int(time.time())
-        for op in ("app_credential_reveal", "app_credential_reset"):
-            for until in (None, 0, now - 1, now + 901, now + 10**12, True, "9999999999", float(now + 60), -1):
-                with self.subTest(op=op, until=until):
-                    response = self.call(op=op, persona="test", app="files", reauth_until=until)
-                    self.assertEqual((response["ok"], response["error"]), (False, "reauth_required"))
-            raw = json.dumps({"op": op, "persona": "test", "app": "files"}).encode() + b"\n"
-            self.assertEqual(self.raw(raw)["error"], "reauth_required")
-        self.assertNotIn(self.OLD, json.dumps(response))
-        self.assertFalse((self.root / "docker.log").exists())
-        self.assertEqual(self.calls(), [])
-        # The window is honoured while open and refused once it has closed.
-        until = int(time.time()) + 2
-        self.assertTrue(self.call(op="app_credential_reveal", persona="test", app="files", reauth_until=until)["ok"])
-        time.sleep(max(0, until - time.time()) + 0.2)
-        self.assertEqual(self.call(op="app_credential_reveal", persona="test", app="files",
-                                   reauth_until=until)["error"], "reauth_required")
+        for extra in ({}, {"reauth_until": 1}):
+            response = self.call(op="app_credential_reveal", persona="test", app="files", **extra)
+            self.assertTrue(response["ok"], response)
+        self.assertNotEqual(self.call(op="app_credential_reveal", persona="test", app="hermes").get("error"), None)
+        self.assertEqual(self.call(op="app_credential_reveal", persona="Bad", app="files")["ok"], False)
 
     def test_credential_schema_refusals(self):
         self.credential_persona()
@@ -1119,16 +1101,16 @@ class AgentTests(unittest.TestCase):
         self.assertEqual((directory / "files-admin-password").read_text(), self.OLD + "\n")
         self.assertNotIn("aaaaaaaaaaaa", self.cfg.audit_log.read_text())
 
-    def test_set_needs_a_fresh_window_and_audit(self):
+    def test_set_needs_no_fresh_window_and_audit(self):
         self.credential_persona()
-        now = int(time.time())
-        for until in (None, 0, now - 1, now + 901, True, "9999999999"):
-            response = self.call(op="app_credential_set", persona="test", app="files", password=self.TYPED,
-                                 reauth_until=until)
-            self.assertEqual(response["error"], "reauth_required")
-            self.assertNotIn(self.TYPED, json.dumps(response))
-        self.assertFalse((self.root / "docker.log").exists())
-        self.assertNotIn(self.TYPED, self.cfg.audit_log.read_text() if self.cfg.audit_log.exists() else "")
+        response = self.call(op="app_credential_set", persona="test", app="files", password=self.TYPED, reauth_until=1)
+        self.assertTrue(response["ok"], response)
+        self.assertNotIn(self.TYPED, json.dumps(response))
+        self.assertNotIn(self.TYPED, self.cfg.audit_log.read_text())
+        self.assertTrue(self.call(op="list")["ok"])
+
+    def test_set_audit_failure_refuses_before_docker(self):
+        self.credential_persona()
         self.assertTrue(self.call(op="list")["ok"])
         self.cfg.audit_log.chmod(0o644)
         self.assertEqual(self.call(op="app_credential_set", persona="test", app="files",

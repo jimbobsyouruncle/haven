@@ -353,15 +353,18 @@ OPERATIONS = {
 BULK_OPS = {"disable_persona": (frozenset({"persona"}), frozenset({"personas"})),
             "archive_persona": (frozenset({"persona", "confirm"}), frozenset({"personas", "confirms"}))}
 # Metadata any caller may add: the browser address Caddy forwarded.
+# "reauth_until" is accepted and ignored (#492) so an older console can still talk to this agent
+# during a deploy or rollback. Nothing reads it.
 META_FIELDS = frozenset({"op", "client", "reauth_until"})
-# #425: web callers need an open password re-entry window for these. The agent
-# cannot verify the console's copy of the value; it checks shape and recency only.
-FRESH_OPS = frozenset({"archive_persona", "app_credential_reveal", "app_credential_reset", "app_credential_set"})
+# Operations that need a password re-entry window. Empty by the owner's decision of 2026-12-20 (#492):
+# typed-name confirms and the admin session are the checks. Kept as a named, tested empty set so an
+# operation cannot gain a window requirement silently.
+FRESH_OPS = frozenset()
 # Request fields that hold a secret: validated, used, and never put in the audit record.
 SECRET_FIELDS = frozenset({"password"})
 
 
-def parse_request(cfg, raw, need_fresh=False):
+def parse_request(cfg, raw):
     """Return (op, kind, validated args, client). Raise Refused on anything else."""
     if len(raw) > MAX_REQUEST:
         raise Refused("bad_request", "Request too large.")
@@ -383,11 +386,8 @@ def parse_request(cfg, raw, need_fresh=False):
     if not isinstance(op, str) or op not in OPERATIONS:
         raise Refused("unknown_op", "Unknown operation.")
     kind, allowed, required = OPERATIONS[op]
-    until = request.get("reauth_until")
-    # Bulk archive (#478) needs no re-entry window, as the issue records (owner decision of
-    # 2026-12-20, #492). The single form keeps its check until #492 removes it.
-    if need_fresh and op in FRESH_OPS and "personas" not in request and (type(until) is not int or not time.time() < until <= time.time() + 900):
-        raise Refused("reauth_required", "Confirm your password again, then retry.")
+    # No operation needs a password re-entry window (owner decision of 2026-12-20, #492).
+    # Typed-name confirms below stay.
     fields = set(request) - META_FIELDS
     if fields - allowed:
         raise Refused("bad_request", "Unexpected field.")
@@ -1028,7 +1028,7 @@ class Agent:
             response = {"ok": False, "error": "forbidden", "message": "Caller not allowed."}
         else:
             try:
-                op, kind, args, client = parse_request(self.cfg, raw, need_fresh=peer_uid != 0)
+                op, kind, args, client = parse_request(self.cfg, raw)
                 record.update(op=op, args={k: v for k, v in args.items() if k not in SECRET_FIELDS}, client=client)
                 if kind == "read":
                     response = {"ok": True, "result": self.read(op, args)}

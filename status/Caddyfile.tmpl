@@ -388,8 +388,9 @@ https://*.{$TLS_DOMAIN} {
 		route @persona_hosts {
 			import same_origin_guard
 		}
-		# #411: X-Haven-Reauth-Until is set only by the auth service. Drop any
-		# client copy before the gate, and again below, before it is re-added.
+		# #492: nothing reads X-Haven-Reauth-Until any more and the auth service no
+		# longer sends it. Still drop any client copy, so a header cannot reach
+		# an app or the console.
 		request_header -X-Haven-Reauth-Until
 		import auth
 		# ADR-0009 admin console (#378): after the LAN/tailnet allowlist and the
@@ -402,22 +403,17 @@ https://*.{$TLS_DOMAIN} {
 			# the host-only __Host-haven_admin cookie, checked by /verify-admin.
 			# These two paths issue and revoke it, so they skip that check (they
 			# still passed the haven_auth gate above) and go to the auth service.
-			# /auth/reauth (#472) is the in-page password prompt: the console never
-			# sees the password. The auth service checks the session and Origin.
-			@admin_auth path /auth/admin-* /auth/reauth
+			@admin_auth path /auth/admin-*
 			handle @admin_auth {
 				reverse_proxy auth:8080
 			}
 			handle {
-				# #411: the verify call returns the re-entry freshness, and
-				# copy_headers puts it on the request to the console only.
 				# route keeps the strip, the gate and the proxy in this order
 				# whatever Caddy's directive order.
 				route {
 					request_header -X-Haven-Reauth-Until
 					forward_auth auth:8080 {
 						uri /verify-admin
-						copy_headers X-Haven-Reauth-Until
 					}
 					reverse_proxy haven-admin:8090 {
 						header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""

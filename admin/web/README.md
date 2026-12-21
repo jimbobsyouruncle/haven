@@ -43,13 +43,12 @@ or verified on a host yet.
   `set_apps`, `set_internet`, `disable_persona`, `enable_persona` and
   `archive_persona` and `restore_persona`, the read `list_archives`, the read `encryption_status` and the writes
   `enable_persona_encryption`, `encrypt_persona` and `remove_persona_plaintext` (#490), and the secret operations `app_credential_reveal` and
-  `app_credential_reset` (FileBrowser's admin password, behind the password
-  re-entry window), each
+  `app_credential_reset` (FileBrowser's admin password; no password
+  re-entry, owner decision on #492), each
   with the browser address Caddy forwarded as `client` for the audit log.
 - `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps`,
   `/internet`, `/enable`, `/disable`, `/app-enable`, `/app-disable` and
-  `/archive`, `/restore` (rehydrate an archive; no re-entry window, by the owner's decision), `/credential-reveal`, `/credential-reset`, `/credential-set` (typed password; a form on `GET /credential-set`, linked after an apply that leaves `files` enabled; these four need an open
-  re-entry window and answer with the password page, never a redirect), and `/doctor` (a read job, with only the CSRF field), and `/encryption-enable`, `/encrypt` and `/remove-plaintext` (#490: each from its confirmation page with the typed phrase or persona name; no re-entry window, by the owner's decision on #492). Every
+  `/archive`, `/restore` (rehydrate an archive; no re-entry window, by the owner's decision), `/credential-reveal`, `/credential-reset`, `/credential-set` (typed password; a form on `GET /credential-set`, linked after an apply that leaves `files` enabled; these four need no re-entry window (#492) and answer with the password page, never a redirect), and `/doctor` (a read job, with only the CSRF field), and `/encryption-enable`, `/encrypt` and `/remove-plaintext` (#490: each from its confirmation page with the typed phrase or persona name; no re-entry window, by the owner's decision on #492). Every
   other method gets `405`. Before anything reaches the agent, a `POST` must
   have:
   - an `Origin` that equals `https://admin.<TLS_DOMAIN>` exactly, and no

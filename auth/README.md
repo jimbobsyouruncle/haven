@@ -22,9 +22,9 @@ in `auth/Dockerfile`. The same pin appears once on the test side, in
 | GET | `/healthz` | 200, no authentication. |
 | GET | `/auth/login` | Login form. `next` is carried in a hidden input. |
 | POST | `/auth/login` | Verifies credentials, sets the cookie, 302 to `next`. |
-| GET | `/verify` | 200 on a valid cookie, otherwise 302 to the login form. While the session is fresh (see below) the 200 also carries `X-Haven-Reauth-Until: <epoch seconds>`. |
-| GET | `/verify-admin` | The admin route's gate (#425): 200 only with a valid `haven_auth` **and** a live `__Host-haven_admin` cookie bound to it, with the same freshness header as `/verify`. A valid `haven_auth` without the admin cookie is a 302 to `/auth/admin-session` on the admin host; no `haven_auth` is the normal login redirect. |
-| GET | `/auth/admin-session` | Admin host only (other `Host` values never get a cookie). Needs a valid `haven_auth` and an open password re-entry window, then sets the admin cookie and 302s to `next` (which must be on the admin host). Without the window it 302s to `/auth/reauth` and back. |
+| GET | `/verify` | 200 on a valid cookie, otherwise 302 to the login form. Carries no freshness header (removed in #492). |
+| GET | `/verify-admin` | The admin route's gate (#425): 200 only with a valid `haven_auth` **and** a live `__Host-haven_admin` cookie bound to it. A valid `haven_auth` without the admin cookie is a 302 to `/auth/admin-session` on the admin host; no `haven_auth` is the normal login redirect. |
+| GET | `/auth/admin-session` | Admin host only (other `Host` values never get a cookie). Needs a valid `haven_auth` and an open password re-entry window (the password at console sign-in), then sets the admin cookie and 302s to `next` (which must be on the admin host). Without the window it 302s to `/auth/reauth` and back. |
 | POST | `/auth/admin-logout` | Admin host only, `Origin` exactly `https://admin.<TLS_DOMAIN>`. Revokes the session server-side and clears the cookie. |
 | GET | `/auth/reauth` | Password re-entry form (`next` as for login). A missing or invalid session is sent to the login form. |
 | POST | `/auth/reauth` | Checks the password again for the current session, opens the freshness window, 302 to `next`. |
@@ -54,9 +54,12 @@ default credential and no development bypass.
 
 ## Password re-entry (#411)
 
-Destructive or credential-revealing console actions (#410, #352, #425) need a
-recent second proof of the owner password. `POST /auth/reauth` takes the
-`password` and `next` form fields, no username.
+Since #492 the only use of this proof is opening the console: `GET
+/auth/admin-session` needs it before it issues the admin cookie, so the owner
+types the password once at sign-in and again after the admin session ends (30
+minutes idle, 8 hours in total). No console action needs it. Nothing sends the
+window to Caddy or the console. `POST /auth/reauth` takes the `password` and
+`next` form fields, no username. It is served on the apex host only.
 
 - The proof lives in the auth service's memory, keyed by the SHA-256 of the
   caller's `haven_auth` value, so it is bound to that session and never given
@@ -70,9 +73,8 @@ recent second proof of the owner password. `POST /auth/reauth` takes the
   limiter, so failures there count against login from the same address.
 - Logging is the login's: method, path and status. No password, cookie or
   header value is written.
-- Caddy strips any client `X-Haven-Reauth-Until` before the gate and copies the
-  header from `/verify` onto requests to `admin.` only. A consumer treats a
-  numeric value later than now as fresh and anything else as not fresh.
+- Caddy still strips any client `X-Haven-Reauth-Until`, though nothing reads or
+  sends it any more (#492). The admin host has no `/auth/reauth` route.
 - Flow for the console: link the browser to
   `https://$TLS_DOMAIN/auth/reauth?next=<admin URL>`; the form posts back
   there, and the 302 returns to `next` with the window open. No CORS is needed.
@@ -103,8 +105,9 @@ absolute limit. `haven_auth` alone is refused there.
   strips the admin cookie from requests to the console. Only `/auth/admin-*`
   skips that gate, and it is still behind the `haven_auth` gate.
 - **Logs** hold method, path and status only.
-- **Consumers.** The console and the agent require the freshness header for
-  `archive_persona` (see ADR-0009); #410 and #352 do the same for their operations.
+- **Consumers.** None. By the owner's decision of 2026-12-20 (#492) destructive and
+  credential actions rely on this session and the typed persona name, not on a
+  second password check (see ADR-0009).
 - **Not yet built:** a logout button in the console (lane E). Until then the
   session ends on its limits, on a restart, or with `POST /auth/admin-logout`.
 

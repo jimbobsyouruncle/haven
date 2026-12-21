@@ -8,9 +8,9 @@ service, no published ports, no Caddy reference.
 
 Password re-entry (#411): POST /auth/reauth checks the owner password again
 and records, server-side and keyed to the caller's session cookie, that the
-session is fresh for a short window. /verify then adds the response header
-X-Haven-Reauth-Until (epoch seconds) while the window is open. Caddy copies it
-onto the request to the admin console and strips any client-supplied copy.
+session is fresh for a short window. Since #492 the only use of that window is
+GET /auth/admin-session: the password is asked once, at console sign-in. No
+response header carries it any more, and no console action needs it.
 
 Admin-only session (#425): the console host admin.<TLS_DOMAIN> also needs a
 second cookie, __Host-haven_admin, that has no Domain attribute, so the browser
@@ -50,7 +50,6 @@ ADMIN_COOKIE_NAME = "__Host-haven_admin"
 # Domain separation: the admin cookie key is derived from the one configured
 # secret under this label, so a haven_auth signature is never valid here.
 ADMIN_KEY_LABEL = b"haven-auth/admin-session/v1"
-REAUTH_HEADER = "X-Haven-Reauth-Until"
 MAX_FORM_BYTES = 16384
 # Built from octets so no literal wildcard address is spelled out in tracked text.
 WILDCARD = ".".join(["0"] * 4)
@@ -473,8 +472,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         admin_value = self._admin_cookie()
         if admin_value is not None and self.admin.check(admin_value, value):
-            until = self.fresh.until(value)
-            self._send(200, "ok\n", [(REAUTH_HEADER, str(until))] if until else None)
+            self._send(200, "ok\n")
             return
         # Haven login but no live admin session: go and get one. The location
         # is fixed to the admin host; the request only supplies the return path.
@@ -543,8 +541,7 @@ class Handler(BaseHTTPRequestHandler):
     def _verify(self):
         value = self._session_cookie()
         if value is not None and verified_expiry(value, self.config.cookie_secret):
-            until = self.fresh.until(value) if self.fresh else None
-            self._send(200, "ok\n", [(REAUTH_HEADER, str(until))] if until else None)
+            self._send(200, "ok\n")
             return
         # Rebuild what Caddy asked for, but only trust it if it is https on
         # our own domain; otherwise send the browser to the domain root.
