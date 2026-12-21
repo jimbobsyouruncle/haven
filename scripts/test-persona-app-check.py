@@ -54,7 +54,9 @@ def bind(source, target, **extra):
 def hardened(**service):
     return {"user": f"{UID}:{GID}", "security_opt": ["no-new-privileges:true"],
             "cap_drop": ["ALL"], "restart": "no", "command": None,
-            "entrypoint": None, **service}
+            "entrypoint": None,
+            "logging": {"driver": "local", "options": {"max-size": "10m", "max-file": "3"}},
+            "ulimits": {"core": {"soft": 0, "hard": 0}}, **service}
 
 
 def configs(root, data):
@@ -105,6 +107,14 @@ def committed_definitions():
         for name in ("HERMES_WEBUI_ONBOARDING_OPEN", "HERMES_WEBUI_TRUST_FORWARDED_FOR"):
             checks.append((f"{path.relative_to(REPO)} never sets {name}",
                            not any(name in line for line in code)))
+    # #398: every reviewed app bounds its container logs and disables core dumps.
+    for path in sorted((REPO / "persona-apps").glob("*/compose.yml")):
+        text = path.read_text()
+        checks.append((f"{path.relative_to(REPO)} bounds its logs (local driver, size and file limits)",
+                       re.search(r'^    logging: \{driver: local, options: \{max-size: 10m, max-file: "3"\}\}$',
+                                 text, re.M)))
+        checks.append((f"{path.relative_to(REPO)} sets ulimits core 0",
+                       re.search(r"^    ulimits: \{core: 0\}$", text, re.M)))
     for label, ok in checks:
         print(f"{'PASS' if ok else 'FAIL'}: {label}")
         failures += not ok

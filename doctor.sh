@@ -1751,6 +1751,7 @@ if (( ${#PERSONA_FILES[@]} )); then
   unset PE_ANY_ENC PE_ASIDE PE_OWNER PE_MARKER PE_TOOL PE_ROOT PE_MARKED PE_UNIT PE_DIR PE_RC PE_STATE
   unset PERSONA_CAPTURE PC_TS PC_STATUS PC_LIST PC_EPOCH PF PN PAPPS PRUNNING PMISSING PAPP_LIST PA PDECL_EPOCH
 fi
+HS_PERSONAS=${#PERSONA_FILES[@]}
 unset PERSONA_DECLARATIONS PERSONA_FILES
 
 # ADR-0011 readiness. Until the owner creates the host marker, say which steps
@@ -1813,6 +1814,81 @@ if [[ ! -e "$RD_MARKER" && ! -L "$RD_MARKER" ]]; then
   unset RD_ROOT RD_TODO RD_UNITS RD_UNIT
 fi
 unset RD_MARKER
+
+# ---------------------------------------------------------------------------
+# 7c. Host storage that can hold persona plaintext (#398, ADR-0011)
+#
+# fscrypt covers only <persona>_data. Swap on flash and stored core dumps can
+# still carry persona memory where crypto-erase on delete does not reach. Only
+# shown when a persona is declared. Read-only: nothing here changes the host,
+# and no dump or swap content is read. Seams for offline tests (like
+# DOCTOR_RESOLV_CONF): DOCTOR_PROC_SWAPS, DOCTOR_CORE_PATTERN,
+# DOCTOR_CORE_ULIMIT, DOCTOR_COREDUMP_CONF (a file, plus a sibling .d dir) and
+# DOCTOR_COREDUMP_DIR.
+# ---------------------------------------------------------------------------
+if (( HS_PERSONAS )); then
+  section "Persona plaintext outside encrypted storage"
+  HS_SWAPS="${DOCTOR_PROC_SWAPS:-/proc/swaps}"
+  if [[ ! -r "$HS_SWAPS" ]]; then
+    info "Swap: ${HS_SWAPS} is not readable; swap type not checked."
+  else
+    HS_ZRAM=0; HS_FLASH=0
+    while read -r HS_NAME _; do
+      [[ -z "$HS_NAME" || "$HS_NAME" == Filename ]] && continue
+      if [[ "$HS_NAME" == /dev/zram* ]]; then HS_ZRAM=$((HS_ZRAM + 1)); else HS_FLASH=$((HS_FLASH + 1)); fi
+    done < "$HS_SWAPS"
+    if (( HS_FLASH )); then
+      warn "Swap is active on ${HS_FLASH} device(s) or file(s) that are not zram; persona memory can reach unencrypted flash" \
+           "Owner step: swapoff it and remove it from /etc/fstab (and dphys-swapfile: set CONF_SWAPSIZE=0), or use zram only. Doctor changes nothing."
+    elif (( HS_ZRAM )); then
+      pass "Swap is zram only (memory-backed, not on flash)"
+    else
+      pass "Swap is off"
+    fi
+    unset HS_ZRAM HS_FLASH HS_NAME
+  fi
+
+  HS_PATTERN="${DOCTOR_CORE_PATTERN:-}"
+  [[ -z "$HS_PATTERN" && -r /proc/sys/kernel/core_pattern ]] && HS_PATTERN="$(head -n1 /proc/sys/kernel/core_pattern 2>/dev/null || true)"
+  HS_ULIMIT="${DOCTOR_CORE_ULIMIT:-$(ulimit -c 2>/dev/null || echo unknown)}"
+  HS_CONF="${DOCTOR_COREDUMP_CONF:-/etc/systemd/coredump.conf}"
+  HS_STORAGE=""
+  for HS_F in "$HS_CONF" "${HS_CONF}.d"/*.conf; do
+    [[ -r "$HS_F" ]] || continue
+    HS_V="$(sed -n 's/^[[:space:]]*Storage[[:space:]]*=[[:space:]]*\([A-Za-z]*\).*/\1/p' "$HS_F" 2>/dev/null | tail -n1)"
+    [[ -n "$HS_V" ]] && HS_STORAGE="$HS_V"
+  done
+  if [[ -z "$HS_PATTERN" ]]; then
+    info "Core dumps: kernel core_pattern is not readable; not checked."
+  elif [[ "$HS_PATTERN" == "|"*systemd-coredump* ]]; then
+    case "${HS_STORAGE:-external}" in
+      none) pass "Core dumps: systemd-coredump Storage=none (dumps are discarded)" ;;
+      *) warn "Core dumps: systemd-coredump can store dumps (Storage=${HS_STORAGE:-external, the default}); a crash can write persona memory to flash" \
+              "Owner step: set Storage=none in /etc/systemd/coredump.conf.d/haven.conf and run systemctl daemon-reload. Doctor changes nothing." ;;
+    esac
+  elif [[ "$HS_PATTERN" == "|/bin/false"* ]]; then
+    pass "Core dumps: core_pattern pipes to /bin/false (dumps are discarded)"
+  elif [[ "$HS_PATTERN" == "|"* ]]; then
+    info "Core dumps: handled by a custom core_pattern helper; its storage is not checked."
+  elif [[ "$HS_ULIMIT" == 0 ]]; then
+    pass "Core dumps: core_pattern writes files, but this account's core limit is 0"
+  else
+    warn "Core dumps: core_pattern writes core files and the core limit is ${HS_ULIMIT}" \
+         "Owner step: set 'kernel.core_pattern=|/bin/false' or 'ulimit -c 0' for the services. Persona containers set ulimits core 0 already."
+  fi
+  HS_DIR="${DOCTOR_COREDUMP_DIR:-/var/lib/systemd/coredump}"
+  if [[ -d "$HS_DIR" && -r "$HS_DIR" && -x "$HS_DIR" ]]; then
+    HS_N="$(find "$HS_DIR" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')"
+    if (( HS_N > 0 )); then
+      warn "${HS_N} stored core dump file(s) in ${HS_DIR}; they may hold persona memory in plaintext" \
+           "Owner step: review with coredumpctl list, then delete them: sudo rm -- ${HS_DIR}/*. Doctor removes nothing."
+    else
+      pass "No stored core dumps in ${HS_DIR}"
+    fi
+  fi
+  unset HS_SWAPS HS_PATTERN HS_ULIMIT HS_CONF HS_STORAGE HS_F HS_V HS_DIR HS_N
+fi
+unset HS_PERSONAS
 
 # ---------------------------------------------------------------------------
 # 8. Data

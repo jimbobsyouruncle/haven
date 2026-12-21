@@ -168,7 +168,8 @@ EOF
 chmod 600 "$APPD/.env"
 
 DECL="$WORK/personas"
-mkdir -p "$DECL"
+mkdir -p "$DECL" "$WORK/hs"
+printf 'Filename\t\tType\t\tSize\t\tUsed\t\tPriority\n' > "$WORK/hs/swaps-off"
 TS_OLD="$(date -u -d '3 hours ago' +%Y-%m-%dT%H:%M:%SZ)"
 TS_NEW="$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)"
 LOG="$WORK/backup.log"
@@ -188,6 +189,9 @@ run_doctor() {
     HAVEN_DATA_DIR="$APPD" HAVEN_LOG_DIR="$APPD" HAVEN_WORK_DIR="$APPD" \
     HAVEN_HERMES_DATA_DIR="$APPD/hermes_data" HAVEN_PERSONA_DECLARATIONS="$2" \
     HAVEN_BACKUP_CRED_DIR="$CRED" BACKUP_LOG="$LOG" \
+    DOCTOR_PROC_SWAPS="${HS_SWAPS:-$WORK/hs/swaps-off}" DOCTOR_CORE_PATTERN="${HS_PATTERN:-|/bin/false}" \
+    DOCTOR_CORE_ULIMIT="${HS_ULIMIT:-0}" DOCTOR_COREDUMP_CONF="${HS_CONF:-$WORK/hs/absent.conf}" \
+    DOCTOR_COREDUMP_DIR="${HS_DIR:-$WORK/hs/absent-dir}" \
     timeout 120 bash "$APPD/doctor.sh" --no-cloud
   ) > "$OUT" 2>&1
   WARNED="$(summary_count "$OUT" warning)"; WARNED="${WARNED:-0}"
@@ -493,6 +497,53 @@ if [[ "$WARNED" == "$RD_BASE_W" && "$FAILED" == "$RD_BASE_F" ]]; then pass "read
 PERSONA_RUNNING='' run_doctor rd-marked "$WORK/absent"
 rd_absent marked "Persona encryption readiness"
 rm -f "$MARKER"
+
+
+# (10) Persona plaintext outside encrypted storage (#398): swap type, core-dump
+# storage and stored dumps. Stubbed /proc/swaps, core_pattern, ulimit, coredump
+# config and dump directory. Information and warnings only; nothing is removed.
+declare_alpha hermes,notes '4 hours ago'
+capture "$TS_NEW" complete alpha
+rm -f "$MARKER"
+export -n HAVEN_PERSONA_ENCRYPTION_TEST
+PERSONA_RUNNING='hermes\nnotes\n' run_doctor hs-base "$DECL"
+HS_BASE_W=$WARNED; HS_BASE_F=$FAILED
+hs_has() { grep -q -- "$2" "$OUT" && pass "host storage $1: '$2'" || fail "host storage $1: missing '$2'"; }
+hs_lacks() { grep -q -- "$2" "$OUT" && fail "host storage $1: unexpected '$2'" || pass "host storage $1: no '$2'"; }
+hs_run() { PERSONA_RUNNING='hermes\nnotes\n' run_doctor "$1" "$DECL"; }
+hs_warn() { [[ "$WARNED" == "$((HS_BASE_W + $2))" && "$FAILED" == "$HS_BASE_F" ]] && pass "host storage $1: $2 extra warning(s), no failure" || fail "host storage $1: warnings ${WARNED}/${HS_BASE_W} failures ${FAILED}/${HS_BASE_F}"; }
+hs_has base "Swap is off"
+hs_has base "dumps are discarded"
+export HS_ULIMIT=0
+
+printf 'Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t4194300\t0\t100\n' > "$WORK/hs/swaps-zram"
+HS_SWAPS="$WORK/hs/swaps-zram" hs_run zram; hs_has zram "Swap is zram only"; hs_warn zram 0
+printf 'Filename\tType\tSize\tUsed\tPriority\n/var/swap\tfile\t1000\t0\t-2\n' > "$WORK/hs/swaps-file"
+HS_SWAPS="$WORK/hs/swaps-file" hs_run swapfile; hs_has swapfile "Swap is active on 1 device"; hs_warn swapfile 1
+hs_lacks swapfile "/var/swap"
+printf 'Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t1\t0\t100\n/dev/mmcblk0p3\tpartition\t1\t0\t-2\n' > "$WORK/hs/swaps-mixed"
+HS_SWAPS="$WORK/hs/swaps-mixed" hs_run swap-mixed; hs_warn swap-mixed 1
+
+HS_PATTERN='|/lib/systemd/systemd-coredump %P %u' hs_run coredump-default
+hs_has coredump-default "systemd-coredump can store dumps"; hs_warn coredump-default 1
+printf '[Coredump]\nStorage=none\nProcessSizeMax=0\n' > "$WORK/hs/coredump-none.conf"
+HS_PATTERN='|/lib/systemd/systemd-coredump %P' HS_CONF="$WORK/hs/coredump-none.conf" hs_run coredump-none
+hs_has coredump-none "Storage=none"; hs_warn coredump-none 0
+printf '[Coredump]\nStorage=external\n' > "$WORK/hs/coredump-ext.conf"
+HS_PATTERN='|/lib/systemd/systemd-coredump %P' HS_CONF="$WORK/hs/coredump-ext.conf" hs_run coredump-ext; hs_warn coredump-ext 1
+mkdir -p "$WORK/hs/coredump-ext.conf.d"; printf '[Coredump]\nStorage=none\n' > "$WORK/hs/coredump-ext.conf.d/haven.conf"
+HS_PATTERN='|/lib/systemd/systemd-coredump %P' HS_CONF="$WORK/hs/coredump-ext.conf" hs_run coredump-dropin
+hs_has coredump-dropin "Storage=none"; hs_warn coredump-dropin 0
+HS_PATTERN='core' HS_ULIMIT=unlimited hs_run core-files; hs_has core-files "core limit is unlimited"; hs_warn core-files 1
+HS_PATTERN='core' HS_ULIMIT=0 hs_run core-limit0; hs_has core-limit0 "core limit is 0"; hs_warn core-limit0 0
+
+mkdir -p "$WORK/hs/dumps"; : > "$WORK/hs/dumps/core.secret-name.zst"
+HS_DIR="$WORK/hs/dumps" hs_run stored; hs_has stored "1 stored core dump file"; hs_warn stored 1
+hs_lacks stored "secret-name"
+[[ -e "$WORK/hs/dumps/core.secret-name.zst" ]] && pass "doctor removes no core dump" || fail "doctor removed a core dump"
+rm -f "$WORK/hs/dumps"/*; HS_DIR="$WORK/hs/dumps" hs_run empty-dir; hs_has empty-dir "No stored core dumps"
+run_doctor hs-none "$WORK/absent"
+hs_lacks no-persona "Persona plaintext outside encrypted storage"
 
 echo "---"
 if (( FAILURES != 0 )); then
