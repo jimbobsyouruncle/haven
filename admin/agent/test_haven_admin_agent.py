@@ -1117,6 +1117,176 @@ class AgentTests(unittest.TestCase):
             os.close(fd)
         self.assertEqual(self.calls(), [f"persona-restore.sh {self.ARCHIVE}"])
 
+    # bulk rehydrate and delete of archives (#506) -----------------------------
+
+    BULK_ARCHIVES = ["one-20261219T120000Z", "two-20261219T120000Z", "three-20261219T120000Z"]
+
+    def bulk_archives(self, names=None):
+        names = names or self.BULK_ARCHIVES
+        for name in names:
+            self.archive_dir(name)
+        return names
+
+    def test_bulk_restore_is_one_job_with_a_group_per_archive(self):
+        names = self.bulk_archives()
+        response = self.call(op="restore_persona", archives=names, client="192.0.2.9")
+        self.assertTrue(response["ok"], response)
+        job = self.wait_job(response["result"]["job"])
+        self.assertEqual((job["state"], job["op"], job["persona"]), ("succeeded", "restore_persona", None))
+        self.assertEqual([(s["name"], s["state"]) for s in job["steps"]],
+                         [(f"{n}/restore", "succeeded") for n in names])
+        self.assertEqual([(r["archive"], r["state"]) for r in job["results"]], [(n, "succeeded") for n in names])
+        self.assertEqual(self.calls(), [f"persona-restore.sh {n}" for n in names])
+        self.assertEqual(self.docker_calls(), [])
+        audit = [l for l in self.audit_lines() if l["op"] == "restore_persona"]
+        self.assertEqual(sorted((l["args"]["archive"], l["result"].split(" ")[0]) for l in audit),
+                         sorted([(n, "accepted") for n in names] + [(n, "succeeded") for n in names]))
+        for line in audit:
+            self.assertEqual(line["args"], {"archive": line["args"]["archive"]})
+        self.assertNotIn("restore_persona", agent.FRESH_OPS)
+
+    def test_bulk_restore_refuses_the_whole_batch_on_one_bad_entry(self):
+        names = self.bulk_archives()
+        self.archive_dir("taken-20261219T120000Z")
+        self.archive_dir("hermes-20261219T120000Z")
+        self.archive_dir("one-20261220T120000Z")  # a second archive of persona one
+        self.declare("taken", "PERSONA_ID=taken\nPERSONA_APPS=\n")
+        (self.root / "data/persona-archive/file-20261219T120000Z").write_text("x")
+        (self.root / "data/persona-archive/link-20261219T120000Z").symlink_to(self.root)
+        cases = [
+            (["one-20261219T120000Z", "taken-20261219T120000Z"], "conflict"),             # name in use
+            (["one-20261219T120000Z", "one-20261220T120000Z"], "conflict"),               # same persona twice
+            (["one-20261219T120000Z", "ghost-20261219T120000Z"], "not_found"),
+            (["one-20261219T120000Z", "file-20261219T120000Z"], "not_found"),
+            (["one-20261219T120000Z", "link-20261219T120000Z"], "not_found"),
+            (["one-20261219T120000Z", "one-20261219T120000Z"], "invalid_field"),          # duplicate
+            (["one-20261219T120000Z", "hermes-20261219T120000Z"], "invalid_field"),       # reserved
+            (["one-20261219T120000Z", "../two-20261219T120000Z"], "invalid_field"),
+            (["one-20261219T120000Z", "two-20261219T120000Z/"], "invalid_field"),
+            (["one-20261219T120000Z", "two-20261219T120000Z\n"], "invalid_field"),
+            (["one-20261219T120000Z", "--list"], "invalid_field"),
+            (["one-20261219T120000Z", None], "invalid_field"),
+            ([], "invalid_field"),
+            ("one-20261219T120000Z", "invalid_field"),
+            ([f"p{i}-20261219T120000Z" for i in range(21)], "invalid_field"),
+        ]
+        for archives, code in cases:
+            with self.subTest(archives=archives):
+                response = self.call(op="restore_persona", archives=archives)
+                self.assertEqual((response["ok"], response["error"]), (False, code))
+        for fields in ({"archive": names[0], "archives": names[:1]}, {"archives": names, "persona": "one"},
+                       {"archives": names, "confirm_archives": names}, {}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.call(op="restore_persona", **fields)["error"], "bad_request")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.docker_calls(), [])
+
+    def test_bulk_restore_accepts_exactly_the_cap(self):
+        names = [f"p{i}-20261219T120000Z" for i in range(20)]
+        self.bulk_archives(names)
+        job = self.wait_job(self.call(op="restore_persona", archives=names)["result"]["job"])
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual(len(self.calls()), 20)
+
+    def test_bulk_restore_partial_failure_keeps_going(self):
+        names = self.bulk_archives()
+        (self.scripts / f"fail-persona-restore.sh.{names[1]}").touch()
+        job = self.wait_job(self.call(op="restore_persona", archives=names)["result"]["job"])
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("2 of 3 archives", job["message"])
+        self.assertEqual([(r["archive"], r["state"]) for r in job["results"]],
+                         [(names[0], "succeeded"), (names[1], "failed"), (names[2], "succeeded")])
+        self.assertEqual(self.calls(), [f"persona-restore.sh {n}" for n in names])
+        final = {l["args"]["archive"]: l["result"].split(" ")[0]
+                 for l in self.audit_lines() if l["op"] == "restore_persona" and not l["result"].startswith("accepted")}
+        self.assertEqual(final, {names[0]: "succeeded", names[1]: "failed", names[2]: "succeeded"})
+
+    def test_bulk_restore_busy_runs_nothing(self):
+        names = self.bulk_archives()
+        held = os.open(self.cfg.lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual(self.call(op="restore_persona", archives=names)["error"], "busy")
+        finally:
+            os.close(held)
+        self.assertEqual(self.calls(), [])
+
+    def test_bulk_delete_archives_is_one_secure_job_with_one_typed_name_each(self):
+        names = self.bulk_archives()
+        response = self.call(op="delete_persona", archives=names, confirm_archives=names)
+        self.assertTrue(response["ok"], response)
+        job = self.wait_job(response["result"]["job"])
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual([(s["name"], s["state"]) for s in job["steps"]],
+                         [(f"{n}/delete", "succeeded") for n in names])
+        self.assertEqual([r["archive"] for r in job["results"]], names)
+        self.assertEqual(self.calls(), [f"persona-delete.sh --archive {n}" for n in names])
+        audit = [l for l in self.audit_lines() if l["op"] == "delete_persona"]
+        self.assertEqual(len(audit), 6)
+        for line in audit:
+            self.assertEqual(line["args"], {"archive": line["args"]["archive"],
+                                            "confirm_archive": line["args"]["archive"]})
+        self.assertNotIn("delete_persona", agent.FRESH_OPS)
+
+    def test_bulk_delete_archives_allows_two_archives_of_one_persona(self):
+        names = self.bulk_archives(["one-20261219T120000Z", "one-20261220T120000Z"])
+        job = self.wait_job(self.call(op="delete_persona", archives=names, confirm_archives=names)["result"]["job"])
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_bulk_delete_archives_refuses_the_whole_batch_before_anything_runs(self):
+        names = self.bulk_archives()
+        (self.root / "data/persona-archive/file-20261219T120000Z").write_text("x")
+        cases = [
+            ({"archives": names, "confirm_archives": names[:2] + ["thrfe-20261219T120000Z"]}, "invalid_field"),  # mistyped
+            ({"archives": names, "confirm_archives": [names[1], names[0], names[2]]}, "invalid_field"),        # order
+            ({"archives": names, "confirm_archives": names[:2]}, "invalid_field"),
+            ({"archives": names[:2] + [names[0]], "confirm_archives": names[:2] + [names[0]]}, "invalid_field"),
+            ({"archives": [names[0], "ghost-20261219T120000Z"],
+              "confirm_archives": [names[0], "ghost-20261219T120000Z"]}, "not_found"),
+            ({"archives": [names[0], "file-20261219T120000Z"],
+              "confirm_archives": [names[0], "file-20261219T120000Z"]}, "not_found"),
+            ({"archives": [names[0], "../x-20261219T120000Z"],
+              "confirm_archives": [names[0], "../x-20261219T120000Z"]}, "invalid_field"),
+            ({"archives": [names[0], "canvas-20261219T120000Z"],
+              "confirm_archives": [names[0], "canvas-20261219T120000Z"]}, "invalid_field"),
+            ({"archives": [], "confirm_archives": []}, "invalid_field"),
+            ({"archives": [f"p{i}-20261219T120000Z" for i in range(21)],
+              "confirm_archives": [f"p{i}-20261219T120000Z" for i in range(21)]}, "invalid_field"),
+            ({"archives": names}, "bad_request"),
+            ({"confirm_archives": names}, "bad_request"),
+            ({"archives": names, "confirm_archives": names, "mode": "plain"}, "bad_request"),
+            ({"archives": names, "confirm_archives": names, "secure": True}, "bad_request"),
+            ({"archives": names, "confirm_archives": names, "personas": ["one"], "confirms": ["one"]}, "bad_request"),
+            ({"archives": names, "confirm_archives": names, "archive": names[0]}, "bad_request"),
+            ({"archives": names, "confirm": "x"}, "bad_request"),
+        ]
+        for fields, code in cases:
+            with self.subTest(fields=fields):
+                response = self.call(op="delete_persona", **fields)
+                self.assertEqual((response["ok"], response["error"]), (False, code))
+        self.assertEqual(self.calls(), [])
+        for name in names:
+            self.assertTrue((self.root / "data/persona-archive" / name).is_dir())
+
+    def test_bulk_delete_archives_partial_failure_keeps_going(self):
+        names = self.bulk_archives()
+        (self.scripts / "fail-persona-delete.sh").touch()  # every delete step fails; none stops the next
+        job = self.wait_job(self.call(op="delete_persona", archives=names, confirm_archives=names)["result"]["job"])
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual([r["state"] for r in job["results"]], ["failed"] * 3)
+        self.assertEqual(self.calls(), [f"persona-delete.sh --archive {n}" for n in names])  # all three still ran
+
+    def test_bulk_delete_archives_busy_runs_nothing(self):
+        names = self.bulk_archives()
+        held = os.open(self.cfg.lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual(self.call(op="delete_persona", archives=names, confirm_archives=names)["error"], "busy")
+        finally:
+            os.close(held)
+        self.assertEqual(self.calls(), [])
+
     def test_cli_archives_and_restore_requests(self):
         loader = importlib.machinery.SourceFileLoader("haven_admin_cli", str(HERE / "haven-admin"))
         module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))

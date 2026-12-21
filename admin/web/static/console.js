@@ -79,16 +79,17 @@ document.querySelectorAll("form[data-need-app]").forEach(function (form) {
   }
 })();
 
-// Bulk actions on the Personas table (#478). The form is a plain GET and works without script;
+// Bulk actions on the Personas table (#478) and the Archived personas page (#506). The form is a plain GET and works without script;
 // this only counts the selection, enables the buttons and wires "select all".
 document.querySelectorAll("form[data-bulk]").forEach(function (form) {
-  var boxes = form.querySelectorAll("tbody input[name=persona]");
+  var boxes = form.querySelectorAll("tbody input[name=persona], tbody input[name=archive]");
   var all = form.querySelector("[data-select-all]");
   var count = form.querySelector("[data-selected-count]");
+  var empty = count.textContent;
   var buttons = form.querySelectorAll("button[type=submit]");
   function update() {
     var n = Array.prototype.filter.call(boxes, function (b) { return b.checked; }).length;
-    count.textContent = n ? n + " selected" : "Select personas, then choose an action.";
+    count.textContent = n ? n + " selected" : empty;
     buttons.forEach(function (b) { b.disabled = n === 0; });
     if (all) { all.checked = n > 0 && n === boxes.length; all.indeterminate = n > 0 && n < boxes.length; }
   }

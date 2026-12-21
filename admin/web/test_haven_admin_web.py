@@ -823,11 +823,11 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("3.0 MiB", body)
         self.assertIn(">encrypted<", body)
         self.assertIn(">not encrypted<", body)
-        self.assertEqual(body.count("Delete permanently"), 2)
+        self.assertEqual(body.count("Delete permanently"), 3)  # two rows and the bulk button
         self.assertNotIn("Coming with #410", body)
         self.assertIn(f'href="/delete-archive?archive={self.RESTORE_NAME}">Delete permanently</a>', body)
         self.assertIn('href="/delete-archive?archive=work-20261101T010203Z">Delete permanently</a>', body)
-        self.assertNotIn("action=", body.split("<main", 1)[1])  # a link to a confirmation page, never a form
+        self.assertNotIn('method="post"', body.split("<main", 1)[1])  # links and a GET form, never a POST form
         self.assertEqual(self.writes(), [])
 
     def test_archives_page_disables_rehydrate_when_the_name_is_in_use(self):
@@ -2892,6 +2892,204 @@ class ConsoleTests(unittest.TestCase):
         script = (HERE / "static" / "console.js").read_text()
         self.assertIn("form[data-bulk]", script)
         self.assertNotIn("innerHTML", script)
+
+    # bulk rehydrate and delete of archives (#506) --------------------------------
+
+    A1, A2, A3 = "one-20261219T120000Z", "two-20261219T120000Z", "three-20261219T120000Z"
+
+    def bulk_archives_agent(self, personas=()):
+        self.archives_agent(self.listed(self.A1, "one"), self.listed(self.A2, "two", encrypted=False),
+                            self.listed(self.A3, "three"), self.listed("one-20261220T120000Z", "one"),
+                            personas=personas)
+        self.agent.replies["delete_persona"] = {"ok": True, "result": {"job": JOB}}
+
+    def archive_fields(self, names=None, typed=None, extra=()):
+        names = names or [self.A1, self.A2]
+        fields = [("archive", n) for n in names] + [("confirm", "yes")]
+        fields += [(f"typed.{n}", n) for n in names] if typed is None else typed
+        return fields + list(extra)
+
+    def test_archives_page_is_a_plain_get_form_with_a_checkbox_per_row(self):
+        self.bulk_archives_agent()
+        _, _, body = self.get("/archives")
+        self.assertIn('<form method="get" action="/archives-bulk" data-bulk>', body)
+        self.assertIn(f'<input type="checkbox" name="archive" value="{self.A1}" aria-label="Select {self.A1}">', body)
+        self.assertEqual(body.count('name="archive"'), 4)
+        self.assertIn("data-select-all hidden", body)
+        self.assertIn('<button type="submit" name="action" value="rehydrate">Rehydrate</button>', body)
+        self.assertIn('<button type="submit" name="action" value="delete">Delete permanently</button>', body)
+        self.assertIn(f'href="/restore?archive={self.A1}"', body)  # the single-row actions stay
+        self.assertIn(f'href="/delete-archive?archive={self.A1}">Delete permanently</a>', body)
+        self.assertEqual(self.writes(), [])
+
+    def test_bulk_rehydrate_page_lists_and_leaves_out_with_a_reason(self):
+        self.bulk_archives_agent(personas=[persona("three", apps=())])
+        query = f"action=rehydrate&archive={self.A1}&archive={self.A2}&archive={self.A3}&archive=ghost-20261219T120000Z"
+        status, headers, body = self.get(f"/archives-bulk?{query}")
+        self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
+        self.assertTrue(headers["cookies"])
+        self.assertIn("Rehydrate 2 archives?", body.replace(self.A3, ""))  # one and two
+        self.assertIn('action="/bulk-restore"', body)
+        self.assertIn(f"{self.A3}: a persona named three already exists, so it was left out.", body)
+        self.assertIn("ghost-20261219T120000Z was not found, so it was left out.", body)
+        self.assertEqual(body.count('name="archive"'), 2)
+        self.assertNotIn('name="typed.', body)  # restore deletes nothing: no typed name
+        self.assertIn("Nothing is deleted", body)
+        self.assertEqual(self.writes(), [])
+        # Two selected archives of one persona are both listed with the reason and left out.
+        status, _, body = self.get(f"/archives-bulk?action=rehydrate&archive={self.A1}&archive=one-20261220T120000Z"
+                                   f"&archive={self.A2}")
+        self.assertEqual(status, 200)
+        self.assertIn("2 archives of one are selected and only one can come back", body)
+        self.assertEqual(body.count('name="archive"'), 1)
+        self.assertIn(f'value="{self.A2}"', body)
+        # Nothing eligible: a refusal page with no form.
+        status, _, body = self.get(f"/archives-bulk?action=rehydrate&archive={self.A3}")
+        self.assertEqual(status, 400)
+        self.assertNotIn('action="/bulk-restore"', body)
+        self.assertIn("No selected archive can take this action.", body)
+
+    def test_bulk_rehydrate_post_sends_one_validated_request(self):
+        self.bulk_archives_agent()
+        fields = [("archive", self.A1), ("archive", self.A2), ("confirm", "yes")]
+        status, headers, _ = self.post("/bulk-restore", fields)
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        self.assertEqual(self.writes(), [{"op": "restore_persona", "archives": [self.A1, self.A2], "client": "192.0.2.7"}])
+
+    def test_bulk_delete_archives_page_and_post(self):
+        self.bulk_archives_agent()
+        status, headers, body = self.get(f"/archives-bulk?action=delete&archive={self.A1}&archive={self.A2}")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["cookies"])
+        self.assertIn("Delete 2 archives permanently?", body)
+        self.assertIn('action="/bulk-delete-archives"', body)
+        for name in (self.A1, self.A2):
+            self.assertIn(f'name="typed.{name}"', body)
+        self.assertEqual(body.count('name="typed.'), 2)
+        self.assertIn("encrypted, so it is crypto-erased", body)
+        self.assertIn("not encrypted, so it is overwritten and removed", body)
+        self.assertIn("cannot be undone from the Pi", body)
+        self.assertIn("only crypto-erase is a guarantee", body)
+        self.assertNotIn('name="mode"', body)
+        self.assertEqual(self.writes(), [])
+        status, headers, _ = self.post("/bulk-delete-archives", self.archive_fields())
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        self.assertEqual(self.writes(), [{"op": "delete_persona", "archives": [self.A1, self.A2],
+                                          "confirm_archives": [self.A1, self.A2], "client": "192.0.2.7"}])
+
+    def test_bulk_delete_archives_one_mistyped_name_refuses_the_whole_batch(self):
+        self.bulk_archives_agent()
+        fields = self.archive_fields(typed=[(f"typed.{self.A1}", self.A1), (f"typed.{self.A2}", "twp-20261219T120000Z")])
+        status, _, body = self.post("/bulk-delete-archives", fields)
+        self.assertEqual(status, 400)
+        self.assertIn("nothing was deleted", body)
+        self.assertIn(f"Check: {self.A2}.", body)
+        self.assertNotIn("twp-", body)
+        self.assertIn('aria-invalid="true"', body)
+        self.assertEqual(self.writes(), [])
+        # A missing typed field, an empty one and a typed name for the other archive all refuse the batch.
+        for typed in ([(f"typed.{self.A1}", self.A1)], [(f"typed.{self.A1}", self.A1), (f"typed.{self.A2}", "")],
+                      [(f"typed.{self.A1}", self.A2), (f"typed.{self.A2}", self.A1)]):
+            self.assertEqual(self.post("/bulk-delete-archives", self.archive_fields(typed=typed))[0], 400)
+        self.assertEqual(self.writes(), [])
+
+    def test_bulk_archive_posts_refuse_hostile_duplicate_empty_oversize_and_extra_fields(self):
+        self.bulk_archives_agent()
+        too_many = [f"p{i}-20261219T120000Z" for i in range(21)]
+        bad_lists = [[self.A1, self.A1], [self.A1, "../" + self.A2], [self.A1, "hermes-20261219T120000Z"],
+                     [self.A1, "canvas-20261219T120000Z"], [self.A1, self.A2 + "/"], [self.A1, HOSTILE], [], too_many]
+        for path in ("/bulk-restore", "/bulk-delete-archives"):
+            for names in bad_lists:
+                typed = [(f"typed.{n}", n) for n in names] if path == "/bulk-delete-archives" else []
+                with self.subTest(path=path, names=names):
+                    self.assertEqual(self.post(path, [("archive", n) for n in names] + [("confirm", "yes")] + typed)[0], 400)
+            for extra in ([("mode", "secure")], [("mode", "")], [("secure", "true")], [("persona", "one")],
+                          [("confirm", "yes")], [("csrf", "x")]):
+                fields = self.archive_fields(extra=extra) if path == "/bulk-delete-archives" else \
+                    [("archive", self.A1), ("confirm", "yes")] + extra
+                self.assertIn(self.post(path, fields)[0], (400, 403), (path, extra))
+            self.assertEqual(self.post(path, [("archive", self.A1)])[0], 400)  # no confirm=yes
+        self.assertEqual(self.writes(), [])
+
+    def test_bulk_archive_confirmation_refuses_bad_queries(self):
+        self.bulk_archives_agent()
+        too_many = "&".join(f"archive=p{i}-20261219T120000Z" for i in range(21))
+        for query in ("", "action=rehydrate", "action=delete", "action=purge&archive=" + self.A1,
+                      f"action=delete&action=rehydrate&archive={self.A1}", f"action=delete&archive={self.A1}&archive={self.A1}",
+                      f"action=delete&archive=../{self.A1}", f"action=delete&archive={urllib.parse.quote(HOSTILE)}",
+                      f"action=delete&archive=hermes-20261219T120000Z", f"action=delete&{too_many}",
+                      f"action=delete&archive={self.A1}&mode=plain"):
+            with self.subTest(query=query):
+                status, _, body = self.get(f"/archives-bulk?{query}")
+                self.assertEqual(status, 400)
+                self.assertNotIn('action="/bulk-delete-archives"', body)
+                self.assertNotIn(HOSTILE, body)
+        self.assertEqual(self.writes(), [])
+
+    def test_bulk_archive_posts_refuse_cross_origin_and_csrf_before_the_agent(self):
+        self.bulk_archives_agent()
+        for path, fields in (("/bulk-restore", [("archive", self.A1), ("confirm", "yes")]),
+                             ("/bulk-delete-archives", self.archive_fields())):
+            self.assertEqual(self.post(path, fields, origin="https://evil.example")[0], 403)
+            self.assertEqual(self.post(path, fields, origin=None)[0], 403)
+            self.assertEqual(self.post(path, fields, token=None)[0], 403)
+            self.assertEqual(self.post(path, fields, token="x" * 43)[0], 403)
+        self.assertEqual(self.writes(), [])
+
+    def test_bulk_archive_agent_refusal_is_shown_not_followed(self):
+        self.bulk_archives_agent()
+        self.agent.replies["restore_persona"] = {"ok": False, "error": "conflict",
+                                                 "message": "A persona with that name already exists."}
+        status, headers, body = self.post("/bulk-restore", [("archive", self.A1), ("confirm", "yes")])
+        self.assertEqual(status, 409)
+        self.assertNotIn("Location", headers)
+        self.assertIn("A persona with that name already exists.", body)
+        self.agent.replies["restore_persona"] = {"ok": True, "result": {"job": "nope"}}
+        self.assertEqual(self.post("/bulk-restore", [("archive", self.A1), ("confirm", "yes")])[0], 502)
+
+    def archive_bulk_job(self, op, states, message):
+        step = "restore" if op == "restore_persona" else "delete"
+        self.agent.replies["job"] = {"ok": True, "result": {
+            "id": JOB, "op": op, "persona": None, "archives": [n for n, _ in states],
+            "state": "failed" if "failed" in [s for _, s in states] else "succeeded",
+            "created": "2026-12-21T10:00:00Z", "finished": "2026-12-21T10:01:00Z", "message": message,
+            "steps": [{"name": f"{n}/{step}", "state": s, "output": []} for n, s in states],
+            "results": [{"archive": n, "state": s} for n, s in states]}}
+
+    def test_bulk_archive_job_pages_show_each_archive_result(self):
+        self.archive_bulk_job("restore_persona", [(self.A1, "succeeded"), (self.A2, "failed")], "1 of 2 archives completed.")
+        status, _, body = self.get(f"/job?id={JOB}")
+        self.assertEqual(status, 200)
+        self.assertIn(f'<th scope="row">{self.A1}</th><td data-label="Result"><span class="badge ok">succeeded</span>', body)
+        self.assertIn(f'<th scope="row">{self.A2}</th><td data-label="Result"><span class="badge bad">failed</span>', body)
+        self.assertIn(f"{self.A2}: Move the archive", body.replace("Move the archive's data and declaration back and check the persona", "Move the archive"))
+        self.assertIn("Each rehydrated persona is back and <strong>disabled</strong>", body)
+        self.assertIn('href="/archives"', body)
+        self.archive_bulk_job("delete_persona", [(self.A1, "succeeded"), (self.A2, "succeeded")], "Completed.")
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn(f'<th scope="row">{self.A2}</th>', body)
+        self.assertIn("Nothing is left on the Pi to rehydrate.", body)
+        self.assertIn("only crypto-erase is a guarantee", body)
+        self.assertIn('href="/archives"', body)
+        self.assertNotIn("status", [r.get("op") for r in self.agent.requests])
+
+    def test_bulk_archive_job_page_escapes_hostile_results(self):
+        self.archive_bulk_job("delete_persona", [(HOSTILE, "<b>x</b>")], "x")
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertNotIn("<script>alert", body)
+        self.assertNotIn("<b>x</b>", body)
+
+    def test_archives_pages_have_no_inline_script_or_style(self):
+        self.bulk_archives_agent()
+        for path in ("/archives", f"/archives-bulk?action=rehydrate&archive={self.A1}",
+                     f"/archives-bulk?action=delete&archive={self.A1}"):
+            _, _, body = self.get(path)
+            lowered = body.lower()
+            self.assertNotIn("<style", lowered, path)
+            self.assertNotRegex(lowered, r"<script(?![^>]*\bsrc=)", path)
+            self.assertNotRegex(lowered, r"\sstyle\s*=", path)
+            self.assertNotRegex(lowered, r"\son[a-z]+\s*=", path)
+        self.assertIn('input[name=archive]', (HERE / "static" / "console.js").read_text())
 
     # restyle of the persona page and remaining pages (#442) --------------------
 

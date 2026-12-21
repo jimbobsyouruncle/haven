@@ -108,6 +108,13 @@ FORMS["/bulk-delete"] = ("delete_persona", frozenset({"csrf", "persona", "confir
 BULK_PATHS = ("/bulk-disable", "/bulk-archive", "/bulk-delete")
 BULK_ACTIONS = {"disable": "/bulk-disable", "archive": "/bulk-archive", "delete": "/bulk-delete"}
 BULK_TYPED = ("/bulk-archive", "/bulk-delete")
+# Bulk rehydrate and delete of archives (#506), posted only from the /archives-bulk confirmation page. The
+# archive field repeats; delete also sends one "typed.<archive>" field per archive. No mode (#505), no
+# password re-entry (#492).
+FORMS["/bulk-restore"] = ("restore_persona", frozenset({"csrf", "archive", "confirm"}))
+FORMS["/bulk-delete-archives"] = ("delete_persona", frozenset({"csrf", "archive", "confirm"}))
+ARCHIVE_BULK_PATHS = ("/bulk-restore", "/bulk-delete-archives")
+ARCHIVE_BULK_ACTIONS = {"rehydrate": "/bulk-restore", "delete": "/bulk-delete-archives"}
 # The agent's two sentences every delete page and job shows (ADR-0009 "Deleting a persona or an archive").
 DELETE_CAVEATS = ("<p><strong>Delete cannot be undone from the Pi.</strong> Backups still hold this data until "
                   "their retention expires, about six months. Removing it from backups is an owner step on the "
@@ -305,15 +312,15 @@ class BulkMismatch(FormError):
         self.wrong = wrong
 
 
-def bulk_names(values):
-    """The selected personas, each validated, once, 1 to MAX_BULK of them; or FormError."""
+def bulk_names(values, check=valid_persona, noun="persona"):
+    """The selected personas (or archives), each validated, once, 1 to MAX_BULK of them; or FormError."""
     if not values:
-        raise FormError("Select at least one persona.")
+        raise FormError(f"Select at least one {noun}.")
     if len(values) > MAX_BULK:
-        raise FormError(f"Select at most {MAX_BULK} personas at a time.")
-    names = [valid_persona(value) for value in values]
+        raise FormError(f"Select at most {MAX_BULK} {noun}s at a time.")
+    names = [check(value) for value in values]
     if len(set(names)) != len(names):
-        raise FormError("Each persona can be selected once.")
+        raise FormError(f"Each {noun} can be selected once.")
     return names
 
 
@@ -335,6 +342,25 @@ def build_bulk_request(path, fields):
             raise BulkMismatch(f"A typed name does not match its persona, so nothing was {done}. "
                                f"Check: {', '.join(wrong)}.", wrong)
         request["confirms"] = list(names)
+    return request
+
+
+def build_archive_bulk_request(path, fields):
+    """The agent request for a bulk rehydrate or archive delete (#506); or FormError (BulkMismatch for typed names)."""
+    names = bulk_names(fields.get("archive"), valid_archive, "archive")
+    typed = path == "/bulk-delete-archives"
+    if set(fields) - (FORMS[path][1] | ({f"typed.{name}" for name in names} if typed else set())):
+        raise FormError("The form has an unexpected field.")
+    if one(fields, "confirm") != "yes":
+        raise FormError("Confirm the change on its confirmation page.")
+    request = {"op": FORMS[path][0], "archives": names}
+    if typed:
+        # Never echo what was typed; name only the archives whose field is wrong. One wrong field refuses all.
+        wrong = [name for name in names if fields.get(f"typed.{name}") != [name]]
+        if wrong:
+            raise BulkMismatch("A typed name does not match its archive, so nothing was deleted. "
+                               f"Check: {', '.join(wrong)}.", wrong)
+        request["confirm_archives"] = list(names)
     return request
 
 
@@ -962,15 +988,26 @@ def render_archives(domain, archives, in_use, csrf, error=None, nav=()):
                              "already exists.</span>")
             else:
                 rehydrate = f'<a class="button" href="/restore?archive={e(urllib.parse.quote(name))}">Rehydrate</a>'
+            box = (f'<input type="checkbox" name="archive" value="{e(name)}" '
+                   f'aria-label="{e(f"Select {name}")}">')
             rows.append(
-                f'<tr><th scope="row">{e(item["persona"])}</th><td data-label="Archived">{e(item["archived"])}</td>'
+                f'<tr><td class="select">{box}</td><th scope="row">{e(item["persona"])}</th><td data-label="Archived">{e(item["archived"])}</td>'
                 f'<td data-label="Size">{e(human_size(item["size"]))}</td>'
                 f'<td data-label="Encrypted">{badge("encrypted", "ok") if item["encrypted"] else badge("not encrypted", "muted")}</td>'
                 f'<td data-label="Actions">{rehydrate} '
                 f'<a class="button danger" href="/delete-archive?archive={e(urllib.parse.quote(name))}">Delete permanently</a></td></tr>')
-        body = ('<table class="personas"><thead><tr><th scope="col">Persona</th><th scope="col">Archived</th>'
+        # A plain GET form to the confirmation page (#506): it works with JavaScript off. Script only
+        # counts the selection, enables the buttons and shows select all.
+        head = ('<th scope="col"><input type="checkbox" data-select-all hidden aria-label="Select all archives">'
+                '<span class="sr">Select</span></th>')
+        bar = ('<div class="bulkbar" role="group" aria-label="Actions for the selected archives">'
+               '<span data-selected-count aria-live="polite">Select archives, then choose an action.</span>'
+               '<button type="submit" name="action" value="rehydrate">Rehydrate</button>'
+               '<button type="submit" name="action" value="delete">Delete permanently</button></div>')
+        body = (f'<form method="get" action="/archives-bulk" data-bulk>{bar}'
+                f'<table class="personas"><thead><tr>{head}<th scope="col">Persona</th><th scope="col">Archived</th>'
                 '<th scope="col">Size</th><th scope="col">Encrypted</th><th scope="col">Actions</th></tr></thead>'
-                f'<tbody>{"".join(rows)}</tbody></table>')
+                f'<tbody>{"".join(rows)}</tbody></table></form>')
     return page(domain, "Haven admin: archived personas", (
         f'{banner}<p>An archive holds a persona\'s data and declaration, moved out of service and kept. '
         "Rehydrating brings it back <strong>disabled</strong>; re-enable it from its page to start its apps. "
@@ -990,6 +1027,57 @@ def render_restore_confirm(domain, archive, csrf, nav=()):
         f'<form method="post" action="/restore" class="card">{fields}'
         f'<button type="submit">Rehydrate {e(persona)}</button> <a href="/archives">Cancel</a></form>'),
         heading="Confirm", active="archives", personas=nav)
+
+
+def render_archive_bulk(domain, action, kept, notes, csrf, nav=(), error=None, wrong=()):
+    """GET /archives-bulk: the confirmation for a bulk rehydrate or delete of archives (#506).
+
+    `kept` are the archive entries still eligible. Rehydrate has one button and no typed name. Delete has
+    one typed field per archive and no mode: every delete is a secure delete (#505).
+    """
+    names = [entry["archive"] for entry in kept]
+    parts = [banner_html(error)]
+    if notes:
+        parts.append('<ul class="notes">' + "".join(f"<li>{e(note)}</li>" for note in notes) + "</ul>")
+    if not names:
+        parts.append('<p class="empty">No selected archive can take this action.</p>'
+                     '<p><a href="/archives">Back to Archived personas</a></p>')
+        return page(domain, "Haven admin: confirm", "".join(parts), heading="Confirm", active="archives", personas=nav)
+    count = f"{len(names)} archive{'s' if len(names) != 1 else ''}"
+    fields = hidden("csrf", csrf) + hidden("confirm", "yes") + "".join(hidden("archive", name) for name in names)
+    if action == "rehydrate":
+        items = "".join(f"<li>{e(entry['archive'])}</li>" for entry in kept)
+        parts.append(
+            f'<h2>{e(f"Rehydrate {count}?")}</h2><ul>{items}</ul><div class="callout">'
+            "<p>Each archive is renamed back into place, with its owners and modes kept, and its declaration "
+            "returns. Provisioning then checks the persona.</p>"
+            "<p>Each persona comes back <strong>disabled</strong>: no app runs until you re-enable it from its page. "
+            "<strong>Nothing is deleted</strong>, and a failure leaves that archive where it is so you can retry.</p>"
+            "<p>The batch runs as one job, one archive after another. An archive that fails does not stop the "
+            "others, and the job page shows each result.</p></div>"
+            f'<form method="post" action="/bulk-restore" class="panel">{fields}'
+            f'<button type="submit">{e(f"Rehydrate {count}")}</button> <a href="/archives">Cancel</a></form>')
+        return page(domain, "Haven admin: confirm", "".join(parts), heading="Confirm", active="archives", personas=nav)
+    inputs, items = [], []
+    for entry in kept:
+        name = entry["archive"]
+        bad = name in wrong
+        items.append(f"<li>{e(name)}: {e('encrypted, so it is crypto-erased' if entry['encrypted'] else 'not encrypted, so it is overwritten and removed')}</li>")
+        inputs.append(
+            f'<p><label for="typed-{e(name)}">{e(f"Type {name} to delete it")}</label>'
+            f'<input id="typed-{e(name)}" name="typed.{e(name)}" required maxlength="{len(name)}" autocomplete="off" '
+            f'autocapitalize="none" spellcheck="false" pattern="{e(name)}"'
+            f'{" aria-invalid=" + chr(34) + "true" + chr(34) if bad else ""}>'
+            f'{"<span class=" + chr(34) + "hint bad" + chr(34) + ">This name does not match.</span>" if bad else ""}</p>')
+    parts.append(
+        f'<h2>{e(f"Delete {count} permanently?")}</h2><div class="callout bad"><ul>{"".join(items)}</ul>'
+        "<p>Each archive's data, declaration and summary are deleted. None of them can be rehydrated afterwards.</p>"
+        f"{DELETE_EFFECT[None]}{DELETE_CAVEATS}"
+        "<p>The batch runs as one job, one archive after another. The whole batch is refused unless every "
+        "name matches. An archive that fails does not stop the others.</p></div>"
+        f'<form method="post" action="/bulk-delete-archives" class="panel">{fields}{"".join(inputs)}'
+        f'<p><button type="submit" class="danger">{e(f"Delete {count}")}</button> <a href="/archives">Cancel</a></p></form>')
+    return page(domain, "Haven admin: confirm", "".join(parts), heading="Confirm", active="archives", personas=nav)
 
 
 def encryption_view(result):
@@ -1317,21 +1405,22 @@ def step_label(name):
     """A step's label. A bulk job's steps are named <persona>/<step> (#478)."""
     if isinstance(name, str) and "/" in name:
         persona, _, step = name.partition("/")
-        if PERSONA_NAME.fullmatch(persona):
+        if PERSONA_NAME.fullmatch(persona) or ARCHIVE_NAME.fullmatch(persona):
             return f"{persona}: {STEP_LABELS.get(step, step)}"
     return STEP_LABELS.get(name, name)
 
 
 def render_results(job):
     """The per-persona results of a bulk job, or nothing."""
-    results = [r for r in job.get("results") or [] if isinstance(r, dict) and isinstance(r.get("persona"), str)
-               and PERSONA_NAME.fullmatch(r["persona"])]
+    # A bulk job has one result per persona, or per archive (#506); each name is checked again.
+    results = [(r.get("persona") or r.get("archive"), r) for r in job.get("results") or [] if isinstance(r, dict)]
+    results = [(n, r) for n, r in results if isinstance(n, str) and (PERSONA_NAME.fullmatch(n) or ARCHIVE_NAME.fullmatch(n))]
     if not results:
         return ""
-    rows = "".join(f'<tr><th scope="row">{e(r["persona"])}</th><td data-label="Result">'
+    rows = "".join(f'<tr><th scope="row">{e(n)}</th><td data-label="Result">'
                    f'{badge(r.get("state"), {"succeeded": "ok", "pending": "muted"}.get(r.get("state"), "bad"))}</td></tr>'
-                   for r in results)
-    return ('<table class="personas"><thead><tr><th scope="col">Persona</th><th scope="col">Result</th></tr></thead>'
+                   for n, r in results)
+    return ('<table class="personas"><thead><tr><th scope="col">Name</th><th scope="col">Result</th></tr></thead>'
             f'<tbody>{rows}</tbody></table>')
 
 
@@ -1385,6 +1474,10 @@ def render_job(domain, job, entry=None, error=None, nav=()):
                               "Something failed. Read the output above: a failed delete leaves the archive it made "
                               "(or the one you picked) in place, and running the delete again resumes it.") + '</p>'
                      f'{DELETE_CAVEATS}')
+    elif bulk and job.get("op") == "restore_persona" and state in ("succeeded", "failed"):
+        parts.append('<p>Each rehydrated persona is back and <strong>disabled</strong>: open its page and choose '
+                     '<strong>Re-enable</strong> to start its apps. An archive that failed was left in place; fix the '
+                     'cause and rehydrate it again: the restore resumes where it stopped.</p>')
     elif bulk and state in ("succeeded", "failed"):
         # One result per persona is listed above. Say what the batch did and did not do.
         if archived:
@@ -1435,6 +1528,8 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         back, label = "/archives", "Back to the console"
     if deleted and not persona:
         back, label = "/personas", "Back to the console"
+    if bulk and job.get("archives"):
+        back, label = "/archives", "Back to Archived personas"
     if encryption:
         back, label = "/encryption", "Back to Encryption"
     parts.append(f'<p><a href="{e(back)}">{e(label)}</a></p>')
@@ -2238,6 +2333,75 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.personas_page("The admin agent sent an invalid response.", 502)
         return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
 
+    def archive_bulk_page(self, action, names, error=None, status=200, wrong=()):
+        """The /archives-bulk confirmation for `names` (already validated), each re-checked against the agent.
+
+        Unknown archives are left out. For rehydrate so are archives whose persona name is in use and
+        every selected archive of a persona that has two or more, each with its reason.
+        """
+        try:
+            listing = {a["archive"]: a for a in archive_entries(self.agent({"op": "list_archives"}))}
+            in_use = {p.get("persona") for p in (self.agent({"op": "list"}) or {}).get("personas", [])
+                      if isinstance(p, dict)}
+        except AgentError as failure:
+            return self.archives(error=str(failure), status=failure.status)
+        except (AttributeError, TypeError):
+            return self.archives(error="The admin agent sent an invalid response.", status=502)
+        counts = {}
+        for name in names:
+            if name in listing:
+                counts[listing[name]["persona"]] = counts.get(listing[name]["persona"], 0) + 1
+        kept, notes = [], []
+        for name in names:
+            entry = listing.get(name)
+            if entry is None:
+                notes.append(f"{name} was not found, so it was left out.")
+            elif action == "rehydrate" and entry["persona"] in in_use:
+                notes.append(f"{name}: a persona named {entry['persona']} already exists, so it was left out.")
+            elif action == "rehydrate" and counts[entry["persona"]] > 1:
+                notes.append(f"{name}: {counts[entry['persona']]} archives of {entry['persona']} are selected and only one "
+                             "can come back, so they were left out. Rehydrate the one you want on its own.")
+            else:
+                kept.append(entry)
+        if not kept and status == 200:
+            status = 400
+        token, csrf_cookie = self.csrf()
+        return self.respond(status, render_archive_bulk(self.server.domain, action, kept, notes, token,
+                                                        self.nav_names(), error, wrong),
+                            "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
+
+    def archive_bulk_confirm(self, query):
+        """GET /archives-bulk?action=rehydrate|delete&archive=...: the confirmation page. Nothing changes."""
+        try:
+            params = urllib.parse.parse_qs(query, max_num_fields=MAX_BULK + 4, strict_parsing=bool(query))
+        except ValueError:
+            return self.archives(error=f"Select at most {MAX_BULK} archives at a time.", status=400)
+        actions = params.get("action") or []
+        try:
+            if set(params) - {"action", "archive"} or len(actions) != 1 or actions[0] not in ARCHIVE_BULK_ACTIONS:
+                raise FormError("Choose Rehydrate or Delete permanently on the Archived personas page.")
+            names = bulk_names(params.get("archive"), valid_archive, "archive")
+        except FormError as error:
+            return self.archives(error=str(error), status=400)
+        return self.archive_bulk_page(actions[0], names)
+
+    def archive_bulk_post(self, path, fields):
+        """POST /bulk-restore and /bulk-delete-archives, after the Origin and CSRF checks. One request, one job."""
+        action = "delete" if path == "/bulk-delete-archives" else "rehydrate"
+        try:
+            request = build_archive_bulk_request(path, fields)
+            result = self.agent(request)
+        except BulkMismatch as error:
+            return self.archive_bulk_page(action, list(fields.get("archive") or []), str(error), 400, error.wrong)
+        except FormError as error:
+            return self.archives(error=str(error), status=400)
+        except AgentError as failure:
+            return self.archives(error=str(failure), status=failure.status)
+        job_id = result.get("job") if isinstance(result, dict) else None
+        if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
+            return self.archives(error="The admin agent sent an invalid response.", status=502)
+        return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
+
     def confirm(self, path, query):
         """GET on a disable or archive path: the confirmation page, nothing changes."""
         params = urllib.parse.parse_qs(query, max_num_fields=4)
@@ -2292,6 +2456,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.confirm(parsed.path, parsed.query)
         if parsed.path == "/bulk":
             return self.bulk_confirm(parsed.query)
+        if parsed.path == "/archives-bulk":
+            return self.archive_bulk_confirm(parsed.query)
         if parsed.path in ("/", "/status") and not parsed.query:
             return self.status_page()
         if parsed.path == "/persona":
@@ -2365,7 +2531,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if failure:
             return self.respond(*failure)
         try:
-            fields = parse_form(body, 2 * MAX_BULK + 4 if path in BULK_PATHS else MAX_APPS + 8)
+            fields = parse_form(body, 2 * MAX_BULK + 4 if path in BULK_PATHS + ARCHIVE_BULK_PATHS else MAX_APPS + 8)
         except FormError as error:
             return self.respond(400, f"{error}\n")
         if not self.csrf_valid(fields):
@@ -2376,6 +2542,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.diagnostic()
         if path in BULK_PATHS:
             return self.bulk_post(path, fields)
+        if path in ARCHIVE_BULK_PATHS:
+            return self.archive_bulk_post(path, fields)
         requested = None
         try:
             if path == "/create" and not self.encryption_on():
