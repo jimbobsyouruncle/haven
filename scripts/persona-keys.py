@@ -19,6 +19,17 @@ Commands:
                        The key stays wrapped and is never deleted.
   restore PERSONA NAME Move archived/NAME.key back to PERSONA.key (persona-restore.sh).
                        Refuses if PERSONA already has a key file. Run unlock afterwards.
+  erase PERSONA DIR    Crypto-erase PERSONA (ADR-0011 "Delete"): remove its key for all
+                       users from the kernel, delete its key file, then remove the
+                       ciphertext tree DIR and run fstrim. DIR is an absolute
+                       .../PERSONA_data path with no symlink in it.
+  erase-archive NAME DIR
+                       The same for an archived persona: key archived/NAME.key, DIR
+                       is .../NAME/PERSONA_data. Exit 4 and nothing is touched if the
+                       persona is not encrypted (the shred fallback is the caller's).
+                       Both stop before deleting anything if the key is still busy
+                       and report what is left if a later step fails. Backups hold
+                       no key (ADR-0011): this never touches them.
 
 Unwrapped keys exist only in this process's memory and reach the kernel
 directly through FS_IOC_ADD_ENCRYPTION_KEY. They are never written to a file,
@@ -228,9 +239,9 @@ def write_key_file(persona, record):
     sync_store()
 
 
-def delete_key_file(persona):
+def delete_key_file(persona, path=None):
     try:
-        os.unlink(key_path(persona))
+        os.unlink(path or key_path(persona))
     except FileNotFoundError:
         return
     sync_store()
@@ -525,16 +536,152 @@ def restore(persona, name):
     return 0
 
 
+# --- Crypto-erase -----------------------------------------------------------
+
+ARCHIVE_NAME = re.compile(r'([a-z][a-z0-9-]{0,25})-[0-9]{8}T[0-9]{6}Z')
+MAX_DEPTH = 64
+
+
+def remove_tree(parent_fd, name, device, depth=0):
+    """Unlink name under parent_fd without following symlinks or crossing devices."""
+    if depth > MAX_DEPTH:
+        fail('The persona data tree is nested too deeply.')
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except OSError:
+        fail('A directory in the persona data tree could not be opened.')
+    try:
+        if os.fstat(fd).st_dev != device:
+            fail('The persona data tree crosses a mount point.')
+        with os.scandir(fd) as entries:
+            children = [(e.name, e.is_dir(follow_symlinks=False)) for e in entries]
+        for child, is_dir in children:
+            if is_dir:
+                remove_tree(fd, child, device, depth + 1)
+            else:
+                os.unlink(child, dir_fd=fd)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+
+def trim(mount):
+    try:
+        result = subprocess.run(['fstrim', '--', mount], stdin=subprocess.DEVNULL,
+                                capture_output=True, check=False, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def check_erase_path(path, parent_name, leaf):
+    """DIR must be absolute, symlink-free, named exactly as expected."""
+    if (not os.path.isabs(path) or os.path.normpath(path) != path
+            or os.path.basename(path) != leaf
+            or (parent_name and os.path.basename(os.path.dirname(path)) != parent_name)):
+        fail('The path is not the expected persona data directory.')
+    if os.path.realpath(os.path.dirname(path)) != os.path.dirname(path):
+        fail('The persona data path must not contain a symlink.')
+
+
+def crypto_erase(label, persona, path, key_file):
+    """Steps of ADR-0011 "Delete". Returns the exit status."""
+    parent = os.path.dirname(path)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        info = None
+    if info is not None and (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+                             or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o700):
+        fail('The persona data directory must be a root:root 0700 directory.')
+    if check_store():
+        record = read_record(key_file)
+    else:
+        record = None
+    identifier = get_policy(path) if info is not None else None
+    if record is not None:
+        stored = parse_record(record)[0]
+        if info is not None and identifier != stored:
+            fail('The persona key file and its data directory policy disagree.')
+        identifier = stored
+    elif info is not None and identifier is None:
+        print(f'persona={label} unencrypted')
+        return 4
+    if identifier is None:
+        print(f'persona={label} already-erased')
+        return 0
+    mount = mount_root(path if info is not None else parent)
+    left = []
+    # 1. Remove the key for all users. Nothing is deleted until it is ABSENT.
+    if key_status(identifier, mount) != KEY_STATUS_ABSENT:
+        remove_key(identifier, mount)
+        if key_status(identifier, mount) != KEY_STATUS_ABSENT:
+            fail('The persona key is still in use. Stop its users and retry. Nothing was deleted.')
+    # 2. Delete the key file and sync the store.
+    try:
+        delete_key_file(None, key_file)
+    except OSError:
+        fail('The key was removed from the kernel but its key file could not be deleted. '
+             'Left: key file, data directory (locked). Run erase again.')
+    # 3. Remove the ciphertext tree.
+    if info is not None:
+        try:
+            pfd = open_directory(parent)
+            try:
+                remove_tree(pfd, os.path.basename(path), os.lstat(parent).st_dev)
+            finally:
+                os.close(pfd)
+        except (KeyError_, OSError) as error:
+            detail = error if isinstance(error, KeyError_) else 'storage error'
+            fail(f'The key and key file are gone but the ciphertext tree was not fully removed '
+                 f'({detail}). Left: undecryptable data directory. Run erase again.')
+    trimmed = trim(mount)
+    if not trimmed:
+        left.append('fstrim failed: run fstrim on the data filesystem')
+    print(f'persona={label} erased trimmed={"yes" if trimmed else "no"}')
+    for item in left:
+        print(f'persona-keys: {item}', file=sys.stderr)
+    return 0
+
+
+def erase(persona, path):
+    check_name(persona)
+    check_erase_path(path, None, f'{persona}_data')
+    return crypto_erase(persona, persona, path, key_path(persona))
+
+
+def erase_archive(name, path):
+    match = ARCHIVE_NAME.fullmatch(name)
+    if not match:
+        fail('The archive name must be PERSONA-<UTC timestamp>.')
+    persona = match.group(1)
+    check_name(persona)
+    check_erase_path(path, name, f'{persona}_data')
+    if os.path.lexists(os.path.join(os.path.dirname(path), '.archiving')):
+        fail('The archive is still being written. Finish or resume the archive first.')
+    archived = os.path.join(STORE, 'archived')
+    if check_store():
+        try:
+            info = os.lstat(archived)
+        except FileNotFoundError:
+            info = None
+        if info is not None and (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+                                 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o700):
+            fail('The archived key directory must be a root:root 0700 directory.')
+    return crypto_erase(name, persona, path, os.path.join(archived, f'{name}.key'))
+
+
 def main(argv):
     if os.geteuid() != 0:
         fail('Run as root.')
     os.umask(0o077)
     commands = {'create': (create, 2), 'status': (status, 2),
                 'unlock': (unlock, 1), 'device': (device, 0), 'discard': (discard, 2), 'archive': (archive, 2),
-                'restore': (restore, 2)}
+                'restore': (restore, 2), 'erase': (erase, 2),
+                'erase-archive': (erase_archive, 2)}
     if len(argv) < 1 or argv[0] not in commands or len(argv) - 1 != commands[argv[0]][1]:
-        fail('Usage: persona-keys.py {create|status|discard} PERSONA DIR | '
-             'archive|restore PERSONA NAME | unlock DATA_DIR | device')
+        fail('Usage: persona-keys.py {create|status|discard|erase} PERSONA DIR | '
+             'erase-archive NAME DIR | archive|restore PERSONA NAME | unlock DATA_DIR | device')
     function, _ = commands[argv[0]]
     return function(*argv[1:]) or 0
 

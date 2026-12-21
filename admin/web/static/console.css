@@ -26,7 +26,7 @@ th,td{text-align:left;padding:.55rem .65rem;border-bottom:1px solid var(--line);
 tr.current th{border-left:3px solid var(--accent)}
 @media (max-width:40rem){thead{display:none}table,tbody,tr,th,td{display:block}
 tr{border-bottom:1px solid var(--line)}td{border:0;padding:.2rem .65rem}
-td::before{content:attr(data-label) ": ";color:var(--muted)}}
+td::before{content:attr(data-label) ": ";color:var(--muted)}td.select{display:none}}
 .panel{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.75rem;margin:0 0 .75rem}
 fieldset{border:1px solid var(--line);border-radius:.4rem;margin:.75rem 0;padding:.5rem .75rem}
 label{display:block;font-weight:600}.check{font-weight:400;padding:.35rem 0;min-height:2.25rem}

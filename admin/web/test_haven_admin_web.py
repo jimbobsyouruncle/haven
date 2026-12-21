@@ -169,61 +169,93 @@ class ConsoleTests(unittest.TestCase):
     def writes(self):
         return [r for r in self.agent.requests if r.get("op") in WRITES]
 
-    def persona_cookie(self, headers):
-        return [c for c in headers["cookies"] if c.startswith("haven_admin_persona=")]
-
     # rendering ------------------------------------------------------------
 
     def test_zero_personas(self):
         status, headers, body = self.get()
         self.assertEqual(status, 200)
         self.assertIn("No personas are declared yet", body)
-        self.assertIn("No persona to open yet", body)
-        self.assertEqual(self.persona_cookie(headers), [])
-        for link in ("https://example.test/", "https://hermes.example.test/", "https://canvas.example.test/",
-                     "https://status.example.test/status", "https://example.test/hub"):
-            self.assertIn(f'href="{link}"', body)
+        self.assertIn('<a href="/create">Create persona</a>', body)
+        self.assertNotIn("haven_admin_persona", "".join(headers["cookies"]))
+        _, _, hub = self.get("/hub")
+        self.assertIn("No personas yet", hub)
+        self.assertIn('<a href="/create">Create persona</a>', hub)
+        for link in ("https://example.test/", "https://hermes.example.test/", "https://canvas.example.test/"):
+            self.assertIn(f'href="{link}"', hub)
+        self.assertIn('<a href="/status">', hub)  # the console's own Status page, not status.<domain>
+        self.assertNotIn("status.example.test", hub)
+        self.assertNotIn("example.test/hub", hub)
 
-    def test_one_persona_assistant_files_link(self):
-        self.personas(persona("assistant"))
-        status, _, body = self.get()
-        self.assertEqual(status, 200)
-        # The only persona is chosen without a query; its FileBrowser opens in one click.
-        self.assertIn('href="https://assistant-files.example.test/"', body)
-        self.assertIn('data-probe="https://assistant-files.example.test/"', body)
-        self.assertIn('rel="noopener noreferrer"', body)
-        self.assertIn("<strong>hermes</strong>: no browser route", body)
-        self.assertIn("2/2 running", body)
-        self.assertIn("none since the agent started", body)
-        self.assertEqual(self.agent.requests, [{"op": "list"}, {"op": "catalog"}])
-
-    def test_several_personas_switch_and_remember(self):
+    def test_personas_table_links_each_name_to_its_page(self):
         self.personas(persona("assistant"), persona("research", apps=("hermes",), routes=("hermes",), internet=True,
                                                     last_apply={"op": "set_internet", "state": "failed",
                                                                 "finished": "2026-12-17T10:00:00Z"}),
                       persona("paused", apps=(), routes=()))
-        status, headers, body = self.get("/personas?persona=research")
+        status, _, body = self.get("/personas")
+        self.assertEqual(status, 200)
+        for name in ("assistant", "research", "paused"):
+            self.assertIn(f'<a href="/persona?name={name}">{name}</a>', body)
+        self.assertIn("set_internet failed at 2026-12-17T10:00:00Z", body)
+        self.assertIn("disabled", body)
+        # A first, empty column is kept for the checkboxes #478 adds.
+        self.assertEqual(body.count('<td class="select"></td>'), 3)
+        self.assertIn('<span class="sr">Select</span>', body)
+        # The table holds no app tiles, forms or create form.
+        for absent in ("assistant-files.example.test", 'action="/apps"', 'action="/create"'):
+            self.assertNotIn(absent, body)
+        self.assertEqual(self.agent.requests, [{"op": "list"}])
+
+    def test_one_persona_assistant_files_link(self):
+        self.personas(persona("assistant"))
+        status, _, body = self.get("/persona?name=assistant")
+        self.assertEqual(status, 200)
+        self.assertIn('href="https://assistant-files.example.test/"', body)
+        self.assertIn('data-probe="https://assistant-files.example.test/"', body)
+        self.assertIn('rel="noopener noreferrer"', body)
+        self.assertIn("<strong>hermes</strong>: no browser route", body)
+        self.assertIn("<h1>assistant</h1>", body)
+        self.assertNotIn('class="chips"', body)
+        self.assertEqual(self.agent.requests, [{"op": "list"}, {"op": "catalog"}])
+
+    def test_persona_page_shows_only_that_persona(self):
+        self.personas(persona("assistant"), persona("research", apps=("hermes",), routes=("hermes",), internet=True),
+                      persona("paused", apps=(), routes=()))
+        status, headers, body = self.get("/persona?name=research")
         self.assertEqual(status, 200)
         self.assertIn('href="https://research-hermes.example.test/"', body)
         self.assertNotIn("assistant-files.example.test", body)
-        self.assertIn("set_internet failed at 2026-12-17T10:00:00Z", body)
-        self.assertIn("disabled", body)
-        [cookie] = self.persona_cookie(headers)
-        self.assertTrue(cookie.startswith("haven_admin_persona=research;"))
-        for flag in ("Secure", "HttpOnly", "SameSite=Lax", "Path=/"):
-            self.assertIn(flag, cookie)
-        # The remembered persona is chosen on the next visit, without a new cookie.
-        _, headers, body = self.get("/personas", headers={"Cookie": "a=b; haven_admin_persona=research"})
-        self.assertIn('href="https://research-hermes.example.test/"', body)
-        self.assertEqual(self.persona_cookie(headers), [])
-        # Unknown, reserved or malformed choices fall back to the first persona.
-        for path, cookie in (("/personas?persona=nobody", ""), ("/personas", "haven_admin_persona=../x"),
-                             ("/personas?persona=%3Cb%3E", "haven_admin_persona=nobody")):
-            _, headers, body = self.get(path, headers={"Cookie": cookie})
-            self.assertIn("assistant-files.example.test", body)
-            self.assertEqual(self.persona_cookie(headers), [])
-        _, _, body = self.get("/personas?persona=paused")
+        self.assertIn('<a class="nav-link sub is-selected" href="/persona?name=research" aria-current="true">', body)
+        self.assertNotIn("haven_admin_persona", "".join(headers["cookies"]))  # the cookie is gone
+        _, _, body = self.get("/persona?name=paused")
         self.assertIn("This persona is disabled", body)
+        self.assertIn('action="/enable"', body)
+
+    def test_unknown_or_hostile_persona_name_is_a_not_found_page(self):
+        self.personas(persona("assistant"))
+        for query, want in (("name=nobody", 404), ("name=Assistant", 400), (f"name={urllib.parse.quote(HOSTILE)}", 400),
+                            ("", 400), ("name=", 400), ("name=assistant&name=assistant", 400), ("name=..%2Fx", 400),
+                            ("name=" + "a" * 27, 400), ("persona=assistant", 400)):
+            status, headers, body = self.get("/persona?" + query)
+            self.assertEqual(status, want, query)
+            self.assertNotIn("<script>alert", body)
+            self.assertNotIn("nobody", body)
+            self.assertIn('<p class="empty">', body, query)
+            self.assertNotIn('action="/apps"', body)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertIn("was not found", self.get("/persona?name=nobody")[2])
+        self.assertEqual(self.writes(), [])
+        # At most one list call per page load, and no catalog call without a known persona.
+        self.agent.requests.clear()
+        self.get("/persona?name=nobody")
+        self.assertEqual(self.agent.requests, [{"op": "list"}])
+
+    def test_persona_with_a_list_error_shows_it_without_forms(self):
+        self.personas({"persona": "broken", "error": HOSTILE})
+        status, _, body = self.get("/persona?name=broken")
+        self.assertEqual(status, 200)
+        self.assertIn("&lt;script&gt;", body)
+        self.assertNotIn("<script>alert", body)
+        self.assertNotIn('action="/apps"', body)
 
     def test_all_displayed_values_escaped(self):
         hostile = persona("assistant", apps=(HOSTILE, "files"), routes=("files",), backup=HOSTILE,
@@ -232,7 +264,7 @@ class ConsoleTests(unittest.TestCase):
         hostile["routes"].append({"app": HOSTILE, "host": "assistant-x"})
         hostile["routes"].append({"app": "web", "host": '"><img src=x onerror=alert(1)>'})
         self.personas(hostile, {"persona": HOSTILE, "error": HOSTILE}, {"persona": None, "error": HOSTILE})
-        _, _, body = self.get("/personas?persona=assistant")
+        _, _, body = self.get("/persona?name=assistant")
         self.assertNotIn("<script>alert", body)
         self.assertNotIn("<img", body)
         self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;", body)
@@ -259,7 +291,6 @@ class ConsoleTests(unittest.TestCase):
         status, _, body = self.get()
         self.assertEqual(status, 200)
         self.assertIn("The admin agent is not reachable.", body)
-        self.assertIn('href="https://hermes.example.test/"', body)
 
     # HTTP -----------------------------------------------------------------
 
@@ -334,7 +365,8 @@ class ConsoleTests(unittest.TestCase):
         self.agent.replies["job"] = {"ok": True, "result": {"op": "doctor", "state": "succeeded", "steps": [],
                                                            "persona": None, "result": DOCTOR_RESULT}}
         self.agent.replies["status"] = {"ok": True, "result": persona("research")}
-        pages = ["/", "/status", "/personas", "/personas?persona=lab", "/system", f"/job?id={JOB}", "/disable?persona=research",
+        pages = ["/", "/status", "/personas", "/persona?name=lab", "/persona?name=research", "/persona?name=nobody",
+                 "/persona", "/create", "/create?with=hermes", "/hub", "/system", f"/job?id={JOB}", "/disable?persona=research",
                  "/app-disable?persona=research&app=files", "/archive?persona=lab"]
         for path in pages:
             _, _, body = self.get(path)
@@ -358,9 +390,10 @@ class ConsoleTests(unittest.TestCase):
         return re.findall(r'<a class="nav-link[^"]*" href="([^"]*)" aria-current="page"', body)
 
     def test_every_page_renders_in_the_shell_with_one_current_item(self):
-        expected = {"/": "/status", "/status": "/status", "/personas": "/personas", "/personas?persona=lab": "/personas", "/system": "/system",
-                    f"/job?id={JOB}": "/personas?persona=research", "/disable?persona=research": "/personas?persona=research",
-                    "/archive?persona=lab": "/personas?persona=lab"}
+        expected = {"/": "/status", "/status": "/status", "/personas": "/personas", "/persona?name=lab": "/persona?name=lab",
+                    "/create": "/create", "/hub": "/hub", "/archives": "/archives", "/system": "/system",
+                    f"/job?id={JOB}": "/persona?name=research", "/disable?persona=research": "/persona?name=research",
+                    "/archive?persona=lab": "/persona?name=lab"}
         self.shell_pages()
         for path, want in expected.items():
             self.agent.replies["status"] = {"ok": True, "result": persona("lab", apps=()) if "lab" in path
@@ -370,11 +403,13 @@ class ConsoleTests(unittest.TestCase):
             for part in ('<nav id="nav" class="sidebar" aria-label="Console">', '<main id="content" tabindex="-1">',
                          'class="topbar"', 'class="page-header"', "admin.example.test"):
                 self.assertIn(part, body, (path, part))
-            for label in ("Status", "Personas", "Create persona", "Shared services", "System health"):
+            for label in ("Status", "Personas", "Create persona", "Archived personas", "Hub", "System health"):
                 self.assertIn(f"<span>{label}</span>", body, (path, label))
+            for gone in ("Shared services", "Dashboard"):
+                self.assertNotIn(f"<span>{gone}</span>", body, path)
             current = self.current_items(body)
             # A persona's pages mark that persona item (aria-current="true"), never a second "page" item.
-            self.assertEqual(current, [want] if want in ("/status", "/personas", "/system") else [], path)
+            self.assertEqual(current, [want] if not want.startswith("/persona?") else [], path)
         _, _, body = self.get("/system")
         self.assertEqual(self.current_items(body), ["/system"])
         _, _, body = self.get("/personas")
@@ -385,9 +420,9 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn("<span>Dashboard</span>", body)
         self.agent.replies["status"] = {"ok": True, "result": persona("lab", apps=())}
         _, _, body = self.get("/archive?persona=lab")
-        self.assertIn('href="/personas?persona=lab" aria-current="true"', body)
+        self.assertIn('href="/persona?name=lab" aria-current="true"', body)
         _, _, body = self.get(f"/job?id={JOB}")
-        self.assertIn('href="/personas?persona=research" aria-current="true"', body)
+        self.assertIn('href="/persona?name=research" aria-current="true"', body)
 
     def test_sidebar_has_one_item_per_persona_and_a_skip_link_first(self):
         self.shell_pages()
@@ -395,8 +430,8 @@ class ConsoleTests(unittest.TestCase):
             _, _, body = self.get(path)
             self.assertIn('class="nav-link sub', body)
             self.assertEqual(body.count('class="nav-link sub'), 2, path)
-            self.assertIn('href="/personas?persona=research"', body)
-            self.assertIn('href="/personas?persona=lab"', body)
+            self.assertIn('href="/persona?name=research"', body)
+            self.assertIn('href="/persona?name=lab"', body)
             first_link = body.index("<a ")
             self.assertTrue(body[first_link:].startswith('<a class="skip" href="#content">Skip to content</a>'), path)
             self.assertEqual(body.index('id="content"') > body.index('class="skip"'), True)
@@ -447,7 +482,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_forms_render_with_csrf_and_catalog(self):
         self.personas(persona("assistant"), persona("paused", apps=(), routes=()))
-        _, headers, body = self.get("/personas")
+        _, headers, body = self.get("/persona?name=assistant")
         [csrf] = [c for c in headers["cookies"] if c.startswith("__Host-haven_admin_csrf=")]
         token = csrf.split(";")[0].split("=", 1)[1]
         for flag in ("Path=/", "Secure", "HttpOnly", "SameSite=Strict"):
@@ -455,14 +490,17 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn("Domain=", csrf)
         self.assertRegex(token, r"^[A-Za-z0-9_-]{43}$")
         self.assertEqual(self.token_from(body), token)
-        # create, apps, internet, and "Enable sample-web" (the one app assistant lacks)
-        self.assertEqual(body.count(f'value="{token}"'), 6)
-        self.assertIn('action="/create"', body)
-        self.assertIn('pattern="[a-z][a-z0-9\\-]{0,25}"', body)
-        self.assertIn('data-reserved="backup canvas deploy hermes ollama webui"', body)
-        self.assertIn('data-taken="assistant paused"', body)
+        # apps, internet, "Enable sample-web" (the one app assistant lacks), and the two credential forms
+        self.assertEqual(body.count(f'value="{token}"'), 5)
+        self.assertNotIn('action="/create"', body)
+        _, _, create = self.get("/create", headers={"Cookie": f"__Host-haven_admin_csrf={TOKEN}"})
+        self.assertEqual(create.count(f'value="{TOKEN}"'), 1)
+        self.assertIn('action="/create"', create)
+        self.assertIn('pattern="[a-z][a-z0-9\\-]{0,25}"', create)
+        self.assertIn('data-reserved="backup canvas deploy hermes ollama webui"', create)
+        self.assertIn('data-taken="assistant paused"', create)
         for app in ("files", "hermes", "sample-web"):
-            self.assertIn(f'name="apps" value="{app}"', body)
+            self.assertIn(f'name="apps" value="{app}"', create)
         # The selected persona's change forms reflect its current state.
         self.assertIn("<h3>Change assistant</h3>", body)
         self.assertIn('name="apps" value="hermes" checked', body)
@@ -470,11 +508,11 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('name="internet" value="on"', body)
         self.assertIn("Turn internet on", body)
         # A valid token cookie is reused, not replaced.
-        _, headers, body = self.get("/personas", headers={"Cookie": f"__Host-haven_admin_csrf={TOKEN}"})
+        _, headers, body = self.get("/persona?name=assistant", headers={"Cookie": f"__Host-haven_admin_csrf={TOKEN}"})
         self.assertEqual([c for c in headers["cookies"] if "csrf" in c], [])
         self.assertEqual(self.token_from(body), TOKEN)
         # A disabled persona gets only the re-enable form, with no app ticked.
-        _, _, body = self.get("/personas?persona=paused")
+        _, _, body = self.get("/persona?name=paused")
         self.assertNotIn("<h3>Change paused</h3>", body)
         self.assertIn("<h3>Re-enable paused</h3>", body)
         self.assertIn('action="/enable"', body)
@@ -482,9 +520,11 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn('href="/disable?', body)
         # Without the catalog there is no form to send.
         self.agent.replies["catalog"] = {"ok": False, "error": "internal", "message": "no catalog"}
-        _, _, body = self.get("/personas")
-        self.assertNotIn('action="/create"', body)
+        _, _, body = self.get("/persona?name=assistant")
         self.assertNotIn('action="/apps"', body)
+        self.assertIn("catalog is not available", body)
+        _, _, body = self.get("/create")
+        self.assertNotIn('action="/create"', body)
         self.assertIn("catalog is not available", body)
 
     def test_csrf_and_origin_refused_before_the_agent(self):
@@ -599,7 +639,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_lifecycle_controls_render(self):
         self.lifecycle_agent()
-        _, _, body = self.get("/personas?persona=assistant")
+        _, _, body = self.get("/persona?name=assistant")
         self.assertIn('href="/disable?persona=assistant"', body)
         self.assertIn('href="/app-disable?persona=assistant&amp;app=files"', body)
         self.assertIn('href="/app-disable?persona=assistant&amp;app=hermes"', body)
@@ -890,7 +930,7 @@ class ConsoleTests(unittest.TestCase):
         self.personas(persona("test", apps=()))
         _, _, body = self.get(f"/job?id={JOB}")
         self.assertIn("test is back and <strong>disabled</strong>", body)
-        self.assertIn('href="/personas?persona=test"', body)
+        self.assertIn('href="/persona?name=test"', body)
         self.assertIn("Re-enable", body)
         self.assertIn("Move the archive&#x27;s data and declaration back", body)
         self.assertNotIn("status", [r["op"] for r in self.agent.requests])
@@ -906,10 +946,10 @@ class ConsoleTests(unittest.TestCase):
 
     def test_archive_offered_only_for_a_disabled_persona(self):
         self.lifecycle_agent()
-        _, _, body = self.get("/personas?persona=assistant")
+        _, _, body = self.get("/persona?name=assistant")
         self.assertNotIn("/archive?", body)
         self.lifecycle_agent(apps=())
-        _, _, body = self.get("/personas?persona=assistant")
+        _, _, body = self.get("/persona?name=assistant")
         self.assertIn('href="/archive?persona=assistant"', body)
         # The page links to the confirmation; it never posts an archive itself.
         self.assertNotIn('action="/archive"', body)
@@ -992,8 +1032,8 @@ class ConsoleTests(unittest.TestCase):
         self.credential_agent()
         self.lifecycle_agent(apps=())
         cases = (("/archive", self.ARCHIVE, "/archive?persona=assistant"),
-                 ("/credential-reveal", self.REVEAL, "/personas?persona=assistant"),
-                 ("/credential-reset", self.RESET, "/personas?persona=assistant"),
+                 ("/credential-reveal", self.REVEAL, "/persona?name=assistant"),
+                 ("/credential-reset", self.RESET, "/persona?name=assistant"),
                  ("/credential-set", self.SET, "/credential-set?persona=assistant"))
         for path, fields, back in cases:
             status, headers, body = self.post(path, fields, extra={"X-Haven-Reauth-Until": None})
@@ -1122,17 +1162,17 @@ class ConsoleTests(unittest.TestCase):
 
     def test_credential_buttons_only_for_a_persona_with_files(self):
         self.credential_agent()
-        _, _, body = self.get("/personas?persona=assistant")
+        _, _, body = self.get("/persona?name=assistant")
         self.assertIn('action="/credential-reveal"', body)
         self.assertIn('action="/credential-reset"', body)
         self.assertIn("Reveal password", body)
         self.assertIn("Reset password", body)
         self.assertNotIn(self.PW, body)
         self.credential_agent(apps=("hermes",))
-        _, _, body = self.get("/personas?persona=assistant")
+        _, _, body = self.get("/persona?name=assistant")
         self.assertNotIn("/credential-", body)
         self.credential_agent(apps=())
-        _, _, body = self.get("/personas?persona=assistant")
+        _, _, body = self.get("/persona?name=assistant")
         self.assertNotIn("/credential-", body)
 
     def test_credential_csrf_and_origin_refused_before_the_agent(self):
@@ -1196,7 +1236,7 @@ class ConsoleTests(unittest.TestCase):
             self.assertNotIn("<script", body.split("</head>")[1])
             self.assertNotIn(self.PW, "".join(headers.get("cookies", [])) + str(headers))
         # The password is in the response to the POST only: not in a later page or in the job view.
-        for later in ("/", "/personas?persona=assistant", "/system", f"/job?id={JOB}"):
+        for later in ("/", "/persona?name=assistant", "/system", f"/job?id={JOB}"):
             self.assertNotIn(self.PW, self.get(later)[2])
 
     def test_credential_value_is_escaped_and_checked(self):
@@ -1253,7 +1293,7 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(self.get("/credential-set?" + query)[0], 400, query)
         # Offered on the persona page and after an apply that left files enabled.
         self.credential_agent()
-        self.assertIn("/credential-set?persona=assistant", self.get("/personas?persona=assistant")[2])
+        self.assertIn("/credential-set?persona=assistant", self.get("/persona?name=assistant")[2])
         self.agent.replies["job"] = {"ok": True, "result": {"id": JOB, "op": "set_apps", "persona": "assistant",
                                      "state": "succeeded", "steps": [], "message": "Completed."}}
         self.assertIn("Set FileBrowser password", self.get(f"/job?id={JOB}")[2])
@@ -1380,7 +1420,7 @@ class ConsoleTests(unittest.TestCase):
     def test_archived_persona_leaves_the_dashboard(self):
         # After the job the agent no longer lists it; the old link falls back.
         self.personas(persona("other"))
-        _, _, body = self.get("/personas?persona=assistant")
+        _, _, body = self.get("/persona?name=assistant")
         self.assertNotIn(">assistant<", body)
 
     # Hermes and internet (#386) -----------------------------------------------
@@ -1393,7 +1433,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_hermes_preselected_defaults_internet_on_with_warning(self):
         self.personas(persona("assistant"))
-        _, _, body = self.get("/personas?with=hermes")
+        _, _, body = self.get("/create?with=hermes")
         form = self.create_section(body)
         self.assertIn('name="apps" value="hermes" checked', form)
         self.assertIn('name="internet" value="on" checked', form)
@@ -1404,7 +1444,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_other_creates_keep_internet_off(self):
         self.personas(persona("assistant"))
-        for path in ("/personas", "/personas?with=files", "/personas?with=nope", f"/personas?with={urllib.parse.quote(HOSTILE)}"):
+        for path in ("/create", "/create?with=files", "/create?with=nope", f"/create?with={urllib.parse.quote(HOSTILE)}"):
             _, _, body = self.get(path)
             form = self.create_section(body)
             self.assertIn('name="internet" value="off" checked', form, path)
@@ -1412,11 +1452,11 @@ class ConsoleTests(unittest.TestCase):
             self.assertNotIn('value="hermes" checked', form, path)
             self.assertIn("<p hidden", form, path)  # warning present for JavaScript, but hidden
             self.assertNotIn("<script>alert", body)
-        _, _, body = self.get("/personas?with=files")
+        _, _, body = self.get("/create?with=files")
         self.assertIn('name="apps" value="files" checked', self.create_section(body))
         # The no-JavaScript fallback names the warning for a ticked Hermes.
         self.assertIn(f"<noscript><p class=\"hint warn\">If you pick Hermes: {self.WARNING}", self.create_section(body))
-        self.assertIn('href="/personas?with=hermes#create"', body)
+        self.assertIn('href="/create?with=hermes"', body)
 
     def test_hermes_with_internet_off_is_accepted_and_warned_on_result(self):
         self.personas(persona("assistant"))
@@ -1440,13 +1480,13 @@ class ConsoleTests(unittest.TestCase):
 
     def test_persona_page_warns_beside_internet_button_only_with_hermes(self):
         self.personas(persona("assistant", internet=True))
-        _, _, body = self.get("/personas?persona=assistant")
+        _, _, body = self.get("/persona?name=assistant")
         form = body.split('action="/internet"')[1].split("</form>")[0]
         self.assertIn(self.WARNING, form)
         self.assertIn("Turn internet off", form)
         self.assertIn('name="internet" value="off"', form)
         self.personas(persona("assistant", apps=("files",), internet=True))
-        _, _, body = self.get("/personas?persona=assistant")
+        _, _, body = self.get("/persona?name=assistant")
         self.assertNotIn(self.WARNING, body.split('action="/internet"')[1].split("</form>")[0])
         # Turning internet off for Hermes is still allowed: the agent gets the unchanged request.
         self.agent.replies["set_internet"] = {"ok": True, "result": {"job": JOB}}
@@ -1485,7 +1525,9 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("<details open><summary>Output</summary><pre>&lt;script&gt;", body)
         self.assertNotIn("<script>alert", body)
         self.assertNotIn('http-equiv="refresh"', body)
-        self.assertIn('href="/personas?persona=research"', body)
+        self.assertIn('href="/create"', body)  # a failed create has no persona page yet
+        self.job("failed", [("reconcile", "failed", [])], op="set_apps")
+        self.assertIn('href="/persona?name=research"', self.get(f"/job?id={JOB}")[2])
 
     def test_job_success_shows_app_links(self):
         self.job("succeeded", [("provision", "succeeded", []), ("reconcile", "succeeded", []),
@@ -1496,6 +1538,36 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("Completed.", body)
         self.assertIn('href="https://research-files.example.test/"', body)
         self.assertEqual(self.agent.requests[-1], {"op": "status", "persona": "research"})
+
+    def test_create_job_links_to_the_new_persona_page(self):
+        self.job("succeeded", [("provision", "succeeded", [])], message="Completed.")
+        self.agent.replies["status"] = {"ok": True, "result": persona("research")}
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn('<a href="/persona?name=research">Open the research page</a>', body)
+        self.job("failed", [("provision", "failed", [])])
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn('<a href="/create">Back to Create persona</a>', body)
+
+    def test_a_failed_create_lands_on_the_create_page(self):
+        self.personas(persona("assistant"))
+        status, _, body = self.post("/create", [("persona", "Bad Name"), ("apps", "files"), ("internet", "off")])
+        self.assertEqual(status, 400)
+        self.assertIn('action="/create"', body)
+        self.assertIn("<h1>Create persona</h1>", body)
+        self.assertNotIn("<table", body)
+        self.agent.replies["create_persona"] = {"ok": False, "error": "conflict", "message": "exists"}
+        status, _, body = self.post("/create", [("persona", "fresh"), ("apps", "files"), ("internet", "off")])
+        self.assertIn('action="/create"', body)
+        self.assertIn('role="alert">', body)
+        self.assertEqual(self.writes()[-1]["op"], "create_persona")
+
+    def test_a_failed_change_lands_on_that_personas_page(self):
+        self.personas(persona("assistant"))
+        self.agent.replies["set_internet"] = {"ok": False, "error": "busy", "message": "Another job is running."}
+        status, _, body = self.post("/internet", [("persona", "assistant"), ("internet", "on")])
+        self.assertIn("<h1>assistant</h1>", body)
+        self.assertIn("Another job is running.", body)
+        self.assertIn('action="/apps"', body)
 
     def test_job_ids_are_checked(self):
         for path in ("/job", "/job?id=", "/job?id=../x", f"/job?id={JOB}&id={JOB}", f"/job?id={JOB.upper()}",
@@ -1802,18 +1874,82 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.writes(), [])
         self.assertTrue(set(self.agent_ops()) <= {"list", "deploy_status", "backup_status"})
 
-    def test_old_dashboard_bookmarks_and_the_personas_page(self):
+    def test_old_dashboard_bookmarks_redirect_to_the_new_pages(self):
         self.personas(persona("assistant"))
-        status, headers, _ = self.get("/?persona=assistant&with=hermes")
-        self.assertEqual((status, headers["Location"]), (303, "/personas?persona=assistant&with=hermes"))
+        for path, want in (("/?persona=assistant", "/persona?name=assistant"),
+                           ("/?persona=assistant&with=hermes", "/persona?name=assistant"),
+                           ("/?with=hermes", "/create?with=hermes"),
+                           ("/personas?persona=assistant", "/persona?name=assistant"),
+                           ("/personas?with=hermes", "/create?with=hermes"),
+                           ("/personas?with=hermes#create", "/create?with=hermes"),
+                           ("/?persona=nobody", "/persona?name=nobody"),  # the persona page says "not found"
+                           (f"/?persona={urllib.parse.quote(HOSTILE)}", "/personas"),
+                           (f"/?with={urllib.parse.quote(HOSTILE)}", "/personas"),
+                           ("/?persona=a&persona=b", "/personas"), ("/?other=1", "/personas")):
+            status, headers, body = self.get(path)
+            self.assertEqual((status, headers["Location"]), (303, want), path)
+            self.assertNotIn("<script>", body)
+        self.assertEqual(self.agent.requests, [])
         self.assertEqual(self.status.requests, [])
+
+    def test_personas_page_is_only_the_table(self):
+        self.personas(persona("assistant"))
         status, _, body = self.get("/personas")
         self.assertEqual(status, 200)
-        for part in ("Open a persona's apps", ">Personas</h2>", ">Create a persona</h2>", ">Shared Haven services</h2>"):
-            self.assertIn(part, body)
+        for gone in ("Open a persona's apps", "Create a persona", "Shared Haven services", 'class="chips"',
+                     'id="create"', 'id="shared"', 'id="personas"'):
+            self.assertNotIn(gone, body)
         self.assertEqual(self.status.requests, [])
         self.assertEqual(self.get("/dashboard")[0], 404)
         self.assertEqual(self.get("/status/api")[0], 404)  # the console never proxies the service's own paths
+
+    def test_create_page_shows_only_the_form(self):
+        self.personas(persona("assistant"))
+        status, _, body = self.get("/create")
+        self.assertEqual(status, 200)
+        self.assertIn('action="/create"', body)
+        self.assertIn('data-taken="assistant"', body)
+        for gone in ("<table", 'class="tiles"', 'action="/apps"', "Shared services</h2>"):
+            self.assertNotIn(gone, body)
+        self.assertIn("<noscript>", body)  # the Hermes note also works with JavaScript off
+        self.assertEqual(self.current_items(body), ["/create"])
+        self.assertEqual(self.agent.requests, [{"op": "list"}, {"op": "catalog"}])
+
+    def test_hub_lists_shared_services_and_each_personas_apps(self):
+        self.personas(persona("assistant"), persona("paused", apps=(), routes=()),
+                      {"persona": "broken", "error": HOSTILE}, {"persona": HOSTILE, "apps": ["files"]},
+                      persona("research", apps=("hermes",), routes=("hermes",)))
+        status, headers, body = self.get("/hub")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(self.agent.requests, [{"op": "list"}])  # one list call
+        self.assertIn("<h2 id=\"hub-shared\">Shared services</h2>", body)
+        for link in ("https://example.test/", "https://hermes.example.test/", "https://canvas.example.test/"):
+            self.assertIn(f'href="{link}"', body)
+        self.assertIn('href="https://assistant-files.example.test/"', body)
+        self.assertIn('href="https://research-hermes.example.test/"', body)
+        self.assertIn("container <span", body)
+        self.assertIn("disabled, no apps running", body)
+        self.assertIn('<a href="/persona?name=paused">Open paused</a>', body)
+        self.assertEqual(self.current_items(body), ["/hub"])
+        # Invalid or errored entries are skipped, not echoed.
+        for absent in ("broken", "<script>", "&lt;script", "alert"):
+            self.assertNotIn(absent, body)
+
+    def test_hub_without_the_agent_still_shows_shared_services(self):
+        self.agent.reply = {"ok": False, "error": "unsafe", "message": HOSTILE}
+        status, _, body = self.get("/hub")
+        self.assertEqual(status, 200)
+        self.assertIn('role="alert">&lt;script&gt;', body)
+        self.assertIn('href="https://hermes.example.test/"', body)
+        self.assertNotIn("<script>alert", body)
+
+    def test_new_pages_are_get_only_and_not_post_routes(self):
+        for path in ("/persona", "/hub", "/personas", "/create/"):
+            self.assertEqual(self.post(path, [("persona", "research")])[0], 404, path)
+        self.assertEqual(self.get("/persona", "PUT")[0], 405)
+        self.assertEqual(self.get("/hub", "HEAD")[0], 200)
+        self.assertEqual(self.writes(), [])
 
     # diagnostic download (#440) ------------------------------------------------
 
@@ -1916,7 +2052,7 @@ class ConsoleTests(unittest.TestCase):
         port = self.serve("127.0.0.1")
         status, body, _ = self.raw(port, "GET", "/personas")
         self.assertEqual(status, 200)
-        self.assertIn("Create a persona", body)
+        self.assertIn("No personas are declared yet", body)
         self.assertEqual(self.raw(port, "GET", "/healthz")[0], 200)
         self.assertEqual(self.raw(port, "POST", "/diagnostic", {"Content-Type": "application/x-www-form-urlencoded",
                                                                  "Origin": ORIGIN, "Cookie": f"__Host-haven_admin_csrf={TOKEN}"},
@@ -1951,7 +2087,7 @@ class ConfigTests(unittest.TestCase):
             web.config({"TLS_DOMAIN": "example.test", "HAVEN_ADMIN_SOCKET": "agent.sock"})
 
     def test_render_needs_no_agent(self):
-        page = web.render_page(DOMAIN, [], None, error=None)
+        page = web.render_personas(DOMAIN, [], error=None)
         self.assertIn("No personas are declared yet", page)
 
 
