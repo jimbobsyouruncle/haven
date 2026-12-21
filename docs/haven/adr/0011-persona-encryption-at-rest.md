@@ -312,15 +312,22 @@ The lane A part of step 1 (issue #415) adds:
   marker keeps today's behaviour (apps start on deploy only). Dropping that
   condition to start persona apps at every boot is a separate owner decision.
 - `install.sh` stops with a clear message when the marker or the key store
-  exists and `python3-cryptography` is not importable. Installing the package
-  stays an operator step (`sudo apt-get install -y python3-cryptography`, in
-  the same dependency hint as the other host packages). Hosts without the
-  marker and key store need no new package.
+  exists and `python3-cryptography` is not importable. Hosts without the
+  marker and key store are unchanged.
 - `persona-keys.py device`, which prints only `programmed` or fails, and the
   doctor reporting: per declared persona `encrypted` or `unencrypted`, a
   failure for a locked persona, a disagreeing key file and policy, a missing
   or all-zero device key, a malformed marker, or a boot unit that is not
   enabled while the marker exists. Without the marker it is information only.
+
+Issue #489 changes that: the deploy path now installs `python3-cryptography`
+(and `rpi-eeprom`, which provides `rpi-otp-private-key`, on a Pi 5 that lacks
+it) with `apt-get install -y --no-install-recommends`, as root and never with
+sudo. A failed install only warns while no marker or key store exists, so the
+operator step for the package is gone. Install output and doctor list the host
+steps that remain, in order. `tune2fs -O encrypt`, programming the OTP key and
+creating the marker are still never run by a script, the deploy path or the
+admin agent.
 
 Create the host marker only after the package, both units and a clean doctor
 run are in place. CI proves the behaviour on amd64 with equal block and page

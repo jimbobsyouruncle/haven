@@ -242,6 +242,15 @@ case "$cmd" in
   *) exit 0 ;;
 esac
 EOF
+# apt-get: record argv, fail on demand, and on success create the flag file
+# the python3 wrappers read, so a "package install" can change the answer.
+cat > "$BIN/apt-get" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${APT_ARGV_LOG:-/dev/null}"
+(( ${APT_RC:-0} == 0 )) || exit "$APT_RC"
+[[ -n "${APT_FLAG:-}" ]] && : > "$APT_FLAG"
+exit 0
+EOF
 chmod +x "$BIN"/*
 
 # Root variant: only `id` differs, so it must win on PATH ahead of $BIN.
@@ -1155,6 +1164,101 @@ else
     run_install ok "$WORK/pb-noflag.log" "$SYSD" "$INSTALL_ARGV" "$BIN_NOCRYPTO:$ROOT_PATH" || rc=$?
   check "marker override without the test flag is ignored" "0" "$rc"
 fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "== the deploy path installs the persona encryption packages (ADR-0011, #489) =="
+APT_ARGV="$WORK/apt.argv"; APT_FLAG_FILE="$WORK/apt.flag"
+BIN_PY="$WORK/bin-py"; BIN_PYOK="$WORK/bin-pyok"; BIN_OTP="$WORK/bin-otp"
+mkdir -p "$BIN_PY" "$BIN_PYOK" "$BIN_OTP"
+# import works only after the apt-get stub ran
+cat > "$BIN_PY/python3" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in *"import cryptography"*) [[ -e "$APT_FLAG" ]] && exit 0; exit 1 ;; esac
+exec /usr/bin/python3 "$@"
+EOF
+cat > "$BIN_PYOK/python3" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in *"import cryptography"*) exit 0 ;; esac
+exec /usr/bin/python3 "$@"
+EOF
+printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN_OTP/rpi-otp-private-key"
+chmod +x "$BIN_PY/python3" "$BIN_PYOK/python3" "$BIN_OTP/rpi-otp-private-key"
+printf 'Raspberry Pi 5 Model B Rev 1.0\0' > "$WORK/model-pi5"
+printf 'Raspberry Pi 4 Model B Rev 1.5\0' > "$WORK/model-pi4"
+EMARK="$WORK/no-marker"
+# enc_install <tag> <path>: one install run with the persona fixtures exported.
+# Sets ENC_RC and ENC_LOG. APT_RC, ENC_MODEL and EMARK are read from the caller.
+enc_install() {
+  ENC_LOG="$WORK/enc-$1.log"
+  rm -f "$APT_FLAG_FILE" "$ENC_LOG"; : > "$APT_ARGV"; : > "$INSTALL_LOG"
+  export APT_ARGV_LOG="$APT_ARGV" APT_FLAG="$APT_FLAG_FILE" APT_RC="${APT_RC:-0}" \
+         HAVEN_PERSONA_ENCRYPTION_TEST=1 HAVEN_PERSONA_ENCRYPTION="$EMARK" \
+         HAVEN_PERSONA_KEYS="$WORK/no-keys" HAVEN_PI_MODEL_FILE="${ENC_MODEL:-$WORK/model-pi4}"
+  ENC_RC=0
+  run_install ok "$ENC_LOG" "$SYSD" "$INSTALL_ARGV" "$2" || ENC_RC=$?
+  unset APT_ARGV_LOG APT_FLAG APT_RC HAVEN_PERSONA_ENCRYPTION_TEST HAVEN_PERSONA_ENCRYPTION \
+        HAVEN_PERSONA_KEYS HAVEN_PI_MODEL_FILE
+}
+APT_PKG='install -y --no-install-recommends python3-cryptography'
+
+# Fresh host, no marker: the package is installed (exactly this command).
+APT_RC=0 enc_install fresh "$BIN_PY:$ROOT_PATH"
+check "fresh host: install exits 0" "0" "$ENC_RC"
+check "fresh host: apt-get ran once with the pinned arguments" "$APT_PKG" "$(cat "$APT_ARGV")"
+if grep -q 'EVENT .*event=persona_package_installed .*python3-cryptography' "$INSTALL_LOG"; then ok "install logged"; else bad "install not logged"; fi
+if grep -q 'tune2fs\|otp' "$APT_ARGV"; then bad "apt-get was asked for more than the package"; else ok "no other package requested"; fi
+
+# Already installed: apt-get is not called; a second run changes nothing.
+APT_RC=0 enc_install present "$BIN_PYOK:$ROOT_PATH"
+check "already installed: exits 0" "0" "$ENC_RC"
+check "already installed: apt-get not called" "0" "$(wc -l < "$APT_ARGV" | tr -d ' ')"
+
+# Non-encryption host where the install fails: warn and continue.
+APT_RC=100 enc_install aptfail "$BIN_PY:$ROOT_PATH"
+check "no marker, apt-get fails: install still exits 0" "0" "$ENC_RC"
+if grep -q 'Could not install python3-cryptography' "$ENC_LOG"; then ok "a warning names the package"; else bad "no warning"; fi
+if grep -q 'EVENT .*event=persona_package_failed' "$INSTALL_LOG"; then ok "failure logged"; else bad "failure not logged"; fi
+
+# Not root: nothing is installed and no sudo is used, install exits 0.
+APT_RC=0 enc_install nonroot "$BIN_PY:$BIN:$PATH"
+check "non-root: install exits 0" "0" "$ENC_RC"
+check "non-root: apt-get not called" "0" "$(wc -l < "$APT_ARGV" | tr -d ' ')"
+
+# Encryption in use (marker): a failed install stops, a good one continues.
+: > "$WORK/enc-marker"
+EMARK="$WORK/enc-marker"
+APT_RC=100 enc_install inuse-fail "$BIN_PY:$ROOT_PATH"
+check "marker present, apt-get fails: install stops" "1" "$ENC_RC"
+if grep -q 'python3-cryptography is missing' "$ENC_LOG"; then ok "the stop names the package"; else bad "stop does not name the package"; fi
+APT_RC=0 enc_install inuse-ok "$BIN_PY:$ROOT_PATH"
+check "marker present, apt-get installs it: install continues" "0" "$ENC_RC"
+if grep -q 'Persona encryption (optional' "$ENC_LOG"; then bad "owner-step report printed with the marker present"; else ok "no owner-step report once the marker exists"; fi
+EMARK="$WORK/no-marker"
+
+# Pi 5: rpi-eeprom is installed when the OTP reader is missing; other hardware
+# and a present reader are skipped; a failure only warns.
+ENC_MODEL="$WORK/model-pi5" APT_RC=0 enc_install pi5 "$BIN_PYOK:$ROOT_PATH"
+check "Pi 5 without rpi-otp-private-key: rpi-eeprom requested" "install -y --no-install-recommends rpi-eeprom" "$(cat "$APT_ARGV")"
+ENC_MODEL="$WORK/model-pi5" APT_RC=100 enc_install pi5-fail "$BIN_PYOK:$ROOT_PATH"
+check "Pi 5, apt-get fails: install exits 0" "0" "$ENC_RC"
+if grep -q 'Could not install rpi-otp-private-key' "$ENC_LOG"; then ok "Pi 5 failure warns"; else bad "no Pi 5 warning"; fi
+ENC_MODEL="$WORK/model-pi5" APT_RC=0 enc_install pi5-have "$BIN_OTP:$BIN_PYOK:$ROOT_PATH"
+check "Pi 5 with the reader present: nothing requested" "0" "$(wc -l < "$APT_ARGV" | tr -d ' ')"
+ENC_MODEL="$WORK/model-pi4" APT_RC=0 enc_install pi4 "$BIN_PYOK:$ROOT_PATH"
+check "other hardware: nothing requested" "0" "$(wc -l < "$APT_ARGV" | tr -d ' ')"
+
+# The owner-step report: printed without the marker, lists the steps that no
+# script performs, in order, and the install never runs them.
+APT_RC=0 enc_install report "$BIN_PYOK:$ROOT_PATH"
+for needle in 'Persona encryption (optional' 'tune2fs -O encrypt' 'Program the Pi 5 OTP key' 'Create the marker /etc/haven/persona-encryption' 'Scratch Pi 5 test'; do
+  if grep -qF "$needle" "$ENC_LOG"; then ok "report lists: $needle"; else bad "report is missing: $needle"; fi
+done
+if [[ "$(grep -nF 'tune2fs -O encrypt' "$ENC_LOG" | head -1 | cut -d: -f1)" -lt "$(grep -nF 'Program the Pi 5 OTP key' "$ENC_LOG" | head -1 | cut -d: -f1)" ]]; then ok "report keeps ADR-0011 order"; else bad "report order"; fi
+if grep -Eq '(^|[[:space:]])(tune2fs|rpi-otp-private-key)([[:space:]]|$)' "$INSTALL_ARGV" "$APT_ARGV"; then bad "install ran an owner step"; else ok "install ran no owner step"; fi
+# Idempotent: the same install again gives the same result.
+APT_RC=0 enc_install report2 "$BIN_PYOK:$ROOT_PATH"
+check "second run exits 0" "0" "$ENC_RC"
 
 # ---------------------------------------------------------------------------
 echo

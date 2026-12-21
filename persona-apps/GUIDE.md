@@ -490,6 +490,15 @@ With persona encryption enabled (the `/etc/haven/persona-encryption` marker,
 ADR-0011) the boot units unlock encrypted personas and start the declared apps
 after a reboot with no owner action.
 
+Each deploy installs what encryption needs and a script may install:
+`python3-cryptography` (and `rpi-eeprom` on a Pi 5) and both boot units.
+Until the marker exists, the install output and `sudo ./doctor.sh` list what
+is left, in order: the scratch Pi 5 test and the backup checks on real
+hardware, `tune2fs -O encrypt` on the unmounted data filesystem, programming
+the Pi 5 OTP key (it cannot be undone), then creating the marker. No script,
+deploy or the admin agent runs these. Doctor says "Ready: create the marker"
+once the first steps it can check are done.
+
 ## Limitations
 
 - Each routed app has one browser port behind the shared Haven login. A
