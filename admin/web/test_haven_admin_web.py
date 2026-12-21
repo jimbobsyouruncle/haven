@@ -2747,6 +2747,93 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("form[data-bulk]", script)
         self.assertNotIn("innerHTML", script)
 
+    # restyle of the persona page and remaining pages (#442) --------------------
+
+    def test_persona_page_has_app_card_change_card_and_a_danger_zone(self):
+        self.bulk_agent()
+        _, _, body = self.get("/persona?name=live")  # enabled
+        self.assertIn('<section class="card" aria-labelledby="p-apps"><h2 id="p-apps">Apps</h2>', body)
+        self.assertIn('data-probe="', body)
+        self.assertIn("<h3>Change live</h3>", body)
+        zone = body[body.index('<section class="card danger-zone"'):]
+        self.assertIn('<h2 id="p-danger">Danger zone</h2>', zone)
+        for label in ("Disable persona", "Delete persona"):
+            self.assertIn(f">{label}</a>", zone)  # distinct by label (and a CSS glyph), not colour alone
+        self.assertNotIn("Apply apps", zone)
+        self.assertNotIn("Turn internet", zone)
+        self.assertIn('class="button danger"', zone)
+        _, _, body = self.get("/persona?name=one")  # disabled
+        zone = body[body.index('<section class="card danger-zone"'):]
+        self.assertIn(">Archive persona</a>", zone)
+        self.assertIn(">Delete persona</a>", zone)
+        self.assertNotIn("Re-enable persona", zone)
+        self.assertEqual(self.writes(), [])
+
+    def test_the_hermes_internet_warning_is_a_callout(self):
+        self.personas(persona("lab", apps=("hermes",), internet=False))
+        _, _, body = self.get("/persona?name=lab")
+        self.assertIn('<p class="callout warn" role="note" data-hermes-warning>', body)
+
+    def test_confirmation_pages_are_callouts_and_keep_their_forms(self):
+        self.bulk_agent()
+        self.agent.replies["status"] = {"ok": True, "result": persona("one", apps=())}
+        cookie = {"Cookie": f"__Host-haven_admin_csrf={TOKEN}"}
+        _, _, body = self.get("/archive?persona=one", headers=cookie)
+        self.assertIn('<div class="callout warn">', body)
+        self.assertIn('name="typed"', body)
+        self.assertIn('class="card"', body)
+        self.agent.replies["status"] = {"ok": True, "result": persona("live")}
+        _, _, body = self.get("/disable?persona=live", headers=cookie)
+        self.assertIn('<div class="callout warn">', body)
+        self.assertIn('action="/disable"', body)
+        self.agent.replies["status"] = {"ok": True, "result": persona("one", apps=())}
+        _, _, body = self.get("/delete?persona=one", headers=cookie)
+        self.assertIn('<div class="callout bad">', body)
+        self.assertIn('name="typed"', body)
+        self.assertIn('class="danger"', body)
+        self.assertEqual(self.writes(), [])
+
+    def test_job_page_is_a_step_timeline_with_a_state_icon_per_step(self):
+        self.job("failed", [("provision", "succeeded", []), ("reconcile", "failed", [HOSTILE]),
+                            ("routes", "pending", []), ("verify", "running", [])],
+                 message="A step failed.")
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn('<ol class="steps timeline"', body)
+        self.assertEqual(body.count('<li class="step '), 4)
+        for tone in ("ok", "bad", "muted", "warn"):
+            self.assertIn(f'<span class="step-icon {tone}"><svg', body)
+        self.assertIn("Failed at step:", body)
+        self.assertNotIn("<script>alert", body)
+
+    def test_system_page_widgets_and_doctor_results_are_cards_and_callouts(self):
+        self.agent.reply = {"ok": True, "result": {"personas": []}}
+        _, _, body = self.get("/system")
+        self.assertEqual(body.count('<section class="card"'), 3)
+        self.assertIn('<h2 id="deploy">Latest deploy</h2>', body)
+        self.assertIn('action="/doctor"', body)
+        self.doctor_job()
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn('<details class="callout bad doctor-fail" open>', body)
+        self.assertIn('<details class="callout warn doctor-warn" open>', body)
+        self.assertIn('<details class="callout ok doctor-pass">', body)
+        self.assertNotIn("<script>alert", body)
+
+    def test_restyled_pages_escape_hostile_names_and_stay_csp_clean(self):
+        hostile = '"><script>alert(1)</script>'
+        for page in (web.render_persona(DOMAIN, hostile, [persona("research")]),
+                     web.render_delete_confirm(DOMAIN, "research", True, TOKEN, nav=("research",)),
+                     web.render_confirm(DOMAIN, "/archive", "research", None, TOKEN, nav=("research",)),
+                     web.render_confirm(DOMAIN, "/disable", "research", None, TOKEN, nav=("research",)),
+                     web.render_system(DOMAIN, {"state": "failed", "commit": HOSTILE, "time": HOSTILE},
+                                       {"state": "ok", "last_success": HOSTILE}, TOKEN, nav=("research",)),
+                     web.render_create(DOMAIN, [persona("research")], catalog={"files": True}, csrf=TOKEN)):
+            lowered = page.lower()
+            self.assertNotIn("<script>alert", lowered)
+            self.assertNotRegex(lowered, r"<script(?![^>]*\bsrc=)")
+            self.assertNotIn("<style", lowered)
+            self.assertNotRegex(lowered, r"\sstyle\s*=")
+        self.assertIn("&lt;script&gt;", web.render_system(DOMAIN, {"state": "failed", "time": HOSTILE}, None, TOKEN))
+
 
 class ConfigTests(unittest.TestCase):
     def test_config_validation(self):
@@ -2764,6 +2851,7 @@ class ConfigTests(unittest.TestCase):
     def test_render_needs_no_agent(self):
         page = web.render_personas(DOMAIN, [], error=None)
         self.assertIn("No personas are declared yet", page)
+
 
 
 if __name__ == "__main__":
