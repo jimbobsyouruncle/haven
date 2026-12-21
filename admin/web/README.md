@@ -223,6 +223,16 @@ style attribute is used.
   disabled ones) with a note, and asks for one typed name per persona on archive and delete. No password
   re-entry (owner decision, #492). The script in `static/console.js` only counts the selection and
   enables the buttons.
+- **Bulk rehydrate and delete of archives (#506).** The Archived personas page is a plain `GET` form to
+  `/archives-bulk` with a checkbox per archive, a script-revealed select-all and **Rehydrate** and
+  **Delete permanently** buttons. `GET /archives-bulk?action=rehydrate|delete&archive=...` changes nothing: it
+  refuses a hostile, duplicate, empty or over-20 selection, re-checks each name against `list_archives`
+  and leaves out unknown archives. Rehydrate also leaves out, with the reason, an archive whose persona
+  name is in use and every selected archive of a persona that has two; it has one confirm button and no
+  typed name (`POST /bulk-restore` sends `restore_persona` with `archives`). Delete has one typed field per
+  archive and no mode (`POST /bulk-delete-archives` sends `delete_persona` with `archives` and
+  `confirm_archives`); one mistyped field refuses the whole batch, and the agent checks again. Both are one
+  job and show one result per archive. Origin and CSRF as for every `POST`; no password re-entry (#492).
 - **Archived personas (#445).** The sidebar item opens `/archives`: one row per
   archive from `list_archives` with the persona, archived time (UTC), size and an
   encrypted badge, or a designed empty state. **Rehydrate** links to a

@@ -326,7 +326,8 @@ def make_validators(cfg):
         return archive(value)
 
     return {"sha": sha, "phrase": phrase, "password": password, "confirm_archive": confirm_archive, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
-            "app": credential_app, "archive": archive, "personas": bulk(valid_persona), "confirms": bulk(confirm)}
+            "app": credential_app, "archive": archive, "personas": bulk(valid_persona), "confirms": bulk(confirm),
+            "archives": bulk(archive), "confirm_archives": bulk(confirm_archive)}
 
 
 ENABLE_PHRASE = "encrypt new personas"
@@ -372,13 +373,14 @@ OPERATIONS = {
     # ADR-0009 "Restoring an archive" (#445). The list runs persona-restore.sh --list;
     # restore runs persona-restore.sh ARCHIVE_NAME. Neither deletes anything.
     "list_archives": ("read", frozenset(), frozenset()),
-    "restore_persona": ("write", frozenset({"archive"}), frozenset({"archive"})),
+    # With `archives` (#506) it takes a bounded list instead of `archive`; see RESTORE_FORMS.
+    "restore_persona": ("write", frozenset({"archive", "archives"}), frozenset()),
     # ADR-0009 "Deleting a persona or an archive" (#410): exactly one of persona+confirm,
     # archive+confirm_archive or personas+confirms (see DELETE_FORMS), and no mode: every delete is a secure
     # delete (#505), so a request with `mode` or `secure` is refused as an unknown field.
     # Runs only persona-delete.sh with a fixed argv. Not in FRESH_OPS (#492).
     "delete_persona": ("write", frozenset({"persona", "confirm", "archive", "confirm_archive", "personas",
-                                           "confirms"}), frozenset()),
+                                           "confirms", "archives", "confirm_archives"}), frozenset()),
     # ADR-0009 "App credentials" (#352). Kind "secret": answered in the response,
     # never as a job, and audited without the value.
     "app_credential_reveal": ("secret", frozenset({"persona", "app"}), frozenset({"persona", "app"})),
@@ -393,7 +395,9 @@ BULK_OPS = {"disable_persona": (frozenset({"persona"}), frozenset({"personas"}))
             "archive_persona": (frozenset({"persona", "confirm"}), frozenset({"personas", "confirms"}))}
 # delete_persona takes exactly one of these field sets (#410). There is no mode field (#505).
 DELETE_FORMS = (frozenset({"persona", "confirm"}), frozenset({"archive", "confirm_archive"}),
-                frozenset({"personas", "confirms"}))
+                frozenset({"personas", "confirms"}), frozenset({"archives", "confirm_archives"}))
+# restore_persona takes exactly one of these (#506).
+RESTORE_FORMS = (frozenset({"archive"}), frozenset({"archives"}))
 # Metadata any caller may add: the browser address Caddy forwarded.
 # "reauth_until" is accepted and ignored (#492) so an older console can still talk to this agent
 # during a deploy or rollback. Nothing reads it.
@@ -444,7 +448,9 @@ def parse_request(cfg, raw):
         else:
             raise Refused("bad_request", "Missing field.")
     if op == "delete_persona" and fields not in DELETE_FORMS:
-        raise Refused("bad_request", "Give one persona, one archive or a list of personas, each with its typed name.")
+        raise Refused("bad_request", "Give one persona, one archive or a list of either, each with its typed name.")
+    if op == "restore_persona" and fields not in RESTORE_FORMS:
+        raise Refused("bad_request", "Give one archive or a list of archives.")
     client = request.get("client")
     if client is not None:
         try:
@@ -462,6 +468,8 @@ def parse_request(cfg, raw):
     if "confirms" in args and args["confirms"] != args["personas"]:
         # One typed name per persona, in the same order: refuses the whole batch.
         raise Refused("invalid_field", "A typed name does not match its persona.")
+    if "confirm_archives" in args and args["confirm_archives"] != args["archives"]:
+        raise Refused("invalid_field", "A typed name does not match its archive.")
     return op, kind, args, client
 
 
@@ -1072,7 +1080,7 @@ class Jobs:
         self._lock = threading.Lock()
         self._jobs = collections.OrderedDict()
 
-    def create(self, op, args, steps, personas=None):
+    def create(self, op, args, steps, personas=None, archives=None):
         job = {"id": secrets.token_hex(16), "op": op, "persona": args.get("persona"),
                "state": "running", "created": time.strftime(UTCNOW, time.gmtime()), "finished": None, "message": None,
                "steps": [{"name": name, "state": "pending", "output": []} for name in steps]}
@@ -1080,6 +1088,10 @@ class Jobs:
             # A bulk job (#478): no single persona; one result per persona, filled in as each ends.
             job["personas"] = list(personas)
             job["results"] = [{"persona": name, "state": "pending"} for name in personas]
+        if archives:
+            # A bulk archive job (#506): one result per archive.
+            job["archives"] = list(archives)
+            job["results"] = [{"archive": name, "state": "pending"} for name in archives]
         with self._lock:
             self._jobs[job["id"]] = job
             while len(self._jobs) > MAX_JOBS:
@@ -1264,15 +1276,22 @@ class Agent:
         try:
             plan = self.plan(op, args)
             bulk = plan.get("bulk")
+            by_archive = "archives" in args
             job = self.jobs.create(op, dict(args, persona=plan.get("persona", args.get("persona"))),
                                    [name for name, _, _ in plan["steps"]],
-                                   personas=[group["persona"] for group in bulk] if bulk else None)
+                                   personas=[group["persona"] for group in bulk] if bulk and not by_archive else None,
+                                   archives=[group["archive"] for group in bulk] if bulk and by_archive else None)
             # Fail closed: nothing runs unless the request is on record. A batch has one line per persona.
             records = [record]
             if bulk:
-                records = [dict(record, args=dict({"persona": group["persona"]},
-                                                  **({"confirm": group["persona"]} if op in ("archive_persona", "delete_persona") else {})))
-                           for group in bulk]
+                if by_archive:
+                    records = [dict(record, args=dict({"archive": group["archive"]},
+                                                      **({"confirm_archive": group["archive"]} if op == "delete_persona" else {})))
+                               for group in bulk]
+                else:
+                    records = [dict(record, args=dict({"persona": group["persona"]},
+                                                      **({"confirm": group["persona"]} if op in ("archive_persona", "delete_persona") else {})))
+                               for group in bulk]
             for each in records:
                 each["result"] = f"accepted job={job['id']}"
                 self.audit(each)
@@ -1366,6 +1385,8 @@ class Agent:
         cfg = self.cfg
         if "personas" in args:
             return self.plan_bulk(op, args["personas"])
+        if "archives" in args:
+            return self.plan_bulk_archives(op, args["archives"])
         if op == "delete_persona":
             return self.plan_delete(args)
         persona = args.get("persona")
@@ -1467,6 +1488,27 @@ class Agent:
                     group["stage"].unlink(missing_ok=True)
             raise
         steps = [(f"{group['persona']}/{name}", argv, from_stage)
+                 for group in groups for name, argv, from_stage in group["steps"]]
+        return {"steps": steps, "stage": None, "live": None, "bulk": groups}
+
+    def plan_bulk_archives(self, op, archives):
+        """Plan a batch of archives (#506): the single-archive plan for each name, one group each, in order.
+
+        Every precondition is checked now, under the lock; one that fails refuses the whole batch.
+        Two archives of one persona cannot both be rehydrated: the second would find the name in use.
+        """
+        groups, seen = [], set()
+        for archive in archives:
+            if op == "restore_persona":
+                persona = ARCHIVE_NAME.fullmatch(archive).group(1)
+                if persona in seen:
+                    raise Refused("conflict", "Two of the archives are of the same persona. Rehydrate one at a time.")
+                seen.add(persona)
+                group = self.plan_restore(archive)
+            else:
+                group = self.plan_delete({"archive": archive})
+            groups.append(dict(group, archive=archive))
+        steps = [(f"{group['archive']}/{name}", argv, from_stage)
                  for group in groups for name, argv, from_stage in group["steps"]]
         return {"steps": steps, "stage": None, "live": None, "bulk": groups}
 
@@ -1594,7 +1636,8 @@ class Agent:
             message = "Completed."
         elif bulk:
             ok = sum(1 for f, _ in outcomes if not f)
-            message = (f"{ok} of {len(groups)} personas completed. The others failed: each persona's result is "
+            noun = "archives" if "archive" in groups[0] else "personas"
+            message = (f"{ok} of {len(groups)} {noun} completed. The others failed: each result is "
                        "listed below. The rest of the batch still ran.")
         elif stage is not None and not replaced:
             message = "A step failed. The declaration was not changed."
