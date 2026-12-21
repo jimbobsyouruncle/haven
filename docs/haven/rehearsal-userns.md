@@ -1,0 +1,198 @@
+# ADR-0013 option B, stage 1: the userns-remap rehearsal harness
+
+Implements [#535](https://github.com/jimbobsyouruncle/haven/issues/535) under
+[ADR-0013](adr/0013-rootless-container-runtime.md) ("Option B plan", "Second-daemon
+rehearsal", criteria R1 to R12). **This page and the harness change nothing in
+production.** Merging them deploys a script that only runs when the host owner
+starts it. Running it on Jarvis is an **owner host step** (below); nothing here
+claims the rehearsal has been run or that any criterion passes.
+
+## What it is
+
+`scripts/rehearsal-userns.sh` starts a **second, isolated `dockerd`** with
+`userns-remap`, brings up one synthetic persona stack, runs R1 to R12 as
+sanitized pass/fail rows, tears everything down, and prints a block the owner
+pastes into ADR-0013. Helpers: `scripts/lib/rehearsal-firewall.py` (runs the
+real `scripts/persona-firewall.py` policy against the rehearsal daemon) and
+`scripts/lib/rehearsal-fscrypt.py` (a synthetic fscrypt directory).
+
+## Design decision: the second daemon lives in its own network namespace
+
+ADR-0013 decision 5 asks for the second daemon to be as isolated as the live
+one, with its own firewall rules, and for the harness to stop and report if it
+cannot be isolated from the production chains. Two `dockerd` processes in the
+**same** network namespace both program `DOCKER`, `DOCKER-USER`, `FORWARD` and
+NAT, and a starting `dockerd` rebuilds its chains. That cannot be isolated
+safely, so the harness does not attempt it. Instead the second daemon runs with
+`ip netns exec haven-rehearsal dockerd ...`:
+
+- its iptables tables, bridges, routes and `docker0` equivalent are private to
+  that namespace. The real persona firewall policy (`persona-firewall.py`: the
+  `INPUT`/`OUTPUT`/`FORWARD` hooks, the `-out`/`-in` chains, the raw
+  `PREROUTING` accept, the uplink and blocked-destination rules) is applied
+  there, so the production chains are never written;
+- the namespace has **no path to the host, the LAN or the internet**: its
+  default route leads to a black-hole dummy link. The only other attachment is a
+  veth between it and a second throwaway namespace used as the R4 client. The
+  harness adds no interface, address, route or rule to the host namespace;
+- the daemon's mounts live in its own mount namespace and vanish with it;
+- the harness **proves isolation before it runs any check**: `/proc/<pid>/ns/net`
+  of `dockerd` must differ from PID 1's, and the `DOCKER`/`DOCKER-USER` chains must
+  be found inside the namespace. Otherwise it records `R1 FAIL` and stops;
+- R1 compares the production side before the run, after the daemon starts, at the
+  end and after teardown: `iptables-save` and `ip6tables-save` (counters
+  removed), host link names, and the production daemon's container and network
+  lists. Any change records `R1 FAIL`. An unrelated change on the host during the
+  run (a production container restarting) also appears there; read the category
+  it names before concluding.
+
+**What this does not test.** Because the namespace is separate, the harness does
+not exercise two daemons *sharing* host chains. That is deliberate: cutover
+(stage 4) replaces the single production daemon's mode and never runs two. The
+rehearsal tests the real chains and the real policy code on a private copy.
+
+Other isolation, all by construction in the script: its own `--data-root`,
+`--exec-root` (which also gives the managed containerd its own state), socket
+and pidfile under `/run/haven-rehearsal` and `/var/lib/haven-rehearsal`; its own
+`--config-file` (the production `/etc/docker/daemon.json` is never read); a
+non-overlapping `bip` and address pool in `10.238.0.0/15`; the cgroup parent
+`haven-rehearsal`; and a dedicated remap account `haven-rehearsal` with its own
+65536-ID range that the harness picks above every existing `/etc/subuid`,
+`/etc/subgid`, `passwd` and `group` entry. Preflight refuses if the host already
+uses addresses in `10.238.0.0/15`.
+
+## Safety rules the script enforces
+
+- Refuses unless run by **root**, with the explicit `--i-am-the-owner` flag, with
+  `DOCKER_HOST`/`DOCKER_CONTEXT` unset and a base directory whose name contains
+  `haven-rehearsal`. The offline tests use stubs and a test-only flag that
+  relocates host paths; production runs cannot set it.
+- The production daemon is queried **only** with `docker ps -a` and
+  `docker network ls` (IDs and names), through a wrapper that refuses any other
+  command. Every other docker call names the rehearsal socket explicitly.
+- **No production secret or record is used.** No device key, no
+  `/etc/haven/persona-keys`, no reservation ledger, no persona account, no R2, no
+  backup repository. `provision-persona.sh` is deliberately **not** run, because it
+  writes the production ledger and host accounts. The synthetic fscrypt key is
+  random, kept in a `0600` file under `/run/haven-rehearsal` (tmpfs) and removed
+  at teardown.
+- No new egress: the namespace cannot reach the network, so images are built from
+  a static `busybox` with `docker import`. Nothing is pulled.
+- Teardown runs on **every exit** (also an abort, Ctrl-C or error), is idempotent
+  and can be run alone. A run first removes leftovers of an earlier crashed run.
+  It removes only what carries the rehearsal names or sits under the marked
+  base directory, and refuses a base directory that is not empty and not marked.
+  The remap account is removed only if its comment shows the harness made it.
+
+## What each criterion tests, and what it does not
+
+| ID | Tested by the harness | Not tested here |
+| --- | --- | --- |
+| R1 | Remap on (`SecurityOptions`), isolation proved, production chains, links, containers and networks identical at four points | Two daemons sharing chains (by design) |
+| R2 | Container uid 998 shows as host uid base+998; writes outside mounts refused; image built on the rehearsal data-root by `docker import` | Registry pull path and the pinned production images (no egress) |
+| R3 | Real `persona-firewall.py` policy on the rehearsal bridges: named bridge, fixed address pin, tagged chains, same-persona control, then persona-to-persona and host-gateway blocked | `canvas-firewall.py` and `sandbox-firewall.sh` (not in R1 to R12; stage 4 live checks) |
+| R4 | Source address survives DNAT for a trusted and an untrusted client; `Caddyfile.tmpl` `trusted_only` ranges applied to what the container saw | Caddy itself (cannot be pulled); it is a stand-in responder, so this is the DNAT and range model |
+| R5 | `0:0:700` parents; mapped child writable by its persona; the other persona's child unreadable | |
+| R6 | Read-only repo bind, `0444` marker, measured read-only mount, a missing source refused (`create_host_path: false` behavior) | The real status measured paths (need the real stack) |
+| R7 | `pause`/`unpause` effect, and `memory.max`, `pids.max`, `cpu.max` read back inside the container | Skipped (not passed) on a host without cgroup v2 |
+| R8 | A capture-style account holding only `CAP_DAC_READ_SEARCH` reads a mapped-owner file; without the capability it cannot (control); the `read-probe.sh` walk is clean | The real `haven-backup` unit and `backup.sh` (they write production state and R2) |
+| R9 | Pre-migration tree captured with `tar`, restored into the mapped layout with the mapping step (opens as the persona in a container) and back with the inverse (original owners) | `backup/restore.sh`, restic, and a real unmapped daemon (tracked with #523 and stage 3) |
+| R10 | Ledger-based re-ownership then reversal, symlinks included, listing diff identical | The production tooling (stage 3, #533) |
+| R11 | The old `uid:DOCKER_GID` socket arrangement fails closed under remap (with a positive control); with `--python-image-tar`, `SO_PEERCRED` shows the mapped host uid | The read-only status proxy (stage 2, #532); `SO_PEERCRED` is skipped without the image |
+| R12 | Locked boot (key removed): the guard refuses, an unguarded start also fails and creates nothing; after unlock it starts; teardown leaves no process, socket, namespace, cgroup, account or data | Needs a filesystem with fscrypt; skipped otherwise |
+
+A **SKIP is not a pass.** The overall verdict is `PASS` only if every row passes,
+`INCOMPLETE` (exit 3) if nothing failed but something was skipped, and `FAIL`
+(exit 1) otherwise. Exit 0 means every row passed.
+
+## Owner steps on Jarvis (not done by this PR)
+
+Run from the deployed checkout of `main` after the PR is merged and deployed.
+The commands change the host (a namespace, one system account with a subordinate
+ID range, one running `dockerd`), all removed again by teardown; none changes the
+production daemon. If you want a maintenance window, take one: the harness is
+designed not to disturb production, and that is exactly what R1 checks.
+
+```bash
+cd /path/to/haven   # the deployed checkout
+# 1. Needs a static busybox (the harness checks and refuses a dynamic one).
+sudo apt-get install -y busybox-static            # if /bin/busybox is not static
+# 2. Read-only checks; creates nothing. Shows the ID range it would use.
+sudo bash scripts/rehearsal-userns.sh preflight --i-am-the-owner
+# 3. The rehearsal. Prints the results block and writes it to a 0600 file.
+sudo bash scripts/rehearsal-userns.sh run --i-am-the-owner --report /root/rehearsal-r1-r12.md
+# 4. Only if a run was interrupted or you want to be sure nothing remains:
+sudo bash scripts/rehearsal-userns.sh teardown --i-am-the-owner
+```
+
+Optional, for the `SO_PEERCRED` half of R11 (skipped without it): provide an
+image that has `python3`, for example the pinned sample-web one. Creating the tar
+adds a local tag in the production image store, so skip it if you prefer; R11 then
+stays `SKIP`.
+
+```bash
+docker pull python:3.15.2-alpine@sha256:5958ff510401d845cd39ae2c4a56503425026b4a9b344d86df5454918adbee79
+docker tag  python:3.15.2-alpine@sha256:5958ff510401d845cd39ae2c4a56503425026b4a9b344d86df5454918adbee79 haven-rehearsal/python:1
+docker save haven-rehearsal/python:1 -o /root/rehearsal-python.tar
+sudo bash scripts/rehearsal-userns.sh run --i-am-the-owner \
+  --python-image-tar /root/rehearsal-python.tar --python-image-ref haven-rehearsal/python:1
+docker rmi haven-rehearsal/python:1 && rm /root/rehearsal-python.tar   # afterwards
+```
+
+Use `--base DIR` to put the rehearsal data on a specific filesystem (the name must
+contain `haven-rehearsal`). The fscrypt part of R12 needs a filesystem with the
+`encrypt` feature, as the persona data directory uses; point `--base` at one if
+the default `/var/lib/haven-rehearsal` is not.
+
+Then paste the printed block (or `/root/rehearsal-r1-r12.md`) into ADR-0013 under
+a new "Rehearsal results" heading, using the template below, and report back so
+the follow-up stages can be unblocked. Review it first: it holds only fixed words,
+counts, synthetic numeric IDs, the Docker and kernel versions and the harness
+hash, and no host names, addresses of your network, paths or secrets.
+
+### Rollback
+
+Stop and remove the second daemon: `sudo bash scripts/rehearsal-userns.sh teardown --i-am-the-owner`.
+Nothing else was changed. To remove the harness, revert the PR (ADR-0006).
+
+## Results template for ADR-0013
+
+````markdown
+### Rehearsal results (stage 1, #535)
+
+Run by the owner on <date>, from <full SHA of the deployed checkout>, harness
+hash as printed below. Mechanism: second `dockerd` in its own network namespace
+(see docs/haven/rehearsal-userns.md); the production daemon and chains were only
+read.
+
+<paste the harness block here: header lines, the R1 to R12 table and the
+"Overall:" line, unchanged>
+
+Owner notes: <any row that surprised you; whether production services were
+disturbed (R1 says not); the filesystem used for --base; whether R11 peer
+credentials were run>.
+
+Decision: <all rows PASS: proceed to stage 2 | INCOMPLETE: which skips are
+accepted or re-run | FAIL: stop and stay on option D, or rework>.
+Stage 4 still needs its own separate approval.
+````
+
+## Not covered, and limits worth knowing
+
+- Everything above is the harness's own reading of the kernel and Docker on the
+  host. The offline tests (`scripts/test-rehearsal-userns.sh`,
+  `scripts/test-rehearsal-helpers.py`) use stubs and prove the harness's
+  decisions, ordering, safety rules and teardown, not Docker, the kernel or
+  Raspberry Pi behavior. Until the owner runs it on Jarvis, every R-criterion is
+  unverified.
+- The second daemon uses the `cgroupfs` driver with its own cgroup parent to keep
+  clear of the production slice; production may use the `systemd` driver. A
+  mismatch there is a rehearsal artifact, not a cutover finding.
+- Docker 29.x with the containerd image store and `userns-remap` on the Pi 5
+  16K-page kernel is one of the ADR's open questions; the report prints the
+  Docker version and storage driver so the result is traceable.
+- The synthetic persona is `sample-web`'s real Compose definition with only its
+  image and command replaced by the synthetic busybox image, so the Compose
+  hardening (`read_only`, `cap_drop`, `mem_limit`, `pids_limit`, the
+  `create_host_path: false` mounts and the external persona network) is what is
+  run.
