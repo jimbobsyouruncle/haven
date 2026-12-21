@@ -18,9 +18,10 @@
 # admin console) deletes exactly <persona>_data.plaintext, and only when the
 # persona's data directory is encrypted with its key present, the provisioning
 # check passes, and the plaintext path is a real directory on the data
-# filesystem (no symlink, mount point or nested mount). It is a plain delete,
-# not a crypto-erase: data written before the migration may survive in flash
-# cells. A failure before the renames removes only the staging directory and its
+# filesystem (no symlink, mount point or nested mount). Every delete is a
+# secure delete (#505): no device file or file hard-linked from outside, then
+# shred -n 1 -z -u on regular files, rm of the tree, sync and fstrim. That is not
+# a crypto-erase: data written before the migration may survive in flash cells. A failure before the renames removes only the staging directory and its
 # new key, so a rerun starts clean. A failure after them keeps both directories
 # and a rerun repeats the check and the reconcile. It prints no file contents,
 # secrets or key material.
@@ -148,7 +149,7 @@ finish() {
   step "encrypted. Its apps are reconciled."
   printf 'persona %s: the old plaintext directory is intact at %s\n' "$persona" "$aside"
   printf 'persona %s: plaintext written before this migration may still survive in flash cells. This command did not crypto-erase it.\n' "$persona"
-  printf 'persona %s: after confirming the persona works, remove the plaintext as root with:\n  sudo rm -rf --one-file-system -- %q\n' "$persona" "$aside"
+  printf 'persona %s: after confirming the persona works, remove the plaintext copy (overwrite, remove, fstrim) as root with:\n  sudo %q %q --remove-plaintext\n' "$persona" "$script_dir/persona-encrypt.sh" "$persona"
 }
 
 stage_ours() {
@@ -178,11 +179,23 @@ if (( remove_plaintext )); then
     die "Persona $persona is not encrypted with its key present. The plaintext copy stays."
   "$script_dir/provision-persona.sh" "$persona" --check ||
     die "The provisioning check failed. The plaintext copy stays."
-  step "removing the plaintext copy"
-  rm -rf --one-file-system -- "$aside"
+  # A secure delete, as persona-delete.sh does it (#505): refuse a device file or
+  # a file hard-linked from outside before anything is touched, overwrite every
+  # regular file once, remove the tree, sync, then fstrim. Symlinks, sockets and
+  # FIFOs are unlinked, never followed (shred gets regular files only).
+  [[ -z "$(find -P "$aside" \( -type b -o -type c \) -print -quit)" ]] ||
+    die "The plaintext copy holds a device file. It stays."
+  [[ -z "$(find -P "$aside" -type f -links +1 -printf '%i %n\n' | sort | uniq -c |
+    awk '$1 != $3 { print; exit }')" ]] ||
+    die "The plaintext copy holds a file hard-linked from outside it. It stays."
+  mount="$(findmnt -n -o TARGET -T "$data")" || die "Could not find the data filesystem for fstrim. The plaintext copy stays."
+  step "overwriting and removing the plaintext copy"
+  find -P "$aside" -xdev -type f -print0 | xargs -0 -r shred -n 1 -z -u --
+  rm -r --one-file-system -- "$aside"
   ! exists "$aside" || die "Could not remove all of $aside. Run the command again."
   sync -f -- "$data"
-  step "plaintext copy removed. This was a plain delete, not a crypto-erase: data written before the migration may still survive in flash cells."
+  fstrim -- "$mount" || die "The plaintext copy was removed, but fstrim failed. Run fstrim on the data filesystem."
+  step "plaintext copy overwritten, removed and trimmed. On flash storage this is not a guarantee: only a crypto-erase is, and this data was written before the migration."
   exit 0
 fi
 
