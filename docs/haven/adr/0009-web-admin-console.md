@@ -91,9 +91,9 @@ scripts.
 | `enable_persona` | write | `set_apps` with an app list the owner confirms |
 | `app_credential_reveal`, `app_credential_reset` | secret | FileBrowser's admin password only; see [App credentials](#app-credentials-reveal-and-reset) |
 | `archive_persona` | write | `persona-archive.sh PERSONA` for a disabled persona whose name the owner typed; see [Archiving a persona](#archiving-a-persona). Takes one `persona` with `confirm`, or `personas` with `confirms`; see [Bulk disable and archive](#bulk-disable-and-archive) |
-| `delete_persona` | write | `persona-delete.sh` for a persona or an archive whose name the owner typed; see [Deleting a persona or an archive](#deleting-a-persona-or-an-archive). Takes one `persona`, one `archive` or `personas`, each with its typed name and no mode: every delete is a secure delete |
+| `delete_persona` | write | `persona-delete.sh` for a persona or an archive whose name the owner typed; see [Deleting a persona or an archive](#deleting-a-persona-or-an-archive). Takes one `persona`, one `archive`, `personas` or `archives`, each with its typed name and no mode: every delete is a secure delete |
 | `list_archives` | read | `persona-restore.sh --list`; see [Restoring an archive](#restoring-an-archive) |
-| `restore_persona` | write | `persona-restore.sh ARCHIVE_NAME` for a validated archive name; see [Restoring an archive](#restoring-an-archive) |
+| `restore_persona` | write | `persona-restore.sh ARCHIVE_NAME` for a validated archive name; see [Restoring an archive](#restoring-an-archive). Takes one `archive`, or `archives`; see [Bulk rehydrate and delete of archives](#bulk-rehydrate-and-delete-of-archives) |
 | `encryption_status` | read | Fixed-word host readiness for persona encryption and each persona's state; see [Persona encryption from the console](#persona-encryption-from-the-console) |
 | `enable_persona_encryption` | write | Creates the root-owned marker `/etc/haven/persona-encryption` once every machine-checkable readiness item passes and the owner typed `encrypt new personas` |
 | `encrypt_persona` | write | `persona-encrypt.sh PERSONA` for an unencrypted persona while the marker exists, with the persona name typed |
@@ -582,6 +582,42 @@ allowlist's schema for two existing operations. It adds no operation and no scri
   selected persona after re-checking it against `list`, and asks for one typed name per
   persona on archive. Delete is added by #410; see
   [Deleting a persona or an archive](#deleting-a-persona-or-an-archive).
+
+### Bulk rehydrate and delete of archives
+
+Amendment of 2026-12-21 (#506, owner request of the same day: "a multi select to delete archives or
+rehydrate archives on the archive page"). This changes the allowlist's schema for two existing operations
+and follows [Bulk disable and archive](#bulk-disable-and-archive). It adds no operation and no script, and
+`persona-restore.sh` and `persona-delete.sh` are unchanged.
+
+- **Schema.** `restore_persona` takes exactly one of `archive` or `archives`. The archive form of
+  `delete_persona` gains a bulk form: `archives` with `confirm_archives`, beside the existing `archive`
+  with `confirm_archive`. Giving two forms, a field of another form or an incomplete form is refused as
+  `bad_request`. There is still no mode and no `secure` field (#505).
+- **Bounds.** `archives` and `confirm_archives` are lists of 1 to 20 archive names. Each name passes the
+  archive-name rule (`^[a-z][a-z0-9-]{0,25}-\d{8}T\d{6}Z$`, persona not reserved), so a name with path
+  characters is refused. A duplicate is refused. `confirm_archives` must equal `archives` entry for entry,
+  or the whole request is refused and nothing runs.
+- **One job.** A batch is one job under the persona-change lock, with one step group per archive in the
+  order given and steps named `<archive>/<step>`. The agent checks every archive's precondition under the
+  lock before it runs anything, with the same checks as the single form: an unknown archive (`not_found`)
+  or, for restore, a persona that already has a declaration (`conflict`) refuses the whole batch. For
+  restore, two archives of the same persona in one batch are also a `conflict`, because the second would
+  find the name in use. After that, a failed step ends only its own archive's group: the job goes on, marks
+  that archive's later steps `skipped` and reports a result for each archive. The argv of every step is the
+  one the single form runs (`persona-restore.sh ARCHIVE_NAME` or `persona-delete.sh --archive ARCHIVE_NAME`).
+- **Audit.** One line per archive when the request is accepted and one when the job ends, with that
+  archive's own result and, for delete, its typed name.
+- **Confirmation and re-authentication.** Unchanged in kind. Restore deletes nothing, so its batch has one
+  confirm button, the usual session, Origin and CSRF checks and no typed name. Delete has one typed field per
+  archive (the archive name), checked by the console and again by the agent: one mistyped field refuses the
+  whole batch before anything runs. No password re-entry (#492); `restore_persona` and `delete_persona`
+  stay out of `FRESH_OPS`. The batch adds no exposure beyond the single forms: each archive still needs
+  its own typed name, so one request cannot delete anything the owner did not name.
+- **Console.** The Archived personas page posts a plain `GET` form to a confirmation page. Rehydrate lists
+  each archive whose persona name is in use, or whose persona has two selected archives, with the reason,
+  and leaves it out. Delete shows the secure-delete wording for each archive and has no mode choice. A
+  single-row Rehydrate and Delete permanently stay.
 
 ### Persona encryption from the console
 
