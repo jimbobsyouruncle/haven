@@ -149,6 +149,10 @@ done
 reject 'Usage' ; reject 'Usage' --archive; reject 'Usage' --bogus alpha
 reject 'Usage' --archive alpha-20261219T120000Z --force
 reject 'Usage' --archive alpha-20261219T120000Z --secure extra
+# There is no plain mode and no flag (#505): --secure is refused like any other extra argument.
+reject 'Usage' --archive alpha-20261219T120000Z --secure
+reject 'Usage' --persona delta --secure
+reject 'Usage' --archive alpha-20261219T120000Z --plain
 reject 'No such archive' --archive nobody-20261219T120000Z
 # An unfinished archive.
 : > "$archives/alpha-20261219T120000Z/.archiving"
@@ -195,15 +199,17 @@ ARCHIVE_LINE_OVERRIDE='persona delta: archived in '"$archives"'/alpha-20261219T1
 ! grep -qE '^(shred|fstrim) ' "$log" || { echo 'A refusal ran shred or fstrim.' >&2; exit 1; }
 printf 'Delete refusals passed.\n'
 
-# --- plain delete of an unencrypted archive ----------------------------------
+# --- delete of an unencrypted archive: always overwritten, then trimmed -------
 : > "$log"
 del --archive alpha-20261219T120000Z > "$scratch/output"
 [[ ! -e "$archives/alpha-20261219T120000Z" && -d "$archives/beta-20261219T120000Z" ]]
-grep -qx 'persona-delete: deleted archive=alpha-20261219T120000Z mode=plain erase=none' "$scratch/output"
+grep -qx 'persona-delete: deleted archive=alpha-20261219T120000Z mode=secure erase=shred' "$scratch/output"
 grep -qx 'keys erase-archive alpha-20261219T120000Z '"$archives/alpha-20261219T120000Z/alpha_data" "$log"
-! grep -qE '^(shred|fstrim) ' "$log" || { echo 'Plain delete ran shred or fstrim.' >&2; exit 1; }
+for file in notes.md '.hidden file' alpha.env ARCHIVE; do grep -qx "overwritten $file" "$log"; done
+if grep -q 'NOT OVERWRITTEN' "$log"; then exit 1; fi
+[[ "$(grep -nE '^(shred|fstrim) ' "$log" | tail -n 1)" == *fstrim* ]] # fstrim after the last shred
 [[ -f "$scratch/outside/file" ]]
-printf 'Plain delete passed.\n'
+printf 'Delete of an unencrypted archive (shred and fstrim) passed.\n'
 
 # --- normal persona data: symlinks, a socket, a FIFO, in-archive hard links --
 # They are unlinked, never followed; nothing outside the archive changes.
@@ -222,10 +228,10 @@ make_archive kappa-20261219T120000Z; links kappa-20261219T120000Z
 : > "$log"
 del --archive kappa-20261219T120000Z > "$scratch/output"
 [[ ! -e "$archives/kappa-20261219T120000Z" ]]
-grep -qx 'persona-delete: deleted archive=kappa-20261219T120000Z mode=plain erase=none' "$scratch/output"
+grep -qx 'persona-delete: deleted archive=kappa-20261219T120000Z mode=secure erase=shred' "$scratch/output"
 make_archive lambda-20261219T120000Z; links lambda-20261219T120000Z
 : > "$log"
-del --archive lambda-20261219T120000Z --secure > "$scratch/output"
+del --archive lambda-20261219T120000Z > "$scratch/output"
 [[ ! -e "$archives/lambda-20261219T120000Z" ]]
 grep -qx 'persona-delete: deleted archive=lambda-20261219T120000Z mode=secure erase=shred' "$scratch/output"
 if grep -qE 'NOT OVERWRITTEN|overwritten (file|dir-link|file-link|python|dangling|fifo|app.sock)$' "$log"; then exit 1; fi
@@ -233,9 +239,9 @@ if grep -qE 'NOT OVERWRITTEN|overwritten (file|dir-link|file-link|python|danglin
   { echo 'A delete changed a file outside the archive.' >&2; exit 1; }
 printf 'Delete of an archive with symlinks, a socket, a FIFO and hard links passed.\n'
 
-# --- secure delete fallback: shred then fstrim, unencrypted ------------------
+# --- the shred-then-fstrim path again, on a second archive --------------------
 : > "$log"
-del --archive beta-20261219T120000Z --secure > "$scratch/output"
+del --archive beta-20261219T120000Z > "$scratch/output"
 [[ ! -e "$archives/beta-20261219T120000Z" ]]
 grep -qx 'persona-delete: deleted archive=beta-20261219T120000Z mode=secure erase=shred' "$scratch/output"
 if grep -q 'NOT OVERWRITTEN' "$log"; then exit 1; fi
@@ -243,12 +249,12 @@ for file in notes.md '.hidden file' beta.env ARCHIVE; do grep -qx "overwritten $
 grep -qxE 'fstrim .+' "$log"
 # fstrim runs after the last shred.
 [[ "$(grep -nE '^(shred|fstrim) ' "$log" | tail -n 1)" == *fstrim* ]]
-printf 'Secure delete (shred and fstrim) passed.\n'
+printf 'Shred and fstrim path passed.\n'
 
 # fstrim failing is reported as a failure, the data is already gone.
 make_archive beta-20261219T120000Z
 touch "$scratch/fstrim-fails"
-reject 'fstrim failed' --archive beta-20261219T120000Z --secure
+reject 'fstrim failed' --archive beta-20261219T120000Z
 [[ ! -e "$archives/beta-20261219T120000Z" ]]
 rm "$scratch/fstrim-fails"
 
@@ -256,7 +262,7 @@ rm "$scratch/fstrim-fails"
 : > "$log"
 keys_mode encrypted
 make_archive eta-20261219T120000Z
-del --archive eta-20261219T120000Z --secure > "$scratch/output"
+del --archive eta-20261219T120000Z > "$scratch/output"
 [[ ! -e "$archives/eta-20261219T120000Z" ]]
 grep -qx 'persona-delete: deleted archive=eta-20261219T120000Z mode=secure erase=crypto' "$scratch/output"
 grep -qx 'keys erase-archive eta-20261219T120000Z '"$archives/eta-20261219T120000Z/eta_data" "$log"
@@ -281,8 +287,12 @@ del --persona delta > "$scratch/output"
 [[ ! -e "$archives/delta-20261219T130000Z" && ! -e "$scratch/docker-root/containers/$id64" ]]
 [[ -z "$(cat "$scratch/containers")" ]]
 grep -qx 'archive delta' "$log"
-grep -qx 'persona-delete: deleted archive=delta-20261219T130000Z mode=plain erase=none' "$scratch/output"
+grep -qx 'persona-delete: deleted archive=delta-20261219T130000Z mode=secure erase=shred' "$scratch/output"
 printf 'Persona delete and log checks passed.\n'
+
+# --- no plain mode survives in the script -------------------------------------
+! grep -nE 'mode=plain|secure=|--secure' "$scripts/persona-delete.sh" | grep -v '^[0-9]*:#' ||
+  { echo 'persona-delete.sh still has a plain mode or a --secure flag.' >&2; exit 1; }
 
 # --- the script holds no network, credential or backup access ------------------
 ! grep -nE '\b(restic|rclone|curl|wget|ssh)\b|R2_|AWS_' "$scripts/persona-delete.sh" | grep -v '^[0-9]*:#' ||

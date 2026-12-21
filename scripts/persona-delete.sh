@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Delete a persona's archive as root (ADR-0009 delete_persona, issue #410).
 #
-#   persona-delete.sh --archive NAME [--secure]   NAME is <persona>-<UTC timestamp>
-#   persona-delete.sh --persona PERSONA [--secure]
+#   persona-delete.sh --archive NAME   NAME is <persona>-<UTC timestamp>
+#   persona-delete.sh --persona PERSONA
 #
 # The --persona form first runs persona-archive.sh (which refuses an enabled
 # persona and moves data without copying it), then deletes the archive it just
@@ -12,22 +12,21 @@
 # mount point or other filesystem anywhere in the tree, and no .archiving
 # marker. Symlinks, sockets and FIFOs are unlinked, never followed.
 #
+# Every delete is a secure delete (#505); there is no plain mode and no flag.
 # An encrypted archive (key file or fscrypt policy) is crypto-erased by
-# persona-keys.py erase-archive (ADR-0011 "Delete"). Plain delete of an
-# unencrypted archive is rm -r --one-file-system. --secure overwrites every
-# regular file once (shred -n 1 -z -u), removes the tree, syncs and runs
-# fstrim; on flash that is not a guarantee, only crypto-erase is. The script
-# deletes no backup and reads no restic or R2 credential. Afterwards it checks
+# persona-keys.py erase-archive (ADR-0011 "Delete"). An unencrypted archive
+# has every regular file overwritten once (shred -n 1 -z -u), the tree removed,
+# synced and fstrim run; on flash that is not a guarantee, only crypto-erase
+# is. The script deletes no backup and reads no restic or R2 credential. Afterwards it checks
 # that no container of the persona or its log is left.
 set -euo pipefail
 export LC_ALL=C
 umask 077
 
 die() { printf 'persona-delete: %s\n' "$*" >&2; exit 1; }
-usage() { die "Usage: persona-delete.sh (--archive ARCHIVE_NAME | --persona PERSONA) [--secure]"; }
-(( $# == 2 || $# == 3 )) || usage
-mode_flag="$1" subject="$2" secure=no
-if (( $# == 3 )); then [[ "$3" == --secure ]] || usage; secure=yes; fi
+usage() { die "Usage: persona-delete.sh (--archive ARCHIVE_NAME | --persona PERSONA)"; }
+(( $# == 2 )) || usage
+mode_flag="$1" subject="$2"
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/persona-reservations.sh
 source "$script_dir/lib/persona-reservations.sh"
@@ -152,18 +151,16 @@ esac
 ! exists "$target/${persona}_data" || [[ "$erase" == none ]] ||
   die "The data directory is still present after crypto-erase."
 
-if [[ "$secure" == yes ]]; then
-  if [[ "$erase" == none ]]; then erase=shred; fi
+if [[ "$erase" == none ]]; then
+  erase=shred
   # Files only: -type f, no symlink is followed, -xdev never crosses a mount.
   find -P "$target" -xdev -type f -print0 | xargs -0 -r shred -n 1 -z -u --
 fi
 rm -r --one-file-system -- "$target"
 ! exists "$target" || die "The archive is still present."
 sync -f -- "$archives"
-if [[ "$secure" == yes ]]; then
-  mount="$(findmnt -n -o TARGET -T "$data")" || die "The archive was deleted, but its filesystem could not be found for fstrim."
-  fstrim -- "$mount" || die "The archive was deleted, but fstrim failed. Run fstrim on the data filesystem."
-fi
+mount="$(findmnt -n -o TARGET -T "$data")" || die "The archive was deleted, but its filesystem could not be found for fstrim."
+fstrim -- "$mount" || die "The archive was deleted, but fstrim failed. Run fstrim on the data filesystem."
 
 # Nothing may remain: no container of the persona, no container log directory.
 left="$(container_ids)" || die "The archive was deleted, but the persona's containers could not be checked."
@@ -176,5 +173,5 @@ if [[ -n "$before_ids" ]]; then
   done <<< "$before_ids"
 fi
 
-printf 'persona-delete: deleted archive=%s mode=%s erase=%s\n' "$name" "$([[ "$secure" == yes ]] && echo secure || echo plain)" "$erase"
+printf 'persona-delete: deleted archive=%s mode=secure erase=%s\n' "$name" "$erase"
 printf 'Backups still hold its data until their retention expires. See persona-apps/GUIDE.md to remove it from backups.\n'
