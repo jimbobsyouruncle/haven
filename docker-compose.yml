@@ -133,7 +133,7 @@ services:
   # -------------------------------------------------------------------------
   # OPEN WEBUI :: the chat interface and the brain of the control plane
   #
-  # This is the website you visit at http://<pi-address>:3000. It stores your
+  # This is the website you visit through the proxy (http://<pi-address>/). It stores your
   # conversations, holds your uploaded documents, runs the vector database, and
   # hosts the "pipe" function that reaches out to the cloud GPU when you pick
   # the big model.
@@ -155,8 +155,10 @@ services:
     mem_reservation: 256m
     cpus: ${WEBUI_CPUS:-2.0}
     ports:
-      # Reachable from your whole network (and tailnet) on port 3000.
-      - "3000:8080"
+      # Loopback only: the install/doctor health probes and an SSH tunnel
+      # (ssh -L 3000:127.0.0.1:3000 <user>@<pi>) reach it; the LAN and
+      # tailnet go through Caddy (TLS + Haven sign-in).
+      - "127.0.0.1:3000:8080"
     volumes:
       - type: bind
         source: ${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/webui_data
@@ -389,8 +391,8 @@ services:
   #   http://<your-pi>/status  -> status page (restricted to LAN + tailnet)
   #   http://<your-pi>/        -> Open WebUI
   #
-  # Port 3000 remains published on open-webui so existing bookmarks and the
-  # health checks in install.sh keep working unchanged.
+  # Port 3000 is published on open-webui on 127.0.0.1 only, for the health
+  # checks in install.sh and doctor.sh and for an SSH tunnel if the proxy is down.
   #
   # Agent Canvas is not proxied here; it has its own ingress
   # (openhands/canvas-ingress.caddyfile).
@@ -417,7 +419,7 @@ services:
         bind:
           create_host_path: false
       # Caddy validates its config at boot; a syntax error here stops the
-      # proxy only, leaving Open WebUI reachable on :3000.
+      # proxy only; Open WebUI stays reachable on 127.0.0.1:3000 (SSH tunnel).
       - type: bind
         source: ${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/caddy
         target: /data

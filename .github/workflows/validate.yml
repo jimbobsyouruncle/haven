@@ -146,6 +146,13 @@ jobs:
           bash scripts/test-persona-boot-units.sh
           sudo -n bash scripts/test-persona-boot-unlock.sh
 
+      - name: Compose published-port check
+        if: steps.components.outputs.full == 'true'
+        # Offline. Parses every Compose file (no Docker): only the proxy may
+        # publish ports (80, 443); every other service must bind 127.0.0.1,
+        # and Hermes' API port 8642 must not be published (#555).
+        run: python3 scripts/test-compose-ports.py
+
       - name: Persona app declaration and launcher fixtures
         if: steps.components.outputs.full == 'true'
         # Offline. Checks unsafe app declarations are refused, a second

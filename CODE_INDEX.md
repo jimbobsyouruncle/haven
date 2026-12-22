@@ -1319,6 +1319,8 @@
 
 ## scripts/test-ci-parity.sh
 
+## scripts/test-compose-ports.py
+
 ## scripts/test-container-upgrade.sh
 
 ## scripts/test-deploy-build-gate.sh
