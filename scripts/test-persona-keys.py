@@ -585,12 +585,25 @@ class BackupStaging(unittest.TestCase):
             patch = mock.patch.object(keys, name, getattr(self.kernel, name))
             patch.start()
             self.addCleanup(patch.stop)
+        # A removed directory loses its policy; a new one may reuse its inode number.
+        real_remove_tree = keys.remove_tree
+
+        def remove_tree(*args):
+            try:
+                return real_remove_tree(*args)
+            finally:
+                self.kernel.policies.clear()
+
+        patch = mock.patch.object(keys, 'remove_tree', remove_tree)
+        patch.start()
+        self.addCleanup(patch.stop)
         for patch in (mock.patch.object(keys, 'backup_account', lambda: (os.getuid(), os.getgid())),
                       mock.patch.object(keys.os, 'fchown', lambda *a: None)):
             patch.start()
             self.addCleanup(patch.stop)
 
     def create(self):
+        self.kernel.policies.clear()   # the directory is new, whatever inode it gets
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             keys.staging_create(self.staging, self.record)
