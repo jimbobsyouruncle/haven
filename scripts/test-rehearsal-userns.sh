@@ -370,14 +370,6 @@ STUB
   chmod 0755 "$W/bin/"*
   export ROOT="$W/root" STUB="$W/stub"
   REAL=(--real-images-tar "$W/real.tar" --real-image-timeout 2)
-  real_run_lacks() { # ERE: no real-image `docker run -d` line may match it
-    local line
-    while IFS= read -r line; do
-      [[ "$line" == *' run -d '*haven-rehearsal-real-* ]] || continue
-      if grep -q -E -e "$1" <<< "${line#* run -d }"; then return 1; fi
-    done < "$STUB/calls"
-    return 0
-  }
   # A sleep stub keeps the offline run fast; real sleep is /bin/sleep.
   printf '#!/bin/sh\nexec /bin/sleep 0.02\n' > "$W/bin/sleep"
   chmod 0755 "$W/bin/sleep"
@@ -476,8 +468,8 @@ check "the three real-image rows are printed next to the twelve" out_has "^| IMG
 check "the tar is loaded into the rehearsal daemon" calls_has "docker host=$ROOT/run/haven-rehearsal/docker.sock load -i $W/real.tar"
 check "no tar is ever loaded into the production daemon" prod_only_listed
 check "real images run without a network" calls_has 'run -d --pull never --network none --name haven-rehearsal-real-ollama'
-check "real images publish no port" real_run_lacks '(^| )(-p|--publish|--network host)( |$)'
-check "real images get no privileged flag, socket or host mount outside their data dir" real_run_lacks '(--privileged|docker\.sock|--pid|--cap-add|--userns|--device)'
+check "real images publish no port" calls_lacks '--name haven-rehearsal-real-.* \(-p \|--publish\|--network host\)'
+check "real images get no privileged flag, socket or host mount outside their data dir" calls_lacks '--name haven-rehearsal-real-.* \(--privileged\|docker\.sock\|--pid\|--cap-add\|--userns\|--device\)'
 check "R11 uses the status image from the tar for the peer check" calls_has 'PEER-IMAGE .* haven-status:3.12.16-zlib1 python3'
 check "the report says the data directories are harness-owned" out_has 'base:base by the harness'
 check "the real-image rows say the control was refused" out_has 'control: container root is refused in a root-owned directory'
@@ -719,39 +711,6 @@ check "dockerd is only ever started inside the namespace" dockerd_only_in_ns
 check "the synthetic image's / and /bin are open to persona uids despite umask 077" image_dirs_open
 check "a probe that names a network is not also given --network none" one_network_per_probe
 
-# The real-image health commands and mounts must stay equal to docker-compose.yml.
-sync_ok() { # the harness's health commands and mounts equal docker-compose.yml
-  local text
-  text="$(<"$repo_dir/docker-compose.yml")"
-  [[ "$text" == *'test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]'* &&
-     "$text" == *'wget -qO- http://127.0.0.1:80/status/healthz >/dev/null 2>&1 || exit 1'* &&
-     "$text" == *'curl -fsS http://localhost:8080/health >/dev/null 2>&1 ||'* &&
-     "$text" == *'target: /root/.ollama'* && "$text" == *'target: /app/backend/data'* && "$text" == *'target: /data'* ]] &&
-  grep -q -F "R_HEALTH='ollama list >/dev/null 2>&1 || exit 1'" "$harness" &&
-    grep -q -F "R_HEALTH='wget -qO- http://127.0.0.1:80/status/healthz >/dev/null 2>&1 || exit 1'" "$harness" &&
-    grep -q -F 'R_COMPOSE=ollama R_MOUNT=/root/.ollama' "$harness" &&
-    grep -q -F 'R_MOUNT=/app/backend/data' "$harness" && grep -q -F 'R_COMPOSE=proxy R_MOUNT=/data' "$harness" &&
-    ! grep -v '^ *#' "$harness" | grep -q -E -e '(rd|docker|compose) pull' -e '--pull (always|missing)' || return 1  # never a registry pull
-  local ref doc="$repo_dir/docs/haven/rehearsal-userns.md" svc   # the documented docker save names the compose pins
-  for svc in proxy ollama open-webui status; do
-    ref="$(python3 -I - "$repo_dir/docker-compose.yml" "$svc" <<'PY'
-import re, sys
-inside = False
-for line in open(sys.argv[1]).read().splitlines():
-    if re.match(r"^  [A-Za-z0-9_-]+:\s*$", line):
-        inside = line.strip() == sys.argv[2] + ":"
-        continue
-    m = inside and re.match(r"^    image:\s*(\S+)", line)
-    if m:
-        ref = m.group(1)
-        d = re.fullmatch(r"\$\{[A-Z_]+:-(.+)\}", ref)
-        print((d.group(1) if d else ref).split("@", 1)[0]); break
-PY
-)"
-    if [[ -z "$ref" ]] || ! grep -q -F -e "$ref" "$doc"; then echo "doc lacks $ref" >&2; return 1; fi
-  done
-}
-check "real-image health checks, mounts and documented docker save match docker-compose.yml; no registry pull" sync_ok
 
 if (( failures )); then
   printf '%s check(s) failed\n' "$failures"

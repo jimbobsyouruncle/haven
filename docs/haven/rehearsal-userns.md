@@ -167,11 +167,11 @@ What each `IMG-` row does, per service, on the second daemon only:
    `docker-compose.yml` (digest removed, because `docker save` keeps tags);
 2. gives the service a data directory **owned `base:base` by the harness**. The
    real services run as container root, which under remap is host uid `base`, and
-   cannot write `0:0` directories. Re-owning those directories is the job of the
-   root-written-data step tracked in #543, which is not merged. The harness does
-   the same ownership change itself so the check is meaningful today; when that
-   tool exists the harness step can be swapped for it. Nothing here claims the
-   tool works;
+   cannot write `0:0` directories. `persona-reown.py apply-root` (#543) is the
+   production step for that; this harness deliberately does **not** call it, so
+   the check does not depend on it or vouch for it. The harness does the same
+   ownership change itself so the check is meaningful, and the harness step can
+   be swapped for the tool later;
 3. runs a **control**: the same image as container root against a `0:0`
    directory must be refused. A control that succeeds means remap is not in
    effect and the row FAILs; a Docker error (exit 125 and up) is not a refusal;

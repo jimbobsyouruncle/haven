@@ -85,6 +85,26 @@ else
 fi
 
 # ---- constants -------------------------------------------------------------
+# Optional real images (#545): each service's pinned image tag from docker-compose.yml,
+# digest removed (`docker save` keeps tags).
+declare -A PIN=()
+if [[ -n "$real_tar" ]]; then
+  while read -r _svc _ref; do PIN[$_svc]="$_ref"; done < <(python3 -I - "$repo_dir/docker-compose.yml" <<'PY'
+import re, sys
+inside = None
+for line in open(sys.argv[1], encoding="utf-8").read().splitlines():
+    if re.match(r"^  [A-Za-z0-9_-]+:\s*$", line):
+        inside = line.strip()[:-1]
+        continue
+    match = inside and re.match(r"^    image:\s*(\S+)", line)
+    if match:
+        ref = match.group(1)
+        default = re.fullmatch(r"\$\{[A-Z_]+:-(.+)\}", ref)
+        print(inside, (default.group(1) if default else ref).split("@", 1)[0])
+        inside = None
+PY
+  )
+fi
 NS=haven-rehearsal            # the second daemon's network namespace
 NSC=haven-rehearsal-c         # a throwaway client namespace (R4)
 REMAP_USER=haven-rehearsal
@@ -395,7 +415,7 @@ preflight() {
     fi
     local svc
     for svc in proxy ollama open-webui status; do
-      pin_of "$svc" >/dev/null || die "No pinned image for service $svc in docker-compose.yml."
+      [[ -n "${PIN[$svc]:-}" ]] || die "No pinned image for service $svc in docker-compose.yml."
     done
   fi
 }
@@ -539,24 +559,6 @@ build_image() {
   if [[ -n "$real_tar" ]]; then rd load -i "$real_tar" >/dev/null 2>> "$RUN/dockerd.log" || REAL_LOAD=failed; fi
 }
 
-pin_of() { # COMPOSE-SERVICE: its pinned image tag from docker-compose.yml, digest removed
-  python3 -I - "$repo_dir/docker-compose.yml" "$1" <<'PY'
-import re, sys
-path, svc = sys.argv[1:3]
-inside = False
-for line in open(path, encoding="utf-8").read().splitlines():
-    if re.match(r"^  [A-Za-z0-9_-]+:\s*$", line):
-        inside = line.strip() == svc + ":"
-        continue
-    match = inside and re.match(r"^    image:\s*(\S+)", line)
-    if match:
-        ref = match.group(1)
-        default = re.fullmatch(r"\$\{[A-Z_]+:-(.+)\}", ref)
-        print((default.group(1) if default else ref).split("@", 1)[0])
-        sys.exit(0)
-sys.exit(1)
-PY
-}
 
 # A throwaway probe container on the rehearsal daemon; returns the command's status.
 probe() { # ID UID GID [docker run args] -- command...
@@ -968,85 +970,6 @@ check_r12_locked() {
 # re-ownership step for root-written directories (#543) must produce, so the
 # check is meaningful today and the harness step can later be swapped for the
 # real tool. A control run with a root-owned (0:0) directory must be refused.
-check_img() { # SVC
-  local svc="$1" ok=1 detail='' ref name="haven-rehearsal-real-$1" d="$DATA/real/$1" state='' healthy=0 pid n code rc
-  R_ENV=() R_SECOPT=() R_EXTRA=()
-  case "$svc" in
-    caddy)
-      R_COMPOSE=proxy R_MOUNT=/data R_MEM=128m
-      R_HEALTH='wget -qO- http://127.0.0.1:80/status/healthz >/dev/null 2>&1 || exit 1'
-      R_ENV=(-e DO_NOT_TRACK=true)
-      R_SECOPT=(--security-opt no-new-privileges:true)
-      # A minimal rehearsal Caddyfile: the real one needs the production upstreams.
-      mkdir -p "$RUN/real"
-      printf '{\n\tauto_https off\n}\n:80 {\n\trespond /status/healthz 200\n}\n' > "$RUN/real/Caddyfile"
-      chmod 0644 "$RUN/real/Caddyfile"
-      R_EXTRA=(-v "$RUN/real/Caddyfile:/etc/caddy/Caddyfile:ro") ;;
-    ollama)
-      R_COMPOSE=ollama R_MOUNT=/root/.ollama R_MEM=8g
-      R_HEALTH='ollama list >/dev/null 2>&1 || exit 1'
-      R_ENV=(-e OLLAMA_HOST=0.0.0.0:11434 -e DO_NOT_TRACK=true) ;;
-    open-webui)
-      R_COMPOSE=open-webui R_MOUNT=/app/backend/data R_MEM=3g
-      R_HEALTH='curl -fsS http://localhost:8080/health >/dev/null 2>&1 || wget -qO- http://localhost:8080/health >/dev/null 2>&1 || python3 -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen(\"http://localhost:8080/health\",timeout=5).status==200 else 1)" || exit 1'
-      # HF_HUB_OFFLINE: the container has no network, so it must not wait on model downloads.
-      R_ENV=(-e SCARF_NO_ANALYTICS=true -e DO_NOT_TRACK=true -e ANONYMIZED_TELEMETRY=false -e OTEL_SDK_DISABLED=true
-             -e HF_HUB_OFFLINE=1 -e ENABLE_OLLAMA_API=false) ;;
-  esac
-  ref="$(pin_of "$R_COMPOSE")" || { result "IMG-$svc" FAIL "no pinned image in docker-compose.yml"; return; }
-  if [[ "${REAL_LOAD:-}" == failed ]]; then result "IMG-$svc" FAIL "the image tar could not be loaded into the rehearsal daemon"; return; fi
-  if ! rd image inspect "$ref" >/dev/null 2>&1; then result "IMG-$svc" SKIP "image not in the supplied tar"; return; fi
-  mkdir -p "$d" "$d.rootowned"
-  chmod 0700 "$d"; chmod 0755 "$d.rootowned"
-  # The harness' stand-in for the re-ownership of root-written directories (#543).
-  chown "$REMAP_BASE:$REMAP_BASE" "$d"
-  chown 0:0 "$d.rootowned"
-  # Control: container root in a root-owned directory must be refused. Docker's own
-  # errors (125 and up) are not a refusal.
-  rc=0
-  timeout 90 "${RDC[@]}" run --rm --pull never --network none --entrypoint sh \
-    --label "dev.haven.rehearsal.probe=real-control-$svc" -v "$d.rootowned:/mnt" "$ref" -c 'touch /mnt/.rehearsal-write' \
-    >/dev/null 2>> "$RUN/dockerd.log" || rc=$?
-  if (( rc > 0 && rc < 125 )); then add "control: container root is refused in a root-owned directory"
-  else ok=0; add "control: a root-owned directory was WRITABLE"; fi
-  rm -rf -- "$d.rootowned"
-  if ! rd run -d --pull never --network none --name "$name" --memory "$R_MEM" \
-      --label "dev.haven.rehearsal.real=$svc" "${R_SECOPT[@]}" "${R_ENV[@]}" "${R_EXTRA[@]}" \
-      -v "$d:$R_MOUNT" "$ref" >/dev/null 2>> "$RUN/dockerd.log"; then
-    ok=0; add "did not start"
-    finish "IMG-$svc"
-    return
-  fi
-  local deadline=$((SECONDS + real_timeout))
-  while (( SECONDS < deadline )); do
-    state="$(rd inspect -f '{{.State.Status}}' "$name" 2>/dev/null || true)"
-    [[ "$state" == running ]] || break
-    if rd exec "$name" sh -c "$R_HEALTH" >/dev/null 2>&1; then healthy=1; break; fi
-    sleep 2
-  done
-  if [[ "$state" != running ]]; then
-    code="$(rd inspect -f '{{.State.ExitCode}}' "$name" 2>/dev/null || echo '?')"
-    ok=0; add "exited before becoming healthy (code $code)"
-    rd logs --tail 20 "$name" >> "$RUN/dockerd.log" 2>&1 || true
-  elif (( healthy )); then
-    add "started and healthy by its own healthcheck"
-    pid="$(rd inspect -f '{{.State.Pid}}' "$name" 2>/dev/null || true)"
-    want "container root is host uid $REMAP_BASE" "container root is NOT the mapped host uid" \
-      eq "$(host_uid_of "$pid")" "$REMAP_BASE"
-    n="$(find "$d" -mindepth 1 2>/dev/null | wc -l | tr -d ' ')"
-    add "the service itself created $n entries"
-    if rd exec "$name" sh -c "touch '$R_MOUNT/.rehearsal-write'" >/dev/null 2>&1 &&
-       [[ "$(stat -c %u:%g "$d/.rehearsal-write" 2>/dev/null)" == "$REMAP_BASE:$REMAP_BASE" ]]; then
-      add "wrote its data directory as host uid $REMAP_BASE"
-    else ok=0; add "could not write its data directory as the mapped uid"; fi
-    rm -f -- "$d/.rehearsal-write"
-  else
-    ok=0; add "not healthy within ${real_timeout}s"
-    rd logs --tail 20 "$name" >> "$RUN/dockerd.log" 2>&1 || true
-  fi
-  rd rm -f "$name" >/dev/null 2>&1 || true
-  finish "IMG-$svc"
-}
 
 # ---- reporting ---------------------------------------------------------------
 PEER_REF='' REAL_LOAD=''
@@ -1192,7 +1115,7 @@ fi
 build_image
 PEER_REF="$py_ref"
 if [[ -z "$PEER_REF" && -n "$real_tar" && "$REAL_LOAD" != failed ]]; then
-  _status_ref="$(pin_of status)"
+  _status_ref="${PIN[status]}"
   if rd image inspect "$_status_ref" >/dev/null 2>&1; then PEER_REF="$_status_ref"; fi
 fi
 FSCRYPT_OK="$(python3 -IB "$FS_HELPER" supported "$DATA" 2>/dev/null || echo no)"
@@ -1211,7 +1134,87 @@ if bring_up_networks && start_persona; then
   check_r9
   check_r10
   check_r11
-  if [[ -n "$real_tar" ]]; then for _s in "${REAL_SERVICES[@]}"; do check_img "$_s"; done; fi
+  # Optional real images under remap (#545); see docs/haven/rehearsal-userns.md.
+  for svc in "${REAL_SERVICES[@]}"; do
+    [[ -n "$real_tar" ]] || break
+    ok=1 detail='' state='' healthy=0 name="haven-rehearsal-real-$svc" d="$DATA/real/$svc"
+    R_ENV=() R_SECOPT=() R_EXTRA=()
+    case "$svc" in
+      caddy)
+        R_COMPOSE=proxy R_MOUNT=/data R_MEM=128m
+        R_HEALTH='wget -qO- http://127.0.0.1:80/status/healthz >/dev/null 2>&1 || exit 1'
+        R_ENV=(-e DO_NOT_TRACK=true)
+        R_SECOPT=(--security-opt no-new-privileges:true)
+        # A minimal rehearsal Caddyfile: the real one needs the production upstreams.
+        mkdir -p "$RUN/real"
+        printf '{\n\tauto_https off\n}\n:80 {\n\trespond /status/healthz 200\n}\n' > "$RUN/real/Caddyfile"
+        chmod 0644 "$RUN/real/Caddyfile"
+        R_EXTRA=(-v "$RUN/real/Caddyfile:/etc/caddy/Caddyfile:ro") ;;
+      ollama)
+        R_COMPOSE=ollama R_MOUNT=/root/.ollama R_MEM=8g
+        R_HEALTH='ollama list >/dev/null 2>&1 || exit 1'
+        R_ENV=(-e OLLAMA_HOST=0.0.0.0:11434 -e DO_NOT_TRACK=true) ;;
+      open-webui)
+        R_COMPOSE=open-webui R_MOUNT=/app/backend/data R_MEM=3g
+        R_HEALTH='curl -fsS http://localhost:8080/health >/dev/null 2>&1 || wget -qO- http://localhost:8080/health >/dev/null 2>&1 || python3 -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen(\"http://localhost:8080/health\",timeout=5).status==200 else 1)" || exit 1'
+        # HF_HUB_OFFLINE: the container has no network, so it must not wait on model downloads.
+        R_ENV=(-e SCARF_NO_ANALYTICS=true -e DO_NOT_TRACK=true -e ANONYMIZED_TELEMETRY=false -e OTEL_SDK_DISABLED=true
+               -e HF_HUB_OFFLINE=1 -e ENABLE_OLLAMA_API=false) ;;
+    esac
+    ref="${PIN[$R_COMPOSE]}"
+    if [[ "${REAL_LOAD:-}" == failed ]]; then result "IMG-$svc" FAIL "the image tar could not be loaded into the rehearsal daemon"; continue; fi
+    if ! rd image inspect "$ref" >/dev/null 2>&1; then result "IMG-$svc" SKIP "image not in the supplied tar"; continue; fi
+    mkdir -p "$d" "$d.rootowned"
+    chmod 0700 "$d"; chmod 0755 "$d.rootowned"
+    # The harness' stand-in for the re-ownership of root-written directories (#543).
+    chown "$REMAP_BASE:$REMAP_BASE" "$d"
+    chown 0:0 "$d.rootowned"
+    # Control: container root in a root-owned directory must be refused. Docker's own
+    # errors (125 and up) are not a refusal.
+    rc=0
+    timeout 90 "${RDC[@]}" run --rm --pull never --network none --entrypoint sh \
+      --label "dev.haven.rehearsal.probe=real-control-$svc" -v "$d.rootowned:/mnt" "$ref" -c 'touch /mnt/.rehearsal-write' \
+      >/dev/null 2>> "$RUN/dockerd.log" || rc=$?
+    if (( rc > 0 && rc < 125 )); then add "control: container root is refused in a root-owned directory"
+    else ok=0; add "control: a root-owned directory was WRITABLE"; fi
+    rm -rf -- "$d.rootowned"
+    if ! rd run -d --pull never --network none --name "$name" --memory "$R_MEM" \
+        --label "dev.haven.rehearsal.real=$svc" "${R_SECOPT[@]}" "${R_ENV[@]}" "${R_EXTRA[@]}" \
+        -v "$d:$R_MOUNT" "$ref" >/dev/null 2>> "$RUN/dockerd.log"; then
+      ok=0; add "did not start"
+      finish "IMG-$svc"
+      continue
+    fi
+    deadline=$((SECONDS + real_timeout))
+    while (( SECONDS < deadline )); do
+      state="$(rd inspect -f '{{.State.Status}}' "$name" 2>/dev/null || true)"
+      [[ "$state" == running ]] || break
+      if rd exec "$name" sh -c "$R_HEALTH" >/dev/null 2>&1; then healthy=1; break; fi
+      sleep 2
+    done
+    if [[ "$state" != running ]]; then
+      code="$(rd inspect -f '{{.State.ExitCode}}' "$name" 2>/dev/null || echo '?')"
+      ok=0; add "exited before becoming healthy (code $code)"
+      rd logs --tail 20 "$name" >> "$RUN/dockerd.log" 2>&1 || true
+    elif (( healthy )); then
+      add "started and healthy by its own healthcheck"
+      pid="$(rd inspect -f '{{.State.Pid}}' "$name" 2>/dev/null || true)"
+      want "container root is host uid $REMAP_BASE" "container root is NOT the mapped host uid" \
+        eq "$(host_uid_of "$pid")" "$REMAP_BASE"
+      n="$(find "$d" -mindepth 1 2>/dev/null | wc -l | tr -d ' ')"
+      add "the service itself created $n entries"
+      if rd exec "$name" sh -c "touch '$R_MOUNT/.rehearsal-write'" >/dev/null 2>&1 &&
+         [[ "$(stat -c %u:%g "$d/.rehearsal-write" 2>/dev/null)" == "$REMAP_BASE:$REMAP_BASE" ]]; then
+        add "wrote its data directory as host uid $REMAP_BASE"
+      else ok=0; add "could not write its data directory as the mapped uid"; fi
+      rm -f -- "$d/.rehearsal-write"
+    else
+      ok=0; add "not healthy within ${real_timeout}s"
+      rd logs --tail 20 "$name" >> "$RUN/dockerd.log" 2>&1 || true
+    fi
+    rd rm -f "$name" >/dev/null 2>&1 || true
+    finish "IMG-$svc"
+  done
   check_r12_locked
 else
   result R3 FAIL "persona network or stack did not come up"

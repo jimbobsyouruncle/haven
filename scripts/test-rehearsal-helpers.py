@@ -190,4 +190,38 @@ check("neither helper names the production key store, device key tool or docker 
       "rpi-otp-private-key" not in code and "/etc/haven/persona-keys" not in code
       and "unix:///var/run/docker.sock" not in code)
 
+# ---- real-image rows (#545): the harness mirrors docker-compose.yml and the docs --
+import re
+repo = Path(__file__).resolve().parent.parent
+compose = (repo / "docker-compose.yml").read_text()
+harness = (repo / "scripts" / "rehearsal-userns.sh").read_text()
+doc = (repo / "docs" / "haven" / "rehearsal-userns.md").read_text()
+for label, needle in (
+    ("ollama health", "ollama list >/dev/null 2>&1 || exit 1"),
+    ("caddy health", "wget -qO- http://127.0.0.1:80/status/healthz >/dev/null 2>&1 || exit 1"),
+    ("open-webui health", "curl -fsS http://localhost:8080/health >/dev/null 2>&1 ||"),
+):
+    check(f"the {label} command is the one in docker-compose.yml and the harness",
+          needle in compose and needle in harness)
+for mount in ("/root/.ollama", "/app/backend/data", "/data"):
+    check(f"the data mount {mount} is in docker-compose.yml and the harness",
+          f"target: {mount}\n" in compose and f"R_MOUNT={mount} " in harness)
+pins = {}
+inside = None
+for line in compose.splitlines():
+    if re.match(r"^  [A-Za-z0-9_-]+:\s*$", line):
+        inside = line.strip()[:-1]
+        continue
+    found = inside and re.match(r"^    image:\s*(\S+)", line)
+    if found:
+        ref = found.group(1)
+        default = re.fullmatch(r"\$\{[A-Z_]+:-(.+)\}", ref)
+        pins[inside] = (default.group(1) if default else ref).split("@", 1)[0]
+        inside = None
+for service in ("proxy", "ollama", "open-webui", "status"):
+    check(f"the documented docker save names the {service} pin", pins.get(service, "?") in doc)
+check("the harness never pulls from a registry",
+      not re.search(r"(rd|docker|compose) pull|--pull (always|missing)",
+                    "\n".join(l for l in harness.splitlines() if not l.lstrip().startswith("#"))))
+
 sys.exit(1 if failures else 0)

@@ -1281,7 +1281,6 @@
 - start_daemon()
 - prove_isolation()
 - build_image()
-- pin_of()
 - probe()
 - make_persona_tree()
 - bring_up_networks()
@@ -1314,7 +1313,6 @@
 - check_r10()
 - check_r11()
 - check_r12_locked()
-- check_img()
 - finish_teardown_results()
 - daemon_log_tail()
 - print_report()
@@ -1940,7 +1938,6 @@
 - mode_is()
 - both()
 - new_world()
-- real_run_lacks()
 - run_mode()
 - run_harness()
 - negatives()
@@ -1966,7 +1963,6 @@
 - dockerd_only_in_ns()
 - image_dirs_open()
 - one_network_per_probe()
-- sync_ok()
 
 ## scripts/test-repository-identity.sh
 - (no symbols)
