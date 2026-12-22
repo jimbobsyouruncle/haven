@@ -139,16 +139,27 @@ release_canvas() {
 # Persona projects are found by their Compose label, never from an argument.
 # The record lists container IDs so unpause touches only what was paused here.
 pause_personas() {
-  local record="${CONTROL_RUN_DIR}/persona-paused" id project
-  rm -f -- "$record"
+  local record="${CONTROL_RUN_DIR}/persona-paused" failed_marker="${CONTROL_RUN_DIR}/persona-pause-failed"
+  local id project listing failed=0
+  rm -f -- "$record" "$failed_marker"
   [[ "${BACKUP_NO_PAUSE:-0}" != "1" ]] || return 0
   : > "$record"
+  # A failed listing or a failed pause is not a point-in-time capture. The
+  # failure marker (a fixed empty file) tells backup.sh to report "online".
+  listing="$(docker ps --filter status=running \
+             --format '{{.ID}} {{.Label "com.docker.compose.project"}}' 2>/dev/null)" || failed=1
   while read -r id project; do
     [[ "$id" =~ ^[0-9a-f]{12,64}$ && "$project" =~ ^haven-persona-[a-z][a-z0-9-]*$ ]] || continue
     printf '%s\n' "$id" >> "$record"
-    docker pause "$id" >/dev/null 2>&1 || log "Docker pause failed for a persona container."
-  done < <(docker ps --filter status=running \
-             --format '{{.ID}} {{.Label "com.docker.compose.project"}}' 2>/dev/null || true)
+    if ! docker pause "$id" >/dev/null 2>&1; then
+      log "Docker pause failed for a persona container."
+      failed=1
+    fi
+  done <<< "$listing"
+  if (( failed )); then
+    : > "$failed_marker"
+  fi
+  return 0
 }
 
 resume_personas() {
@@ -162,7 +173,7 @@ resume_personas() {
       failed=1
     fi
   done < "$record"
-  (( failed )) || rm -f -- "$record"
+  (( failed )) || rm -f -- "$record" "${CONTROL_RUN_DIR}/persona-pause-failed"
   return "$failed"
 }
 
