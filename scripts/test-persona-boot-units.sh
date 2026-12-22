@@ -49,6 +49,8 @@ if grep -Eq '^Wants=.*haven-persona-keys.service' <<< "$(directives "$start")"; 
 # No behaviour change without the host marker.
 if grep -Eqx 'ConditionPathExists=/etc/haven/persona-encryption' <<< "$(directives "$start")"; then ok "start unit is skipped without the host marker"; else bad "start unit lacks the host marker condition"; fi
 if grep -Eq '^Condition' <<< "$(directives "$keys")"; then bad "keys unit has a condition (it must always run so keys never stay locked)"; else ok "keys unit has no condition"; fi
+# An empty image store makes the boot start build the persona images.
+if grep -Eqx 'TimeoutStartSec=45min' <<< "$(directives "$start")"; then ok "start unit allows time for an image build"; else bad "start unit can time out during an image build"; fi
 # The start unit runs the reconcile that refuses locked personas.
 if grep -q 'ExecStart=/opt/haven/scripts/persona-reconcile.sh' "$start"; then ok "start unit runs persona-reconcile.sh"; else bad "start unit does not run persona-reconcile.sh"; fi
 

@@ -21,7 +21,7 @@ printf 'HAVEN_APP_DIR=%s\nHAVEN_DATA_DIR=%s\n' "$app" "$data" > "$tmp/haven.env"
 # --- a host like Jarvis: mixed owners, hard links and sockets ---------------
 mkdir -p "$data"/{ollama_data/models,webui_data,caddy,hermes_data/{cache,venv,profiles/p/agent-hooks}} \
   "$data"/canvas_data/{persona,projects} "$data"/alice_data/{files,persona,.secrets} \
-  "$data/persona-archive/bob-1/bob_data/files" "$data/other"
+  "$data/persona-archive/bob-1/bob_data/files" "$data/other" "$data/status-verifier"
 touch "$data"/{ollama_data/models/blob,webui_data/webui.db,caddy/cert,canvas_data/persona/s} \
   "$data"/alice_data/{files/f,.secrets/files-admin-password,.secrets/files-config.yaml} \
   "$data/persona-archive/bob-1/bob_data/files/f" "$data/hermes_data/cache/lib.py" "$data/other/f"
@@ -34,6 +34,7 @@ chown -R 980:980 "$data"/canvas_data/{persona,projects}
 chown -R 979:979 "$data/alice_data/files" "$data/alice_data/persona" "$data/alice_data/.secrets/files-config.yaml"
 chown -R 977:977 "$data/persona-archive/bob-1/bob_data/files"
 touch "$tmp/personas/alice.env"
+echo boot1 > "$tmp/boot"
 owners() { ( cd "$data" && find . -printf '%p %U:%G\n' | sort ); }
 owner() { stat -c '%u:%g' -- "$data/$1"; }
 original="$(owners)"
@@ -100,7 +101,7 @@ run() {  # ANSWER COMMAND; sets rc and out
     HAVEN_PERSONA_DECLARATIONS="$tmp/personas" HAVEN_USERNS_BASE_FILE="$tmp/etc/userns-base" \
     HAVEN_CUTOVER_DAEMON_JSON="$tmp/etc/daemon.json" HAVEN_CUTOVER_SUBID_DIR="$tmp/etc" \
     HAVEN_CUTOVER_STATE="$tmp/state" HAVEN_CUTOVER_RESTORE_RESULT="$tmp/restore-result" \
-    HAVEN_CUTOVER_LOCKS="$tmp/locks" bash "$app/scripts/userns-cutover.sh" "$2" 2>&1)" || rc=$?
+    HAVEN_CUTOVER_LOCKS="$tmp/locks" HAVEN_CUTOVER_BOOT_ID="$tmp/boot" bash "$app/scripts/userns-cutover.sh" "$2" 2>&1)" || rc=$?
 }
 has() { [[ "$out" == *"$1"* ]] && echo yes || echo no; }
 changed() { grep -Eq '^(systemctl (stop|start|restart|disable)|docker stop|deploy|useradd)' "$fake/log" && echo yes || echo no; }
@@ -133,11 +134,27 @@ run SWITCH switch
 check "switch refuses while a deploy runs" "1 yes no" "$rc $(has 'a deploy is running') $(changed)"
 exec {held}>&-
 
+run '' finish
+check "finish without a switch is refused" "1 no" "$rc $(changed)"
+
 # --- switch -----------------------------------------------------------------
+touch "$data/status-verifier/backup.sock"
 run SWITCH switch
 check "switch: succeeds" "0 yes" "$rc $(has 'RESULT: SWITCHED')"
 [[ $rc == 0 ]] || printf '%s\n' "$out"
-check "switch: the deploy sees the offset" yes \
+check "switch: the status page's old socket is gone" no "$([[ -e "$data/status-verifier/backup.sock" ]] && echo yes || echo no)"
+check "switch: nothing starts before the reboot" "yes no" "$(has 'sudo reboot') $(grep -q '^deploy' "$fake/log" && echo yes || echo no)"
+run '' finish
+check "finish: refused before the reboot" "1 yes no" "$rc $(has 'reboot first') $(grep -q '^deploy' "$fake/log" && echo yes || echo no)"
+echo boot2 > "$tmp/boot"; touch "$fake/deploy-fails"
+run '' finish
+check "finish: a failed start can be repeated" "yes yes" "$( ((rc)) && echo yes || echo no) $(has 'FINISH FAILED')"
+unlink "$fake/deploy-fails"
+run '' finish
+check "finish: starts Haven" "0 yes" "$rc $(has 'RESULT: FINISHED')"
+run '' finish
+check "finish: only once" "1 yes" "$rc $(has 'nothing to finish')"
+check "finish: the deploy sees the offset" yes \
   "$(grep -qx 'deploy 0123456789012345678901234567890123456789 base=196608' "$fake/log" && echo yes || echo no)"
 check "switch: daemon.json keeps its settings" "json-file haven-remap" \
   "$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["log-driver"], c["userns-remap"])' "$tmp/etc/daemon.json")"
@@ -158,10 +175,15 @@ run SWITCH switch
 check "switch: a second switch is refused" "1 yes" "$rc $(has 'already on')"
 
 # --- rollback after containers changed the data -----------------------------
+echo stale > "$tmp/state/finish-after-boot"
+mv "$app/scripts/persona-reown.py" "$tmp/reown"
+run ROLLBACK rollback; run '' finish
+check "a rollback that stopped cannot be finished" "1 yes" "$rc $(has 'nothing to finish')"
+mv "$tmp/reown" "$app/scripts/persona-reown.py"
 unlink "$data/webui_data/webui.db"; touch "$data/webui_data/webui.db" "$data/webui_data/new"
 chown 196608:196608 "$data/webui_data/webui.db" "$data/webui_data/new"
 run ROLLBACK rollback
-check "rollback: succeeds" "0 yes" "$rc $(has 'RESULT: ROLLED BACK')"
+check "rollback: succeeds and asks for a reboot" "0 yes yes" "$rc $(has 'RESULT: ROLLED BACK') $(has 'sudo reboot')"
 [[ $rc == 0 ]] || printf '%s\n' "$out"
 check "rollback: new files belong to root again" 0:0 "$(owner webui_data/new)"
 unlink "$data/webui_data/new"
@@ -180,7 +202,10 @@ part() {  # LABEL FAULT
   [[ $rc == 0 ]] || printf '%s\n' "$out"
 }
 part "Docker ignores the remap" no-remap
-part "the stack does not start" deploy-fails
+echo boot3 > "$tmp/boot"
+run '' finish
+check "finish after a rollback: starts without the offset" "0 yes" \
+  "$rc $(grep -q 'base=none' <<< "$(tail -n 5 "$fake/log")" && echo yes || echo no)"
 unlink "$tmp/etc/daemon.json"
 run SWITCH switch; run ROLLBACK rollback
 check "a host without daemon.json has none after rollback" "0 no" "$rc $([[ -e "$tmp/etc/daemon.json" ]] && echo yes || echo no)"
