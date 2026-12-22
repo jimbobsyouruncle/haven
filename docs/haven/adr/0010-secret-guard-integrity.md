@@ -9,8 +9,11 @@ replaces option A as the target fix** (see
 [issue #365](https://github.com/jimbobsyouruncle/haven/issues/365). Option C
 stays the interim control and is adapted to the new layer. The owner accepted
 the remaining risk until the target fix ships (see
-[Accepted risk](#accepted-risk)). #359 stays open until #365 lands. Nothing
-here is deployed or runtime-verified.
+[Accepted risk](#accepted-risk)). **Option B is implemented (PR #405, merged 2026-12-19)
+and deployed; `doctor.sh` on Jarvis on 2026-12-19 reported it in force.** What is
+and is not proven is in [Implementation status](#implementation-status-2026-12-22-556).
+*History: until 2026-12-22 this line read "#359 stays open until #365 lands. Nothing
+here is deployed or runtime-verified." #365 closed on 2026-12-19.*
 **Related:** [ADR-0001](0001-project-scoped-coder.md),
 [ADR-0008](0008-persona-runtime-isolation.md),
 [#343](https://github.com/jimbobsyouruncle/haven/issues/343),
@@ -66,7 +69,7 @@ with synthetic profiles only, must show that the gateway and the WebUI both
 register and enforce a guard declared only in `/etc/hermes`. If either does
 not, stop and return to the owner before implementing.
 
-**Implementation notes (#365 PR; not deployed or runtime-verified on a host).**
+**Implementation notes (#365 PR). History: written before the deploy; see the [status section](#implementation-status-2026-12-22-556).**
 Within the decision above: the guard runs as
 `/usr/local/bin/python3 -I /opt/haven/agent-hooks/secret-guard.py`, so values
 in a profile `.env` cannot change the interpreter or its imports; a Haven
@@ -79,7 +82,9 @@ the managed entry and consent in a `default` and a named profile. Detection
 [Troubleshooting](../../TROUBLESHOOTING.md#secret-guard-integrity-drift).
 
 The sections below record the 2026-12-17 decision. Its option A text is
-superseded by this section; option C and the accepted risk still apply.
+superseded by this section and is history; option C still applies. The accepted
+risk applied "until #365 ships", and #365 shipped on 2026-12-19; the residual
+risk the owner accepted when publishing option B is in the status section.
 
 ## Context
 
@@ -193,3 +198,14 @@ This acceptance is bounded and is not a claim that the guard is secure (see
   showing that the runtime uid cannot replace the guard or change its managed
   declaration or consent, and that every profile, `default` included,
   reports the managed entry.
+
+## Implementation status (2026-12-22, #556)
+
+Facts only; no decision above changes.
+
+| Stage | What is true |
+| --- | --- |
+| Implemented (source, merged) | Option B: PR #405 (merged 2026-12-19, `47b49eb`) ships the guard root-owned in the Hermes image, declares it fail-closed with its consent in `/etc/hermes`, and adds the shared read-only check (`scripts/lib/secret-guard-integrity.sh`) to `doctor.sh` and the `install.sh` deploy. Option C (#359) is the detection part and is deployed. Legacy per-profile `agent-hooks/` copies are left in place and inert, at the owner's request (not removed by `install.sh`). |
+| Deployed | Yes: #365 closed 2026-12-19 after the deploy. |
+| Verified | PR #405 recorded an image build with the in-build checks passing, and a scratch container (synthetic profiles, no network): the WebUI registers the managed guard, dispatch blocks a secret read in `default` and in a named profile with a clean and a hostile `.env`, and the gateway logs the registered fail-closed hook. On Jarvis, `doctor.sh` on 2026-12-19 reported 108 passed, 0 warnings, 0 failures, with the guard in force from the image layer in 6 profiles and the WebUI agent guard matching the tracked patch ([#365](https://github.com/jimbobsyouruncle/haven/issues/365)). |
+| Unproven | The scratch-container gate recorded on #365 on 2026-12-18 was **NOT PASSED** for some required cases (details withheld there) and no later gate result is recorded on #365; PR #405 states its own scratch evidence. Not run according to those records: a model-driven gateway turn on a named profile, the maintainers' private extra checks, and a persona-runtime check. The residual risk the owner accepted when publishing (PR #405): the profile `.env` still loads into the process environment unfiltered and only the known vectors are closed, so the patch must be rechecked on every Hermes pin bump (the build fails if it stops applying). `doctor.sh` is diagnostics, not assurance (#198). |

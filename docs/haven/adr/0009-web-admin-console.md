@@ -7,7 +7,7 @@ original acceptance of cookie impersonation with an admin-only session and
 password re-entry ([#414](https://github.com/jimbobsyouruncle/haven/issues/414),
 built in [#425](https://github.com/jimbobsyouruncle/haven/issues/425); see
 [Admin session and cookie impersonation](#admin-session-and-cookie-impersonation)).
-Nothing here is implemented, deployed or verified. Amended on 2026-12-18 to add
+**Implemented and deployed; the owner accepted the console on Jarvis on 2026-12-21** (epic [#345](https://github.com/jimbobsyouruncle/haven/issues/345) closed that day; see [Implementation status](#implementation-status-2026-12-22-556)). *History: until 2026-12-22 this line read "Nothing here is implemented, deployed or verified."* Amended on 2026-12-18 to add
 `archive_persona` ([#402](https://github.com/jimbobsyouruncle/haven/issues/402),
 [#388](https://github.com/jimbobsyouruncle/haven/issues/388)); see
 [Archiving a persona](#archiving-a-persona). Amended on 2026-12-20 to add
@@ -862,6 +862,8 @@ A universal frontend is still out. The console links to the existing
 
 ## Consequences and verification
 
+*The list below is the 2026-12-16 plan, kept as written. See [Implementation status](#implementation-status-2026-12-22-556) for what has been shown.*
+
 The CLI path stays as it is. Removing the console and the agent unit leaves
 declarations in the same format and Haven working without them. Each child
 issue proves its own part before merge, with offline tests at least:
@@ -898,3 +900,14 @@ Runtime verification after deployment must show the following:
 persona container cannot reach the admin route or the socket; an
 unauthenticated or off-network request is refused. Doctor provides diagnostics,
 not security assurance.
+
+## Implementation status (2026-12-22, #556)
+
+Facts only; no decision above changes.
+
+| Stage | What is true |
+| --- | --- |
+| Implemented (source, merged) | Every child of epic #345 is closed (the epic closed 2026-12-21): the agent (#347, PR #373), console (#348, PR #380), create and edit (#349), lifecycle (#350), archive (#388, #402), delete and secure delete (#410, #505), removal from backups (#507, #508), backup start and deploy log (#429), encryption page (#490), mandatory encryption (#504, PR #512), admin-only session (#414, #425), no per-action re-entry (#492), bulk actions (#478, #506), status page in the console (#440). `status.<TLS_DOMAIN>` is now only a small health API ([#479](https://github.com/jimbobsyouruncle/haven/issues/479), PR #496); the full status JSON is reached only by the console on the internal network. |
+| Deployed | Console and agent are deployed on Jarvis by the normal owner-merge deploy (#378, #384). |
+| Verified | Owner acceptance on Jarvis, 2026-12-21, on #345: create, switch and open apps; change apps, toggle internet, restart and disable; doctor and backup status from the console (console run 100 passed, 0 warnings, 0 failures); audit log checked (mode 600 root, every operation logged, no secrets in arguments); delete verified (#410, fix #502 and PR #503). `doctor.sh` on 2026-12-22: 99 passed, 0 warnings, 0 failures, with the admin console reported running and healthy and signed-out `admin.<TLS_DOMAIN>` sent to the Haven login. #479 owner checks (2026-12-21): the status and hub URLs land on the console pages; `/status/api` shows names and states only. |
+| Unproven | The runtime verification list below (the console runs without the Docker socket, secrets or capabilities; a persona container cannot reach the admin route or socket; an off-network request is refused) is not recorded as a separate on-host check. Doctor is diagnostics, not security assurance. #479: `/status/full` signed out answers 302 to the login (the login gate runs before the 404), and signed in it is a 404; the owner accepted this. Passkeys are parked ([#426](https://github.com/jimbobsyouruncle/haven/issues/426), now under [#514](https://github.com/jimbobsyouruncle/haven/issues/514)); the single-password login risk stays accepted. The owner-check item "any task that still needed SSH is listed" on #345 was left unticked. |

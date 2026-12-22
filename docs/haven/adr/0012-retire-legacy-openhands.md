@@ -3,9 +3,12 @@
 **Status:** Owner decisions recorded on
 [issue #292](https://github.com/jimbobsyouruncle/haven/issues/292) on
 2026-12-19. This document records them, the rollback and data-retention
-disposition, and the plan for the change. Step 2 of the change plan (runtime
-retirement) is implemented in source; see "Implementation status" below.
-**Nothing here is deployed or runtime-verified.**
+disposition, and the plan for the change. Steps 2 and 3 of the change plan
+(runtime retirement, then CI and image publication) are implemented and deployed;
+step 4 (deleting the retained data) is not done and needs a separate owner
+approval. See [Implementation status (2026-12-22)](#implementation-status-2026-12-22-556).
+*History: until 2026-12-22 this line read "Nothing here is deployed or runtime-verified."
+The step 2 and step 3 sections below were written at merge time and are kept as history.*
 **Related:** [HAVEN-OPS-016](../DECISIONS.md),
 [ADR-0006](0006-installation-root.md) (deployment and rollback policy),
 [ADR-0008](0008-persona-runtime-isolation.md),
@@ -93,8 +96,9 @@ Each step is a separate PR and needs its own implementation approval.
 
 ## Implementation status (step 2)
 
-Implemented in source on the runtime-retirement PR (Refs #292); not deployed
-or runtime-verified:
+Implemented in source on the runtime-retirement PR (Refs #292). *History: written at
+merge time as "not deployed or runtime-verified"; it was deployed and checked on
+2026-12-19, see the [status section](#implementation-status-2026-12-22-556).*
 
 - The deploy, `doctor.sh`, backup, `collect-diagnostics.sh` and
   `scripts/reset-passwords.sh` no longer pass the OpenHands overlay, so the
@@ -137,8 +141,8 @@ publication listed above.
 
 ## Implementation status (step 3)
 
-Implemented in source on the CI-and-image-publication PR (Refs #420); not
-deployed or runtime-verified:
+Implemented in source on the CI-and-image-publication PR (Refs #420). *History:
+written at merge time; see the [status section](#implementation-status-2026-12-22-556).*
 
 - `.github/workflows/sandbox-image.yml` and the Dependabot entry for
   `/openhands/agent-server` are removed. No required check is touched.
@@ -150,7 +154,7 @@ deployed or runtime-verified:
   conversations are untouched.
 - A revert of the step 2 and step 3 PRs restores the overlay and image build.
 
-Still deferred (lane A, larger than the cross-lane allowance; follow-up issues
+*History: this deferral list was closed by #470 and #473 (see the status section).* Still deferred when this was written (lane A, larger than the cross-lane allowance; follow-up issues
 needed): the `OPENHANDS_*` settings in `install.sh` env rendering and
 `.env.example`, the image-pin migrations and their tests, the dead probes in
 `doctor.sh`, `grant_workspace_git_acl`, `scripts/setup-agent-workspace.sh`,
@@ -170,3 +174,15 @@ needs a separate owner approval.
 | CI and publication | `.github/workflows/sandbox-image.yml`, `.github/workflows/validate.yml`, `.github/dependabot.yml`, `.github/CICD.md`, `scripts/ci-parity.sh`, `.ip-literal-allowlist` |
 | Tests | About 30 `scripts/test-*` files, including `test-backup.sh`, `test-doctor-*.sh` and `test-agent-image-*.sh` |
 | Documentation | `README.md`, `SECURITY.md`, `SECURITY_SUMMARY.md`, `openhands/README.md`, `hermes/README.md`, `docs/TROUBLESHOOTING.md` and the identity and rename inventories |
+
+## Implementation status (2026-12-22, #556)
+
+Facts only; no decision above changes.
+
+| Stage | What is true |
+| --- | --- |
+| Implemented (source, merged) | Step 2, runtime retirement: PR #434 (merged 2026-12-19, `4b47e9d`). Step 3: PR #449 (`e271749`, 2026-12-20) retired `sandbox-image.yml`, the Dependabot entry, the overlay file, `openhands/agent-server/` and the control script; PR #470 (`436b8b9`) reworded the remaining references to Agent Canvas; PR #473 (`283c977`, owner merge) removed the retired 1.10 variables, probes, migrations and tests and the deploy image gate. `install.sh` stops and disables an installed `haven-prune.timer` (it no longer installs or runs the conversation prune; the unit files stay on disk). New backup snapshots no longer capture `OPENHANDS_STATE_DIR`; `restore.sh` still restores it from an older snapshot. |
+| Deployed | Yes. #292 owner check on Jarvis, 2026-12-19: the orphaned `haven-openhands` container was removed and is gone from `docker ps -a`; `haven-canvas` healthy and its unit active; `hermes-agent` and the assistant persona's Hermes running; doctor 89 passed, 0 warnings, 0 failures. Closed 2026-12-19 (#292), 2026-12-20 (#420). |
+| Verified | Offline and CI tests (PR #434 comment on #292): install wiring does not render or start the service, Hermes compose has no `/workspace`, `/agent-repo` or `coder-net`, sentinel tests show install and prune keep `OPENHANDS_STATE_DIR` and `conversations/`, and `remove_retired_rules` deletes only the tagged retired shapes. #473: an old `.env` with the retired variables still installs and doctor prints no OpenHands app-server or sandbox lines. The retained data was seen in place on Jarvis (2026-12-19: `/var/lib/haven/openhands` and `/var/lib/haven-agent/conversations`). The owner's `doctor.sh` on 2026-12-22 (99 passed, 0 warnings, 0 failures) still counts 15 conversation directories without `owner_lease.json` as retained. |
+| Not done | **Step 4, deleting the retained OpenHands state and conversations, has not been done and is not approved.** `grep -rni openhands` outside the ADRs and rename inventories still matches (526 lines on 2026-12-20, all in the allowed categories listed on #420: retained data and its tooling, upstream names, fixtures and dated records). The pushed registry images are not deleted. `scripts/prune-conversations.sh` and its unit files remain in the tree, unscheduled. |
+| Unproven | Rollback by reverting the retirement PRs has not been exercised, and the overlay file it relied on was removed by #449, so a revert of #449 is now part of any rollback. |

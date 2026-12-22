@@ -16,7 +16,7 @@ This document records the threat model, the findings from a secure-code review a
 | Opportunistic internet scanner | Probes for exposed services | **Yes** — no internet-inbound ports; loopback binds; no RunPod HTTP proxy. The Caddy proxy listens on 80 (all interfaces) always and 443 when TLS is on, for the LAN and the tailnet only; with TLS on, port 80 is redirect-only |
 | Compromised process on the GPU pod | Reads memory, environment, process list, filesystem | **Partly** — keys are file-based and shredded, env scrubbed, logging off |
 | Malicious model weights | Arbitrary code execution on the pod | **Yes** — `--trust-remote-code` off by default |
-| Compromised upstream image or action | Supply-chain substitution | **Partly** — versions pinned; the Hermes base image is pinned by digest, the compose images by tag |
+| Compromised upstream image or action | Supply-chain substitution | **Partly** — versions pinned; third-party compose images and every Dockerfile base image are pinned by digest, and images Haven builds are tagged locally |
 | Someone with repo read access | Harvests committed secrets | **Yes** — gitignore plus a CI assertion |
 | Cloudflare (backup storage operator) | Reads stored backup data | **Yes** — restic encrypts on the Pi; R2 holds ciphertext only |
 | Ransomware on the Pi | Deletes backups, then encrypts live data | **Partly** — credentials are scoped to one bucket; full mitigation needs Object Lock (see below) |
@@ -24,7 +24,7 @@ This document records the threat model, the findings from a secure-code review a
 
 **Explicit non-goals.** RunPod operates the hardware and can in principle inspect the memory of a machine you rent. This design ensures nothing is *written down* — no logs, no disk persistence, no telemetry — and that data in transit is encrypted end to end. It does not make the GPU host a trusted enclave. **For genuinely sensitive material, use the local model on the Pi.**
 
-Data at rest on the Pi is also unencrypted unless you enable full-disk encryption yourself. Anyone with physical possession of the drive — NVMe or SD — has your entire chat history.
+Data at rest on the Pi is encrypted for **persona data only**. Persona encryption is mandatory (since 2026-12-21, #504): a persona cannot be created until the owner-run host steps are done, each new persona gets its own fscrypt key wrapped with the Pi 5 OTP device key, and an older plaintext persona is encrypted by an explicit migration ([ADR-0011](docs/haven/adr/0011-persona-encryption-at-rest.md)). On Jarvis the host steps were done and every persona was migrated on 2026-12-21 (#389). This protects a removed or discarded drive, not a running or compromised host. **Open WebUI chats, documents and vectors (`webui_data`), Ollama data, Hermes data outside persona runtimes, the `.env` and stack files, and every other shared directory are not encrypted at rest** unless you enable full-disk encryption yourself. Anyone with physical possession of the drive — NVMe or SD — can read them, and can read any plaintext a persona wrote before it was encrypted if it survives in flash (wear levelling). Backups are separately encrypted by restic (below).
 
 **Backups are encrypted client-side.** restic encrypts before upload, so Cloudflare stores ciphertext it cannot read. The repository password is the whole of that guarantee — it is never transmitted, and restic has no recovery path if it is lost.
 
@@ -114,8 +114,8 @@ Accepted, with rationale:
 | vLLM has no authentication | It is unreachable except through the tailnet | Tailnet ACLs; loopback bind |
 | `curl \| sh` installs Tailscale | Vendor-recommended install path | Prefer a custom image (option C in `runpod/README.md`), which removes runtime fetching |
 | Provider can inspect pod memory | Inherent to rented compute | Keep sensitive work on the local model |
-| No encryption at rest on the Pi | Out of scope for the default setup | Enable LUKS if the physical device is a concern |
-| Compose images pinned by tag, not digest | Tags are mutable in principle. `hermes/Dockerfile` pins its base image by digest (`FROM python:3.11-slim@sha256:...`); the compose images are still tags | Digest-pin the compose images too if you want it |
+| Shared data on the Pi is not encrypted at rest | Per-persona encryption covers persona data only (ADR-0011). Open WebUI chats and other shared directories are out of scope for the default setup | Enable LUKS if the physical device is a concern |
+| Locally built images are tagged, not digest-pinned | The third-party images in `docker-compose.yml` (Ollama, Open WebUI, Caddy, Agent Canvas) carry a version and a digest. The images Haven builds itself (`haven-status`, `haven-caddy`, `haven-auth`, Hermes) are tagged locally and built from digest-pinned bases (`hermes/Dockerfile`, `status/Dockerfile`, `caddy/Dockerfile`) | None needed beyond the pinned bases |
 
 ---
 

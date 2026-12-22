@@ -2,16 +2,21 @@
 
 **Status: Approved by the owner: option B (`userns-remap`). Implemented, and the
 default for new installs (#554, 2026-12-22). Jarvis was moved by the owner-run
-cutover (#534). A fresh install on a new host has not been run end to end.**
+cutover (#534, 2026-12-22). A fresh install on a new host and a full recovery
+have not been run end to end.** The evidence is in
+[Implementation status (2026-12-22)](#implementation-status-2026-12-22-556).
 The owner chose B on 2026-12-21 (see
 [Owner decision 2026-12-21](#owner-decision-2026-12-21)) and decided the
 remaining questions the same day (see
 [Owner decisions 2026-12-21 (remaining questions)](#owner-decisions-2026-12-21-remaining-questions)). The options analysis
 below is kept as the record of how the choice was made; the ranking in
 [Recommendation (ranked)](#recommendation-ranked) is history, superseded by that
-decision. This document changes no code, `install.sh`, Compose file, deploy unit
-or host path, and **nothing here is implemented, deployed or runtime-verified**.
-Nothing was run on a Pi 5 or against any container runtime for this document:
+decision. *History: as first written (2026-12-21), this document changed no code,
+`install.sh`, Compose file, deploy unit or host path, and said that nothing in it
+was implemented, deployed or runtime-verified. Where a section below still says
+so, it is the 2026-12-21 record; the status section at the end gives the current
+facts.* Nothing was run on a Pi 5 or against any container runtime for that first
+version:
 every verdict and every B-plan claim comes from reading the source named beside
 it, plus general knowledge of Docker, and is a prediction to be tested by the
 [second-daemon rehearsal](#second-daemon-rehearsal), not evidence. Claims that
@@ -54,8 +59,9 @@ runtime. Preserve the existing deployment until its replacement is verified").
 Recorded from the owner's comment on
 [#529](https://github.com/jimbobsyouruncle/haven/issues/529); PR #530, which
 carries this ADR, was merged (decision 1). The decisions below replace the
-former "Owner decisions needed" list. They record choices; **nothing here is
-implemented, deployed or runtime-verified.**
+former "Owner decisions needed" list. They record choices (*history: first
+written as "nothing here is implemented, deployed or runtime-verified"; see the
+status section*).
 
 - **Decision 2, ADR-0008/ADR-0011 wording.** Accept one daemon-wide mapped range:
   "distinct host UID" means a distinct **mapped** UID inside it. Accepted cost:
@@ -414,7 +420,7 @@ namespace) all behave on Jarvis's OS image is **not verified**. That is gate G1.
 
 The ranking is a recommendation, not a decision.
 
-## Option B plan (approved direction; stages filed, none started)
+## Option B plan (approved direction; history: written 2026-12-21 before stages 1 to 4 ran)
 
 Everything in this section is source analysis plus Docker's documented
 `userns-remap` behavior. It is a plan to be proven by the rehearsal, not a
@@ -670,7 +676,10 @@ Exit: all pass, or the owner chooses to stop (stay on D). Rollback: stop and
 remove the second daemon and its data-root; the production daemon was never
 changed.
 
-### Follow-up stages (four; filed, none started)
+### Follow-up stages (four; history: filed 2026-12-21, none started then)
+
+All four are done: #535 and #532 and #533 merged and deployed, and #534 (the
+cutover) ran on 2026-12-22. See the status section.
 
 Each stage is one lane, owner-merged, with its own rollback. The rootful
 configuration stays installed and runnable throughout.
@@ -719,7 +728,8 @@ configuration stays installed and runnable throughout.
 
 None of the former "Owner decisions needed" remains open: all are recorded in
 [Owner decisions 2026-12-21 (remaining questions)](#owner-decisions-2026-12-21-remaining-questions).
-Still to be decided later, each by the owner:
+Still to be decided later, each by the owner (*history: the stage 4 approval
+below was given and the cutover ran on 2026-12-22*):
 
 - **Stage 4 cutover approval** ([#534](https://github.com/jimbobsyouruncle/haven/issues/534)),
   after stages 1 to 3 and a passing rehearsal including R9.
@@ -728,7 +738,7 @@ Still to be decided later, each by the owner:
 
 ## Stage 2 implementation notes (#532, owner decisions 2026-12-21)
 
-Source only; nothing here is deployed or runtime-verified.
+Source only when written; stage 2 was merged and deployed, and the cutover has run since (see the status section).
 
 - **Offset source.** One variable, `HAVEN_USERNS_BASE`, read by
   `scripts/lib/userns-base.sh` (shell) and `validated_userns_base()` in the
@@ -892,3 +902,16 @@ real fresh install on a new host (or a throwaway VM) has not been run.**
 (As first written; #554 above changes `install.sh` for new hosts.) Runtime on Jarvis, `install.sh`, Compose files, deploy units, firewall rules,
 backups, AGENTS.md, and the HAVEN-INF-008 row. The ADR-0008 and ADR-0011
 amendments are made separately (#531).
+
+## Implementation status (2026-12-22, #556)
+
+Facts only; no decision above changes. Each row names its evidence.
+
+| Stage | What is true |
+| --- | --- |
+| Implemented (source, merged) | Stage 1 rehearsal harness and run ([#535](https://github.com/jimbobsyouruncle/haven/issues/535); results above). Stage 2 seams and the read-only Docker proxy ([#532](https://github.com/jimbobsyouruncle/haven/issues/532), PR #542). Stage 3 ledger re-ownership, reversal and restore mapping ([#533](https://github.com/jimbobsyouruncle/haven/issues/533), PR #541), root-owned data directories ([#543](https://github.com/jimbobsyouruncle/haven/issues/543), PR #546) and one owner-set `HAVEN_USERNS_BASE` source ([#544](https://github.com/jimbobsyouruncle/haven/issues/544), PR #548). Cutover tooling `scripts/userns-cutover.sh` and the pre-cutover source fixes (PRs #551, #552, #553). Default for new installs ([#554](https://github.com/jimbobsyouruncle/haven/issues/554), PR #557, merged 2026-12-22, `3ca3062`). |
+| Deployed | Jarvis was cut over by the owner on 2026-12-22 ([#534](https://github.com/jimbobsyouruncle/haven/issues/534)); Haven runs with `userns-remap` on (base 196608). The remap is the default for a new, empty host through `install.sh` (#557), deployed to Jarvis, which needed no step. |
+| Verified | Rehearsal rows R1 to R12 and the real images (Caddy, Ollama, Open WebUI) passed across two owner runs on Jarvis's isolated second daemon on 2026-12-22 (results above). Cutover evidence from the owner on #534: the data has its mapped owners and Docker reports the remap on; the main containers and Canvas healthy after a reboot and the assistant's Hermes started; `doctor.sh` 98 passed, 1 warning, 0 failures; browser checks passed (sign-in, Status page, apps, Canvas after a password reset); a backup started from the console succeeded (`backup_success` at 2026-12-22T17:10:55Z). Afterwards, `doctor.sh` on 2026-12-22 reported 99 passed, 0 warnings, 0 failures with "Runtime mode: userns-remap (mapped-ID base 196608)" and the status, auth, admin console and Canvas checks passing ([#555](https://github.com/jimbobsyouruncle/haven/issues/555) closing comment). New-install logic (new host, re-run on a remapped host, an existing rootful host left alone, an id-range conflict) is covered by `scripts/test-userns-setup.sh` and the cutover and root tests in CI (#554 closing comment). |
+| Fixed during the cutover | The status page refused its old socket, and Canvas refused the old firewall rules until a reboot (both now in `userns-cutover.sh`, #553); `haven-persona-start.service` timed out building the assistant's image the first time (limit raised, #553). |
+| Rollback | The planned `rollback` (reverse the ledger, restore `daemon.json`, start the previous images) needed the old Docker image store. **Owner statement in #556 (2026-12-22): rollback was dropped and the old image store was deleted on 2026-12-22.** No issue comment or merged PR records the deletion. `scripts/userns-cutover.sh` on main still has a `rollback` subcommand, so treat it as unavailable on Jarvis. #534 itself said `rollback` was never exercised under the remap. After the deletion, the only way back is a restore from the encrypted backup by owner decision (ADR-0006). |
+| Unproven | **A real fresh install on a new host (or a throwaway VM or spare Pi) has not been run** (#554: "the first new-host install or restore is its first real run"). **A full recovery has not been run under the remap**: `rollback` was never exercised and is now unavailable, and the restore test under the remap had not yet run when #534 closed (the weekly timer, Saturdays 05:30, was to run the next one; the 2026-12-22 restore tests on #523 ran before the cutover). `restore.sh` after the cutover and `backup/restore.sh --latest` onto a new host are untested. Canvas, Hermes and the status application were not part of the rehearsal; Canvas and Hermes were seen healthy only after the real cutover. R11 (`SO_PEERCRED` shows the mapped uid to a root listener) passed in the rehearsal; an admin-console operation under the live remap is not separately recorded on #534, only that `doctor.sh` reports the console running and healthy. The daemon and socket stay root (accepted residual risk, decision 2). The host leftovers from #534 (remove the old image store; delete `/root/hermes-agent-20261216-090837.tar.gz`) are owner actions on the host and are not recorded here as done, except the image-store deletion the owner states in #556. |
