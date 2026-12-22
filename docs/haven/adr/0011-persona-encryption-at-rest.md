@@ -7,8 +7,12 @@ boot, and per-persona keys **wrapped with the Raspberry Pi 5 OTP device key**.
 Backup and restore follow the issue's scope 5, also decided on 2026-12-18. The
 rest of this ADR is the design for those decisions. On 2026-12-18 the owner
 also approved the boot start of persona apps, the fail-closed host switch and
-the residual risks (see [owner decisions](#owner-decisions-2026-12-18)).
-Nothing here is implemented, deployed or runtime-verified.
+the residual risks (see [owner decisions](#owner-decisions-2026-12-18)). On
+2026-12-21 the owner made encryption mandatory for every new persona (#504, see
+[Provisioning](#provisioning)). **Implemented and deployed on Jarvis; the owner host
+steps were done on 2026-12-21.** See [Implementation status](#implementation-status-2026-12-22-556)
+for the evidence and for what is unproven. *History: until 2026-12-22 this line
+read "Nothing here is implemented, deployed or runtime-verified."*
 **Related:** [HAVEN-SEC-015](../DECISIONS.md),
 [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0009](0009-web-admin-console.md),
@@ -396,8 +400,9 @@ from backup.
 
 The owner chose Docker `userns-remap` ([ADR-0013](0013-rootless-container-runtime.md),
 option B) and accepted one daemon-wide mapped range. The text above is kept as
-written. Once ADR-0013 is implemented (**not yet; nothing here is verified**),
-it reads as follows. Before the cutover (ADR-0013 stage 4) it applies unchanged.
+written. ADR-0013 is implemented and Jarvis was cut over on 2026-12-22 (#534), so
+it reads as follows there. *History: this paragraph first said "not yet; nothing
+here is verified".* On a host that is still rootful it applies unchanged.
 
 - **Layout.** `<persona>_data` stays `root:root` `0700` and the `0:0:700`
   checks, key store, archives and ledger are unchanged. The per-app children
@@ -415,3 +420,16 @@ it reads as follows. Before the cutover (ADR-0013 stage 4) it applies unchanged.
   are not rewritten.
 - **Accepted cost** (decision of 2026-12-21): slightly less isolation between
   personas than separate host user IDs, as recorded in ADR-0008's amendment.
+
+## Implementation status (2026-12-22, #556)
+
+Facts only; no decision above changes. The sections above are the design as
+written; the evidence is on [#389](https://github.com/jimbobsyouruncle/haven/issues/389)
+and [#504](https://github.com/jimbobsyouruncle/haven/issues/504).
+
+| Stage | What is true |
+| --- | --- |
+| Implemented (source, merged) | Key tool and encrypted provisioning (PR #403), boot unlock and start units with doctor reporting (#415), backup refusal for locked personas and encrypted restore (#416), opt-in migration (#417), crypto-erase on delete (#418, #410, #505), host steps and the Encryption page of the console (#489, #490, PR #494), hardening of plaintext leaks (#398, PR #495), and mandatory encryption for new personas (#504, PR #512). The backup capture fix is #509 (PR #510). |
+| Deployed | On Jarvis, with the owner host steps done on 2026-12-21: `tune2fs -O encrypt` online then reboot (route B), the Pi 5 OTP device key programmed (irreversible, done once), and the marker `/etc/haven/persona-encryption` created from the console. All existing personas were migrated to encrypted and their plaintext copies removed. |
+| Verified | The owner ran the real-kernel fscrypt fixtures on Jarvis's Pi 5 kernel on 2026-12-21 (16384-byte pages, 4096-byte blocks; provisioning, unlock and lock, ciphertext without the key, migration and resume, crypto-erase, busy refusal) and they passed. A new persona created with the marker present was encrypted and unlocked at boot after a reboot (2026-12-21). Backups are complete again: the 2026-12-21 13:25 UTC run logged `persona_capture status=complete skipped=none` and `backup_success`. Under `userns-remap` (cutover 2026-12-22, #534) `doctor.sh` reported 99 passed, 0 warnings, 0 failures with "Persona assistant is encrypted and its key is present" and "Swap is zram only", and the assistant persona's Hermes started after the reboot. #504 closed 2026-12-21 after the owner's check of persona creation. |
+| Unproven | The owner accepted CI evidence instead of hardware runs for: an encrypted persona captured by backup, a locked persona making the backup incomplete, and restoring a snapshot under a different OTP key (#389, 2026-12-21). A restore under a different device key has not been run on hardware. A full recovery of a host (new Pi, restored encrypted personas) has not been run. Plaintext written before a persona was migrated may survive in flash (wear levelling); only the key protects data written after. The read-only root and tmpfs for `files` and `hermes` is left to #450. |

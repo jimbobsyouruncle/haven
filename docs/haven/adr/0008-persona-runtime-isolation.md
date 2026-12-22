@@ -1,6 +1,6 @@
 # ADR-0008 — Persona runtime, host filesystem, and secret isolation
 
-**Status:** Approved owner requirement (2026-11-19), clarified for coding tasks (2026-11-22). Implementation and runtime enforcement are unverified.
+**Status:** Approved owner requirement (2026-11-19), clarified for coding tasks (2026-11-22). Implemented and deployed through epic #294 and the admin console (ADR-0009); runtime enforcement is only partly verified. See [Implementation status (2026-12-22)](#implementation-status-2026-12-22-556) for what is implemented, deployed, verified and unproven. *History: until 2026-12-22 this line read "Implementation and runtime enforcement are unverified." The text below is kept as written, and the sections it dates to 2026-11 are history.*
 **Related:** [HAVEN-SEC-012](../DECISIONS.md), [ADR-0001](0001-project-scoped-coder.md), [ADR-0002](0002-persona-credentials.md), [ADR-0003](0003-ciso-persona.md), and the [architecture](../ARCHITECTURE.md).
 
 ## Isolation boundary
@@ -27,6 +27,8 @@ Personas may use authorized inference services, including RunPod, under Haven's 
 
 ## Implementation and verification
 
+*History (2026-11 wording, kept; superseded by the [status section](#implementation-status-2026-12-22-556) at the end of this ADR).*
+
 The repository currently defines one Hermes service with a configurable host UID/GID and a single `hermes_data` bind tree. It also defines Caddy routing and a single-user forward-auth gate. Persona runtime isolation, persona-aware OIDC authorization, Matrix integration and additional persona services remain target functionality. Reuse Compose, pinned images and existing routing. Host paths, secret transport, service sizing and migration sequencing require implementation review. This decision requires no new orchestrator or secrets platform.
 
 - Inventory legacy profile data and credential consumers without collecting secret values. Preserve CISO digest continuity under [ADR-0003](0003-ciso-persona.md). Review rollback before any separately approved migration.
@@ -36,7 +38,7 @@ The repository currently defines one Hermes service with a configurable host UID
 
 ## Incremental implementation decision — single-owner persona MVP (2026-11-26)
 
-**Owner-approved scope; implementation not yet complete.** Implement the isolation model through [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294), beginning with only the existing Haven owner login and existing authenticated HTTPS. This is **not** a decision to eliminate independent human-user authorization from the eventual multi-user design: persona-aware user login/RBAC and OIDC are postponed to a separate phase. Do not represent shared owner authentication as multi-human separation.
+**Owner-approved scope; implementation not yet complete.** *(History, 2026-11-26: the epic closed on 2026-12-18.)* Implement the isolation model through [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294), beginning with only the existing Haven owner login and existing authenticated HTTPS. This is **not** a decision to eliminate independent human-user authorization from the eventual multi-user design: persona-aware user login/RBAC and OIDC are postponed to a separate phase. Do not represent shared owner authentication as multi-human separation.
 
 Reuse the existing `scripts/provision-persona.sh` stable UID/GID reservation and private storage roots, Docker Compose and systemd deployment, existing Caddy proxy and firewall, and Restic backup. Provide a minimal declarative mechanism for enabling a persona and its services; do not introduce a daemon, orchestration control plane, application marketplace, generic secret broker or per-application identities. Multiple services in a persona share that persona's unprivileged Unix UID/GID and **only** its explicitly mounted private storage. Its internal network may be shared within the persona, while cross-persona private networking, mounts, credentials and host-management access remain denied by default. Public internet access follows the networking decision below.
 
@@ -155,9 +157,11 @@ directory, runs with the reserved persona UID/GID, and publishes no ports.
 
 The owner chose Docker `userns-remap` ([ADR-0013](0013-rootless-container-runtime.md),
 option B) and accepted one daemon-wide mapped range. The text above is kept as
-written. It is read as follows once ADR-0013 is implemented; **nothing here is
-implemented or verified yet**, and until the cutover (ADR-0013 stage 4) the host
-UID/GID wording above applies unchanged.
+written. It is read as follows now that ADR-0013 is implemented and Jarvis was
+cut over to `userns-remap` on 2026-12-22 ([#534](https://github.com/jimbobsyouruncle/haven/issues/534)).
+*History: this paragraph first said "nothing here is implemented or verified yet"
+and that the host UID/GID wording applied until the cutover.* On a host that has
+not been moved (rootful Docker), the host UID/GID wording above still applies.
 
 - **"Distinct, non-reused host UID/GID"** means a distinct, non-reused **mapped**
   UID/GID inside the daemon's single subordinate range. The persona's reserved
@@ -174,3 +178,17 @@ UID/GID wording above applies unchanged.
   The owner accepted this on 2026-12-21.
 - Route addresses derived from the persona UID (above) are expected to keep
   using the reserved ID, which ADR-0013 leaves unchanged; stage 2 audits this.
+
+## Implementation status (2026-12-22, #556)
+
+Facts only; no decision above changes. Evidence links are the issues and merged
+PRs named in each row. "Verified" means observed by the named evidence, not that
+the ADR's whole verification list was run.
+
+| Stage | What is true |
+| --- | --- |
+| Implemented (source, merged) | Epic [#294](https://github.com/jimbobsyouruncle/haven/issues/294) closed 2026-12-18: persona declarations, provisioning and UID/GID reservation (#295), a Hermes per persona (#296), per-persona bridge and firewall (`scripts/persona-firewall.py`), authenticated routes (#297, #337, #351) with the same-origin guard (#412, #413), and declared persona app data in backups (#298). The owner console and root agent of ADR-0009 sit on top ([#345](https://github.com/jimbobsyouruncle/haven/issues/345)). |
+| Deployed | On Jarvis. Epic #345's owner acceptance (2026-12-21) created personas from the console, opened their apps, switched personas, restarted and disabled apps and re-enabled a persona with data intact. `doctor.sh` on 2026-12-22 reported 99 passed, 0 warnings, 0 failures, including "Persona assistant identity and storage verified" and "Persona assistant apps running: hermes" ([#555](https://github.com/jimbobsyouruncle/haven/issues/555) closing comment). |
+| Verified | ARM64 CI covered same-persona traffic, persistence across recreation and shared files for the first companion app (PRs #302 and #303, recorded on #294, 2026-11-27 and 2026-11-30). On Jarvis's own kernel, in an isolated second Docker daemon with `userns-remap`, rehearsal rows R3 (persona to persona blocked, host gateway blocked) and R5 (the other persona's child directory unreadable, `0:0:700` parent unchanged) passed in two runs on 2026-12-22 ([#535](https://github.com/jimbobsyouruncle/haven/issues/535); [ADR-0013 rehearsal results](0013-rootless-container-runtime.md#rehearsal-results-stage-1-535)). |
+| Mapped UIDs | In force on Jarvis since the cutover on 2026-12-22 (#534; amendment above). |
+| Unproven | A peer-persona denial test on the live production daemon, as this ADR's verification list asks, is not recorded in the evidence reviewed. #299 (the owner's multi-app acceptance) was superseded by #354 and closed 2026-12-18, so no separate synthetic-peer run is recorded either. Persona-aware login, OIDC, Matrix and multi-human separation are not implemented (postponed above). Restricted-content RunPod routing is not enforced ([ADR-0001](0001-project-scoped-coder.md)). |

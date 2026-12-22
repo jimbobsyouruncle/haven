@@ -88,13 +88,18 @@ Cold starts are the honest cost of this design. Subsequent messages in the same 
 
 ### Networks and ports
 
-All containers join one shared Docker network, `haven`, and reach each other by service name (for example, Open WebUI talks to Ollama at `http://ollama:11434`).
+The Compose files and the host scripts define several Docker networks. Containers on one network reach each other by service name (for example, Open WebUI talks to Ollama at `http://ollama:11434`).
 
-| Network | Defined in | Members | Reachable from | Purpose |
-|---|---|---|---|---|
-| `haven` | `docker-compose.yml` (the compose default) | every service | the host and each other | normal service-to-service traffic |
+| Network | Defined in | Members | Purpose |
+|---|---|---|---|
+| `haven` | `docker-compose.yml` (the Compose default, `name: haven`) | Ollama, Open WebUI, Hermes (overlay), status, auth, the proxy | Normal service-to-service traffic. Not isolated from the host |
+| `haven-admin` | `admin/docker-compose.admin.yml` (`internal`, `172.28.250.0/28`) | Caddy (`.2`), the admin console (`.3`), the status service (`.4`) | The console's only peers. No route off the host |
+| `haven-persona-proxy` | `docker-compose.yml.tmpl`, TLS render (`10.231.32.0/29`) | Caddy only | Caddy's way into persona apps; the persona firewall matches its interface |
+| `haven-canvas-ingress` | `docker-compose.yml.tmpl`, Canvas region (`internal`, `172.31.253.0/29`) | Caddy and Agent Canvas | Canvas's authenticated ingress |
+| `haven-canvas-egress` | created by `install.sh`, `external` in Compose | Agent Canvas | Canvas's outbound path, under the Canvas firewall |
+| `haven-persona-<name>` | created per persona by the persona scripts (`scripts/persona-firewall.py`), outside Compose | that persona's apps | One bridge per persona; the firewall denies cross-persona traffic |
 
-The internal `coder-net` network, which existed only so Hermes could reach the legacy OpenHands API, was removed with that retired runtime ([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)).
+The internal `coder-net` (`haven-coder`) network, which existed only so Hermes could reach the legacy OpenHands API, was removed with that retired runtime ([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)).
 
 Host ports, and who can reach them:
 
@@ -106,13 +111,11 @@ Host ports, and who can reach them:
 | Ollama | `127.0.0.1:11434` | the Pi only |
 | Caddy proxy | `80` on all interfaces | your browser, on the LAN and the tailnet |
 | Caddy proxy | `443` on all interfaces, only when `TLS_ENABLED=yes` | your browser, on the LAN and the tailnet |
-| Status page | none (behind Caddy) | the proxy |
+| Status service | none (behind Caddy) | the proxy and, on the internal `haven-admin` network, the console |
 
-The Hermes binds on all interfaces are a pre-existing gap, recorded in [SECURITY.md](SECURITY.md) and [hermes/README.md](hermes/README.md); a later phase narrows them. This change adds no host binds.
+Since [#555](https://github.com/jimbobsyouruncle/haven/issues/555) only the proxy publishes a non-loopback port; `scripts/test-compose-ports.py` fails CI otherwise. If Caddy breaks, reach Open WebUI through an SSH tunnel ([troubleshooting](docs/TROUBLESHOOTING.md)).
 
-**Sandbox port containment.** The retired OpenHands app gave each sandbox agent server a random host port on `docker0`. Those ports used to answer on every interface. `scripts/sandbox-firewall.sh` closes them with a tagged rule set in Docker's `DOCKER-USER` chain: external traffic into `docker0` is dropped, traffic from `docker0` to the three RFC1918 supernets and the Tailscale/CGNAT range is dropped, and traffic from `docker0` to the other Docker networks is dropped, so a sandbox can pivot nowhere. One path is deliberately excepted: DNS — a sandbox to resolver ACCEPT on UDP/53 and TCP/53 that sits above the CIDR DROPs, because the resolver answer arrives from inside the dropped RFC1918 space. The DNS exception is port-scoped, not destination-scoped: a sandbox can still reach any resolver on port 53, which is the accepted residual. Nothing else is excepted. Loopback is untouched: the external-to-`docker0` DROP carries `! -i lo`, and the `docker0`-to-networks DROPs match `-i docker0`, so neither can match the loopback path. The app control-path ACCEPTs of the retired OpenHands runtime are deleted on deploy (ADR-0012).
-
-The rules are re-applied on every boot by `haven-firewall.service` and on every deploy by `install.sh` and `scripts/deploy-remote.sh`. `install.sh` also installs and enables that unit on every deploy, so boot persistence does not depend on an earlier `scripts/bootstrap.sh` run. The script is idempotent: it adds the missing rules when none are present, changes nothing when the full set is already there in order, and repairs a chain that holds only some of the owned rules — it deletes those owned rules and applies the whole set again, so the written order is restored instead of the missing rules landing at the head of the chain. Apart from the exact retired OpenHands rule shapes, it never deletes a rule outside its own `RULES` set, never flushes the chain and never removes a chain. `./doctor.sh` warns, never fails, when a rule is missing. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#sandbox-ports-reachable-from-the-lan).
+**Sandbox port containment.** `scripts/sandbox-firewall.sh` keeps a tagged rule set in Docker's `DOCKER-USER` chain that keeps containers on the default `docker0` bridge off the LAN, the tailnet and the stack bridges, with one port-scoped exception for DNS (UDP and TCP 53). It was written for the retired OpenHands sandboxes; their app control-path ACCEPTs are deleted on deploy (ADR-0012). `haven-firewall.service` re-applies it on every boot, and `install.sh` and `scripts/deploy-remote.sh` on every deploy. It never flushes the chain or deletes a rule outside its own set, and `./doctor.sh` warns, never fails, when a rule is missing. See [SECURITY.md](SECURITY.md#sandbox-port-containment) and [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#sandbox-ports-reachable-from-the-lan).
 
 ---
 
@@ -182,58 +185,22 @@ The project includes **Hermes Agent**, a persistent memory and skill orchestrati
 
 Hermes reads repository code from the reference tree at `/agent-repos` (mounted read-only). See [hermes/README.md](hermes/README.md).
 
-## Legacy code-maintenance service (retired)
+## Personas and the admin console
 
-**Retired ([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)).** The legacy 1.10 service below (the upstream OpenHands app, before Agent Canvas) is no longer deployed; Agent Canvas is the coding path. Its workspace clone, conversations and state directory stay on the host as retained data, the conversation prune no longer runs, and deleting that data is a separate owner-approved step. The rest of this section describes the retired service.
+A **persona** is an isolated assistant workspace: its own reserved Unix identity, private storage, Docker network and apps (Hermes, FileBrowser and other reviewed apps from `persona-apps/`), behind the Haven login at `<persona>-<app>.<TLS_DOMAIN>`. The owner runs them from a browser; nothing routine needs SSH. Each topic below is a short pointer to the guide that holds the steps.
 
-The project included a separate legacy service for natural-language code maintenance. It works in a separate clone at `~/haven-agent` (on a bootstrapped host, `/var/lib/haven-agent`); the deployment directory is not visible to the agent, creates isolated agent-server containers, and supports an inspect, branch, edit, test, and commit workflow.
+- **Personas.** Create, change, disable, archive and restore from the console, or from the command line. Steps: [persona operator guide](persona-apps/GUIDE.md); the app catalog and rules: [`persona-apps/README.md`](persona-apps/README.md); design: [ADR-0008](docs/haven/adr/0008-persona-runtime-isolation.md).
+- **Admin console.** Owner-only, at `https://admin.<TLS_DOMAIN>` (TLS must be on). It shows the status page, the hub and doctor results, and starts a backup. The `haven-admin` container has no Docker socket and no secrets; it asks a root host agent on a Unix socket to run a fixed list of existing persona scripts. See [`admin/web/README.md`](admin/web/README.md), [`admin/agent/README.md`](admin/agent/README.md) and [ADR-0009](docs/haven/adr/0009-web-admin-console.md). The status page lives here; `status.<TLS_DOMAIN>` is only a small health API ([`status/README.md`](status/README.md)).
+- **Persona encryption.** Every new persona is encrypted at rest (fscrypt, one key per persona, wrapped with the Pi 5 device key, unlocked at boot) and creation is refused until the host steps are done. Those steps are owner-run and some are irreversible; `./doctor.sh` and the console's Encryption page list what remains. This does not cover Open WebUI chats or other shared data. See [ADR-0011](docs/haven/adr/0011-persona-encryption-at-rest.md) and [the guide](persona-apps/GUIDE.md#backups-and-recovery).
+- **Secure delete.** Every delete is a secure delete: an encrypted persona or archive is crypto-erased (its key is destroyed), an unencrypted one is overwritten, which on flash storage is not a guarantee. Archive instead if you may want the persona back. See [Delete a persona or an archive](persona-apps/GUIDE.md#delete-a-persona-or-an-archive).
+- **Removing personas from backups.** Backups keep a deleted persona until retention expires, unless you tick **Also remove from backups** on the delete page. A root unit then rewrites the snapshots and prunes; the console never holds backup credentials. See [Removing a persona from backups](backup/README.md#removing-a-persona-from-backups).
+- **`userns-remap`.** Docker runs with user-namespace remapping, so a container breakout lands as an unprivileged mapped UID rather than host root; the daemon and socket stay root. A new, empty host gets it from `install.sh` (run as root); an existing host is moved only by the owner-run `scripts/userns-cutover.sh`, and a restore onto a new host starts with `sudo bash scripts/userns-init.sh` ([restore steps](backup/README.md#restoring)). Jarvis was cut over on 2026-12-22. A real fresh install on a new host and a full recovery under the remap have not been run. See [ADR-0013](docs/haven/adr/0013-rootless-container-runtime.md) and the [rehearsal guide](docs/haven/rehearsal-userns.md).
 
-The legacy controller, which used the Docker socket, is retired ([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)). See [openhands/README.md](openhands/README.md) for Agent Canvas.
+## Retired: legacy OpenHands runtime
 
+The legacy OpenHands 1.10 service is retired ([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)); Agent Canvas is the coding path ([openhands/README.md](openhands/README.md)). It is no longer deployed, and new backups no longer capture its state. Its workspace clone, conversations and state directory stay on the host as retained data; deleting them needs a separate owner approval (not given). `haven-prune.timer`, the old conversation quarantine sweep, is no longer installed, and `install.sh` stops and disables one that is still installed; `scripts/prune-conversations.sh` stays in the tree, unscheduled. `./doctor.sh` still warns about the size of the conversations directory ([troubleshooting](docs/TROUBLESHOOTING.md#the-disk-keeps-filling-with-conversation-directories)).
 
-### Conversation directories and the quarantine sweep
-
-Every legacy conversation leaves its own directory under
-`${OPENHANDS_WORKSPACE}/conversations/<conversation-id>/` on the host, carrying an
-`owner_lease.json` lease file. The legacy conversation API does not see these
-directories once it has forgotten them — a live host has reported 0 conversations
-while 29 directories, about 8.3 GB, sat on disk — so the sweep walks the
-filesystem instead of the API.
-
-`scripts/prune-conversations.sh` **moves, and does not shred**. It moves stale
-conversation directories into a date-stamped quarantine root beside the data
-directory (default `<dirname of HAVEN_DATA_DIR>/haven-conversation-quarantine/<YYYYMMDD>/`,
-on the same filesystem, mode 0750 and root-owned). The root is asserted to be
-outside every tree the backup captures; if it is not, the sweep moves nothing.
-Moving a directory back into `conversations/` restores it. The one deletion is
-confined to `<YYYYMMDD>` directories inside that quarantine root, past
-`HAVEN_PRUNE_QUARANTINE_RETENTION_DAYS` (default `90`; an explicitly empty
-or `0` value opts out and never deletes).
-
-A directory with no `owner_lease.json` is refused on every run, so the sweep
-moves nothing for it and the run used to look like an unqualified success.
-`./doctor.sh` now warns with the count, and `HAVEN_PRUNE_ALLOW_LEASE_LESS`
-is the default-OFF opt-in that sweeps such a directory once its mtime is past the
-age limit. The summary line always prints `moved-lease-less=` and
-`retention-deleted=`.
-
-`haven-prune.timer` is the primary mechanism and runs it daily at 04:20;
-`install.sh` installs and enables the units unconditionally and also runs the
-service once at deploy time as catch-up only. The sweep is configurable with
-`HAVEN_PRUNE_AGE_SECONDS`, `HAVEN_PRUNE_GRACE_SECONDS`,
-`HAVEN_PRUNE_MAX_MOVES`, `HAVEN_PRUNE_QUARANTINE_BASE`,
-`HAVEN_PRUNE_ALLOW_LEASE_LESS` and
-`HAVEN_PRUNE_QUARANTINE_RETENTION_DAYS`.
-
-`haven-docker-prune.timer` is a sibling that caps the Docker build cache
-daily at 04:35 so repeated rebuilds of the multi-GB stack images cannot fill the
-disk. It removes build cache only — never images, containers, volumes or
-bind-mounted data — and is configurable with `HAVEN_BUILD_CACHE_CAP`
-(default `15GB`).
-
-To inspect it: `systemctl list-timers haven-prune.timer` and
-`journalctl -u haven-prune`. Full procedure and tuning in
-[`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md#the-disk-keeps-filling-with-conversation-directories).
+`haven-docker-prune.timer` is a separate, current job: it caps the Docker build cache daily at 04:35 so repeated rebuilds of the large stack images cannot fill the disk. It removes build cache only, never images, containers, volumes or bind-mounted data, and is set with `HAVEN_BUILD_CACHE_CAP` (default `15GB`).
 
 ## Prerequisites
 
@@ -282,11 +249,11 @@ sudo apt-get update && sudo apt-get full-upgrade -y
 sudo apt-get install -y git jq curl openssl ca-certificates sqlite3 rsync restic
 
 # 3. Docker Engine + Compose v2
-curl -fsSL [https://get.docker.com](https://get.docker.com) | sudo sh
+curl -fsSL https://get.docker.com | sudo sh
 sudo usermod -aG docker "$USER"
 
 # 4. Tailscale
-curl -fsSL [https://tailscale.com/install.sh](https://tailscale.com/install.sh) | sudo sh
+curl -fsSL https://tailscale.com/install.sh | sudo sh
 
 # 5. LOG OUT AND BACK IN  -- required for the docker group to apply
 exit
@@ -297,7 +264,7 @@ exit
 ```bash
 uname -m                        # aarch64
 findmnt -n -o SOURCE /          # nvme0n1... recommended (mmcblk = SD card)
-docker run --rm hello-world     # succeeds with no sudo
+docker run --rm hello-world     # succeeds with no sudo; then: docker rmi hello-world (see Step 3)
 docker compose version          # v2.x or newer
 git --version                   # any version
 jq --version                    # any version
@@ -307,38 +274,6 @@ tailscale version               # any version
 ```
 
 ---
-
-## Agent context maps
-
-Two files at the repository root give coding agents a small map of the codebase instead of making them read every file:
-
-| File | What it holds |
-|---|---|
-| `REPO_MAP.md` | Every tracked file, grouped by directory, with a one-line description |
-| `CODE_INDEX.md` | Per-file code structure — function signatures, shell function names, workflow job ids, compose services — without any file bodies |
-
-Agents read these maps first and open only the files they actually need. That keeps context small and answers faster than dumping whole files into the prompt.
-
-The cost of that first read, and the alternatives measured against it, are in [`docs/agent-context-index-design.md`](docs/agent-context-index-design.md). That document is a design and evidence record; it does not change the two files or the check below.
-
-Both files are generated from the tracked file list, are deterministic (no timestamps or commit SHAs), and must stay under 28672 bytes each. Regenerate them after any change that adds, removes, or renames a tracked file:
-
-```bash
-python3 scripts/generate-agent-context.py <path-to-generate.py>
-```
-
-`scripts/check-agent-context.sh` verifies they are fresh. It compares the committed maps against a fresh generator run and exits:
-
-| Exit | Meaning |
-|---|---|
-| `0` | Both maps match a fresh run |
-| `1` | A map is stale or missing, or a retired `CONSOLIDATED_*.md` is still tracked |
-| `2` | Usage error, or the generator failed (including a size overflow) |
-
-The **Agent context** pull request workflow (`.github/workflows/agent-context.yml`) runs that check on every pull request so a stale map cannot merge. The maps land only through human-reviewed pull requests. Regenerate them in the same PR as the change; no workflow commits them after merge.
-
----
-
 
 ### 3. External services
 
@@ -508,7 +443,7 @@ It prompts for your local domain, OpenRouter API key, RunPod API key, and pod ID
 
 The installer only *looks* for the GPU pod on your tailnet (a read-only `tailscale status`). It does **not** start the paid pod, and neither does the CI deploy, which runs `./install.sh --non-interactive` after an owner merge with application changes. The pod starts on demand when you pick the cloud model in Open WebUI. To make the installer start an offline pod too, set `RUNPOD_AUTO_WAKE=1` (or `true`) in `.env`, or run `./install.sh --wake-runpod` for a single run. The default is `RUNPOD_AUTO_WAKE=0`.
 
-On a new host (no Haven data, no Docker containers, images or volumes), run as root, the installer first turns on Docker `userns-remap` (ADR-0013): it creates the `haven-remap` account and its id range, sets `/etc/docker/daemon.json`, writes `/etc/haven/userns-base` and restarts Docker before any image is pulled. It never changes a host that already has Haven data or Docker content; move such a host with `sudo bash scripts/userns-cutover.sh check`. An overlapping id range or an unreadable `daemon.json` stops the install with the reason. Not root: Docker stays rootful and `./doctor.sh` warns; run `sudo bash scripts/userns-init.sh` before any data exists.
+On a new host (no Haven data, no Docker containers, images or volumes), run as root, the installer first turns on Docker `userns-remap` (ADR-0013): it creates the `haven-remap` account and its id range, sets `/etc/docker/daemon.json`, writes `/etc/haven/userns-base` and restarts Docker before any image is pulled. It never changes a host that already has Haven data or Docker content; move such a host with `sudo bash scripts/userns-cutover.sh check`. An overlapping id range or an unreadable `daemon.json` stops the install with the reason. Any Docker image counts as content, including the `hello-world` image left by the readiness check above, so remove it first (`docker rmi hello-world`) or the host is treated as not new and stays rootful. Not root: Docker stays rootful and `./doctor.sh` warns; run `sudo bash scripts/userns-init.sh` before any data exists.
 
 ### Step 4 — Verify Local DNS
 
@@ -599,15 +534,49 @@ Put that in a password manager. Rehearse a restore before you need one:
 | `collect-diagnostics.sh` | Bundles logs and status into one redacted file | Commented inline |
 | `docker-compose.yml` | Blueprint for the Pi containers | Commented inline |
 | `openwebui/` | The Python bridge to the cloud GPU | [`openwebui/README.md`](openwebui/README.md) |
-| `status/` | Status page and reverse proxy | [`status/README.md`](status/README.md) |
+| `status/` | Small health API (`status.<domain>`) and the Caddy reverse-proxy template; the status page itself is in the admin console | [`status/README.md`](status/README.md) |
 | `runpod/` | Guide to the rented-GPU worker. The worker's `start.sh`, `Dockerfile` and build workflow live in [`jimbobsyouruncle/runpod-hybrid-worker`](https://github.com/jimbobsyouruncle/runpod-hybrid-worker) | [`runpod/README.md`](runpod/README.md) |
 | `hermes/` | Hermes Agent system orchestrator | [hermes/README.md](hermes/README.md) |
+| `admin/` | Owner-only web admin console (`admin/web`), its root host agent (`admin/agent`) and the Compose overlay | [`admin/web/README.md`](admin/web/README.md), [`admin/agent/README.md`](admin/agent/README.md) |
+| `auth/` | The Haven sign-in service behind Caddy's `forward_auth` | [`auth/README.md`](auth/README.md) |
+| `caddy/` | Dockerfile for the Caddy image with the ACME DNS provider modules (Cloudflare, RFC 2136) used for TLS | Commented inline; see [`status/README.md`](status/README.md) |
+| `persona-apps/` | Reviewed app catalog for personas (Hermes, FileBrowser, a sample web app) | [`persona-apps/README.md`](persona-apps/README.md), [`persona-apps/GUIDE.md`](persona-apps/GUIDE.md) |
+| `docs/` | Troubleshooting, architecture, decision register, ADRs and migration gates | [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md), [`docs/haven/`](docs/haven/DECISIONS.md) |
 | `openhands/` | Agent Canvas ingress, tests and runbook (legacy OpenHands retired) | [openhands/README.md](openhands/README.md) |
 | `backup/` | Encrypted backups to Cloudflare R2 | [`backup/README.md`](backup/README.md) |
 | `deploy/` | Headless deploy pieces (**active after bootstrap**) | [`deploy/README.md`](deploy/README.md) |
 | `webui_data/` | **Your data.** Chats, documents, vectors | Created at runtime, never committed |
 | `hermes_data/` | **Your data.** Persistent agent memories/skills | Created at runtime, never committed |
 | `ollama_data/` | Downloaded model files | Created at runtime, never committed |
+
+## Agent context maps
+
+Two files at the repository root give coding agents a small map of the codebase instead of making them read every file:
+
+| File | What it holds |
+|---|---|
+| `REPO_MAP.md` | Every tracked file, grouped by directory, with a one-line description |
+| `CODE_INDEX.md` | Per-file code structure — function signatures, shell function names, workflow job ids, compose services — without any file bodies |
+
+Agents read these maps first and open only the files they actually need. That keeps context small and answers faster than dumping whole files into the prompt.
+
+The cost of that first read, and the alternatives measured against it, are in [`docs/agent-context-index-design.md`](docs/agent-context-index-design.md). That document is a design and evidence record; it does not change the two files or the check below.
+
+Both files are generated from the tracked file list, are deterministic (no timestamps or commit SHAs), and must stay under 49152 bytes each. Regenerate them after any change that adds, removes, or renames a tracked file:
+
+```bash
+python3 scripts/generate-agent-context.py <path-to-generate.py>
+```
+
+`scripts/check-agent-context.sh` verifies they are fresh. It compares the committed maps against a fresh generator run and exits:
+
+| Exit | Meaning |
+|---|---|
+| `0` | Both maps match a fresh run |
+| `1` | A map is stale or missing, or a retired `CONSOLIDATED_*.md` is still tracked |
+| `2` | Usage error, or the generator failed (including a size overflow) |
+
+The **Agent context** pull request workflow (`.github/workflows/agent-context.yml`) runs that check on every pull request so a stale map cannot merge. The maps land only through human-reviewed pull requests. Regenerate them in the same PR as the change; no workflow commits them after merge.
 
 ---
 
@@ -755,17 +724,15 @@ Transactional deployment runs immutable-image recovery preflight. see [ADR-0006]
 
 The script detects the state first and reports it before it acts:
 
-* an existing install (`/opt/haven` with all three compose files),
+* an existing install (`/opt/haven` with `docker-compose.yml` and `hermes/docker-compose.hermes.yml`),
 * remnants only (no install, but data or unit files left behind), or
 * nothing at all, in which case it is a no-op and exits 0.
 
-It then removes:
+It then removes (read from `scripts/uninstall.sh`; run `--dry-run` to see the exact plan on your host):
 
-* the containers `ollama`, `open-webui`, `haven-status`, `haven-proxy`,
-  `hermes-agent` and `haven-openhands`; on a remnants-only re-run it also
-  sweeps the legacy sandboxes named `oh-agent-server*`,
-* the Docker networks `haven` and `coder-net`,
-* the `haven-*` systemd units, and the login user's backup and check units,
+* the stack's containers: for an existing install, `docker compose -p haven down --remove-orphans` over those two Compose files. For remnants it runs `docker rm -f` on `ollama`, `open-webui`, `haven-status`, `haven-docker-proxy`, `haven-proxy`, `hermes-agent` and the retired `haven-openhands`, and sweeps the legacy sandboxes named `oh-agent-server*`,
+* the Docker networks `haven` and `haven-coder` (the latter no longer exists on a current host),
+* the `haven-*` systemd units: the listed system units are stopped and disabled first (the admin agent, Docker proxy, firewall, persona start and key units, the conversation prune, the deploy template and the backup units), then every `haven-*` file in `/etc/systemd/system` is deleted; it also disables the login user's backup, check and TLS-check user units,
 * the polkit rule `50-haven-deploy.rules`,
 * only the `DOCKER-USER` firewall rules tagged `haven-sandbox-egress`,
 * `/opt/haven`.
@@ -775,18 +742,24 @@ directories, the backup credential directory, the agent workspace
 (`/var/lib/haven-agent`), the repo reference tree
 (`/var/lib/haven-repos`), the deploy and backup account homes
 (`/var/lib/haven-deploy` and `/var/lib/haven-backup`), the backup log
-directory (`/var/log/haven-backup`), and the layout and stack files under
-`/etc/haven`. Names and paths only: no file content is ever read or printed.
+directory (`/var/log/haven-backup`), and the whole `/etc/haven` directory
+(the layout and stack files, and with them the persona declarations, the
+persona key store, the encryption marker and `userns-base`). Names and paths
+only: no file content is ever read or printed.
+
+### What it does not do
+
+Read from the script, not run on a host: it does not name the persona containers (Compose projects `haven-persona-<name>`) or the networks `haven-persona-<name>`, `haven-persona-proxy`, `haven-admin`, `haven-canvas-ingress` and `haven-canvas-egress`, and it does not name the `haven-admin` or `haven-canvas` containers. Whether `down --remove-orphans` on project `haven` also removes the console and Canvas containers is not shown by the script and is untested here. It does not undo `userns-remap` (`/etc/docker/daemon.json`, the `haven-remap` account, its `/etc/subuid` and `/etc/subgid` lines), and it does not lock persona keys or crypto-erase anything beforehand. Persona apps and networks may therefore survive a software-only uninstall; disable, archive or delete each persona in the console first. These are script gaps; the script was not changed here ([#556](https://github.com/jimbobsyouruncle/haven/issues/556)).
 
 ### What it keeps
 
 * every Docker image, and the Docker build cache,
-* the `haven` and `haven-backup` system accounts,
+* the `haven` and `haven-backup` system accounts (and `haven-remap`),
 * the data directories, unless you pass `--remove-data`,
 * anything outside the allowlist below. A layout value that resolves outside the
   allowlist is refused and left untouched, with a message naming the setting.
 
-The allowlist is exact: `/opt/haven`, the legacy `/opt/haven`, `/var/lib/haven*`,
+The allowlist is exact: `/opt/haven`, the legacy `/opt/hybrid-ai`, `/var/lib/haven*`,
 `/var/log/haven*`, `/var/cache/haven-backup`, `/etc/haven`,
 `/etc/credstore/haven-backup`, the `haven-*` unit files, and the polkit
 rule file.
@@ -877,7 +850,7 @@ docker exec -it ollama ollama list
 docker exec -it ollama ollama pull llama3.2:3b
 ```
 
-Problems? → open `http://status.<LOCAL_DOMAIN>`, or run `./doctor.sh`, then [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
+Problems? → open the Status page in the admin console (`https://admin.<TLS_DOMAIN>`), or run `./doctor.sh`, then [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
 
 ---
 
