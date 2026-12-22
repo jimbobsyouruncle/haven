@@ -46,6 +46,31 @@ gets its own key automatically.
   next rotation and last result. The owner can paste a value, rotate now and set the schedule.
   **There is no reveal**: a stored value is never sent back to the console.
 
+### GitHub fine-grained tokens
+
+Owner request of 2026-12-22. GitHub lets a person create a fine-grained token only in its web page, so
+Haven makes the manual step short instead of automatic:
+
+1. The console offers a link to GitHub's token page with the name, expiry and permissions filled in, from
+   two presets: **read only**, or **code** (contents, issues and pull requests, read and write). GitHub's
+   link cannot choose repositories, so the console lists the ones to select. No preset includes
+   administration, workflows or secrets.
+2. The owner pastes the token. The tool accepts only the `github_pat_` form, never a classic token, and
+   checks that it signs in and can reach the repositories named for it.
+3. It writes `GH_TOKEN` to that persona's env file, restarts the app and undoes both if the app does not
+   come back, as in [Rotation](#rotation).
+4. It then revokes the old token through GitHub's credential revocation API. A hand-entered token that
+   Haven never held is left for the owner to delete, and the console says so.
+
+Each persona has its own token. The expiry date comes from the `GitHub-Authentication-Token-Expiration`
+response header, so the token appears under **Keys to renew** without the owner typing a date. GitHub does
+not report a token's permissions back, so the console shows the chosen preset as "requested", not as
+verified. To renew, the owner creates a new token rather than regenerating the old one, so the old one
+works until the switch.
+
+A GitHub App would issue one-hour tokens with no manual renewal, as ADR-0002 prefers. It stays deferred:
+it needs a private key on the Pi and a refresh job for every persona that uses GitHub.
+
 ### Status page: keys nearing expiry
 
 The console's Status page gets a **Keys to renew** section for every key that Haven does not rotate:
@@ -75,8 +100,8 @@ status API shows none.
 | --- | --- | --- |
 | Management key | OpenRouter management key, Cloudflare account token with API Tokens edit | Pasted by the owner. Never written outside the store |
 | Managed key | One OpenRouter key per persona, the Cloudflare DNS token, the R2 backup token | Created, limited, rotated and deleted by Haven |
-| Pasted key | RunPod key, which has no documented creation API | Haven reminds the owner, tests the pasted value and installs it |
-| Tracked key | A GitHub token or Tailscale key that Haven does not hold | Name and expiry date only, never the value. Haven only reminds the owner |
+| Pasted key | RunPod key and GitHub fine-grained tokens, which have no documented creation API | Haven reminds the owner, tests the pasted value and installs it |
+| Tracked key | A Tailscale key, or the GitHub Actions secret `PR_UPDATE_TOKEN`, which Haven does not hold | Name and expiry date only, never the value. Haven only reminds the owner |
 
 ### Cloudflare keys
 
@@ -167,6 +192,9 @@ provider hosts over verified HTTPS and never sends anything but key-management r
   use it to redirect the domain or destroy the backups. This weakens the backup guide's advice to give
   the Pi a token that cannot delete. The owner chose this on 2026-12-22 with that warning. Give the
   token an expiry date, and keep an occasional copy of the backups outside this Cloudflare account.
+- **A persona's agent can read its own GitHub token** and use it on every repository the token covers until
+  it expires or is revoked. Select only the repositories that persona needs. Branch protection still
+  applies.
 - **Control of the console** can replace, rotate or stop rotating keys, but not read them.
 - **Env files stay in backups**, inside restic's encryption. Rotated keys in old snapshots are dead.
 - **A new Pi cannot open the store.** The owner pastes the management keys again, so they must also
@@ -178,7 +206,7 @@ Four issues, filed once this ADR is merged. An issue may take more than one PR:
 
 1. Store, tool, OpenRouter provider, launcher restart subcommand and rotation with rollback.
 2. Agent operations, Secrets page, persona lifecycle hooks and the Status page section.
-3. Timer, doctor checks and pasted RunPod key.
+3. Timer, doctor checks and pasted keys: RunPod and GitHub fine-grained tokens.
 4. Cloudflare: DNS token first, then the R2 token. Last, because a mistake here can stop certificate
    renewal or backups.
 
@@ -195,6 +223,8 @@ receives a managed key is decided there.
 - Offline tests prove the Cloudflare templates cannot be widened by a request, and that a failed backup
   restores the old R2 token. On Jarvis, one DNS rotation and one R2 rotation finish with a certificate
   check and a complete backup, and the restore test passes afterwards.
+- A classic GitHub token, a token that cannot reach a named repository and a token without an expiry date
+  are covered by tests: the first two are refused and the third shows as no date set.
 - The Status page shows each state above from fixture dates, including no date and stale.
 - Open WebUI's RunPod function takes its key from the environment only as a default, so a saved setting
   may win. Issue 3 must prove that a changed env value reaches it before calling that rotation supported.
