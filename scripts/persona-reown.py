@@ -5,25 +5,27 @@ calls this; it changes no host data until the owner runs it at the cutover
 (#534) or on the rehearsal tree.
 
   apply   ROOT... --base N --ledger FILE [--direction to-mapped|to-unmapped] [--dry-run]
-  apply-root ROOT... --data-dir DIR --base N --ledger FILE [--dry-run]
+  apply-root ROOT... --data-dir DIR --base N --ledger FILE [--direction ...] [--dry-run]
   reverse --ledger FILE [--dry-run]
 
-apply-root (#543) moves host-root-owned (0:0) directories to N:N for images that
-run as container root. Only the exact paths DIR/<name>, name in ROOT_OWNED_DIRS,
-are accepted, and every entry in them must be 0:0 (anything else is refused).
-`reverse` restores 0:0 from the ledger.
+apply-root (#543) is for images that run as container root: id 0 moves too, to N,
+and any other id shifts like in apply, so the container sees the same owners as
+before. Only the exact paths DIR/<name>, name in ROOT_OWNED_DIRS, are accepted.
 
 to-mapped shifts container ids 1..65535 up by N (rootful-era data, or a
 rootful-era snapshot restored into a remapped system). to-unmapped is the
-inverse (a snapshot from the mapped period restored on an unmapped system).
-Id 0 is host root and never moves. The restore mapping is this same step run
+inverse (a snapshot from the mapped period restored on an unmapped system, or a
+cutover rolled back after containers ran: it reads the tree as it is now, while
+`reverse` needs every file unchanged since the ledger). It leaves ids that are
+already unmapped alone, so it also finishes a part-applied run.
+In apply, id 0 is host root and never moves. The restore mapping is this same step run
 on the restored tree; snapshots themselves are never rewritten.
 
 Fail closed, before any chown: not root; any container running or the daemon
 unreadable; root not an absolute real directory, or ledger inside a root or
-already present; a symlinked path component, mount point, hard-linked file,
-setuid/setgid file or special file; an id outside the expected range (already
-mapped). Symlinks inside a tree are re-owned themselves, never followed.
+already present; a symlinked path component, mount point, setuid/setgid file,
+pipe or device; a file with a hard link outside the given trees; an id outside
+the expected range (already mapped). Symlinks and leftover sockets inside a tree are re-owned themselves, never followed.
 The ledger (0600, O_EXCL) is written and synced before the first chown;
 reverse refuses a path outside the ledger's roots, a replaced inode or an owner
 that is neither the recorded old nor new one, and tolerates a part-applied run.
@@ -66,7 +68,7 @@ def _stack_stopped():
         raise Refused("a container is running or the daemon is unreadable; stop the stack first")
 
 
-def _check_root_owned(roots, data_dir):
+def _check_root_owned(roots, data_dir, base):
     _safe_dir(data_dir)
     for r in roots:
         parent, name = os.path.split(os.path.normpath(r))
@@ -75,22 +77,24 @@ def _check_root_owned(roots, data_dir):
         _safe_dir(r)
         if os.path.ismount(r):
             raise Refused(f"mount point: {r}")
+        if name == "hermes_data" and os.lstat(r).st_uid not in (0, base):
+            raise Refused(f"Hermes does not run as container root here; use apply: {r}")
 
 
-def _map_id(value, base, direction):
-    if value == 0:
-        return 0
+def _map_id(value, base, direction, move_root):
     if direction == "to-mapped":
-        if not 1 <= value <= MAX_ID:
-            raise Refused(f"id {value} outside 1..{MAX_ID} (already mapped?)")
-        return value + base
-    if not base + 1 <= value <= base + MAX_ID:
-        raise Refused(f"id {value} outside the mapped range (not mapped?)")
+        if not 0 <= value <= MAX_ID:
+            raise Refused(f"id {value} outside 0..{MAX_ID} (already mapped?)")
+        return value if value == 0 and not move_root else value + base
+    if 0 <= value <= MAX_ID:
+        return value
+    if not base + (0 if move_root else 1) <= value <= base + MAX_ID:
+        raise Refused(f"id {value} outside the mapped range")
     return value - base
 
 
-def _scan(roots, base, direction, root_owned=False):
-    entries, seen = [], set()
+def _scan(roots, base, direction, move_root=False):
+    entries, seen, links = [], set(), {}
     for root in roots:
         _safe_dir(root)
         dev = os.lstat(root).st_dev
@@ -104,23 +108,28 @@ def _scan(roots, base, direction, root_owned=False):
             if stat.S_ISDIR(mode):
                 todo += [os.path.join(path, n) for n in sorted(os.listdir(path))]
             elif stat.S_ISREG(mode):
-                if st.st_nlink > 1:
-                    raise Refused(f"hard-linked file: {path}")
                 if mode & (stat.S_ISUID | stat.S_ISGID):
                     raise Refused(f"setuid/setgid file: {path}")
-            elif not stat.S_ISLNK(mode):
+            elif not (stat.S_ISLNK(mode) or stat.S_ISSOCK(mode)):
                 raise Refused(f"special file: {path}")
+            if not stat.S_ISDIR(mode) and st.st_nlink > 1:
+                # One owner for every name, so all the names must be in the trees.
+                left = links.setdefault((st.st_dev, st.st_ino), [st.st_nlink, path])
+                left[0] -= 1
+                if left[0] < st.st_nlink - 1:
+                    continue
             if (st.st_dev, st.st_ino) in seen:
                 raise Refused(f"path seen twice: {path}")
             seen.add((st.st_dev, st.st_ino))
-            if root_owned:
-                if (st.st_uid, st.st_gid) != (0, 0):
-                    raise Refused(f"not owned by 0:0 (mixed or already moved?): {path}")
-                new = (base, base)
-            else:
-                new = (_map_id(st.st_uid, base, direction), _map_id(st.st_gid, base, direction))
+            try:
+                new = tuple(_map_id(i, base, direction, move_root) for i in (st.st_uid, st.st_gid))
+            except Refused as exc:
+                raise Refused(f"{exc}: {path}")
             if new != (st.st_uid, st.st_gid):
                 entries.append((path, st, new))
+    for left, path in links.values():
+        if left:
+            raise Refused(f"file with a hard link outside the given trees: {path}")
     return entries
 
 
@@ -133,7 +142,7 @@ def apply(roots, base, ledger, direction, dry_run, data_dir=None):
             if a != b and (b + os.sep).startswith(a + os.sep):
                 raise Refused("roots overlap")
     if data_dir is not None:
-        _check_root_owned(roots, os.path.normpath(data_dir))
+        _check_root_owned(roots, os.path.normpath(data_dir), base)
     entries = _scan(roots, base, direction, data_dir is not None)
     if not dry_run:
         if os.geteuid() != 0:
@@ -214,12 +223,13 @@ def main(argv=None):
     a = sub.add_parser("apply")
     a.add_argument("roots", nargs="+")
     a.add_argument("--base", type=int, required=True)
-    a.add_argument("--direction", choices=("to-mapped", "to-unmapped"), default="to-mapped")
     ar = sub.add_parser("apply-root")
     ar.add_argument("roots", nargs="+")
     ar.add_argument("--data-dir", required=True)
     ar.add_argument("--base", type=int, required=True)
     r = sub.add_parser("reverse")
+    for s in (a, ar):
+        s.add_argument("--direction", choices=("to-mapped", "to-unmapped"), default="to-mapped")
     for s in (a, ar, r):
         s.add_argument("--ledger", required=True)
         s.add_argument("--dry-run", action="store_true")
@@ -228,7 +238,7 @@ def main(argv=None):
         if args.cmd == "apply":
             n = apply(args.roots, args.base, args.ledger, args.direction, args.dry_run)
         elif args.cmd == "apply-root":
-            n = apply(args.roots, args.base, args.ledger, "to-mapped", args.dry_run, args.data_dir)
+            n = apply(args.roots, args.base, args.ledger, args.direction, args.dry_run, args.data_dir)
         else:
             n = reverse(args.ledger, args.dry_run)
     except (Refused, OSError) as exc:

@@ -314,9 +314,9 @@ parent, which stays root). `N` is the daemon's subuid base. The tool refuses,
 before any `chown`: a caller that is not root, a running container or an
 unreadable daemon (`docker ps`), a root that is relative, symlinked or
 overlapping, a ledger inside a root or already present, mount points,
-hard-linked, setuid/setgid and special files, and ids outside the expected range
-(already mapped, or not mapped). Symlinks in a tree are re-owned themselves and
-never followed. The ledger (`0600`, created exclusively) is written and synced
+setuid/setgid files, pipes and devices, files with a hard link outside the given
+trees, and ids outside the expected range (already mapped). Symlinks and leftover
+sockets in a tree are re-owned themselves; links are never followed. The ledger (`0600`, created exclusively) is written and synced
 first. `reverse` refuses paths outside the ledger's roots, a replaced inode, or
 an owner that is neither the recorded old nor new one, and finishes a part-applied
 run. Offline tests: `scripts/test-persona-reown.py`. Not tested offline: real
@@ -333,8 +333,15 @@ the tool, and the same ledger, dry run, `reverse` and refusals apply.
 
 ```
 persona-reown.py apply-root DIR/ollama_data DIR/webui_data DIR/caddy --data-dir DIR --base N --ledger FILE --dry-run
-persona-reown.py reverse --ledger FILE                                  # rollback, restores 0:0
+persona-reown.py apply-root DIR/... --data-dir DIR --base N --ledger NEWFILE --direction to-unmapped   # rollback
 ```
+
+It also shifts any other id by N, so a directory with mixed owners looks the same
+to the container as before. **Roll back with `--direction to-unmapped`, for `apply`
+and `apply-root` alike, once any container has run.** `reverse` refuses as soon as
+one file in the ledger was replaced, and it never knows files created later.
+`to-unmapped` reads the tree as it is and leaves unmapped ids alone, so it also
+finishes a part-applied run.
 
 `DIR` is `HAVEN_DATA_DIR` (absolute, no symlink). The one list of directories it
 accepts, each exactly `DIR/<name>` (kept in `ROOT_OWNED_DIRS` in the script, and
@@ -345,13 +352,41 @@ checked by `scripts/test-persona-reown.py` against the compose bind sources):
 | `ollama_data` | Ollama (container root) | `docker-compose.yml` |
 | `webui_data` | Open WebUI (container root) | `docker-compose.yml` |
 | `caddy` | Caddy (container root) | `docker-compose.yml` |
-| `hermes_data` | Hermes (root when `HAVEN_UID` is unset; the dry run refuses it if not `0:0`) | `hermes/docker-compose.hermes.yml` |
+| `hermes_data` | Hermes (root when `HAVEN_UID` is unset; otherwise refused, use `apply`) | `hermes/docker-compose.hermes.yml` |
 
 Not in the list, by design: persona parents (`<p>_data`), the key store, the
 archives directory and the ledger (all stay `0:0:700`), `status-verifier`,
 `admin-agent` and `canvas_data` (owned by non-root ids, so plain `apply`). Pass
 only the directories that exist on the host. The tool refuses any other path, a
-nested directory, a symlink, a mount point, and any entry that is not exactly
-`0:0` (mixed ownership is listed by the dry run and settled by the owner first),
-all before any `chown`. Root-written directories not in compose (none known) need
+nested directory, a symlink, a mount point and an already-mapped id, all before
+any `chown`. Root-written directories not in compose (none known) need
 the list and the test updated together.
+
+## Stage 4 tool: the cutover itself (#534)
+
+`scripts/userns-cutover.sh` runs the switch and the way back. It is owner-run
+only: nothing installs, schedules or calls it, and #534 still needs its own
+approval.
+
+```
+sudo bash /opt/haven/scripts/userns-cutover.sh check      # read-only, nothing stops
+sudo bash /opt/haven/scripts/userns-cutover.sh switch     # check, ask, cut over
+sudo bash /opt/haven/scripts/userns-cutover.sh rollback   # ask, go back
+```
+
+- `check` lists every blocker at once: the id range, free disk, a backup from the
+  last 24 hours, the last restore test, and a dry run over every data directory,
+  archived personas included.
+- `switch` stops Haven, re-owns the data, turns the remap on and runs the same
+  `deploy-remote.sh` step as a deploy. It does not start `haven-deploy@.service`,
+  which only accepts a commit with a live GitHub deploy run and stops after 45
+  minutes; the first start pulls and builds every image.
+- `switch` and `rollback` run in the transient unit `haven-cutover`, so a dropped
+  SSH session does not stop them: `journalctl -fu haven-cutover`. They hold the
+  deploy locks, so a merge in that window fails its deploy instead of mixing in.
+- `rollback` works after a switch that stopped at any step and after containers
+  have written new data. The old image store is kept.
+
+Tests: `scripts/test-userns-cutover.sh`, with real files and owners and stub
+Docker, systemd and deploy steps. Not covered: a real daemon restart, image pulls
+and Canvas or Hermes starting under remap.

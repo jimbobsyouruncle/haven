@@ -1073,9 +1073,9 @@
 - class Refused(Exception)
 - def _safe_dir(path)
 - def _stack_stopped()
-- def _check_root_owned(roots, data_dir)
-- def _map_id(value, base, direction)
-- def _scan(roots, base, direction, root_owned)
+- def _check_root_owned(roots, data_dir, base)
+- def _map_id(value, base, direction, move_root)
+- def _scan(roots, base, direction, move_root)
 - def apply(roots, base, ledger, direction, dry_run, data_dir)
 - def _read_ledger(ledger)
 - def reverse(ledger, dry_run)
@@ -1451,6 +1451,8 @@
 
 ## scripts/test-userns-base.sh
 
+## scripts/test-userns-cutover.sh
+
 ## scripts/test-userns-root.sh
 
 ## scripts/tls-alert.sh
@@ -1525,6 +1527,26 @@
 - step_firewall()
 - step_remove_app_dir()
 - step_remove_data()
+
+## scripts/userns-cutover.sh
+- die()
+- say()
+- find_trees()
+- reown()
+- ok()
+- bad()
+- remap_on()
+- check_ids()
+- check_backup()
+- run_check()
+- stop_units()
+- stop_all()
+- start_all()
+- hold_deploys()
+- new_ledgers()
+- do_switch()
+- do_rollback()
+- launch()
 
 ## status/Dockerfile
 - FROM python

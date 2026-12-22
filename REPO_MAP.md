@@ -349,12 +349,14 @@
 - scripts/test-tls-installer-render.sh - FILE: scripts/test-tls-installer-render.sh
 - scripts/test-uninstall.sh - FILE: scripts/test-uninstall.sh
 - scripts/test-userns-base.sh - Offline tests for the single mapped-offset reader (ADR-0013 B, #532).
+- scripts/test-userns-cutover.sh - userns-cutover.sh on a scratch copy of a host: real files and owners, stub
 - scripts/test-userns-root.sh - Root half of test-userns-base.sh: real owners in a temporary directory.
 - scripts/tls-alert.sh - FILE: scripts/tls-alert.sh
 - scripts/tls-audit.sh - FILE: scripts/tls-audit.sh
 - scripts/tls-check.sh - FILE: scripts/tls-check.sh
 - scripts/tls-dry-run-renewal.sh - FILE: scripts/tls-dry-run-renewal.sh
 - scripts/uninstall.sh - FILE: scripts/uninstall.sh
+- scripts/userns-cutover.sh - Move the production Docker daemon to userns-remap, or back (ADR-0013, #534).
 ## scripts/lib
 
 - scripts/lib/admin-network.sh - FILE: scripts/lib/admin-network.sh

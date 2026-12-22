@@ -57,6 +57,7 @@ as_root=()
 (( me == 0 )) || as_root=(sudo -n)
 if (( me == 0 )) || sudo -n true 2>/dev/null; then
   "${as_root[@]}" env PATH=/usr/sbin:/usr/bin:/sbin:/bin bash "$here/test-userns-root.sh" || fail=1
+  "${as_root[@]}" env PATH=/usr/sbin:/usr/bin:/sbin:/bin bash "$here/test-userns-cutover.sh" || fail=1
 elif [[ -n "${CI:-}" ]]; then
   echo 'FAIL: CI must run the root ownership checks'; fail=1
 else

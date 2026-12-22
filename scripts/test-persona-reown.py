@@ -6,6 +6,7 @@ writes to it, so no root, chown, Docker or host path is involved. Run by CI.
 """
 import importlib.util
 import os
+import socket
 from pathlib import Path
 import stat
 import subprocess
@@ -115,11 +116,28 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a relative root is refused", err is not None)
     n, err = run(reown.apply, [root, root + "/b"], BASE, os.path.join(tmp, "l-neg"), "to-mapped", True)
     check("overlapping roots are refused", err is not None)
-    os.link(root + "/g", root + "/hard")
+    outside = os.path.join(tmp, "t2", "outside")
+    os.link(root + "/g", outside)
     seen = len(chowns)
     n, err = run(reown.apply, [root], BASE, os.path.join(tmp, "l-neg"), "to-mapped", False)
-    check("a hard-linked file is refused and nothing changed", err is not None and "hard" in err and len(chowns) == seen)
-    os.unlink(root + "/hard")
+    check("a hard link outside the trees is refused and nothing changed", err is not None and "hard" in err and len(chowns) == seen)
+    os.link(root + "/g", root + "/b/hard")
+    n, err = run(reown.apply, [root], BASE, os.path.join(tmp, "l-neg"), "to-mapped", False)
+    check("one outside name is enough to refuse", err is not None and "hard" in err and len(chowns) == seen)
+    os.unlink(outside)
+    owners[root + "/b/hard"] = owners[root + "/g"]
+    n, err = run(reown.apply, [root], BASE, os.path.join(tmp, "l-neg"), "to-mapped", True)
+    check("a hard link with every name inside counts once", err is None and n == 5)
+    os.unlink(root + "/b/hard")
+    with socket.socket(socket.AF_UNIX) as sock:
+        here = os.getcwd()
+        os.chdir(root)  # the path may be longer than a socket address allows
+        sock.bind("s.sock")
+        os.chdir(here)
+    owners[root + "/s.sock"] = (998, 998)
+    n, err = run(reown.apply, [root], BASE, os.path.join(tmp, "l-neg"), "to-mapped", True)
+    check("a leftover socket is re-owned like a file", err is None and n == 6)
+    os.unlink(root + "/s.sock")
     os.mkfifo(root + "/fifo")
     n, err = run(reown.apply, [root], BASE, os.path.join(tmp, "l-neg"), "to-mapped", True)
     check("a special file is refused", err is not None and "special" in err)
@@ -142,7 +160,15 @@ with tempfile.TemporaryDirectory() as tmp:
     check("restore mapping to mapped then inverse gives the original owners",
           mapped and err is None and {k: v for k, v in owners.items() if k.startswith(root)} == before)
     n, err = run(reown.apply, [root], BASE, os.path.join(tmp, "l3c"), "to-unmapped", True)
-    check("the inverse on an unmapped tree is refused", err is not None and "not mapped" in err)
+    check("the inverse on an unmapped tree changes nothing", err is None and n == 0)
+    owners[root + "/g"] = (BASE + 997, BASE + 997)
+    n, err = run(reown.apply, [root], BASE, os.path.join(tmp, "l3d"), "to-unmapped", False)
+    check("the inverse finishes a part-mapped tree", err is None and n == 1 and owners[root + "/g"] == (997, 997))
+    for bad in (BASE, BASE + 65536, 70000):
+        owners[root + "/g"] = (bad, bad)
+        n, err = run(reown.apply, [root], BASE, os.path.join(tmp, "l3e"), "to-unmapped", False)
+        check(f"the inverse refuses id {bad} outside the mapped range", err is not None)
+    owners[root + "/g"] = (997, 997)
     root0 = tree(tmp, "t4")
     owners[root0 + "/g"] = (0, 0)
     n, err = run(reown.apply, [root0], BASE, os.path.join(tmp, "l4"), "to-mapped", False)
@@ -215,10 +241,31 @@ with tempfile.TemporaryDirectory() as tmp:
     with mock.patch.object(os.path, "ismount", lambda p: p == oll):
         n, err = root_apply([oll], True)
     check("apply-root refuses a mount point", err is not None and "mount" in err)
-    owners[oll + "/sub/f"] = (998, 998)
-    n, err = root_apply([oll], False, l=os.path.join(tmp, "l-neg"))
-    check("apply-root refuses a non-0:0 entry before any chown", err is not None and "0:0" in err and not os.path.exists(os.path.join(tmp, "l-neg")))
-    owners[oll + "/sub/f"] = (0, 0)
+    # Mixed owners, as on a host that was once installed by a non-root account.
+    owners[oll] = owners[oll + "/sub"] = (999, 983)
+    mixed = dict(owners)
+    n, err = root_apply([oll], False, l=os.path.join(tmp, "l-mix"))
+    check("apply-root keeps the owners the container sees", err is None and n == 3
+          and owners[oll] == (BASE + 999, BASE + 983) and owners[oll + "/sub/f"] == (BASE, BASE))
+    # The container then replaces one file and adds another: the ledger no longer fits.
+    os.unlink(oll + "/sub/f")
+    for name in ("f", "new"):
+        Path(oll, "sub", name).write_text("later")
+        owners[oll + "/sub/" + name] = (BASE, BASE)
+    n, err = run(reown.apply, [oll], BASE, os.path.join(tmp, "l-back"), "to-unmapped", False, data)
+    check("apply-root to-unmapped rolls back files written after the switch", err is None and n == 4
+          and all(owners[k] == v for k, v in mixed.items() if k.startswith(oll)) and owners[oll + "/sub/new"] == (0, 0))
+    os.unlink(oll + "/sub/new")
+    for bad in (70000, BASE):
+        owners[oll + "/sub/f"] = (bad, bad)
+        n, err = root_apply([oll], False, l=os.path.join(tmp, "l-neg"))
+        check(f"apply-root refuses id {bad} before any chown", err is not None and not os.path.exists(os.path.join(tmp, "l-neg")))
+    owners[oll] = owners[oll + "/sub"] = owners[oll + "/sub/f"] = (0, 0)
+    her = os.path.join(data, "hermes_data")
+    os.mkdir(her)
+    owners[her] = (999, 983)
+    n, err = root_apply([her], True)
+    check("apply-root refuses a Hermes that runs as a non-root id", err is not None and "use apply" in err)
     for label, kwargs in (("a running container", dict(docker="abc\n")), ("a non-root caller", dict(root=False))):
         n, err = root_apply([oll], False, l=os.path.join(tmp, "l-neg"), **kwargs)
         check(f"apply-root refuses {label}", err is not None and not os.path.exists(os.path.join(tmp, "l-neg")))
