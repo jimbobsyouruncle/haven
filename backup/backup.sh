@@ -507,6 +507,7 @@ cleanup() {
   local rc=$?
   unpause_webui || rc=1
   restart_stopped
+  rm -rf -- "${STAGING_DIR}.qcheck" 2>/dev/null || true
   if [[ "$RUN_PHASE" == "both" ]] && [[ -d "$STAGING_DIR" ]]; then
     rm -rf "$STAGING_DIR" 2>/dev/null || true
   fi
@@ -972,7 +973,7 @@ WEBUI_EXCLUDES=('/uploads/' '/caddy/' '/cache/' '/models/' '__pycache__/' '*.pyc
 # rsync arguments for the lists above (null-separated for mapfile). rsync takes
 # the FIRST matching rule, so the workspace rules come before the general list.
 hermes_rsync_excludes() {
-  local x w base
+  local x w
   for w in "${HERMES_WORKSPACES[@]}"; do
     for x in "${WORKSPACE_REBUILDABLE[@]}" "${SQLITE_LIVE_PATTERNS[@]}"; do
       printf '%s\0' "--exclude=/${w}/${x}" "--exclude=/${w}/**/${x}"
@@ -1330,6 +1331,80 @@ if [[ -e "$identity_record" || -L "$identity_record" ]]; then
   fi
 fi
 
+# Persona declarations (/etc/haven/personas/*.env) are staged under env/personas
+# and nothing else under /etc/haven is read: above all not persona-keys/ (ADR-0011).
+# Only a fixed-name glob of that one directory is opened, never a listing of
+# /etc/haven, and names must pass persona_valid_name before they are used.
+# shellcheck source=scripts/lib/persona-reservations.sh
+source "${HAVEN_LIB_DIR}/persona-reservations.sh"
+local decl_state=absent decl_count=0 decl_file decl_name
+local -a decl_names=()
+if [[ -e "$PERSONA_DECLARATIONS" || -L "$PERSONA_DECLARATIONS" ]]; then
+  decl_state=complete
+  if [[ -d "$PERSONA_DECLARATIONS" && ! -L "$PERSONA_DECLARATIONS" ]]; then
+    for decl_file in "$PERSONA_DECLARATIONS"/*.env; do
+      [[ -e "$decl_file" || -L "$decl_file" ]] || continue
+      decl_name="${decl_file##*/}"; decl_name="${decl_name%.env}"
+      if ! persona_valid_name "$decl_name" || [[ "$decl_name" == canvas ]]; then
+        decl_state=incomplete
+        continue
+      fi
+      decl_names+=("$decl_name")
+      decl_count=$(( decl_count + 1 ))
+      if [[ -f "$decl_file" && ! -L "$decl_file" ]] &&
+         mkdir -p -- "$STAGING_DIR/env/personas" &&
+         (umask 077; install -m 0600 -- "$decl_file" "$STAGING_DIR/env/personas/$decl_name.env") 2>/dev/null; then
+        :
+      else
+        rm -f -- "$STAGING_DIR/env/personas/$decl_name.env"
+        decl_state=incomplete
+      fi
+    done
+  else
+    decl_state=incomplete
+  fi
+  if [[ "$decl_state" == incomplete ]]; then
+    mark_incomplete "persona_declarations_incomplete"
+    event "persona_declarations" "status=incomplete" "count=${decl_count}"
+  fi
+fi
+
+# A reservation record that is missing while a persona is declared, or while
+# persona storage exists, would leave a snapshot that cannot restore ownership.
+if [[ "$identity_capture" == absent ]]; then
+  data_dir_personas=0
+  for _pd in "$HAVEN_DATA_DIR"/*_data; do
+    [[ -d "$_pd" ]] || continue
+    _pn="${_pd##*/}"; _pn="${_pn%_data}"
+    persona_valid_name "$_pn" && [[ "$_pn" != canvas ]] && data_dir_personas=$(( data_dir_personas + 1 ))
+  done
+  unset _pd _pn
+  if (( decl_count > 0 || data_dir_personas > 0 )); then
+    identity_capture=incomplete
+    mark_incomplete "persona_identities_missing"
+    event "persona_identities_missing" "declared=${decl_count}" "data_dirs=${data_dir_personas}"
+    warn "Persona declarations or storage exist but the identity reservation record is missing."
+  fi
+  unset data_dir_personas
+fi
+# Each declared persona needs its storage and a reservation.
+local decl_no_data=0 decl_no_reservation=0
+for decl_name in "${decl_names[@]}"; do
+  [[ -d "$HAVEN_DATA_DIR/${decl_name}_data" && ! -L "$HAVEN_DATA_DIR/${decl_name}_data" ]] ||
+    decl_no_data=$(( decl_no_data + 1 ))
+  if [[ "$identity_capture" == complete ]] && ! grep -q -- "^${decl_name}:" "$identity_copy"; then
+    decl_no_reservation=$(( decl_no_reservation + 1 ))
+  fi
+done
+if (( decl_no_data > 0 )); then
+  mark_incomplete "persona_declared_no_data"
+  event "persona_declared_no_data" "count=${decl_no_data}"
+fi
+if (( decl_no_reservation > 0 )); then
+  mark_incomplete "persona_declared_no_reservation"
+  event "persona_declared_no_reservation" "count=${decl_no_reservation}"
+fi
+
 local canvas_state=absent canvas_ids=none canvas_owner canvas_key canvas_path
 local canvas_root="$HAVEN_DATA_DIR/canvas_data"
 if [[ "$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_ENABLED)" == on ||
@@ -1396,7 +1471,10 @@ local persona_state persona_state_out persona_skipped=""
 if [[ "$identity_capture" == incomplete ]]; then
   persona_capture=incomplete
 elif [[ "$identity_capture" == complete ]]; then
-  if (( EXTERNAL_CONTROL )) && [[ -f "$CONTROL_RUN_DIR/persona-paused" && ! -L "$CONTROL_RUN_DIR/persona-paused" ]]; then
+  # "paused" only when the root helper recorded a pause with no failure: a
+  # failed pause or container listing leaves persona-pause-failed (#560).
+  if (( EXTERNAL_CONTROL )) && [[ -f "$CONTROL_RUN_DIR/persona-paused" && ! -L "$CONTROL_RUN_DIR/persona-paused" &&
+        ! -e "$CONTROL_RUN_DIR/persona-pause-failed" && ! -L "$CONTROL_RUN_DIR/persona-pause-failed" ]]; then
     persona_consistency=paused
   fi
   while IFS=: read -r persona_name persona_uid persona_gid; do
@@ -1450,6 +1528,57 @@ if [[ "$persona_capture" == incomplete ]]; then
 fi
 [[ "$persona_capture" == absent ]] ||
   event "persona_capture" "status=$persona_capture" "personas=${persona_list:-none}" "consistency=$persona_consistency" "skipped=${persona_skipped:-none}"
+
+# Persona and Canvas databases are checked in staging (the weekly restore test
+# does not read persona data). A copy is checked, never the staged file itself,
+# so the staged WAL is left as captured. A failure under a projects/ tree is an
+# event only: a user project may hold a deliberately broken fixture.
+check_staged_databases() {
+  local root f head16 rel sfx qdir="${STAGING_DIR}.qcheck" res
+  local checked=0 bad=0 bad_projects=0 unverifiable=0
+  [[ "$MODE" != dryrun ]] || return 0
+  for root in "$STAGING_DIR/files/personas" "$STAGING_DIR/files/canvas_data"; do
+    [[ -d "$root" ]] || continue
+    while IFS= read -r -d '' f; do
+      head16="$(od -An -v -tx1 -N16 -- "$f" 2>/dev/null)" || continue
+      head16="${head16//[[:space:]]/}"
+      [[ "$head16" == "$SQLITE_MAGIC" ]] || continue
+      if ! command -v sqlite3 >/dev/null 2>&1; then
+        unverifiable=1
+        break 2
+      fi
+      checked=$(( checked + 1 ))
+      rel="/${f#"$STAGING_DIR/files/"}"
+      rm -rf -- "$qdir"
+      mkdir -m 0700 -- "$qdir" || { unverifiable=1; break 2; }
+      res=""
+      if cp --no-dereference -- "$f" "$qdir/db" 2>/dev/null; then
+        for sfx in -wal -shm -journal; do
+          [[ -f "${f}${sfx}" && ! -L "${f}${sfx}" ]] && cp --no-dereference -- "${f}${sfx}" "${qdir}/db${sfx}" 2>/dev/null
+        done
+        res="$(sqlite3 "$qdir/db" 'PRAGMA quick_check;' 2>/dev/null | head -n1)" || res=""
+      fi
+      if [[ "$res" != ok ]]; then
+        if [[ "$rel" == */projects/* ]]; then bad_projects=$(( bad_projects + 1 )); else bad=$(( bad + 1 )); fi
+      fi
+    done < <(find "$root" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print0 2>/dev/null)
+  done
+  rm -rf -- "$qdir"
+  if (( unverifiable )); then
+    event "db_quick_check_unavailable" "reason=no_sqlite3"
+    mark_incomplete "db_quick_check_unavailable"
+  fi
+  if (( bad_projects > 0 )); then
+    event "db_quick_check_failed" "scope=projects" "count=${bad_projects}" "severity=low"
+  fi
+  if (( bad > 0 )); then
+    event "db_quick_check_failed" "scope=state" "count=${bad}" "severity=high"
+    mark_incomplete "db_quick_check_failed"
+    warn "${bad} persona or Canvas database(s) failed quick_check in staging; this run is INCOMPLETE."
+  fi
+  return 0
+}
+check_staged_databases
 
 unpause_webui || die "Could not resume app containers after capture."
 [[ "$MODE" == "dryrun" ]] || ok "Capture complete; application services resumed."
@@ -1590,10 +1719,18 @@ if (( DB_FAILED > 0 )); then
   fi
 fi
 
+# Open WebUI's own database is the chat history. A run without it is not
+# complete, whatever else was captured (a missing, replaced or uncapturable file).
+if [[ ! -s "${STAGING_DIR}/databases/webui_data/webui.db" ]]; then
+  event "webui_db_missing" "severity=high"
+  mark_incomplete "webui_db_missing"
+  warn "webui.db is not in this snapshot; the run is INCOMPLETE."
+fi
+
 if (( DB_NONSQLITE > 0 )); then
   event "non_sqlite_db_skipped" "count=${DB_NONSQLITE}" \
         "paths=$(printf '%s,' "${NONSQLITE_DBS[@]}" | cut -c1-160)"
-  warn "${DB_NONSQLITE} file(s) matched a database extension but are not SQLite; skipped."
+  warn "${DB_NONSQLITE} file(s) matched a database extension but are not SQLite; copied as plain files."
 fi
 
 [[ "$MODE" == "dryrun" ]] || ok "Captured ${DB_COUNT} database(s) (${CONSISTENCY})."
@@ -1683,6 +1820,28 @@ fi
 chmod -R go-rwx "$HOST_DIR" 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
+# STEP 4c. Stage the stack settings file (API keys and sign-in settings).
+# On a bootstrapped system-mode host env/.env below is a copy of the paths-only
+# layout file (HAVEN_ENV_FILE); the secrets live in HAVEN_STACK_ENV_FILE, a
+# different file. It is staged 0600 as env/stack.env when it is a regular file
+# (never a symlink). If it is a different file and cannot be copied, the run is
+# INCOMPLETE. Its content is never printed, logged or put in the manifest.
+# ---------------------------------------------------------------------------
+stack_env_state=same_as_env
+if [[ "$HAVEN_STACK_ENV_FILE" != "$HAVEN_ENV_FILE" && ! "$HAVEN_STACK_ENV_FILE" -ef "$HAVEN_ENV_FILE" ]]; then
+  stack_env_state=incomplete
+  if [[ -f "$HAVEN_STACK_ENV_FILE" && ! -L "$HAVEN_STACK_ENV_FILE" ]] &&
+     (umask 077; install -m 0600 -- "$HAVEN_STACK_ENV_FILE" "${STAGING_DIR}/env/stack.env") 2>/dev/null; then
+    stack_env_state=complete
+  else
+    rm -f -- "${STAGING_DIR}/env/stack.env"
+    mark_incomplete "stack_env_incomplete"
+    warn "The stack settings file could not be copied; this run is INCOMPLETE."
+  fi
+  event "stack_env_capture" "status=${stack_env_state}"
+fi
+
+# ---------------------------------------------------------------------------
 # STEP 5. Write a manifest
 # ---------------------------------------------------------------------------
 cat > "${STAGING_DIR}/MANIFEST.txt" <<MANIFEST
@@ -1694,6 +1853,8 @@ consistency_method : ${CONSISTENCY}
 run_status         : $( (( INCOMPLETE_COUNT > 0 )) && echo "incomplete" || echo "complete" )
 databases_captured : ${DB_COUNT}
 persona_identities : ${identity_capture}
+persona_declarations: ${decl_state} (${decl_count})
+stack_env          : ${stack_env_state}
 canvas_capture     : ${canvas_state}
 canvas_owner       : $( [[ "$canvas_state" == complete ]] && printf '%s' "$canvas_ids" || printf '%s' n/a )
 persona_capture    : ${persona_capture} (${persona_list:-none}; ${persona_consistency})
@@ -1713,7 +1874,10 @@ files/       Uploads, vector data, and the whole durable hermes_data tree
              ownership comes from persona-identities on restore.
 hermes/      Durable ~/.hermes state; runtime/cache content excluded.
 host/        Compose files, scripts, Caddyfile, model list, host metadata.
-env/         Active .env configuration.
+env/         Active .env configuration (paths and names only on a bootstrapped host).
+             stack.env is the stack settings file (API keys, sign-in settings) when
+             it is a separate file; restore.sh saves it as .restored-<stamp>.
+             personas/<name>.env are the persona declarations.
              canvas-state-key accompanies a complete Canvas cold copy.
              persona-identities records reserved host persona UID/GID pairs.
 

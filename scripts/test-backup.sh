@@ -1453,6 +1453,194 @@ check "An invalid offset is incomplete" 3 "$RUN_RC"
 run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only
 check "Capture without an offset succeeds again" 0 "$RUN_RC"
 
+# ---------------------------------------------------------------------------
+# #560 sections 1 and 2: stack.env, persona declarations, and runs that must
+# not report "complete". The fixtures are synthetic; the key store below is a
+# trap that backup.sh must never open, list or stage.
+# ---------------------------------------------------------------------------
+status_has_reason() { grep -qx "reason=$1" "$STAGE/STATUS"; }
+status_lacks_reason() { ! grep -qx "reason=$1" "$STAGE/STATUS"; }
+no_secret_anywhere() {  # no value from the fixtures appears in the output, log, STATUS, manifest or staging
+  local needle
+  for needle in "$@"; do
+    ! grep -rqF -- "$needle" "$TMPROOT/out" "$LOG" "$STAGE/STATUS" "$STAGE/MANIFEST.txt" 2>/dev/null || return 1
+  done
+}
+
+# Layout file and stack file are two different files (a bootstrapped host).
+STACK_LAYOUT="$TMPROOT/layout-haven.env"
+printf 'HAVEN_DATA_DIR=%s\n' "$REPO" > "$STACK_LAYOUT"
+chmod 644 "$STACK_LAYOUT"
+STACK_SECRET="SYNTH-API-KEY-$(openssl rand -hex 8)"
+STACK_FILE="$TMPROOT/stack-fixture.env"
+printf 'CANVAS_ENABLED=on\nCANVAS_UID=23456\nCANVAS_GID=23456\nCANVAS_STATE_KEY=%s\nOPENAI_API_KEY=%s\n' "$fixture_key" "$STACK_SECRET" > "$STACK_FILE"
+chmod 600 "$STACK_FILE"
+stack_args=("${canvas_args[@]}")
+for i in "${!stack_args[@]}"; do
+  [[ "${stack_args[$i]}" == HAVEN_STACK_ENV_FILE=* ]] && stack_args[i]="HAVEN_STACK_ENV_FILE=$STACK_FILE"
+done
+run_backup_env "${stack_args[@]}" HAVEN_ENV_FILE="$STACK_LAYOUT" -- --non-interactive --stage-only
+check "#560 s1: a separate stack file is captured, run complete" 0 "$RUN_RC"
+assert "#560 s1: env/stack.env is staged with the stack settings" cmp -s "$STACK_FILE" "$STAGE/env/stack.env"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "#560 s1: staged stack.env is a 0600 regular file" \
+  bash -c '[[ -f "$1" && ! -L "$1" && "$(stat -c %a "$1")" == 600 ]]' _ "$STAGE/env/stack.env"
+assert "#560 s1: the layout file is still staged as env/.env" cmp -s "$STACK_LAYOUT" "$STAGE/env/.env"
+assert "#560 s1: manifest records the stack file as captured" grep -Eq '^stack_env +: complete$' "$STAGE/MANIFEST.txt"
+assert "#560 s1: no stack secret in output, log, STATUS or manifest" no_secret_anywhere "$STACK_SECRET" "$fixture_key"
+# A stack file that cannot be copied as a regular file makes the run incomplete.
+# (haven-env canonicalises the setting, so a symlink is resolved before this
+# script sees it; the staging step still refuses a link, and any non-regular
+# file, as defence in depth.)
+STACK_DIR_AS_FILE="$TMPROOT/stack-not-a-file.env"
+mkdir -p "$STACK_DIR_AS_FILE"
+stack_link_args=("${stack_args[@]}")
+for i in "${!stack_link_args[@]}"; do
+  [[ "${stack_link_args[$i]}" == HAVEN_STACK_ENV_FILE=* ]] && stack_link_args[i]="HAVEN_STACK_ENV_FILE=$STACK_DIR_AS_FILE"
+done
+run_backup_env "${stack_link_args[@]}" HAVEN_ENV_FILE="$STACK_LAYOUT" -- --non-interactive --stage-only
+check "#560 s1: a stack file that is not a regular file makes the run incomplete" 3 "$RUN_RC"
+assert "#560 s1: nothing is staged for it" test ! -e "$STAGE/env/stack.env"
+assert "#560 s1: fixed reason code stack_env_incomplete" status_has_reason stack_env_incomplete
+assert "#560 s1: manifest says incomplete" grep -Eq '^stack_env +: incomplete$' "$STAGE/MANIFEST.txt"
+assert "#560 s1: no stack secret leaks on failure" no_secret_anywhere "$STACK_SECRET"
+# The same file for both settings: nothing extra is staged.
+run_backup_env "${stack_args[@]}" HAVEN_ENV_FILE="$STACK_FILE" -- --non-interactive --stage-only
+check "#560 s1: stack file equal to the layout file is complete" 0 "$RUN_RC"
+assert "#560 s1: no duplicate env/stack.env when the files are the same" test ! -e "$STAGE/env/stack.env"
+
+# Declarations. The key store is a trap: unreadable, and never staged or listed.
+ETC_FAKE="$TMPROOT/etc-haven"
+mkdir -p "$ETC_FAKE/personas" "$ETC_FAKE/persona-keys"
+KEY_MARK="SYNTH-PERSONA-KEY-$(openssl rand -hex 8)"
+printf '%s\n' "$KEY_MARK" > "$ETC_FAKE/persona-keys/alpha.key"
+printf 'PERSONA_NAME=alpha\nPERSONA_APPS=hermes\n' > "$ETC_FAKE/personas/alpha.env"
+printf 'PERSONA_NAME=retired\nPERSONA_APPS=\n' > "$TMPROOT/unused-declaration.env"
+chmod 600 "$ETC_FAKE/personas/alpha.env"
+if (( EUID != 0 )); then chmod 000 "$ETC_FAKE/persona-keys" "$ETC_FAKE/persona-keys/alpha.key"; fi
+decl_args=("${canvas_args[@]}" HAVEN_PERSONA_DECLARATIONS="$ETC_FAKE/personas")
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s1: a declared persona with data and a reservation is complete" 0 "$RUN_RC"
+assert "#560 s1: the declaration is staged under env/personas" cmp -s "$ETC_FAKE/personas/alpha.env" "$STAGE/env/personas/alpha.env"
+assert "#560 s1: the staged declaration is private" test "$(stat -c %a "$STAGE/env/personas/alpha.env")" = 600
+assert "#560 s1: manifest counts the declarations" grep -Eq '^persona_declarations: complete \(1\)$' "$STAGE/MANIFEST.txt"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "#560 s1: nothing from persona-keys is staged or named" \
+  bash -c 'cd "$1" && ! grep -rqF -- "$2" env files databases && [[ -z "$(find env files databases \( -name "*.key" -o -name persona-keys \) | head -n1)" ]]' _ "$STAGE" "$KEY_MARK"
+assert "#560 s1: the key marker is absent from output and log" no_secret_anywhere "$KEY_MARK"
+# A declaration that is a symlink is not followed.
+ln -s "$CONF/repo-password" "$ETC_FAKE/personas/evil.env"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s1: a symlinked declaration makes the run incomplete" 3 "$RUN_RC"
+assert "#560 s1: the symlinked declaration is not staged" test ! -e "$STAGE/env/personas/evil.env"
+assert "#560 s1: fixed reason persona_declarations_incomplete" status_has_reason persona_declarations_incomplete
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "#560 s1: the repository password is not staged" bash -c 'cd "$1" && ! grep -rqF -- "test-password" env files databases' _ "$STAGE"
+rm -f "$ETC_FAKE/personas/evil.env"
+
+# Section 2: a declared persona needs storage and a reservation.
+printf 'PERSONA_NAME=ghost\nPERSONA_APPS=hermes\n' > "$ETC_FAKE/personas/ghost.env"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: a declared persona with no data directory and no reservation is incomplete" 3 "$RUN_RC"
+assert "#560 s2: reason persona_declared_no_data" status_has_reason persona_declared_no_data
+assert "#560 s2: reason persona_declared_no_reservation" status_has_reason persona_declared_no_reservation
+assert "#560 s2: the declared name is not in the STATUS file, log or output" no_secret_anywhere ghost
+# A reservation with data but no declaration is fine, as is a retired reservation.
+rm -f "$ETC_FAKE/personas/ghost.env"
+mkdir -m 0700 "$REPO/ghost_data"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: persona storage without a declaration stays complete" 0 "$RUN_RC"
+rmdir "$REPO/ghost_data"
+# A declaration with storage but no reservation.
+printf 'PERSONA_NAME=beta\nPERSONA_APPS=hermes\n' > "$ETC_FAKE/personas/beta.env"
+mkdir -m 0700 "$REPO/beta_data"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: a declared persona with storage but no reservation is incomplete" 3 "$RUN_RC"
+assert "#560 s2: reason persona_declared_no_reservation (storage present)" status_has_reason persona_declared_no_reservation
+assert "#560 s2: no_data is not reported when the data directory exists" status_lacks_reason persona_declared_no_data
+rm -f "$ETC_FAKE/personas/beta.env"; rmdir "$REPO/beta_data" 2>/dev/null || true
+
+# Section 2: identity record missing while a declaration or persona storage exists.
+mv "$PERSONA_FIXTURE_RECORD" "$PERSONA_FIXTURE_RECORD.away"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: missing .persona-identities with a declaration is incomplete" 3 "$RUN_RC"
+assert "#560 s2: reason persona_identities_missing (declaration)" status_has_reason persona_identities_missing
+mkdir -p "$TMPROOT/no-decl"
+run_backup_env "${canvas_args[@]}" HAVEN_PERSONA_DECLARATIONS="$TMPROOT/no-decl" -- --non-interactive --stage-only
+check "#560 s2: missing .persona-identities with persona storage is incomplete" 3 "$RUN_RC"
+assert "#560 s2: reason persona_identities_missing (storage)" status_has_reason persona_identities_missing
+mv "$PERSONA_FIXTURE_RECORD.away" "$PERSONA_FIXTURE_RECORD"
+
+# Section 2: webui.db is missing.
+mv "$REPO/webui_data/webui.db" "$REPO/webui_data/webui.db.away"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: a run without webui.db is incomplete" 3 "$RUN_RC"
+assert "#560 s2: reason webui_db_missing" status_has_reason webui_db_missing
+assert "#560 s2: the event is logged" log_has webui_db_missing
+mv "$REPO/webui_data/webui.db.away" "$REPO/webui_data/webui.db"
+
+# Section 2: persona and Canvas databases are quick_checked in staging.
+corrupt_db() { { printf 'SQLite format 3\0'; head -c 8192 /dev/urandom; } > "$1"; }
+corrupt_db "$PERSONA_FIXTURE_ROOT/notes/broken.db"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: a corrupt persona database makes the run incomplete" 3 "$RUN_RC"
+assert "#560 s2: reason db_quick_check_failed" status_has_reason db_quick_check_failed
+assert "#560 s2: event names a count and scope, never a path" grep -Eq 'event=db_quick_check_failed scope=state count=1' "$LOG"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "#560 s2: the database name is not logged" bash -c '! grep -q "broken" "$1" "$2"' _ "$LOG" "$STAGE/STATUS"
+assert "#560 s2: the staged WAL of a healthy persona database is left as captured" test -f "$STAGE/files/personas/alpha/persona/state.db-wal"
+rm -f "$PERSONA_FIXTURE_ROOT/notes/broken.db"
+corrupt_db "$CANVAS_FIXTURE_ROOT/persona/broken.sqlite"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: a corrupt Canvas database makes the run incomplete" 3 "$RUN_RC"
+assert "#560 s2: Canvas corruption uses the same reason" status_has_reason db_quick_check_failed
+rm -f "$CANVAS_FIXTURE_ROOT/persona/broken.sqlite"
+# Under projects/ a broken file is an event only (a deliberate fixture).
+corrupt_db "$PERSONA_FIXTURE_ROOT/projects/fixture.db"
+corrupt_db "$CANVAS_FIXTURE_ROOT/projects/fixture.sqlite"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: a broken database under projects/ stays complete" 0 "$RUN_RC"
+assert "#560 s2: it is logged as an event" grep -Eq 'event=db_quick_check_failed scope=projects count=2' "$LOG"
+assert "#560 s2: no incomplete reason for it" status_lacks_reason db_quick_check_failed
+rm -f "$PERSONA_FIXTURE_ROOT/projects/fixture.db" "$CANVAS_FIXTURE_ROOT/projects/fixture.sqlite"
+
+# Failed persona pause: the helper's failure marker turns "paused" into "online".
+touch "$CONTROL_DRY/persona-pause-failed"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: a failed persona pause still captures" 0 "$RUN_RC"
+assert "#560 s2: persona_capture reports consistency=online" grep -Eq 'event=persona_capture .*consistency=online' "$LOG"
+assert "#560 s2: the manifest says online" grep -Eq '^persona_capture +: complete \(alpha; online\)$' "$STAGE/MANIFEST.txt"
+rm -f "$CONTROL_DRY/persona-pause-failed"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+assert "#560 s2: without the marker the capture reports paused" grep -Eq 'event=persona_capture .*consistency=paused' "$LOG"
+if (( EUID != 0 )); then chmod 700 "$ETC_FAKE/persona-keys"; chmod 600 "$ETC_FAKE/persona-keys/alpha.key"; fi
+
+# restore.sh saves env/stack.env beside the live file and never over it.
+STACK_RESTORE_SH="$TMPROOT/stack-restore-block.sh"
+sed -n '/^# --- stack\.env (API keys/,/^fi$/p' "$REPO_SRC/backup/restore.sh" > "$STACK_RESTORE_SH"
+assert "#560 restore: the stack.env block was found in restore.sh" test -s "$STACK_RESTORE_SH"
+SR="$TMPROOT/stack-restore"; rm -rf "$SR"; mkdir -p "$SR/etc" "$SR/staged/env"
+printf 'LIVE=unchanged\n' > "$SR/etc/stack.env"; chmod 600 "$SR/etc/stack.env"
+printf 'OLD_BACKUP_KEY=%s\n' "$STACK_SECRET" > "$SR/staged/env/stack.env"
+run_stack_restore() {
+  bash -c 'ok() { printf "OK %s\n" "$*"; }; warn() { printf "WARN %s\n" "$*" >&2; }
+    source "$1"' _ "$STACK_RESTORE_SH" > "$TMPROOT/out" 2>&1
+}
+export STAGED_ROOT="$SR/staged" HAVEN_STACK_ENV_FILE="$SR/etc/stack.env" HAVEN_ENV_FILE="$SR/etc/haven.env" STAMP=20260101-000000
+run_stack_restore
+assert "#560 restore: the staged stack file is saved as .restored-<stamp>" cmp -s "$SR/staged/env/stack.env" "$SR/etc/stack.env.restored-20260101-000000"
+assert "#560 restore: the saved copy is 0600" test "$(stat -c %a "$SR/etc/stack.env.restored-20260101-000000")" = 600
+assert "#560 restore: the live stack file is untouched" grep -qx 'LIVE=unchanged' "$SR/etc/stack.env"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "#560 restore: the secret is not printed" bash -c '! grep -qF -- "$2" "$1"' _ "$TMPROOT/out" "$STACK_SECRET"
+printf 'SECOND=attempt\n' > "$SR/staged/env/stack.env"
+run_stack_restore
+assert "#560 restore: an existing saved copy is never overwritten" grep -q 'OLD_BACKUP_KEY' "$SR/etc/stack.env.restored-20260101-000000"
+rm -f "$SR/staged/env/stack.env"; ln -s "$SR/etc/stack.env" "$SR/staged/env/stack.env"
+STAMP=20260101-000001 run_stack_restore
+assert "#560 restore: a staged symlink is refused" test ! -e "$SR/etc/stack.env.restored-20260101-000001"
+unset STAGED_ROOT HAVEN_STACK_ENV_FILE HAVEN_ENV_FILE STAMP
+
 CANVAS_CAPTURE="$TMPROOT/canvas-capture"
 cp -a "$STAGE" "$CANVAS_CAPTURE"
 SNAPSHOT_SRC="$CANVAS_CAPTURE" RESTORE_ARGS="$TMPROOT/canvas-restore.args" run_restore_env -- --test --keep
@@ -1763,7 +1951,10 @@ case "$1" in
     for d in "$FREPO"/*/; do
       for pat in "${pats[@]}"; do
         persona="${pat##*/}"
-        grep -vE "/files/personas/${persona}(/|\$)" "${d}paths" > "${d}paths.new" || true
+        case "$pat" in
+          */env/personas/*.env) grep -vxE ".*/env/personas/${persona}" "${d}paths" > "${d}paths.new" || true ;;
+          *) grep -vE "/files/personas/${persona}(/|\$)" "${d}paths" > "${d}paths.new" || true ;;
+        esac
         mv -f "${d}paths.new" "${d}paths"
       done
     done
@@ -1786,6 +1977,7 @@ mkfrepo() {  # fresh fixture repository with two snapshots and several personas
   for d in s1 s2; do
     {
       printf '%s\n' "$base/env/persona-identities" "$base/files/hermes/state.db"
+      printf '%s\n' "$base/env/personas/alpha.env" "$base/env/personas/alpha-two.env" "$base/env/personas/beta.env"
       printf '%s\n' "$base/files/personas/alpha/files/a.txt" "$base/files/personas/alpha/hermes/x.db"
       printf '%s\n' "$base/files/personas/alpha-two/files/keep.txt" "$base/files/personas/beta/files/b.txt"
     } > "$FREPO/$d/paths"
@@ -1813,7 +2005,9 @@ assert "forget: alpha-two (same prefix) intact" frepo_lists alpha-two
 assert "forget: beta intact" frepo_lists beta
 assert "forget: env/persona-identities and shared files intact" bash -c "grep -q 'env/persona-identities' '$FREPO/s1/paths' && grep -q 'hermes/state.db' '$FREPO/s2/paths'"
 assert "forget: prune ran after the rewrite" bash -c "[[ -e '$FREPO/.pruned' ]] && [[ \"\$(head -1 '$FLOG' | cut -d' ' -f1)\" == rewrite ]]"
-assert "forget: rewrite is scoped to this host and the haven tags" grep -qE '^rewrite --forget --host .+ --tag haven --tag hybrid-ai --exclude /\*\*/files/personas/alpha$' "$FLOG"
+assert "forget: rewrite is scoped to this host and the haven tags" grep -qE '^rewrite --forget --host .+ --tag haven --tag hybrid-ai --exclude /\*\*/files/personas/alpha --exclude /\*\*/env/personas/alpha\.env$' "$FLOG"
+assert "forget: the persona's declaration is removed from every snapshot" bash -c "! grep -rq 'env/personas/alpha.env' '$FREPO'/*/paths"
+assert "forget: other declarations (alpha-two, beta) intact" bash -c "grep -q 'env/personas/alpha-two.env' '$FREPO/s1/paths' && grep -q 'env/personas/beta.env' '$FREPO/s2/paths'"
 assert "forget: result file says removed" grep -qx 'persona=alpha status=removed reason=rewrite_and_prune_ok' "$FWORK/forget-result"
 assert "forget: result file is world-readable, not writable" test "$(stat -c %a "$FWORK/forget-result")" = 644
 assert "forget: request file consumed" test ! -e "$FWORK/forget-request"

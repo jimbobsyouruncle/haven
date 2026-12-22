@@ -792,6 +792,25 @@ if [[ -f "${STAGED_ROOT}/env/.env" ]]; then
   fi
 fi
 
+# --- stack.env (API keys and sign-in settings) -------------------------------
+# Never written over the live file, and never activated: it is saved beside it
+# as .restored-<stamp> (0600) for the owner to compare and install by hand. A
+# staged symlink or non-regular file is refused. Its content is not printed.
+if [[ -e "${STAGED_ROOT}/env/stack.env" || -L "${STAGED_ROOT}/env/stack.env" ]]; then
+  STACK_RESTORED="${HAVEN_STACK_ENV_FILE}.restored-${STAMP}"
+  # When bootstrap has not run, the stack file is the layout file, whose own
+  # saved copy already uses the plain suffix; keep the two apart.
+  [[ "$STACK_RESTORED" != "${HAVEN_ENV_FILE}.restored-${STAMP}" ]] ||
+    STACK_RESTORED="${HAVEN_STACK_ENV_FILE}.stack-restored-${STAMP}"
+  if [[ -f "${STAGED_ROOT}/env/stack.env" && ! -L "${STAGED_ROOT}/env/stack.env" &&
+        ! -e "$STACK_RESTORED" && ! -L "$STACK_RESTORED" ]] &&
+     (umask 077; install -m 0600 -- "${STAGED_ROOT}/env/stack.env" "$STACK_RESTORED") 2>/dev/null; then
+    ok "Stack settings saved as $(basename -- "$STACK_RESTORED") (0600). The live file was not changed."
+  else
+    warn "The stack settings copy in the snapshot could not be saved; the live file was not changed."
+  fi
+fi
+
 # ---------------------------------------------------------------------------
 # Restore host and platform state
 # ---------------------------------------------------------------------------
