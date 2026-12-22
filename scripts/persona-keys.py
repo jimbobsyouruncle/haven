@@ -33,6 +33,22 @@ Commands:
                        and report what is left if a later step fails. Backups hold
                        no key (ADR-0011): this never touches them.
 
+  staging-create DIR RECORD
+                       Root only (#561, ADR-0011 amendment). Create the empty backup
+                       staging directory DIR (.../.backup-staging) as an fscrypt v2
+                       directory under a new random key that is never stored, hand it
+                       to haven-backup (0700) and record the key identifier (not
+                       secret) in RECORD. Undone completely if any step fails.
+  staging-status DIR RECORD
+                       Print absent, unencrypted, encrypted, locked or unverified.
+                       "encrypted" needs the policy to match RECORD and the key to be
+                       present. Exit 3 for locked or unverified. Needs no root.
+  staging-destroy DIR RECORD
+                       Root only. Remove the key named in RECORD for all users, delete
+                       DIR without following symlinks or crossing a mount, confirm the
+                       key is absent (retrying if files were busy), then drop RECORD.
+                       A key is never taken from the directory.
+
 Unwrapped keys exist only in this process's memory and reach the kernel
 directly through FS_IOC_ADD_ENCRYPTION_KEY. They are never written to a file,
 an argument, the environment, a pipe or a log, and the ioctl buffer that held
@@ -41,11 +57,13 @@ one is zeroed after use. No fscrypt userspace tool is needed.
 import errno
 import fcntl
 import os
+import pwd
 import re
 import stat
 import struct
 import subprocess
 import sys
+import time
 
 # Test fixtures may relocate host paths only with the test-only flag set.
 # Production callers cannot redirect the key store through the environment.
@@ -274,15 +292,20 @@ def get_policy(path):
     """Return the v2 key identifier of path, or None if it is not encrypted."""
     fd = open_directory(path)
     try:
-        buffer = bytearray(struct.pack('=Q', 24) + bytes(24))
-        try:
-            fcntl.ioctl(fd, GET_POLICY_EX, buffer)
-        except OSError as error:
-            if error.errno in (errno.ENODATA, errno.ENOTTY, errno.EOPNOTSUPP, errno.EINVAL):
-                return None
-            fail('The encryption policy could not be read.')
+        return policy_of_fd(fd)
     finally:
         os.close(fd)
+
+
+def policy_of_fd(fd):
+    """Return the v2 key identifier of an open directory, or None."""
+    buffer = bytearray(struct.pack('=Q', 24) + bytes(24))
+    try:
+        fcntl.ioctl(fd, GET_POLICY_EX, buffer)
+    except OSError as error:
+        if error.errno in (errno.ENODATA, errno.ENOTTY, errno.EOPNOTSUPP, errno.EINVAL):
+            return None
+        fail('The encryption policy could not be read.')
     version, contents, filenames, flags, data_unit = buffer[8:13]
     if (version != POLICY_V2 or contents != MODE_AES_256_XTS
             or filenames != MODE_AES_256_CTS or flags != FLAGS_PAD_32 or data_unit != 0):
@@ -303,13 +326,15 @@ def key_specifier(identifier=None):
 
 
 def filesystem_ioctl(path, request, buffer, action):
-    fd = open_directory(path)
+    """Run an ioctl on a directory path, or on an open directory descriptor."""
+    fd = path if isinstance(path, int) else open_directory(path)
     try:
         fcntl.ioctl(fd, request, buffer)
     except OSError as error:
         fail(f'The kernel refused to {action} ({errno.errorcode.get(error.errno, error.errno)}).')
     finally:
-        os.close(fd)
+        if fd is not path:
+            os.close(fd)
 
 
 def add_key(mount, key):
@@ -339,12 +364,15 @@ def key_present(identifier, mount):
     return key_status(identifier, mount) == KEY_STATUS_PRESENT
 
 
-def remove_key(identifier, mount):
-    """Remove the key for every user. Refuse if files still hold it open."""
+def remove_key(identifier, mount, allow_busy=False):
+    """Remove the key for every user. Refuse if files still hold it open,
+    unless allow_busy, which returns True when they do (retry later)."""
     buffer = bytearray(key_specifier(identifier) + bytes(64 - 40))
     filesystem_ioctl(mount, REMOVE_KEY_ALL_USERS, buffer, 'remove the persona key')
-    if struct.unpack_from('=I', buffer, 40)[0] & REMOVAL_FILES_BUSY:
+    busy = bool(struct.unpack_from('=I', buffer, 40)[0] & REMOVAL_FILES_BUSY)
+    if busy and not allow_busy:
         fail('The persona key is still in use. Stop its users and retry.')
+    return busy
 
 
 def set_policy(path, identifier):
@@ -673,9 +701,279 @@ def erase_archive(name, path):
     return crypto_erase(name, persona, path, os.path.join(archived, f'{name}.key'))
 
 
+# --- Backup staging (#561, ADR-0011 amendment) ---------------------------
+# The capture stages plaintext under a directory that haven-backup can write,
+# so every step works through directory descriptors: no symlink is followed and
+# no mount is crossed. The per-run key lives only in this process's memory and
+# then in the kernel. Only its public identifier is recorded, in a root-owned
+# file on tmpfs, and destroy removes only the key named there.
+
+STAGING_NAME = '.backup-staging'
+STAGING_RECORD = 'haven-backup-staging v1'
+STAGING_RECORD_NAME = 'staging'
+BACKUP_ACCOUNT = host_path('HAVEN_BACKUP_ACCOUNT', 'haven-backup')
+KEY_REMOVAL_ATTEMPTS = 5
+
+
+def record_owner():
+    """The only uid that may own the staging record (root; a test fixture's uid)."""
+    return os.geteuid() if os.environ.get(TEST_FLAG) == '1' else 0
+
+
+def check_staging_path(path):
+    """Return (parent, name): absolute, normalised, named exactly, no symlink above."""
+    if (not isinstance(path, str) or not os.path.isabs(path) or os.path.normpath(path) != path
+            or os.path.basename(path) != STAGING_NAME):
+        fail('The path is not the backup staging directory.')
+    parent = os.path.dirname(path)
+    if os.path.realpath(parent) != parent:
+        fail('The backup staging path must not contain a symlink.')
+    return parent, STAGING_NAME
+
+
+def open_staging_parent(parent):
+    try:
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        fail('The backup work directory could not be opened.')
+    return fd
+
+
+def open_staging(pfd, name):
+    """Open the staging directory itself, never through a symlink."""
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pfd)
+
+
+def parse_staging_record(data):
+    try:
+        text = data.decode('ascii')
+    except UnicodeDecodeError:
+        fail('Invalid backup staging record.')
+    match = re.fullmatch(re.escape(STAGING_RECORD) + r' ([0-9a-f]{32})\n', text)
+    if not match:
+        fail('Invalid backup staging record.')
+    return match.group(1)
+
+
+def read_staging_record(record_path):
+    """Return the recorded key identifier, or None when there is no record."""
+    try:
+        fd = os.open(record_path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        fail('Unsafe backup staging record.')
+    with os.fdopen(fd, 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != record_owner()
+                or info.st_mode & 0o022 or info.st_nlink != 1):
+            fail('Unsafe backup staging record.')
+        return parse_staging_record(handle.read(256))
+
+
+def publish_staging_record(record_path, identifier, gid):
+    """Write the record atomically in its root-owned directory."""
+    directory, name = os.path.split(record_path)
+    try:
+        dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        fail('The backup control directory could not be opened.')
+    try:
+        info = os.fstat(dfd)
+        if info.st_uid != record_owner() or info.st_mode & 0o022:
+            fail('The backup control directory must be controlled by root.')
+        pending = f'.{name}.new'
+        try:
+            os.unlink(pending, dir_fd=dfd)
+        except FileNotFoundError:
+            pass
+        fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=dfd)
+        try:
+            os.fchown(fd, -1, gid)
+            os.fchmod(fd, 0o640)
+            os.write(fd, f'{STAGING_RECORD} {identifier}\n'.encode('ascii'))
+        except BaseException:
+            os.unlink(pending, dir_fd=dfd)
+            raise
+        finally:
+            os.close(fd)
+        os.rename(pending, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    finally:
+        os.close(dfd)
+
+
+def remove_staging_record(record_path):
+    try:
+        os.unlink(record_path)
+    except FileNotFoundError:
+        pass
+
+
+def backup_account():
+    try:
+        entry = pwd.getpwnam(BACKUP_ACCOUNT)
+    except KeyError:
+        fail('The backup account does not exist.')
+    return entry.pw_uid, entry.pw_gid
+
+
+def staging_create(path, record_path):
+    """Create the empty staging directory, encrypted under a new key. Undone on failure."""
+    parent, name = check_staging_path(path)
+    uid, gid = backup_account()
+    pfd = open_staging_parent(parent)
+    identifier = None
+    made = False
+    fd = None
+    try:
+        device = os.fstat(pfd).st_dev
+        try:
+            os.mkdir(name, 0o700, dir_fd=pfd)
+        except OSError:
+            fail('The staging directory could not be created.')
+        made = True
+        try:
+            fd = open_staging(pfd, name)
+        except OSError:
+            fail('The new staging directory could not be opened.')
+        info = os.fstat(fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_dev != device or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700 or os.listdir(fd)):
+            fail('The new staging directory is not empty and owned by root.')
+        if policy_of_fd(fd) is not None:
+            fail('The new staging directory is already encrypted.')
+        key = bytearray(os.urandom(MASTER_KEY_BYTES))
+        try:
+            identifier = add_key(fd, key)
+        finally:
+            key[:] = bytes(len(key))
+            del key
+        set_policy(fd, identifier)
+        if policy_of_fd(fd) != identifier:
+            fail('The staging encryption policy could not be verified.')
+        if not key_present(identifier, fd):
+            fail('The staging key is not present.')
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, 0o700)
+        publish_staging_record(record_path, identifier, gid)
+    except BaseException:
+        # Undo everything: the key, the directory, any record.
+        if identifier is not None:
+            try:
+                remove_key(identifier, pfd, allow_busy=True)
+            except (KeyError_, OSError):
+                pass
+        if made:
+            try:
+                remove_tree(pfd, name, os.fstat(pfd).st_dev)
+            except (KeyError_, OSError):
+                pass
+        try:
+            remove_staging_record(record_path)
+        except OSError:
+            pass
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(pfd)
+    print('staging=encrypted')
+    return 0
+
+
+def staging_state(path, record_path):
+    """absent, unencrypted, encrypted, locked or unverified. Never raises."""
+    try:
+        parent, name = check_staging_path(path)
+        pfd = open_staging_parent(parent)
+    except KeyError_:
+        return 'unverified'
+    try:
+        try:
+            fd = open_staging(pfd, name)
+        except FileNotFoundError:
+            return 'absent'
+        except OSError:
+            return 'unverified'
+        try:
+            info = os.fstat(fd)
+            if info.st_dev != os.fstat(pfd).st_dev or info.st_uid != os.geteuid():
+                return 'unverified'
+            try:
+                identifier = policy_of_fd(fd)
+            except KeyError_:
+                return 'unverified'
+            if identifier is None:
+                return 'unencrypted'
+            try:
+                if not key_present(identifier, fd):
+                    return 'locked'
+                recorded = read_staging_record(record_path)
+            except (KeyError_, OSError):
+                return 'unverified'
+            return 'encrypted' if recorded == identifier else 'unverified'
+        finally:
+            os.close(fd)
+    finally:
+        os.close(pfd)
+
+
+def staging_status(path, record_path):
+    """Print the state. Exit 0 for absent, unencrypted or encrypted; 3 otherwise."""
+    state = staging_state(path, record_path)
+    print(state)
+    return 0 if state in ('absent', 'unencrypted', 'encrypted') else 3
+
+
+def staging_destroy(path, record_path, sleep=time.sleep):
+    """Remove the recorded key, delete the tree, confirm the key is absent."""
+    parent, name = check_staging_path(path)
+    identifier = read_staging_record(record_path)
+    pfd = open_staging_parent(parent)
+    try:
+        device = os.fstat(pfd).st_dev
+        # 1. Remove the recorded key for all users. Busy files are retried below.
+        if identifier is not None and key_status(identifier, pfd) != KEY_STATUS_ABSENT:
+            remove_key(identifier, pfd, allow_busy=True)
+        # 2. Delete whatever is at the path, without following it.
+        tree_error = None
+        try:
+            try:
+                info = os.lstat(name, dir_fd=pfd)
+            except FileNotFoundError:
+                info = None
+            if info is not None and stat.S_ISDIR(info.st_mode):
+                remove_tree(pfd, name, device)
+            elif info is not None:
+                os.unlink(name, dir_fd=pfd)
+        except (KeyError_, OSError) as error:
+            tree_error = error if isinstance(error, KeyError_) else 'storage error'
+        # 3. Confirm the key is absent, retrying after the files are gone.
+        if identifier is not None:
+            for attempt in range(KEY_REMOVAL_ATTEMPTS):
+                if key_status(identifier, pfd) == KEY_STATUS_ABSENT:
+                    break
+                remove_key(identifier, pfd, allow_busy=True)
+                if key_status(identifier, pfd) == KEY_STATUS_ABSENT:
+                    break
+                if attempt + 1 < KEY_REMOVAL_ATTEMPTS:
+                    sleep(1)
+            else:
+                fail('The staging key is still in use. Left: the key and its record. Run again.')
+        if tree_error is not None:
+            fail(f'The staging tree was not fully removed ({tree_error}). Left: a directory '
+                 f'that is unreadable without its key. Run again.')
+        if identifier is not None:
+            remove_staging_record(record_path)
+    finally:
+        os.close(pfd)
+    print('staging=destroyed')
+    return 0
+
+
 # Read-only commands. Backup capture runs as the unprivileged haven-backup
 # account (#509); every command that writes or changes a key stays root-only.
-UNPRIVILEGED = {'status'}
+UNPRIVILEGED = {'status', 'staging-status'}
 
 
 def main(argv):
@@ -685,10 +983,12 @@ def main(argv):
     commands = {'create': (create, 2), 'status': (status, 2),
                 'unlock': (unlock, 1), 'device': (device, 0), 'discard': (discard, 2), 'archive': (archive, 2),
                 'restore': (restore, 2), 'erase': (erase, 2),
-                'erase-archive': (erase_archive, 2)}
+                'erase-archive': (erase_archive, 2),
+                'staging-create': (staging_create, 2), 'staging-status': (staging_status, 2),
+                'staging-destroy': (staging_destroy, 2)}
     if len(argv) < 1 or argv[0] not in commands or len(argv) - 1 != commands[argv[0]][1]:
         fail('Usage: persona-keys.py {create|status|discard|erase} PERSONA DIR | '
-             'erase-archive NAME DIR | archive|restore PERSONA NAME | unlock DATA_DIR | device')
+             'erase-archive NAME DIR | staging-create|staging-status|staging-destroy DIR RECORD | archive|restore PERSONA NAME | unlock DATA_DIR | device')
     function, _ = commands[argv[0]]
     return function(*argv[1:]) or 0
 
