@@ -174,6 +174,64 @@ for label, args in (("a name with path characters", ["--remove", "haven-persona-
     check(f"removal refuses {label}",
           result.returncode != 0 and result.stderr.startswith("usage:"))
 
+# --check: read-only verification of the live rules against the prepared policy.
+def live_tables(bridge, internet, backends):
+    """Tables exactly as prepare() leaves them, built from the same policy."""
+    tables = {}
+    for family in ("ip6tables", "iptables"):
+        ipv4 = family == "iptables"
+        hooks, chains = firewall.policy(bridge, "eth0" if internet and ipv4 else None, (),
+                                        backends if ipv4 else ())
+        for table in ("mangle", "filter"):
+            tables[family, table] = {**{c: list(r) for c, r in hooks.items()},
+                                     **{c: list(r) for c, r in chains.items()}}
+    hooks, chains = firewall.proxy_policy(bridge, backends)
+    tables["iptables", "raw"] = {**{c: list(r) for c, r in hooks.items()},
+                                 **{c: list(r) for c, r in chains.items()}}
+    return tables
+
+
+def run_check(tables, current=CURRENT, internet=False):
+    calls = []
+
+    def fake_command(*args, **_):
+        calls.append(args)
+        raise AssertionError("check() must not run a command")
+
+    with patch.object(firewall, "network", return_value=current), \
+            patch.object(firewall.firewall, "public_uplink", return_value=("eth0", ())), \
+            patch.object(firewall.firewall, "rules", lambda family, table: tables[family, table]), \
+            patch.object(firewall, "command", fake_command):
+        return firewall.check("haven-persona-a", internet, 900, ROUTES), calls
+
+
+bridge_a = firewall.bridge_name("haven-persona-a")
+problems, calls = run_check(live_tables(bridge_a, False, BACKENDS))
+check("check passes on the policy prepare() installs", problems == [] and calls == [])
+problems, _ = run_check(live_tables(bridge_a, True, BACKENDS), internet=True)
+check("check passes with internet access when the policy matches", problems == [])
+broken = live_tables(bridge_a, False, BACKENDS)
+broken["iptables", "filter"][f"{bridge_a}-out"].pop()
+problems, _ = run_check(broken)
+check("check names a table whose chain lost a rule", problems == ["iptables-filter"])
+missing = live_tables(bridge_a, False, BACKENDS)
+missing["iptables", "raw"]["PREROUTING"].clear()
+problems, _ = run_check(missing)
+check("check names the raw table when its hook is gone", problems == ["iptables-raw"])
+problems, _ = run_check(live_tables(bridge_a, False, BACKENDS), current=None)
+check("check reports a missing network", problems == ["network"])
+problems, _ = run_check(live_tables(bridge_a, False, BACKENDS), current=LEGACY)
+check("check reports an address layout that differs from the UID's /28", problems == ["network-addressing"])
+foreign_hook = live_tables(bridge_a, False, BACKENDS)
+foreign_hook["iptables", "filter"]["FORWARD"].insert(0, ("-i", bridge_a, "-j", "ACCEPT"))
+problems, _ = run_check(foreign_hook)
+check("check reports a foreign rule ahead of the persona hooks", problems == ["iptables-filter"])
+for label, args in (("a name without the persona prefix", ["--check", "haven-proxy", "true"]),
+                    ("a missing internet flag", ["--check", "haven-persona-a"]),
+                    ("a UID without routes", ["--check", "haven-persona-a", "true", "900"])):
+    result = subprocess.run([sys.executable, "-B", str(PATH), *args], capture_output=True, text=True)
+    check(f"check refuses {label}", result.returncode != 0 and result.stderr.startswith("usage:"))
+
 print("---")
 if failures:
     sys.exit(f"FAILURES: {failures}")

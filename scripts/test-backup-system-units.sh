@@ -462,6 +462,8 @@ cp "${REPO}/scripts/lib/userns-setup.sh" "$D6B_APP/scripts/lib/"
 cp "${REPO}/backup/backup.sh" "$D6B_APP/backup/"
 : > "$D6B_APP/docker-compose.yml"
 chmod +x "$D6B_APP/backup/backup.sh"
+# A run without Open WebUI's database is incomplete (#560), so the fixture has one.
+python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("create table chat(id)"); c.commit()' "$D6B_APP/webui_data/webui.db"
 
 D6B_BIN="$D6B/bin"; mkdir -p "$D6B_BIN"
 cat > "$D6B_BIN/restic" <<'STUB'
@@ -478,9 +480,18 @@ cat > "$D6B_BIN/docker" <<'STUB'
 #!/usr/bin/env bash
 exit 0
 STUB
+# sqlite3 copies the one fixture database for ".backup" (nothing else is opened).
 cat > "$D6B_BIN/sqlite3" <<'STUB'
 #!/usr/bin/env bash
-exit 0
+src=""; tgt=""
+for a in "$@"; do
+  case "$a" in
+    .backup*) tgt="${a#.backup \"}"; tgt="${tgt%\"}" ;;
+    .timeout*|-readonly|--) ;;
+    *) src="$a" ;;
+  esac
+done
+[[ -n "$src" && -n "$tgt" ]] && cp -- "$src" "$tgt"
 STUB
 cat > "$D6B_BIN/systemctl" <<'STUB'
 #!/usr/bin/env bash

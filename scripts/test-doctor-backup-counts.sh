@@ -26,6 +26,12 @@
 #         share the warning.
 #   Case (1) fails against a doctor.sh that counts lines (it would say 6).
 #
+#   #560 adds: (7) the bootstrap layout (system mode: the units' state directory,
+#   not HAVEN_WORK_DIR, holds restore-test-result, forget-result and scratch
+#   copies), (8) no restore-test result yet and inactive timers, (9) a failed
+#   integrity check survives the next backup_success, (10) a failed retention,
+#   (11) the repository probe needs a recent complete:true snapshot.
+#
 # USAGE:
 #   bash scripts/test-doctor-backup-counts.sh [path-to-doctor.sh]
 #
@@ -222,7 +228,10 @@ summary_count() { # <outfile> <passed|warning|failure>
 }
 
 # run_doctor <tag> <backup log>
-# Sets RC, OUT, PASSED, WARNED, FAILED.
+# Sets RC, OUT, PASSED, WARNED, FAILED. EXTRA_ENV holds extra K=V settings (the
+# bootstrap-layout cases), DOCTOR_FLAGS the doctor.sh arguments.
+EXTRA_ENV=(HAVEN_FIXTURE=1)
+DOCTOR_FLAGS=(--no-cloud)
 run_doctor() {
   local tag="$1" log="$2"
   OUT="$WORK/out.$tag"
@@ -234,7 +243,8 @@ run_doctor() {
     HAVEN_DATA_DIR="$APPD" HAVEN_LOG_DIR="$APPD" HAVEN_WORK_DIR="$APPD" \
     HAVEN_HERMES_DATA_DIR="$APPD/hermes_data" \
     HAVEN_BACKUP_CRED_DIR="$CRED" BACKUP_LOG="$log" \
-    timeout 120 bash "$APPD/doctor.sh" --no-cloud
+    env "${EXTRA_ENV[@]}" \
+    timeout 120 bash "$APPD/doctor.sh" "${DOCTOR_FLAGS[@]}"
   ) > "$OUT" 2>&1
   RC=$?
   PASSED="$(summary_count "$OUT" passed)"; PASSED="${PASSED:-0}"
@@ -390,6 +400,192 @@ else
 fi
 rmdir "$APPD/.restore-test-ABC123"
 rm -f "$RTF"
+
+# --- (7) #560: the bootstrap layout --------------------------------------------
+# Bootstrap sets HAVEN_WORK_DIR=/var/lib/haven/work, but the system units write
+# restore-test-result, forget-result and the scratch copy to StateDirectory
+# (/var/lib/haven-backup). doctor.sh must read the units' directory in system mode.
+UNIT_STATE="$WORK/var-lib-haven-backup"
+BOOT_WORK="$WORK/var-lib-haven-work"
+mkdir -p "$UNIT_STATE" "$BOOT_WORK"
+BOOT_ENV=(HAVEN_BACKUP_MODE=system HAVEN_WORK_DIR="$BOOT_WORK" HAVEN_BACKUP_STATE_DIR="$UNIT_STATE")
+boot_doctor() { # <tag> <log>
+  EXTRA_ENV=("${BOOT_ENV[@]}")
+  run_doctor "$1" "$2"
+  EXTRA_ENV=(HAVEN_FIXTURE=1)
+}
+# HAVEN_WORK_DIR in run_doctor is set before EXTRA_ENV, so the bootstrap value wins.
+printf 'time=%s exit=1 status=failed reason=integrity_failed\nsnapshot=abcd1234 databases_checked=3 databases_passed=2 persona_paths=7 scratch_removed=yes\n' "$TS_OK" > "$UNIT_STATE/restore-test-result"
+boot_doctor boot-failed "$LOG_CLEAN"
+if grep -q "Last weekly restore test FAILED (.*reason: integrity_failed)" "$OUT"; then
+  pass "bootstrap layout: a failed restore test in the units' directory is reported"
+else
+  fail "bootstrap layout: the failed restore test in the units' directory was not read"
+fi
+rm -f "$UNIT_STATE/restore-test-result"
+mkdir -p "$UNIT_STATE/.restore-test-LEFTOVER"
+boot_doctor boot-leftover "$LOG_CLEAN"
+if grep -q "restore-test scratch copy is still on disk" "$OUT"; then
+  pass "bootstrap layout: a leftover scratch copy in the units' directory is a failure"
+else
+  fail "bootstrap layout: the leftover scratch copy in the units' directory was not found"
+fi
+if grep -q "1 test scratch candidate(s)" "$OUT"; then
+  pass "bootstrap layout: the retained-restore count uses the units' directory"
+else
+  fail "bootstrap layout: the retained-restore count missed the units' directory"
+fi
+rmdir "$UNIT_STATE/.restore-test-LEFTOVER"
+printf 'time=%s exit=0\npersona=alpha status=blocked_object_lock reason=delete_denied_rewrite\n' "$TS_OK" > "$UNIT_STATE/forget-result"
+boot_doctor boot-forget "$LOG_CLEAN"
+if grep -q "Last backup removal (${TS_OK}): 0 removed, 1 blocked by Object Lock" "$OUT"; then
+  pass "bootstrap layout: the removal result in the units' directory is reported"
+else
+  fail "bootstrap layout: the removal result in the units' directory was not read"
+fi
+rm -f "$UNIT_STATE/forget-result"
+# Files left in the old work directory are not what the units write: ignored.
+printf 'time=%s exit=1 status=failed reason=stale_location\nsnapshot=x databases_checked=1 databases_passed=0 persona_paths=0 scratch_removed=yes\n' "$TS_OK" > "$BOOT_WORK/restore-test-result"
+boot_doctor boot-work-dir "$LOG_CLEAN"
+if grep -q "stale_location" "$OUT"; then
+  fail "bootstrap layout: doctor still reads HAVEN_WORK_DIR in system mode"
+else
+  pass "bootstrap layout: HAVEN_WORK_DIR is not read in system mode"
+fi
+rm -f "$BOOT_WORK/restore-test-result"
+# User mode keeps HAVEN_WORK_DIR (existing behaviour, same directory for both).
+
+# --- (8) no result yet, and the timers ------------------------------------------
+boot_doctor boot-none "$LOG_CLEAN"
+if grep -q "No weekly restore test result yet" "$OUT"; then
+  pass "no result: system mode says there is no weekly restore test result yet"
+else
+  fail "no result: no 'No weekly restore test result yet' line"
+fi
+if grep -q "weekly restore-test timer is not active" "$OUT" && grep -q "integrity-check timer is not active" "$OUT"; then
+  pass "no result: inactive restore-test and integrity-check timers are warnings"
+else
+  fail "no result: inactive timers are not reported"
+fi
+ACTIVE_BIN="$WORK/bin-active"; mkdir -p "$ACTIVE_BIN"
+cat > "$ACTIVE_BIN/systemctl" <<'SYSCTL'
+#!/usr/bin/env bash
+case " $* " in *" is-active "*) exit 0 ;; esac
+exit 1
+SYSCTL
+chmod +x "$ACTIVE_BIN/systemctl"
+EXTRA_ENV=("${BOOT_ENV[@]}" "PATH=$ACTIVE_BIN:$BIN:$PATH")
+run_doctor boot-active "$LOG_CLEAN"; EXTRA_ENV=(HAVEN_FIXTURE=1)
+if grep -q "Weekly restore-test timer active" "$OUT" && grep -q "Integrity-check timer active" "$OUT"; then
+  pass "timers: active timers pass"
+else
+  fail "timers: active timers were not reported as passing"
+fi
+if grep -q "timer is not active" "$OUT"; then
+  fail "timers: an active timer was still warned about"
+else
+  pass "timers: no warning when both timers are active"
+fi
+
+# --- (9) the integrity check outlives the next backup_success --------------------
+LOG_CHKFAIL="$WORK/chkfail.log"
+{
+  printf 'EVENT ts=%s event=check_failed severity=critical\n' "$TS_A"
+  printf 'EVENT ts=%s event=backup_success detail=stub\n' "$TS_OK"
+} > "$LOG_CHKFAIL"
+run_doctor chk-failed "$LOG_CHKFAIL"
+if grep -q "The last repository integrity check FAILED" "$OUT"; then
+  pass "integrity: a later backup_success does not clear a failed check"
+else
+  fail "integrity: the failed check was cleared by a later backup_success"
+fi
+{
+  printf 'EVENT ts=%s event=check_failed severity=critical\n' "$TS_A"
+  printf 'EVENT ts=%s event=check_success subset=5%%\n' "$TS_B"
+  printf 'EVENT ts=%s event=backup_success detail=stub\n' "$TS_OK"
+} > "$LOG_CHKFAIL"
+run_doctor chk-ok "$LOG_CHKFAIL"
+if grep -q "integrity check FAILED" "$OUT"; then
+  fail "integrity: a later check_success did not clear the warning"
+else
+  pass "integrity: a later check_success clears the warning"
+fi
+run_doctor chk-none "$LOG_CLEAN"
+if grep -q "No integrity check result recorded yet" "$OUT"; then
+  pass "integrity: no result yet is said"
+else
+  fail "integrity: no 'no result yet' line"
+fi
+
+# --- (10) retention -----------------------------------------------------------------
+LOG_RET="$WORK/ret.log"
+{
+  printf 'EVENT ts=%s event=backup_success detail=stub\n' "$TS_A"
+  printf 'EVENT ts=%s event=retention_failed severity=medium\n' "$TS_A"
+} > "$LOG_RET"
+run_doctor ret-failed "$LOG_RET"
+if grep -q "last backup retention step FAILED" "$OUT"; then
+  pass "retention: a failed last retention event is a warning"
+else
+  fail "retention: a failed retention event was not reported"
+fi
+printf 'EVENT ts=%s event=retention_applied daily=7\n' "$TS_OK" >> "$LOG_RET"
+run_doctor ret-ok "$LOG_RET"
+if grep -q "retention step FAILED" "$OUT"; then
+  fail "retention: a later retention_applied did not clear the warning"
+else
+  pass "retention: a later retention_applied clears the warning"
+fi
+
+# --- (11) the repository probe needs a recent complete snapshot ---------------------
+RESTIC_BIN="$WORK/bin-restic"; mkdir -p "$RESTIC_BIN"
+RESTIC_ARGS="$WORK/restic.args"
+cat > "$RESTIC_BIN/restic" <<'RESTIC'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$RESTIC_ARGS"
+[[ "${RESTIC_FAIL:-0}" != 1 ]] || exit 1
+[[ -n "${RESTIC_PASSWORD_FILE:-}" ]] || exit 1
+printf '%s' "${RESTIC_JSON:-[]}"
+RESTIC
+chmod +x "$RESTIC_BIN/restic"
+cloud_doctor() { # <tag> <json> [fail]
+  : > "$RESTIC_ARGS"
+  EXTRA_ENV=("PATH=$RESTIC_BIN:$BIN:$PATH" "RESTIC_ARGS=$RESTIC_ARGS" "RESTIC_JSON=$2" "RESTIC_FAIL=${3:-0}")
+  DOCTOR_FLAGS=()
+  run_doctor "$1" "$LOG_CLEAN"
+  DOCTOR_FLAGS=(--no-cloud)
+  EXTRA_ENV=(HAVEN_FIXTURE=1)
+}
+snap_json() { printf '[{"time":"%s.123456789+00:00","tags":["haven","complete:true"]}]' "$1"; }
+cloud_doctor repo-empty '[]'
+if grep -q "reachable, but it holds no complete snapshot" "$OUT" && ! grep -q "Backup repository reachable;" "$OUT"; then
+  pass "repository: an empty repository is no longer a pass"
+else
+  fail "repository: an empty repository still passes the probe"
+fi
+cloud_doctor repo-recent "$(snap_json "$(date -u -d '5 hours ago' +%Y-%m-%dT%H:%M:%S)")"
+if grep -q "Backup repository reachable; newest complete snapshot 5h old" "$OUT"; then
+  pass "repository: a recent complete snapshot passes"
+else
+  fail "repository: a recent complete snapshot did not pass"
+fi
+cloud_doctor repo-old "$(snap_json "$(date -u -d '40 hours ago' +%Y-%m-%dT%H:%M:%S)")"
+if grep -q "newest complete snapshot is 40h old" "$OUT" && [[ "$FAILED" == "$BASE_FAILED" ]]; then
+  pass "repository: a snapshot older than 36 hours is a warning, never a failure"
+else
+  fail "repository: an old snapshot was not a plain warning"
+fi
+cloud_doctor repo-down '[]' 1
+if grep -q "Could not reach the backup repository" "$OUT"; then
+  pass "repository: an unreachable repository keeps the generic warning"
+else
+  fail "repository: an unreachable repository lost its warning"
+fi
+if grep -q -- '--json --tag haven,complete:true' "$RESTIC_ARGS" && ! grep -q -- '--last' "$RESTIC_ARGS"; then
+  pass "repository: the probe asks for complete snapshots and no longer uses --last"
+else
+  fail "repository: unexpected restic arguments: $(cat "$RESTIC_ARGS")"
+fi
 
 echo "---"
 if (( FAILURES != 0 )); then

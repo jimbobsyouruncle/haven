@@ -91,8 +91,10 @@ metadata, is listed under [limits](#what-this-does-not-protect).
   `<persona>.key` file per persona, `root:root` `0600`, written with the same
   stage, `sync` and rename pattern as the reservation ledger. It lies outside
   `$HAVEN_DATA_DIR`, every persona and container mount, and the backup set
-  (`backup/backup.sh` reads nothing under `/etc/haven`). No container, including
-  `haven-admin`, mounts it.
+  (`backup/backup.sh` never reads this key store. It does read two other things
+  under `/etc/haven`: the persona declarations, `personas/*.env`, and the stack
+  settings file; nothing in `persona-keys/` is read, listed or staged). No
+  container, including `haven-admin`, mounts it.
 - **Handling.** Unwrapped keys exist only in the memory of the root key tool.
   They pass straight to the kernel in the `FS_IOC_ADD_ENCRYPTION_KEY` argument
   buffer, which is zeroed after the call, and never appear in a file, pipe,

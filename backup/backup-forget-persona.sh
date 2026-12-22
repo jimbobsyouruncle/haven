@@ -216,6 +216,8 @@ run_restic() {  # run_restic <stage> <restic args...>
 excludes=()
 for _p in "${PERSONAS[@]}"; do
   excludes+=(--exclude "/**/files/personas/${_p}")
+  # The persona's declaration (env/personas/<name>.env) goes with its data.
+  excludes+=(--exclude "/**/env/personas/${_p}.env")
 done
 unset _p
 
