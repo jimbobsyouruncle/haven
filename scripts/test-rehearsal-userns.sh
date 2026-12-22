@@ -216,16 +216,55 @@ case "$sub" in
            esac ;;
   inspect) if [[ "$*" == *State.Pid* ]]; then
              pid=4242; mkdir -p "$ROOT/proc/$pid"
-             chown "$(( $(awk -F: '$1=="haven-rehearsal"{print $2}' "$ROOT/etc/subuid") + 998 ))" "$ROOT/proc/$pid"
+             off=998; [[ "$*" != *haven-rehearsal-real-* ]] || off=0   # real images run as container root
+             [[ ! -e "$STUB/real-host-root" ]] || off=-"$(( $(awk -F: '$1=="haven-rehearsal"{print $2}' "$ROOT/etc/subuid") ))"
+             chown "$(( $(awk -F: '$1=="haven-rehearsal"{print $2}' "$ROOT/etc/subuid") + off ))" "$ROOT/proc/$pid"
              echo $pid
+           elif [[ "$*" == *State.Status* ]]; then
+             if [[ -e "$STUB/real-exited" ]]; then echo exited; else echo running; fi
+           elif [[ "$*" == *State.ExitCode* ]]; then echo 3
            elif [[ "$*" == *IPAddress* ]]; then cat "$STUB/persona_ip_a"
            elif [[ "$*" == *image* ]]; then :; fi ;;
-  image) exit 0 ;;
+  image) [[ "$2" != inspect ]] || { [[ ! -e "$STUB/missing-images" ]] || ! grep -qxF "$3" "$STUB/missing-images"; }
+         exit $? ;;
+  logs) echo "synthetic container log at 192.0.2.9" ;;
   ps) exit 0 ;;
-  exec) [[ "$*" != */outside* ]] || exit 1 ;;
+  exec)
+    case "$2" in
+      haven-rehearsal-real-*)
+        svc="${2#haven-rehearsal-real-}"
+        if [[ "$*" == *.rehearsal-write* ]]; then
+          [[ ! -e "$STUB/write-denied-$svc" ]] || exit 1
+          f="$ROOT/var/lib/haven-rehearsal/data/real/$svc/.rehearsal-write"
+          : > "$f"
+          if [[ -e "$STUB/write-owner-root" ]]; then chown 0:0 "$f"
+          else b="$(awk -F: '$1=="haven-rehearsal"{print $2}' "$ROOT/etc/subuid")"; chown "$b:$b" "$f"; fi
+          exit 0
+        fi
+        [[ ! -e "$STUB/unhealthy-$svc" ]] || exit 1
+        exit 0 ;;
+    esac
+    [[ "$*" != */outside* ]] || exit 1 ;;
   run)
     id=''
-    for a in "$@"; do [[ "$a" != dev.haven.rehearsal.probe=* ]] || id="${a#*=}"; done
+    for a in "$@"; do
+      [[ "$a" != dev.haven.rehearsal.probe=* ]] || id="${a#*=}"
+      [[ "$a" != *:/run/s ]] || peer_dir="${a%:/run/s}"
+    done
+    if [[ -n "${peer_dir:-}" ]]; then   # the R11 peer: connect to the root listener, as the mapped uid when really root
+      b="$(awk -F: '$1=="haven-rehearsal"{print $2}' "$ROOT/etc/subuid")"
+      echo "PEER-IMAGE $*" >> "$STUB/calls"
+      python3 -c 'import os,socket,sys
+uid=int(sys.argv[2])
+if os.geteuid()==0 and "FAKEROOTKEY" not in os.environ and not os.path.exists(sys.argv[3]):
+    os.chmod(os.path.dirname(sys.argv[1]), 0o711)   # the harness keeps its run dir 0700; let the mapped uid traverse it
+    try:
+        os.setgid(uid); os.setuid(uid)
+    except OSError:
+        pass   # cannot switch (for example in a user namespace): connect anyway, as whoever we are
+s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]+"/peer.sock"); s.send(b"x")' "$peer_dir" "$((b + 998))" "$STUB/peer-unmapped" || true
+      exit 0
+    fi
     if [[ -n "$id" ]]; then
       rc=0; [[ ! -e "$STUB/rc-$id" ]] || rc="$(<"$STUB/rc-$id")"
       exit "$rc"
@@ -334,6 +373,7 @@ elif command == "drop":
 STUB
   chmod 0755 "$W/bin/"*
   export ROOT="$W/root" STUB="$W/stub"
+  REAL=(--real-images-tar "$W/real.tar" --real-image-timeout 2)
   # A sleep stub keeps the offline run fast; real sleep is /bin/sleep.
   printf '#!/bin/sh\nexec /bin/sleep 0.02\n' > "$W/bin/sleep"
   chmod 0755 "$W/bin/sleep"
@@ -349,12 +389,13 @@ run_harness() { # extra args...; output in $W/out, status in $RC
   RC=0
   PATH="$W/bin:$PATH" HAVEN_REHEARSAL_TEST=1 HAVEN_REHEARSAL_ROOT="$W/root" HAVEN_REHEARSAL_BB_STUB=1 \
     HAVEN_REHEARSAL_FW_HELPER="$W/fw.py" HAVEN_REHEARSAL_FS_HELPER="$W/fs.py" \
-    bash "$harness" run --i-am-the-owner --busybox "$W/busybox" --base "$W/root/var/lib/haven-rehearsal" "$@" > "$W/out" 2> "$W/err" || RC=$?
+    timeout 300 bash "$harness" run --i-am-the-owner --busybox "$W/busybox" --base "$W/root/var/lib/haven-rehearsal" "$@" > "$W/out" 2> "$W/err" || RC=$?
 }
 negatives() { # make every must-fail probe fail, as the real kernel would
   local id
   for id in r3-p2p r3-gw r5-read-b r6-ro r11-old; do echo 1 > "$STUB/rc-$id"; done
   echo 125 > "$STUB/rc-r6-missing"
+  for id in caddy ollama open-webui; do echo 1 > "$STUB/rc-real-control-$id"; done
 }
 result_of() { awk -F'|' -v id="$1" '$2 ~ "^ "id" $" {gsub(/ /,"",$3); print $3}' "$W/out"; }
 nothing_left() {
@@ -411,6 +452,118 @@ check "the persona firewall helper never received the production socket" firewal
 check "no production key store, ledger or provisioning path was used" no_production_secrets
 check "the report is printable ASCII" ascii_only
 check "the report names no home path or repository path" no_host_details
+
+check "the default run has no real-image rows" out_lacks "^| IMG-"
+check "the default run loads no tar and starts no real image" calls_lacks 'docker host=.* load -i'
+check "the default run does not mention real images in the report" out_lacks 'Real images'
+
+# ---- scenario 1b: the opt-in real-image check ---------------------------------------------
+new_world real
+negatives
+: > "$W/real.tar"
+run_harness "${REAL[@]}"
+if (( EUID == 0 )) && [[ -z "${FAKEROOTKEY:-}" ]]; then
+  check "a real-image run with every image PASSing and R7 skipped exits 3" rc_is 3
+else
+  check "under fakeroot the unmapped R11 peer fails, so the run exits 1 (real root: 3)" rc_is_one
+fi
+for id in IMG-caddy IMG-ollama IMG-open-webui; do check "$id passes" result_is "$id" PASS; done
+check "the three real-image rows are printed next to the twelve" out_has "^| IMG-open-webui |"
+check "the tar is loaded into the rehearsal daemon" calls_has "docker host=$ROOT/run/haven-rehearsal/docker.sock load -i $W/real.tar"
+check "no tar is ever loaded into the production daemon" prod_only_listed
+check "real images run without a network" calls_has 'run -d --pull never --network none --name haven-rehearsal-real-ollama'
+check "real images publish no port" calls_lacks '--name haven-rehearsal-real-.* \(-p \|--publish\|--network host\)'
+check "real images get no privileged flag, socket or host mount outside their data dir" calls_lacks '--name haven-rehearsal-real-.* \(--privileged\|docker\.sock\|--pid\|--cap-add\|--userns\|--device\)'
+check "R11 uses the status image from the tar for the peer check" calls_has 'PEER-IMAGE .* haven-status:3.12.16-zlib1 python3'
+check "the report says the data directories are harness-owned" out_has 'base:base by the harness'
+check "the real-image rows say the control was refused" out_has 'control: container root is refused in a root-owned directory'
+check "real-image evidence names the mapped host uid" out_has 'wrote its data directory as host uid'
+check "nothing of the run remains (data, containers, daemon)" nothing_left
+check "nothing ran against the production daemon" no_violations
+check "no host iptables call" file_absent "$STUB/host-iptables.log"
+check "the images come from the compose pins" calls_has 'image inspect caddy:2.11.9-alpine'
+check "pins are used without their digest" calls_lacks 'image inspect .*@sha256'
+check "the report is printable ASCII" ascii_only
+if (( EUID == 0 )) && [[ -z "${FAKEROOTKEY:-}" ]]; then
+  check "with a real mapped peer uid R11 passes" result_is R11 PASS
+else
+  printf 'SKIP: R11 PASS with a mapped peer needs real root (setuid); not run under fakeroot\n'
+fi
+# Each negative must change the verdict.
+new_world real-unmapped
+negatives
+: > "$W/real.tar"
+touch "$STUB/peer-unmapped"
+run_harness "${REAL[@]}"
+check "an unmapped peer uid fails R11 quickly" result_is R11 FAIL
+new_world real-control
+negatives
+: > "$W/real.tar"
+echo 0 > "$STUB/rc-real-control-ollama"
+run_harness "${REAL[@]}"
+check "a root-owned directory that is writable fails the control" result_is IMG-ollama FAIL
+check "that does not fail the other images" result_is IMG-caddy PASS
+check "and the run exits 1" rc_is_one
+new_world real-docker-error
+negatives
+: > "$W/real.tar"
+echo 125 > "$STUB/rc-real-control-caddy"
+run_harness "${REAL[@]}"
+check "a Docker error (125) is not mistaken for a refused control write" result_is IMG-caddy FAIL
+new_world real-exit
+negatives
+: > "$W/real.tar"
+touch "$STUB/real-exited"
+run_harness "${REAL[@]}" --report "$W/report.md"
+check "an image that exits fails its row" result_is IMG-caddy FAIL
+check "and says it exited" out_has 'exited before becoming healthy'
+check "the FAIL report carries the container log, masked" out_has 'synthetic container log at <ip>'
+new_world real-unhealthy
+negatives
+: > "$W/real.tar"
+touch "$STUB/unhealthy-open-webui"
+run_harness "${REAL[@]}"
+check "an image that never becomes healthy fails" result_is IMG-open-webui FAIL
+check "within the timeout" out_has 'not healthy within 2s'
+new_world real-write
+negatives
+: > "$W/real.tar"
+touch "$STUB/write-denied-ollama"
+run_harness "${REAL[@]}"
+check "an image that cannot write its data directory fails" result_is IMG-ollama FAIL
+new_world real-owner
+negatives
+: > "$W/real.tar"
+touch "$STUB/write-owner-root"
+run_harness "${REAL[@]}"
+check "a write that lands as host root (remap not effective) fails" result_is IMG-caddy FAIL
+new_world real-hostroot
+negatives
+: > "$W/real.tar"
+touch "$STUB/real-host-root"
+run_harness "${REAL[@]}"
+check "a container root that is host root fails" result_is IMG-ollama FAIL
+new_world real-missing
+negatives
+: > "$W/real.tar"
+echo 'ollama/ollama:0.40.17' > "$STUB/missing-images"
+run_harness "${REAL[@]}"
+check "an image missing from the tar is SKIP, never PASS" result_is IMG-ollama SKIP
+check "the verdict is then not PASS" out_lacks 'Overall: PASS'
+new_world real-badtar
+negatives
+run_harness --real-images-tar "$W/does-not-exist.tar"
+check "a missing tar stops before anything is created" rc_not 0
+check "and creates nothing" nothing_left
+check "and says why" err_has 'readable file'
+new_world real-badtimeout
+negatives
+: > "$W/real.tar"
+run_harness --real-images-tar "$W/real.tar" --real-image-timeout 0
+check "a zero timeout is refused" rc_not 0
+run_harness --real-images-tar "$W/real.tar" --real-image-timeout abc
+check "a non-numeric timeout is refused" rc_not 0
+check "refused before a daemon starts" calls_lacks 'DOCKERD'
 
 # ---- idempotence: a second run, and a run after a crashed one ----------------------------
 negatives
@@ -561,6 +714,7 @@ check "the production socket is only reachable through the read-only listing wra
 check "dockerd is only ever started inside the namespace" dockerd_only_in_ns
 check "the synthetic image's / and /bin are open to persona uids despite umask 077" image_dirs_open
 check "a probe that names a network is not also given --network none" one_network_per_probe
+
 
 if (( failures )); then
   printf '%s check(s) failed\n' "$failures"

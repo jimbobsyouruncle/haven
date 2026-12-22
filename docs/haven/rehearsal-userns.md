@@ -105,7 +105,7 @@ uses addresses in `10.238.0.0/15`.
 | R8 | A capture-style account holding only `CAP_DAC_READ_SEARCH` reads a mapped-owner file; without the capability it cannot (control); the `read-probe.sh` walk is clean | The real `haven-backup` unit and `backup.sh` (they write production state and R2) |
 | R9 | Pre-migration tree captured with `tar`, restored into the mapped layout with the mapping step (opens as the persona in a container) and back with the inverse (original owners) | `backup/restore.sh`, restic, and a real unmapped daemon (tracked with #523 and stage 3) |
 | R10 | Ledger-based re-ownership then reversal, symlinks included, listing diff identical | The production tooling (stage 3, #533) |
-| R11 | The old `uid:DOCKER_GID` socket arrangement fails closed under remap (with a positive control); with `--python-image-tar`, `SO_PEERCRED` shows the mapped host uid | The read-only status proxy (stage 2, #532); `SO_PEERCRED` is skipped without the image |
+| R11 | The old `uid:DOCKER_GID` socket arrangement fails closed under remap (with a positive control); with `--python-image-tar`, `SO_PEERCRED` shows the mapped host uid | The read-only status proxy (stage 2, #532); `SO_PEERCRED` is skipped without an image that has `python3` (`--python-image-tar`, or the status image in `--real-images-tar`, see below) |
 | R12 | Locked boot (key removed): the guard refuses, an unguarded start also fails and creates nothing; after unlock it starts; teardown leaves no process, socket, namespace, cgroup, account or data | Needs a filesystem with fscrypt; skipped otherwise |
 
 A **SKIP is not a pass.** The overall verdict is `PASS` only if every row passes,
@@ -136,8 +136,10 @@ sudo bash scripts/rehearsal-userns.sh run --i-am-the-owner --report /root/rehear
 sudo bash scripts/rehearsal-userns.sh teardown --i-am-the-owner
 ```
 
-Optional, for the `SO_PEERCRED` half of R11 (skipped without it): provide an
-image that has `python3`, for example the pinned sample-web one. Creating the tar
+Optional, for the `SO_PEERCRED` half of R11 (skipped without it): the simplest
+route is the real-image run below, which uses the stack's own `haven-status`
+image (python base, already on the host). Alternatively provide any image that
+has `python3`, for example the pinned sample-web one. Creating the tar
 adds a local tag in the production image store, so skip it if you prefer; R11 then
 stays `SKIP`.
 
@@ -149,6 +151,80 @@ sudo bash scripts/rehearsal-userns.sh run --i-am-the-owner \
   --python-image-tar /root/rehearsal-python.tar --python-image-ref haven-rehearsal/python:1
 docker rmi haven-rehearsal/python:1 && rm /root/rehearsal-python.tar   # afterwards
 ```
+
+### Optional: real images under remap (#545)
+
+R1 to R12 use a static busybox, so Caddy, Ollama and Open WebUI were never
+started under remap. `--real-images-tar FILE` adds three rows, `IMG-caddy`,
+`IMG-ollama` and `IMG-open-webui`, and lets R11's `SO_PEERCRED` half use the
+status image from the same tar. **Without the flag nothing changes**: the run
+is the offline one, with twelve rows, and no image is loaded.
+
+What each `IMG-` row does, per service, on the second daemon only:
+
+1. loads the owner's tar into the rehearsal daemon's own image store (never the
+   production store) and takes each image reference from the pinned default in
+   `docker-compose.yml` (digest removed, because `docker save` keeps tags);
+2. gives the service a data directory **owned `base:base` by the harness**. The
+   real services run as container root, which under remap is host uid `base`, and
+   cannot write `0:0` directories. `persona-reown.py apply-root` (#543) is the
+   production step for that; this harness deliberately does **not** call it, so
+   the check does not depend on it or vouch for it. The harness does the same
+   ownership change itself so the check is meaningful, and the harness step can
+   be swapped for the tool later;
+3. runs a **control**: the same image as container root against a `0:0`
+   directory must be refused. A control that succeeds means remap is not in
+   effect and the row FAILs; a Docker error (exit 125 and up) is not a refusal;
+4. starts the image `--network none`, publishing nothing, with the compose
+   memory ceiling and (for Caddy) `no-new-privileges`, no extra capability,
+   device, socket or host mount beyond its data directory (and a minimal
+   rehearsal `Caddyfile` for Caddy);
+5. waits (`--real-image-timeout`, default 600 s) for the service's **own
+   compose healthcheck command**, run inside it; checks that its process is host
+   uid `base` (container root, not host root); has container root write a file
+   in the data directory and sees it arrive as `base:base` on the host; and reports
+   how many entries the service created there itself (information, not a pass
+   criterion).
+
+Row meaning: PASS = started, healthy, root mapped, data directory writable and
+the control refused. FAIL = any of them not. SKIP = that image is not in the tar
+(not a pass). A FAIL report appends the last 20 log lines of the failed container
+to the existing masked log tail; leave that block out when pasting.
+
+**Not covered:** `docker-proxy`, `status` (the app), Canvas and Hermes. They need
+the real stack (the Docker socket, the Caddy ingress, the Hermes overlay) and
+their remap behavior belongs to the stage 2 seams and the cutover. Open WebUI runs
+with `HF_HUB_OFFLINE=1` and `ENABLE_OLLAMA_API=false` because the container has
+no network, so first-start model downloads and an Ollama connection are not
+exercised. Ollama runs with no model loaded. The `Caddyfile` is a minimal
+rehearsal one, so this shows that Caddy starts and writes `/data` under remap, not
+that the production Caddyfile is valid. Healthy here is not the cutover.
+
+**No registry opt-in is offered.** The rehearsal network namespace has no route
+out by design, and giving it one would weaken the isolation this harness proves
+first. Instead, `docker save` copies images that are already in the production
+image store; it only reads them and adds no tag. If an image is not there under
+the pinned tag, the save fails and you decide what to pull, outside the harness.
+The images are large (Open WebUI and Ollama together are several GB, loaded again
+into the rehearsal store under `--base`), so check the free space first.
+
+```bash
+cd /path/to/haven   # the deployed checkout
+IMAGES="ollama/ollama:0.40.17 ghcr.io/open-webui/open-webui:v0.13.4 caddy:2.11.9-alpine haven-status:3.12.16-zlib1"
+# Read-only on the production daemon: shows the images exist under these tags.
+docker image inspect --format '{{index .RepoTags 0}} {{.Id}}' $IMAGES
+df -h /var/lib/haven-rehearsal /var/lib 2>/dev/null
+( umask 077; docker save $IMAGES -o /root/rehearsal-real-images.tar )
+sudo bash scripts/rehearsal-userns.sh preflight --i-am-the-owner --real-images-tar /root/rehearsal-real-images.tar
+sudo bash scripts/rehearsal-userns.sh run --i-am-the-owner --real-images-tar /root/rehearsal-real-images.tar --report /root/rehearsal-real.md
+sudo bash scripts/rehearsal-userns.sh teardown --i-am-the-owner   # only if a run was interrupted
+sudo rm -f /root/rehearsal-real-images.tar
+```
+
+The `IMAGES` tags must equal the pins in `docker-compose.yml` (an offline test
+checks this page against them; an `.env` override of `OLLAMA_IMAGE` or
+`WEBUI_IMAGE` is not used by the harness). Paste the new rows with the rest of the
+block under "Rehearsal results" on #535.
 
 Use `--base DIR` to put the rehearsal data on a specific filesystem (the name must
 contain `haven-rehearsal`). The fscrypt part of R12 needs a filesystem with the
@@ -190,6 +266,9 @@ Stage 4 still needs its own separate approval.
 
 ## Not covered, and limits worth knowing
 
+- The `IMG-` rows are the remap and ownership behavior of three images with the
+  data directory ownership the harness chose; they are not the cutover and not a
+  test of #543's tool.
 - Everything above is the harness's own reading of the kernel and Docker on the
   host. The offline tests (`scripts/test-rehearsal-userns.sh`,
   `scripts/test-rehearsal-helpers.py`) use stubs and prove the harness's
