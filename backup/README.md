@@ -807,7 +807,8 @@ the root key tool before copying. An unlocked encrypted persona is captured as
 plaintext, protected by the restic repository encryption, and the snapshot
 holds no fscrypt key material. A persona whose key is absent (locked), or
 whose state cannot be verified, is not copied at all: no encoded names and no
-ciphertext. The run is incomplete, the manifest's `persona_skipped` line and
+ciphertext. An unlocked encrypted persona is also skipped, as `unstaged`, when
+staging is not encrypted with its key present (see [Encrypted staging](#encrypted-staging)). The run is incomplete, the manifest's `persona_skipped` line and
 the `event=persona_capture` entry (`skipped=`) name the persona, and doctor
 reports the incomplete capture. Fix the unlock (`systemctl status
 haven-persona-keys`), then run a new backup. To restore an encrypted persona
@@ -817,13 +818,22 @@ a new key wrapped by that Pi's OTP key, confirm
 prints `encrypted`, then use the copy steps below into the new encrypted
 directory. No key is restored and none is needed.
 
-A full `restore.sh` leaves persona directories untouched. To restore one
-persona selectively, restore its subtree into a scratch directory, stop the
-persona, then copy it back with the reserved owner. For example, as root, for
-persona `research` with reserved `UID:GID` from `--check`, and the restic
-repository environment from [restoring](#restoring):
+A full `restore.sh` leaves persona directories untouched and does not download
+them: it excludes `files/personas`, so no persona data lands in the unencrypted
+`.restore-work` directory (it stops if a persona tree arrives anyway). To restore one
+persona selectively, restore its subtree into a scratch directory **inside that
+persona's own directory**, which is encrypted with the persona's key, never into
+`.restore-work` or any other unencrypted place. Stop the persona, then copy it back
+with the reserved owner. Remove the scratch directory before the provisioner
+check, which rejects unexpected names. For example, as root, for persona
+`research` with reserved `UID:GID` from `--check`, and the restic repository
+environment from [restoring](#restoring):
 
 ```bash
+# The persona must print "encrypted" (unlocked), or "unencrypted" on a host without encryption.
+sudo python3 -IB ./scripts/persona-keys.py status research "$HAVEN_DATA_DIR/research_data"
+SCRATCH="$HAVEN_DATA_DIR/research_data/.restore-scratch"
+sudo install -d -m 0700 -o 0 -g 0 -- "$SCRATCH"
 restic restore SNAPSHOT_ID --target "$SCRATCH" --include '/**/files/personas/research'
 sudo ./scripts/persona-hermes.sh down < /etc/haven/personas/research.env
 src=$(find "$SCRATCH" -type d -path '*/files/personas/research' -print -quit)
@@ -838,6 +848,7 @@ for dir in "$src"/*/; do
   name=$(basename "$dir")
   rsync -a --chown=UID:GID --chmod=Du=rwx,Dgo=,Fu+rw,Fgo= -- "$dir" "$HAVEN_DATA_DIR/research_data/$name/"
 done
+rm -rf -- "$SCRATCH"
 sudo ./scripts/provision-persona.sh --declaration --check < /etc/haven/personas/research.env
 sudo ./scripts/persona-hermes.sh reconcile < /etc/haven/personas/research.env
 ```
@@ -845,4 +856,43 @@ sudo ./scripts/persona-hermes.sh reconcile < /etc/haven/personas/research.env
 The copy merges into the live directories and does not delete newer files.
 To return a directory exactly to the snapshot, move the live directory aside
 first and recreate it with `provision-persona.sh --declaration`. Restore a
-persona's data only into that persona. Then remove the scratch copy.
+persona's data only into that persona. The scratch copy was removed above.
+
+### Encrypted staging
+
+The capture stages a plaintext copy of every unlocked persona before the upload.
+So that this copy cannot outlive the persona on flash storage (ADR-0011,
+amendment of 2026-12-22, #561), `/var/lib/haven-backup/.backup-staging` is an
+fscrypt directory under a new random key for each run:
+
+1. `backup-staging.sh prepare` (root, before the capture pauses anything)
+   refuses while an upload is active, clears any leftover, creates the directory
+   and hands it to `haven-backup`. The key exists only in kernel memory. It is
+   never written, wrapped, logged or put in an argument or the environment, so a
+   reboot also makes a leftover unreadable. Only the key's public identifier is
+   recorded, in the root-owned `/run/haven-backup-control/staging`.
+2. `backup.sh --stage-only` reuses that directory and copies an encrypted persona
+   only into it. If staging is not encrypted with its recorded key present
+   (the filesystem lacks `encrypt`, the key is gone), the persona is skipped as
+   `<persona>:unstaged` in `persona_skipped`, the run records
+   `persona_staging_<state>` as an incomplete reason, and everything else is
+   still backed up. A manual `backup.sh` run follows the same rule. An upload
+   refuses an encrypted staging directory whose key is gone.
+3. `haven-backup-cleanup.service` (root; the only privileged backup unit, with
+   `CAP_SYS_ADMIN`, `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH`, no network and
+   no credentials) removes the recorded key for all users, deletes the tree
+   without following symlinks or crossing a mount, and confirms the key is gone.
+   systemd starts it after the upload succeeds (an incomplete capture counts as
+   success), after the upload unit's own retries are used up, and after a failed
+   capture. It does nothing while a capture or upload is active or waiting to
+   retry, so the staged data survives retries and a newer run is never touched.
+   Look in its journal: `journalctl -u haven-backup-cleanup.service -n 20`.
+
+If a leftover remains (the cleanup could not finish), the next nightly capture
+clears it first, and doctor warns. To clear it now with no backup running:
+`sudo systemctl start haven-backup-cleanup.service`.
+
+Staging must be on an ext4 filesystem with `encrypt` enabled, the same one that
+holds the encrypted personas: `findmnt -no SOURCE,FSTYPE -T /var/lib/haven` and the
+same for `/var/lib/haven-backup` should print the same line. Plaintext from backups
+made before this change may survive in flash.

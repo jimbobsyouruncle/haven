@@ -680,6 +680,39 @@ assert "interactive restore: cancellation reported" grep -Fq 'Aborted by user' "
 assert "interactive restore: cancellation stops no containers" test ! -s "$DOCKER_LOG"
 assert "interactive restore: cancellation preserves live files" test "$LIVE_BEFORE" = "$(find "$DATA2" -type f -exec sha256sum {} + | sort)"
 
+# #561: a full restore never downloads persona trees into the unencrypted
+# .restore-work (it never uses them). The stub honours --exclude as restic does.
+PERSONA_SNAP="$TMPROOT/persona-snapshot"
+rm -rf "$PERSONA_SNAP"; cp -a "$CAPTURE" "$PERSONA_SNAP"
+mkdir -p "$PERSONA_SNAP/files/personas/alpha/projects"
+persona_restore_marker="haven-561-restore-marker-$RANDOM$RANDOM"
+printf '%s\n' "$persona_restore_marker" > "$PERSONA_SNAP/files/personas/alpha/projects/secret.txt"
+persona_restore() { # persona_restore <extra env...>; sets persona_restore_rc
+  persona_restore_rc=0
+  rm -rf "$WORK2/.restore-work"
+  printf 'chosen-id\nCANCEL\n' | \
+    env -u BACKUP_LOG HOME="$HOME2" HAVEN_APP_DIR="$APP2" \
+        HAVEN_DATA_DIR="$DATA2" HAVEN_LOG_DIR="$LOG2" HAVEN_WORK_DIR="$WORK2" \
+        BACKUP_CONF_DIR="$CONF" SNAPSHOT_SRC="$PERSONA_SNAP" RESTORE_ARGS="$TMPROOT/persona-restore.args" \
+        PATH="$STUB:$PATH" "$@" \
+    script -q -e -c "bash '$APP2/backup/restore.sh'" /dev/null \
+      > "$TMPROOT/persona-restore.out" 2>&1 || persona_restore_rc=$?
+}
+persona_restore
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "#561 full restore: the download excludes the persona trees" \
+  bash -c 'grep -Fxq -- --exclude "$1" && grep -Fxq -- "/**/files/personas" "$1"' _ "$TMPROOT/persona-restore.args"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "#561 full restore: no persona data reaches the unencrypted restore directory" \
+  bash -c '[[ ! -e "$1" ]] || { ! grep -rqF "$2" "$1" && [[ -z "$(find "$1" -path "*/files/personas" -print -quit)" ]]; }' _ "$WORK2/.restore-work" "$persona_restore_marker"
+assert "#561 full restore: it still reached the confirmation" grep -Fq 'Type RESTORE to proceed' "$TMPROOT/persona-restore.out"
+persona_restore RESTORE_IGNORE_EXCLUDE=1
+assert "#561 full restore: a persona tree that arrives anyway stops the restore" test "$persona_restore_rc" -ne 0
+assert "#561 full restore: that stop is explained" grep -Fq 'unencrypted scratch storage' "$TMPROOT/persona-restore.out"
+assert "#561 full restore: and the downloaded copy is removed" test ! -e "$WORK2/.restore-work"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "#561 full restore: and nothing was confirmed" bash -c '! grep -Fq "Type RESTORE to proceed" "$1"' _ "$TMPROOT/persona-restore.out"
+
 # ---------------------------------------------------------------------------
 # Cases l-p: the stage/upload split (system-mode units call these flags).
 # Everything stays offline: an empty CONF proves --stage-only loads no
