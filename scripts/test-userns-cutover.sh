@@ -15,7 +15,7 @@ check() { # LABEL WANT GOT
 app="$tmp/app" data="$tmp/data" bin="$tmp/bin" fake="$tmp/fake"
 mkdir -p "$app/scripts/lib" "$data" "$bin" "$fake" "$tmp/etc" "$tmp/personas" "$tmp/locks"
 cp "$here/userns-cutover.sh" "$here/persona-reown.py" "$app/scripts/"
-cp "$here/lib/haven-env.sh" "$here/lib/userns-base.sh" "$app/scripts/lib/"
+cp "$here/lib/haven-env.sh" "$here/lib/userns-base.sh" "$here/lib/userns-setup.sh" "$app/scripts/lib/"
 printf 'HAVEN_APP_DIR=%s\nHAVEN_DATA_DIR=%s\n' "$app" "$data" > "$tmp/haven.env"
 
 # --- a host like Jarvis: mixed owners, hard links and sockets ---------------
