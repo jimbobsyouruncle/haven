@@ -1541,11 +1541,14 @@
 - run_check()
 - stop_units()
 - stop_all()
+- ask_reboot()
 - start_all()
 - hold_deploys()
 - new_ledgers()
 - do_switch()
 - do_rollback()
+- check_finish()
+- do_finish()
 - launch()
 
 ## status/Dockerfile

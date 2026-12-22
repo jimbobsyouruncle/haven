@@ -372,21 +372,27 @@ approval.
 sudo bash /opt/haven/scripts/userns-cutover.sh check      # read-only, nothing stops
 sudo bash /opt/haven/scripts/userns-cutover.sh switch     # check, ask, cut over
 sudo bash /opt/haven/scripts/userns-cutover.sh rollback   # ask, go back
+sudo bash /opt/haven/scripts/userns-cutover.sh finish     # after the reboot either one asks for
 ```
 
 - `check` lists every blocker at once: the id range, free disk, a backup from the
   last 24 hours, the last restore test, and a dry run over every data directory,
   archived personas included.
-- `switch` stops Haven, re-owns the data, turns the remap on and runs the same
-  `deploy-remote.sh` step as a deploy. It does not start `haven-deploy@.service`,
-  which only accepts a commit with a live GitHub deploy run and stops after 45
-  minutes; the first start pulls and builds every image.
-- `switch` and `rollback` run in the transient unit `haven-cutover`, so a dropped
+- `switch` stops Haven, re-owns the data and turns the remap on. `rollback` is the
+  inverse. Both then ask for a reboot: the other daemon does not know the first
+  one's networks, so their bridges and firewall rules stay behind, and Canvas
+  refuses to start on them ("existing Canvas firewall policy drift", seen on
+  Jarvis on 2026-12-22).
+- `finish`, after that reboot, runs the same `deploy-remote.sh` step as a deploy.
+  It does not start `haven-deploy@.service`, which only accepts a commit with a
+  live GitHub deploy run and stops after 45 minutes; the first start pulls and
+  builds every image.
+- `switch`, `rollback` and `finish` run in the transient unit `haven-cutover`, so a dropped
   SSH session does not stop them: `journalctl -fu haven-cutover`. They hold the
   deploy locks, so a merge in that window fails its deploy instead of mixing in.
 - `rollback` works after a switch that stopped at any step and after containers
   have written new data. The old image store is kept.
 
 Tests: `scripts/test-userns-cutover.sh`, with real files and owners and stub
-Docker, systemd and deploy steps. Not covered: a real daemon restart, image pulls
-and Canvas or Hermes starting under remap.
+Docker, systemd and deploy steps. Not covered: a real reboot, daemon restart and
+image pulls. The switch ran on Jarvis on 2026-12-22; `rollback` never has.

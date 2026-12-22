@@ -4,16 +4,20 @@
 #   sudo bash scripts/userns-cutover.sh check      read-only; nothing stops
 #   sudo bash scripts/userns-cutover.sh switch     check, ask, then cut over
 #   sudo bash scripts/userns-cutover.sh rollback   ask, then go back
+#   sudo bash scripts/userns-cutover.sh finish     after the reboot either one asks for
 #
 # OWNER-RUN ONLY. Nothing installs, schedules or calls it. Haven is offline
-# during switch and rollback. Both run as the transient unit haven-cutover, so a
-# dropped SSH session does not interrupt them: journalctl -fu haven-cutover.
+# from switch or rollback until finish. Each runs as the transient unit haven-cutover,
+# so a dropped SSH session does not interrupt it: journalctl -fu haven-cutover.
 #
-# switch: stop everything, give the data its mapped owners, turn the remap on,
-# then run the same render/start/verify step as a deploy. The remapped daemon
-# has its own empty image store, so images are pulled and built again; the old
-# store is kept, untouched, for rollback. rollback is the exact inverse, works
-# after a switch that stopped at any step, and can be repeated.
+# switch: stop everything, give the data its mapped owners and turn the remap on.
+# rollback is the exact inverse, works after a switch that stopped at any step,
+# and can be repeated. The other daemon does not know the networks of the first,
+# so their bridges and firewall rules stay behind and Canvas refuses to start
+# on them; only a reboot clears them. finish then runs the same
+# render/start/verify step as a deploy. The remapped daemon has its own empty
+# image store, so images are pulled and built again; the old store is kept,
+# untouched, for rollback.
 set -Eeuo pipefail
 export LC_ALL=C
 umask 077
@@ -40,10 +44,11 @@ state="${HAVEN_CUTOVER_STATE:-/root/haven-cutover}"
 restore_result="${HAVEN_CUTOVER_RESTORE_RESULT:-/var/lib/haven-backup/restore-test-result}"
 timers=(haven-backup-capture.timer haven-backup-check.timer haven-backup-restore-test.timer)
 locks="${HAVEN_CUTOVER_LOCKS:-/run/lock}"
+boot_id="${HAVEN_CUTOVER_BOOT_ID:-/proc/sys/kernel/random/boot_id}"
 backup_jobs=(haven-backup-capture haven-backup-upload haven-backup-check haven-backup-restore-test haven-backup-forget)
 
 (( EUID == 0 )) || die "run as root."
-(( $# == 1 )) || die "usage: userns-cutover.sh check|switch|rollback"
+(( $# == 1 )) || die "usage: userns-cutover.sh check|switch|rollback|finish"
 
 # --- the data ---------------------------------------------------------------
 root_trees=() id_trees=()
@@ -194,6 +199,15 @@ stop_all() {
   # shellcheck disable=SC2086 # one container id per word
   [[ -z "$ids" ]] || docker stop $ids >/dev/null
   [[ -z "$(docker ps -q)" ]] || { printf 'A container is still running.\n' >&2; return 1; }
+  # The status page never removes its socket when it is stopped, and refuses to
+  # start on one with another owner. It holds no data.
+  rm -f -- "$data/status-verifier/backup.sock"
+}
+
+ask_reboot() {
+  cat -- "$boot_id" > "$state/finish-after-boot"
+  printf '\nRESULT: %s. Haven stays offline until you reboot and finish:\n' "$1"
+  printf '  1. sudo reboot\n  2. sudo bash %s/userns-cutover.sh finish\n' "$script_dir"
 }
 
 start_all() {
@@ -225,7 +239,7 @@ do_switch() {
   run_check || die "not ready."
   trap 'printf "\nSWITCH FAILED. Go back with: sudo bash %s/userns-cutover.sh rollback\n" "$script_dir" >&2' ERR
   ledgers="$(new_ledgers switch)"
-  rm -f -- "$state/daemon.json.before"
+  rm -f -- "$state/daemon.json.before" "$state/finish-after-boot"
   [[ ! -e "$daemon_json" ]] || cp -a -- "$daemon_json" "$state/daemon.json.before"
   : > "$state/switched"
   stop_all
@@ -254,8 +268,7 @@ PY
   mv -fT -- "$base_file.new" "$base_file"
   systemctl restart docker
   remap_on || { printf 'Docker did not turn the remap on.\n' >&2; false; }
-  start_all
-  printf '\nRESULT: SWITCHED. The old image store is kept for rollback.\n'
+  ask_reboot SWITCHED
 }
 
 do_rollback() {
@@ -264,6 +277,7 @@ do_rollback() {
   hold_deploys
   trap 'printf "\nROLLBACK FAILED. Fix the cause above, then run it again.\n" >&2' ERR
   ledgers="$(new_ledgers rollback)"
+  rm -f -- "$state/finish-after-boot"
   # A daemon.json Docker cannot start from must not block the way back.
   if docker info >/dev/null 2>&1; then stop_all
   else stop_units; fi
@@ -278,15 +292,30 @@ do_rollback() {
   say "Giving the data its original owners"
   find_trees
   reown to-unmapped "$ledgers"
-  start_all
   rm -f -- "$state/switched"
-  printf '\nRESULT: ROLLED BACK.\n'
+  ask_reboot 'ROLLED BACK'
+}
+
+check_finish() {
+  [[ -e "$state/finish-after-boot" ]] || die "nothing to finish."
+  [[ "$(<"$state/finish-after-boot")" != "$(<"$boot_id")" ]] || die "reboot first: sudo reboot"
+}
+
+do_finish() {
+  check_finish
+  hold_deploys
+  trap 'printf "\nFINISH FAILED. Fix the cause above, then run it again.\n" >&2' ERR
+  start_all
+  rm -f -- "$state/finish-after-boot"
+  printf '\nRESULT: FINISHED.\n'
 }
 
 launch() {  # WORD STEP
   local answer follow rc=0
-  read -r -p "Haven goes offline now. Type $1 to continue: " answer
-  [[ "$answer" == "$1" ]] || die "cancelled; nothing was changed."
+  if [[ -n "$1" ]]; then
+    read -r -p "Haven goes offline now. Type $1 to continue: " answer
+    [[ "$answer" == "$1" ]] || die "cancelled; nothing was changed."
+  fi
   journalctl -f -n 0 -o cat -u haven-cutover.service & follow=$!
   systemd-run --unit=haven-cutover --collect --wait --quiet \
     --property=WorkingDirectory="$HAVEN_APP_DIR" --setenv=HOME=/root \
@@ -301,7 +330,9 @@ case "$1" in
   check) run_check ;;
   switch) run_check || exit 1; launch SWITCH run-switch ;;
   rollback) launch ROLLBACK run-rollback ;;
+  finish) check_finish; launch '' run-finish ;;
   run-switch) do_switch ;;      # internal: inside the haven-cutover unit
   run-rollback) do_rollback ;;  # internal
-  *) die "usage: userns-cutover.sh check|switch|rollback" ;;
+  run-finish) do_finish ;;      # internal
+  *) die "usage: userns-cutover.sh check|switch|rollback|finish" ;;
 esac

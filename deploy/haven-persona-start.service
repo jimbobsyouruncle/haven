@@ -34,7 +34,9 @@ RemainAfterExit=yes
 User=root
 WorkingDirectory=/opt/haven
 # Pulling or building must never hold the boot for long; a stuck start fails visibly.
-TimeoutStartSec=600
+# Normally seconds. With no image in the store the start builds it first; allow
+# as long as a deploy does (haven-deploy@.service).
+TimeoutStartSec=45min
 ExecStart=/opt/haven/scripts/persona-reconcile.sh
 
 # Deliberately NO Restart= policy. See the file header.
