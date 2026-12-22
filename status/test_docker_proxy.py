@@ -222,19 +222,38 @@ class ProxyTests(unittest.TestCase):
             self.assertRegex(name, proxy.NAME.pattern)
 
     # sockets ---------------------------------------------------------------------
-    def test_socket_is_private(self):
-        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+    def test_socket_is_owner_and_group_only(self):
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o660)
+
+    def test_socket_inherits_the_directory_group(self):
+        with tempfile.TemporaryDirectory(prefix="dpx-") as base:
+            run = os.path.join(base, "run")
+            os.mkdir(run)
+            gid = next((g for g in os.getgroups() if g != os.getegid()), None)
+            if os.geteuid() == 0:
+                gid = 197607
+            if gid is None:
+                self.skipTest("needs root or a second group")
+            os.chown(run, -1, gid)
+            os.chmod(run, 0o2750)
+            path = os.path.join(run, "docker.sock")
+            proxy.prepare(path)
+            with proxy.Server(path, proxy.Handler):
+                self.assertEqual(os.stat(path).st_gid, gid)
 
     def test_prepare_refuses_open_directory_and_non_socket(self):
         with tempfile.TemporaryDirectory(prefix="dpx-") as base:
             old = os.umask(0)
             try:
                 os.mkdir(os.path.join(base, "open"), 0o755)
+                os.mkdir(os.path.join(base, "writable"), 0o770)
                 os.mkdir(os.path.join(base, "closed"), 0o700)
             finally:
                 os.umask(old)
             with self.assertRaises(RuntimeError):
                 proxy.prepare(os.path.join(base, "open", "docker.sock"))
+            with self.assertRaises(RuntimeError):
+                proxy.prepare(os.path.join(base, "writable", "docker.sock"))
             Path(base, "closed", "docker.sock").write_text("x")
             with self.assertRaises(RuntimeError):
                 proxy.prepare(os.path.join(base, "closed", "docker.sock"))

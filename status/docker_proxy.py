@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Read-only Docker API proxy for the status service (ADR-0013 B, #532).
 
-Runs from the status image as the ONLY holder of the real Docker socket. It
-answers exactly three requests and refuses everything else:
+Runs on the host as haven-docker-proxy.service, so it works the same with and
+without userns-remap; no container mounts the real Docker socket. It answers
+exactly three requests and refuses everything else:
 
     GET /containers/json
     GET /containers/<name>/json
@@ -176,14 +177,15 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
     def server_bind(self):
         super().server_bind()
-        os.chmod(self.server_address, 0o600)
+        # The directory is setgid, so the socket already has the status group.
+        os.chmod(self.server_address, 0o660)
 
 
 def prepare(listen):
     directory = os.path.dirname(listen)
     st = os.lstat(directory)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & 0o077:
-        raise RuntimeError("proxy socket directory must be a private directory owned by the proxy user")
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & 0o027:
+        raise RuntimeError("proxy socket directory must be owned by the proxy user, with no group write and no other access")
     try:
         if stat.S_ISSOCK(os.lstat(listen).st_mode):
             os.unlink(listen)

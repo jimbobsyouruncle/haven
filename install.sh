@@ -660,6 +660,9 @@ prompt_secret PI_HOST            "Raspberry Pi MagicDNS (e.g., jarvis.tailXXXX.t
 # TLS_ENABLED not yes, this block asks one question and stops.
 tls_apply_flags
 tls_prompt_flow
+# Under userns-remap the proxy gets a copy of the token that its mapped root can
+# read (ADR-0013). Rootful: no copy, and an old one is removed.
+tls_prepare_token_mount "$USERNS_BASE_VALUE"
 # Fail closed before any render or write: the render no longer carries the
 # credentials, so `caddy validate` can no longer catch an empty value. This is
 # the control that replaces it (docs/tls-acme-design.md section 4.7). No-op
@@ -675,7 +678,7 @@ case "${CANVAS_ENABLED:-off}" in
     if ! tls_is_on || ! tls_auth_is_on; then
       die "Canvas requires TLS and Haven authentication."
     fi
-    canvas_check_identity "$HAVEN_DATA_DIR/canvas_data" "${CANVAS_UID:-}" "${CANVAS_GID:-}" ||
+    canvas_check_identity "$HAVEN_DATA_DIR/canvas_data" "${CANVAS_UID:-}" "${CANVAS_GID:-}" "$USERNS_BASE_VALUE" ||
       die "Provision the dedicated haven-canvas account and its private canvas_data directory."
     [[ "$CANVAS_UID" != "${HAVEN_UID:-}" && "$CANVAS_GID" != "${HAVEN_GID:-}" &&
        "${CANVAS_SESSION_KEY:-}" =~ ^[a-f0-9]{64}$ ]] ||
@@ -874,7 +877,12 @@ for f in "$HAVEN_INSTALL_LOG" "$BACKUP_LOG"; do
     # It never widens the log to the world, and it converges an existing host on
     # the next deploy with no by-hand chmod or chown step.
     if [[ -e "$f" && "$(id -u)" == "0" ]]; then
-      chown haven-backup:haven-backup "$f" 2>/dev/null || true
+      # Under userns-remap that supplementary group is base + gid on the host.
+      if (( USERNS_BASE_VALUE != 0 )); then
+        chown "haven-backup:$(( BACKUP_GROUP_GID_DEFAULT + USERNS_BASE_VALUE ))" "$f" 2>/dev/null || true
+      else
+        chown haven-backup:haven-backup "$f" 2>/dev/null || true
+      fi
       chmod 640 "$f" 2>/dev/null || true
     fi
     continue
@@ -896,10 +904,23 @@ STATUS_VERIFY_DIR="${HAVEN_DATA_DIR}/status-verifier"
 [[ ! -L "$STATUS_VERIFY_DIR" ]] || die "status verifier directory must not be a symlink"
 if [[ "$(id -u)" == 0 ]]; then
   install -d -m 0700 "$STATUS_VERIFY_DIR"
-  chown "$STATUS_UID:$DOCKER_GID" "$STATUS_VERIFY_DIR"
+  chown "$(( STATUS_UID + USERNS_BASE_VALUE )):$(( DOCKER_GID + USERNS_BASE_VALUE ))" "$STATUS_VERIFY_DIR"
 else
   [[ "$(id -u)" == "$STATUS_UID" ]] || die "status verifier directory requires installation as the configured status UID or root"
   install -d -m 0700 "$STATUS_VERIFY_DIR"
+fi
+
+# The read-only Docker proxy's socket directory (haven-docker-proxy.service). It
+# is setgid with the status container's primary group as the host sees it, so
+# the socket inherits that group and the service needs no capability.
+DOCKER_PROXY_DIR="${HAVEN_DATA_DIR}/docker-proxy"
+[[ ! -L "$DOCKER_PROXY_DIR" ]] || die "Docker proxy directory must not be a symlink"
+if [[ "$(id -u)" == 0 ]]; then
+  install -d -m 0700 "$DOCKER_PROXY_DIR"
+  chown "0:$(( DOCKER_GID + USERNS_BASE_VALUE ))" "$DOCKER_PROXY_DIR"
+  chmod 2750 "$DOCKER_PROXY_DIR"
+else
+  install -d -m 0700 "$DOCKER_PROXY_DIR"
 fi
 
 mkdir -p "$OPENHANDS_STATE_DIR"
@@ -1245,6 +1266,8 @@ $(tls_render_acme_ca "${ACME_CA:-}")
 TLS_VALIDATION=${TLS_VALIDATION:-dns}
 ACME_DNS_PROVIDER=${ACME_DNS_PROVIDER:-cloudflare}
 HAVEN_TLS_TOKEN_FILE=${HAVEN_TLS_TOKEN_FILE:-}
+# Written by install.sh, never by hand: empty unless Docker runs userns-remap.
+HAVEN_TLS_TOKEN_MOUNT=${HAVEN_TLS_TOKEN_MOUNT:-}
 TLS_HOSTS=${TLS_HOSTS:-}
 ACME_AUTO_HTTPS=${ACME_AUTO_HTTPS:-disable_redirects}
 CADDY_IMAGE=${CADDY_IMAGE:-haven-caddy:2.11.9-dns}
@@ -1898,9 +1921,12 @@ install_admin_agent() {
   local sock_dir="${HAVEN_DATA_DIR}/admin-agent"
   local agent_env="${HAVEN_ADMIN_AGENT_ENV:-/etc/haven/admin-agent.env}"
   local lock="/run/haven-persona-apply.lock"
-  local rendered parent_state env_dir_state sock_gid=0 rc=0
+  local rendered parent_state env_dir_state sock_gid=0 dir_gid=0 rc=0
   if [[ -n "${HAVEN_ADMIN_UID:-}" && -n "${HAVEN_ADMIN_GID:-}" ]]; then
     sock_gid="$HAVEN_ADMIN_GID"
+    # The console connects with this group; under userns-remap the host sees it
+    # as base + gid, the group the agent also gives its socket.
+    dir_gid=$(( HAVEN_ADMIN_GID + USERNS_BASE_VALUE ))
   fi
 
   if [[ "$(id -u)" != "0" ]]; then
@@ -1938,9 +1964,9 @@ install_admin_agent() {
     event "admin_agent_install_failed" "reason=unsafe_socket_dir"
     return 0
   fi
-  if ! install -d -o root -g "$sock_gid" -m 0750 "$sock_dir" ||
-     [[ "$(stat -c '%u %g %a' -- "$sock_dir" 2>/dev/null)" != "0 ${sock_gid} 750" ]]; then
-    warn "Could not create ${sock_dir} as root:${sock_gid} 0750."
+  if ! install -d -o root -g "$dir_gid" -m 0750 "$sock_dir" ||
+     [[ "$(stat -c '%u %g %a' -- "$sock_dir" 2>/dev/null)" != "0 ${dir_gid} 750" ]]; then
+    warn "Could not create ${sock_dir} as root:${dir_gid} 0750."
     event "admin_agent_install_failed" "reason=socket_dir"
     return 0
   fi
@@ -2026,6 +2052,47 @@ install_admin_agent() {
   return 0
 }
 
+# ---------------------------------------------------------------------------
+# STEP 9a-4. Install the read-only Docker proxy (ADR-0013, #534)
+# ---------------------------------------------------------------------------
+# status/haven-docker-proxy.service is rendered, enabled and restarted on every
+# deploy so the running filter matches the tree. A failure only costs the status
+# page its container tiles, so it warns and never stops the deploy.
+install_docker_proxy() {
+  local unit="haven-docker-proxy.service"
+  local source_file="${APP_DIR}/status/${unit}"
+  local target_file="${HAVEN_SYSTEMD_UNIT_DIR:-/etc/systemd/system}/${unit}"
+  local rendered reason=""
+  if [[ "$(id -u)" != "0" ]]; then reason=not_root
+  elif ! command -v systemctl >/dev/null 2>&1; then reason=systemctl_missing
+  elif [[ ! -f "$source_file" ]]; then reason=template_missing
+  elif [[ ! "$APP_DIR" =~ ^/[A-Za-z0-9._/-]+$ || ! "$HAVEN_DATA_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+    reason=unsafe_path
+  else
+    rendered="$(<"$source_file")"
+    rendered="${rendered//@HAVEN_APP_DIR@/$APP_DIR}"
+    rendered="${rendered//@HAVEN_DATA_DIR@/$HAVEN_DATA_DIR}"
+    if [[ "$rendered" == *@HAVEN_* ]]; then reason=placeholder_left
+    elif ! { printf '%s\n' "$rendered" > "${target_file}.tmp" &&
+             chmod 0644 "${target_file}.tmp" &&
+             mv -f "${target_file}.tmp" "$target_file"; }; then
+      rm -f "${target_file}.tmp"
+      reason=copy_failed
+    elif ! systemctl daemon-reload; then reason=daemon_reload
+    elif ! systemctl enable "$unit" >/dev/null 2>&1; then reason=enable
+    elif ! systemctl restart "$unit" ||
+         [[ "$(systemctl is-active "$unit" 2>/dev/null)" != active ]]; then reason=not_active
+    fi
+  fi
+  if [[ -n "$reason" ]]; then
+    warn "${unit} is not running (${reason}); the status page will show no container health or logs. Check: journalctl -u ${unit}"
+    event "docker_proxy_install_failed" "reason=${reason}"
+    return 0
+  fi
+  ok "Installed and restarted ${unit} (read-only Docker data for the status page)."
+  event "docker_proxy_installed"
+}
+
 install_firewall_unit || true
 install_persona_boot_units || true
 install_deploy_unit || true
@@ -2033,6 +2100,7 @@ install_deploy_polkit_rule || true
 install_prune_scheduler || true
 retire_conversation_prune || true
 install_admin_agent || true
+install_docker_proxy || true
 
 if (( NO_START )); then
   hr; ok "--no-start requested. Environment prepared; Docker untouched."

@@ -23,6 +23,7 @@ printf 'HAVEN_APP_DIR=%q\nHAVEN_DATA_DIR=%q\nHAVEN_STACK_ENV_FILE=%q\n' \
   "$work" "$work" "$work/env" > "$work/lib/haven-env.sh"
 printf '_haven_file_get() { echo 1000; }\n' >> "$work/lib/haven-env.sh"
 printf 'canvas_check_identity() { :; }\n' > "$work/lib/canvas.sh"
+printf 'haven_userns_base() { echo 0; }\n' > "$work/lib/userns-base.sh"
 sed -e "s|/opt/haven|$work|g" -e "s|/run/haven-canvas/|/run/$name/|g" \
   -e "s|/run/haven-backup-control/|$work/backup/|g" -e 's/sleep 2$/sleep 0.2/' \
   "$repo/scripts/canvas-runtime.sh" > "$work/canvas-runtime.sh"

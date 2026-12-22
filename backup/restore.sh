@@ -70,6 +70,8 @@ set -Eeuo pipefail
 HAVEN_LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../scripts/lib" && pwd)"
 # shellcheck source=scripts/lib/haven-env.sh
 source "${HAVEN_LIB_DIR}/haven-env.sh"
+# shellcheck source=scripts/lib/userns-base.sh
+source "${HAVEN_LIB_DIR}/userns-base.sh"
 cd "$HAVEN_APP_DIR" || exit 1
 
 # Credentials come from HAVEN_BACKUP_CRED_DIR: the ONE setting that resolves
@@ -381,13 +383,13 @@ restore_canvas() (
   prepared="$(mktemp -d "$HAVEN_DATA_DIR/.canvas-restore.XXXXXXXX")"
   for part in persona projects; do
     mkdir -m 0700 -- "$prepared/$part"
-    rsync -ax --safe-links --no-devices --no-specials --chown="$CANVAS_IDS" \
+    rsync -ax --safe-links --no-devices --no-specials --chown="$(( ${CANVAS_IDS%:*} + ${USERNS_BASE:-0} )):$(( ${CANVAS_IDS#*:} + ${USERNS_BASE:-0} ))" \
       --chmod=Du=rwx,Dgo=,Fu+rw,Fgo= -- "$STAGED_ROOT/files/canvas_data/$part/" \
       "$prepared/$part/" >/dev/null 2>&1 || die "Canvas restore preparation failed."
   done
   install -m 0600 -- "$STAGED_ROOT/env/canvas-state-key" "$prepared/settings-key.recovered"
   bash "$helper" canvas-restore-hold || die "Could not stop and hold Canvas for restore."
-  canvas_check_identity "$live" "${CANVAS_IDS%:*}" "${CANVAS_IDS#*:}" ||
+  canvas_check_identity "$live" "${CANVAS_IDS%:*}" "${CANVAS_IDS#*:}" "${USERNS_BASE:-0}" ||
     die "Canvas destination changed after restore preflight."
   safety="$(mktemp -d "$HAVEN_DATA_DIR/canvas_data.pre-restore.XXXXXXXX")"
   mv -T -- "$live" "$safety/previous"
@@ -527,6 +529,13 @@ log "Downloading snapshot ${SNAPSHOT_ID}..."
 rm -rf "$RESTORE_WORK"; mkdir -p "$RESTORE_WORK"; chmod 700 "$RESTORE_WORK"
 restic restore "$SNAPSHOT_ID" --tag haven --tag hybrid-ai --target "$RESTORE_WORK" || die "Download failed."
 
+# Restored files must belong to the ids this host's containers run as: base + id
+# under userns-remap (ADR-0013), plain ids otherwise.
+USERNS_BASE="$(haven_userns_base)" || die "The mapped-ID offset is unsafe or invalid; nothing was changed."
+(( USERNS_BASE == 0 || EUID == 0 )) || die "Restoring under userns-remap requires root."
+# Who a container's root is on this host: the invoking user, or the mapped root.
+CONTAINER_ROOT_OWNER="$(id -u):$(id -g)"
+if (( USERNS_BASE != 0 )); then CONTAINER_ROOT_OWNER="$USERNS_BASE:$USERNS_BASE"; fi
 STAGED="$(find "$RESTORE_WORK" -type d -name databases | head -n1)"
 [[ -n "$STAGED" ]] || die "Snapshot has no databases/ directory. Wrong snapshot?"
 STAGED_ROOT="$(dirname "$STAGED")"
@@ -537,7 +546,7 @@ if (( CANVAS_SNAPSHOT )); then
   # shellcheck source=scripts/lib/canvas.sh
   source "${HAVEN_LIB_DIR}/canvas.sh"
   CANVAS_IDS="$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_UID):$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_GID)"
-  canvas_check_identity "$HAVEN_DATA_DIR/canvas_data" "${CANVAS_IDS%:*}" "${CANVAS_IDS#*:}" ||
+  canvas_check_identity "$HAVEN_DATA_DIR/canvas_data" "${CANVAS_IDS%:*}" "${CANVAS_IDS#*:}" "$USERNS_BASE" ||
     die "Provision the dedicated Canvas identity and private destination before restore."
 fi
 
@@ -746,7 +755,7 @@ fi
 # Caddy needs this directory before the proxy starts again.
 mkdir -p "${HAVEN_CADDY_DATA_DIR}"
 chmod 700 "${HAVEN_CADDY_DATA_DIR}"
-chown "$(id -u):$(id -g)" "${HAVEN_CADDY_DATA_DIR}" 2>/dev/null || true
+chown "${CONTAINER_ROOT_OWNER:-$(id -u):$(id -g)}" "${HAVEN_CADDY_DATA_DIR}" 2>/dev/null || true
 
 # --- Home-directory state (~/.hermes, ~/.openhands) -------------------------
 # Offered, not forced: on an existing Pi the live copy is usually newer.
@@ -896,7 +905,7 @@ restore_hermes_ownership() {
   local owner guard_dir rc=0
   [[ -d "$dir" ]] || return 0
   if [[ -z "$uid" || "$uid" == 0 ]]; then
-    chown -R -P "$(id -u):$(id -g)" "$dir" 2>/dev/null || true
+    chown -R -P "${CONTAINER_ROOT_OWNER:-$(id -u):$(id -g)}" "$dir" 2>/dev/null || true
     return 0
   fi
   if [[ ! "$uid" =~ ^[0-9]+$ || ( -n "$gid" && ! "$gid" =~ ^[0-9]+$ ) ]]; then
@@ -904,8 +913,8 @@ restore_hermes_ownership() {
     event "restore_hermes_ownership_failed" "reason=invalid_identity"
     return 0
   fi
-  owner="$uid"
-  [[ -z "$gid" ]] || owner="${uid}:${gid}"
+  owner="$(( uid + ${USERNS_BASE:-0} ))"
+  [[ -z "$gid" ]] || owner+=":$(( gid + ${USERNS_BASE:-0} ))"
   chown -R -P "$owner" "$dir" 2>/dev/null || rc=1
   for guard_dir in "$dir"/profiles/*/agent-hooks; do
     [[ -d "$guard_dir" && ! -L "$guard_dir" ]] || continue
@@ -925,7 +934,7 @@ restore_hermes_ownership() {
 }
 
 if [[ -d "${HAVEN_DATA_DIR}/webui_data" ]]; then
-  chown -R "$(id -u):$(id -g)" "${HAVEN_DATA_DIR}/webui_data" 2>/dev/null || true
+  chown -R "${CONTAINER_ROOT_OWNER:-$(id -u):$(id -g)}" "${HAVEN_DATA_DIR}/webui_data" 2>/dev/null || true
 fi
 restore_hermes_ownership
 

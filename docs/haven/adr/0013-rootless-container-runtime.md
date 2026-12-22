@@ -750,11 +750,43 @@ Source only; nothing here is deployed or runtime-verified.
   admin_uid}`, never a range; with no offset it is `{0, admin_uid}`. The admin
   UID and GID must lie in the 65536-ID range, and the socket group becomes
   `base + admin_gid`.
-- **Status container.** A second compose service, `docker-proxy`, built from
-  the status image, is the only holder of the Docker socket (GET allowlist,
-  see `status/docker_proxy.py`). Status reaches it over a private tmpfs
-  volume. Residual risk: a filter bug is root-equivalent API access.
+- **Status container.** `status/docker_proxy.py` is the only Docker socket
+  client for status (GET allowlist). #532 ran it as a second container; the
+  2026-12-22 notes below move it to the host. Residual risk: a filter bug is
+  root-equivalent API access.
 - `doctor.sh` reports the runtime mode.
+
+## Pre-cutover source fixes (2026-12-22, #534)
+
+Reading the stage 2 code against the cutover steps found paths that worked
+rootful but would break, or be undone by the next deploy, under remap. All are
+no-ops while the offset is 0, except the first, which applies in both modes.
+
+- **Docker proxy on the host.** A remapped container cannot open the root-owned
+  Docker socket, and `userns_mode: host` for one container would give up the
+  protection this ADR adds. `haven-docker-proxy.service` runs the same filter as
+  root with an empty capability set, no network and one writable directory. Its
+  socket directory is root-owned and setgid to the status container's group as
+  the host sees it. The trade-off: a process outside any container now holds the
+  socket, where a filter bug was already root-equivalent.
+- **DNS-01 token.** Caddy's mapped root cannot read the root-owned 0600 token.
+  `install.sh` keeps a 0400 copy owned by the offset in a root-only directory and
+  mounts that. The original stays the file the owner edits; the copy is removed
+  when the offset is 0. The secret therefore exists twice on the host.
+- **Deploy.** `install.sh` applies mapped owners to `status-verifier`, the
+  admin-agent socket directory and the backup log's group, and the Canvas,
+  Hermes and Caddyfile preflights expect mapped owners instead of refusing.
+- **Persona routes.** `persona-routes.sh` accepts and writes route files owned by
+  Caddy's mapped root.
+- **Backup and restore.** Capture accepts mapped Canvas and persona owners, and
+  manifests keep plain IDs. Restore writes the owners of the host it runs on. An
+  invalid offset marks the backup incomplete and stops a restore.
+
+Checked on a remapped Docker 29.9.3 (amd64, not Jarvis): the status app through
+the host proxy, the admin console through the agent, and the token copy. Not
+checked under remap: Canvas, Hermes, Caddy with the token, a full `install.sh`,
+and real `backup.sh` / `restore.sh` runs. The proxy unit has not yet run under
+systemd.
 
 ## Rehearsal results (stage 1, #535)
 
@@ -810,7 +842,7 @@ R1 to R12 PASS again, including R11.
 
 Owner notes: the data directory for the harness was the default
 `/var/lib/haven-rehearsal`; R11 peer credentials were run. Not covered: Canvas,
-Hermes, the status application and `docker-proxy` were not started under remap,
+Hermes, the status application and the Docker proxy were not started in it,
 and `backup.sh` / `restore.sh` were not run (see R8, R9).
 
 Decision: all rows PASS across the two runs. Stage 4 still needs its own

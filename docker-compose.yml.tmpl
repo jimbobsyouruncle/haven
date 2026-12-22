@@ -260,8 +260,8 @@ services:
   #     backup account's gid, so it can read the 0640 backup log (BACKUP_GROUP_GID).
   #   - It mounts only what it measures: webui_data and two log files, all
   #     read-only.
-  #   - It holds no Docker socket. Its Docker reads go through docker-proxy
-  #     below, which allows three GET requests and nothing else.
+  #   - It holds no Docker socket. Its Docker reads go through the host
+  #     service haven-docker-proxy: three GET requests and nothing else.
   # -------------------------------------------------------------------------
   status:
     image: haven-status:3.12.16-zlib1
@@ -270,7 +270,6 @@ services:
     restart: unless-stopped
     depends_on:
       - ollama
-      - docker-proxy
     # No published ports. The proxy is the only way in, which is what keeps
     # the IP allowlist in the Caddyfile from being trivially bypassed.
     expose:
@@ -292,14 +291,14 @@ services:
         target: /run/status-verifier
         bind:
           create_host_path: false
-      # Container state and log tails come from the read-only docker-proxy
-      # (GET allowlist, #532). The real Docker socket is NOT mounted here.
-      - type: volume
-        source: docker-proxy-run
+      # Container state and log tails come from haven-docker-proxy.service on the
+      # host (GET allowlist, #532, #534). The real Docker socket is NOT mounted.
+      - type: bind
+        source: ${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/docker-proxy
         target: /run/docker-proxy
         read_only: true
-        volume:
-          nocopy: true
+        bind:
+          create_host_path: false
       # Measured, never read for content.
       - type: bind
         source: ${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/webui_data
@@ -382,67 +381,6 @@ services:
       driver: "json-file"
       options:
         max-size: "5m"
-        max-file: "2"
-
-  # -------------------------------------------------------------------------
-  # DOCKER-PROXY :: read-only Docker API for the status service (#532)
-  #
-  # The ONLY service that mounts the real Docker socket. It answers exactly
-  # GET /containers/json, GET /containers/<name>/json and
-  # GET /containers/<name>/logs (fixed query keys) and refuses every other
-  # verb, path, query and Upgrade. A filter bug is root-equivalent API access,
-  # so it is tiny, tested (status/test_docker_proxy.py) and boxed in: no network
-  # at all, no capabilities, read-only filesystem, same image as status, and a
-  # private tmpfs directory shared only with status.
-  # -------------------------------------------------------------------------
-  docker-proxy:
-    image: haven-status:3.12.16-zlib1
-    build: ./status
-    container_name: haven-docker-proxy
-    restart: unless-stopped
-    network_mode: none
-    mem_limit: 64m
-    cpus: "0.25"
-    pids_limit: 32
-    command: ["python", "-u", "/app/docker_proxy.py"]
-    environment:
-      PYTHONDONTWRITEBYTECODE: "1"
-      PROXY_SOCKET: /run/docker-proxy/docker.sock
-      DOCKER_SOCKET: /var/run/docker.sock
-    user: "${HAVEN_UID:-${STATUS_UID:-1000}}:${DOCKER_GID:-999}"
-    read_only: true
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    volumes:
-      - type: bind
-        source: ./status/docker_proxy.py
-        target: /app/docker_proxy.py
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: /var/run/docker.sock
-        target: /var/run/docker.sock
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: volume
-        source: docker-proxy-run
-        target: /run/docker-proxy
-        volume:
-          nocopy: true
-    healthcheck:
-      test: ["CMD-SHELL", "python -c \"import socket;s=socket.socket(socket.AF_UNIX);s.settimeout(5);s.connect('/run/docker-proxy/docker.sock')\" || exit 1"]
-      interval: 60s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "1m"
         max-file: "2"
 
   # -------------------------------------------------------------------------
@@ -655,19 +593,12 @@ services:
 # enters the environment, an argument or an image layer: only the path is here.
 secrets:
   %TLS_SECRET_NAME%:
-    file: ${HAVEN_TLS_TOKEN_FILE:?HAVEN_TLS_TOKEN_FILE must be set when TLS is enabled}
+    # HAVEN_TLS_TOKEN_MOUNT is set only under userns-remap (ADR-0013): a copy the
+    # mapped Caddy root can read. install.sh keeps it in step with the original.
+    file: ${HAVEN_TLS_TOKEN_MOUNT:-${HAVEN_TLS_TOKEN_FILE:?HAVEN_TLS_TOKEN_FILE must be set when TLS is enabled}}
 
 #@end
-# Data lives in bind mounts only (see the persistence contract at the top). The
-# single named volume below holds NO data: a 1 MiB private tmpfs that carries the
-# docker-proxy socket to the status service, so it needs no host directory.
-volumes:
-  docker-proxy-run:
-    driver: local
-    driver_opts:
-      type: tmpfs
-      device: tmpfs
-      o: "mode=0700,uid=${HAVEN_UID:-${STATUS_UID:-1000}},size=1m"
+# Data lives in bind mounts only (see the persistence contract at the top).
 
 networks:
   # The shared stack network. Every service in this file (and the Hermes

@@ -29,6 +29,9 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$script_dir/lib/haven-env.sh"
 # shellcheck source=scripts/lib/canvas.sh
 source "$script_dir/lib/canvas.sh"
+# shellcheck source=scripts/lib/userns-base.sh
+source "$script_dir/lib/userns-base.sh"
+userns_base="$(haven_userns_base)" || fail "the mapped-ID offset is unsafe or invalid"
 
 app_dir="$HAVEN_APP_DIR"
 [[ "$app_dir" == /opt/haven ]] || exit 1
@@ -53,7 +56,7 @@ stop_canvas || fail "could not confirm Canvas stopped"
 enabled || fail "Canvas configuration or ingress is disabled"
 canvas_check_identity "$HAVEN_DATA_DIR/canvas_data" \
   "$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_UID)" \
-  "$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_GID)"
+  "$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_GID)" "$userns_base"
 recovered_key="$HAVEN_DATA_DIR/canvas_data/settings-key.recovered"
 if [[ -e "$recovered_key" || -L "$recovered_key" ]]; then
   if [[ -L "$recovered_key" || ! -f "$recovered_key" ||

@@ -277,6 +277,31 @@ tls_validate_token_file() {
   [[ $uid == "0" ]] || tls__die "HAVEN_TLS_TOKEN_FILE '${f}' is not owned by root (uid ${uid:-unknown}). Fix: sudo chown root:root ${f} && sudo chmod 600 ${f}"
 }
 
+# ADR-0013: under userns-remap the proxy's root is host uid BASE, which cannot
+# read the root-owned 0600 token. Keep a BASE-owned 0400 copy in a root-only
+# directory and point HAVEN_TLS_TOKEN_MOUNT at it. The original stays the only
+# file the owner edits. With BASE 0, or no DNS-01 token, there is no copy.
+tls_prepare_token_mount() {  # BASE
+  local base="${1:-0}" dir="${TLS_TOKEN_DIR}-mapped" copy
+  HAVEN_TLS_TOKEN_MOUNT=""
+  if [[ $base == 0 ]] || ! tls_is_on || [[ "${TLS_VALIDATION:-dns}" != dns ]]; then
+    [[ -L $dir || ! -d $dir ]] || rm -rf -- "$dir"
+    return 0
+  fi
+  [[ ! -L $dir ]] || tls__die "${dir} must not be a symlink. Fix: remove it, then re-run."
+  copy="${dir}/$(basename -- "$HAVEN_TLS_TOKEN_FILE")"
+  install -d -m 0700 -o root -g root "$dir" || tls__die "Could not create ${dir}."
+  # Unchanged content keeps its inode, so a running proxy's mount stays valid.
+  if ! { cmp -s -- "$HAVEN_TLS_TOKEN_FILE" "$copy" &&
+         [[ ! -L $copy && "$(stat -c '%u:%g:%a' -- "$copy")" == "${base}:${base}:400" ]]; }; then
+    rm -f -- "${copy}.tmp"
+    { install -m 0400 -o "$base" -g "$base" -- "$HAVEN_TLS_TOKEN_FILE" "${copy}.tmp" &&
+        mv -fT -- "${copy}.tmp" "$copy"; } ||
+      { rm -f -- "${copy}.tmp"; tls__die "Could not write the proxy's copy of the DNS token in ${dir}."; }
+  fi
+  HAVEN_TLS_TOKEN_MOUNT="$copy"
+}
+
 # Flag over env, applied once .env has been loaded and before any prompt.
 # install.sh records each --tls-* value in a TLS_ARG_* variable.
 tls_apply_flags() {
@@ -731,7 +756,7 @@ tls_validate_caddyfile() {  # FILE
     fi
     tls__validate_token_for_mount
     token_mount=(
-      -v "${HAVEN_TLS_TOKEN_FILE}:/run/secrets/${TLS_RENDER_SECRET_NAME:-$(tls_secret_name "${ACME_DNS_PROVIDER:-cloudflare}")}:ro"
+      -v "${HAVEN_TLS_TOKEN_MOUNT:-$HAVEN_TLS_TOKEN_FILE}:/run/secrets/${TLS_RENDER_SECRET_NAME:-$(tls_secret_name "${ACME_DNS_PROVIDER:-cloudflare}")}:ro"
     )
   elif [[ "${HAVEN_DESIRED_DEPLOY:-0}" != 1 ]] && command -v caddy >/dev/null 2>&1; then
     # Plain shell variables that were never exported: export them for the
@@ -779,6 +804,10 @@ tls_render_and_install() {
 
   tls_render_to_file "${APP_DIR}/status/Caddyfile.tmpl" "$variants" "$caddy_tmp"
   tls_render_to_file "${APP_DIR}/docker-compose.yml.tmpl" "$variants" "$compose_tmp"
+
+  # The validator reads the file as "other" when Docker runs userns-remap, and
+  # mktemp made it 0600. It holds no secret; the final mode is set below.
+  if [[ "${USERNS_BASE_VALUE:-0}" != 0 ]]; then chmod 0644 "$caddy_tmp"; fi
 
   # Build the DNS-capable image BEFORE the render is validated against it: that
   # image otherwise does not exist until STEP 9 `compose up`. A build failure

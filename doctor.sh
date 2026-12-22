@@ -693,7 +693,17 @@ elif AGENT_ENV="${HAVEN_ADMIN_AGENT_ENV:-/etc/haven/admin-agent.env}"; [[ -r "$A
     fail "Mapped-ID offset differs: file ${FILE_BASE}, admin agent env ${AGENT_BASE:-0}" "Re-run install.sh so the agent env is rendered from the file."
 fi
 
-for svc in ollama open-webui haven-status haven-docker-proxy haven-proxy; do
+# The status page's container tiles come from this host service (ADR-0013, #534).
+if command -v systemctl >/dev/null 2>&1; then
+  if [[ "$(systemctl is-active haven-docker-proxy.service 2>/dev/null)" == active ]]; then
+    pass "haven-docker-proxy running"
+  else
+    warn "haven-docker-proxy is not running; the status page shows no container health or logs" \
+         "Check: journalctl -u haven-docker-proxy, then re-run ./install.sh"
+  fi
+fi
+
+for svc in ollama open-webui haven-status haven-proxy; do
   STATE="$(docker inspect -f '{{.State.Status}}' "$svc" 2>/dev/null)"
   case "$STATE" in
     running)
@@ -936,7 +946,7 @@ if docker info >/dev/null 2>&1; then
     # hermes_data_ownership_counts).
     CFG_UID="$(env_get HAVEN_UID)"
     if [[ -n "$CFG_UID" && "$CFG_UID" != "0" && "$CFG_UID" =~ ^[0-9]+$ && -d "$HERMES_DATA_DIR" ]]; then
-      read -r FOREIGN GUARD_ENTRIES <<<"$(hermes_data_ownership_counts "$HERMES_DATA_DIR" "$CFG_UID")"
+      read -r FOREIGN GUARD_ENTRIES <<<"$(hermes_data_ownership_counts "$HERMES_DATA_DIR" "$(( CFG_UID + ${USERNS_BASE:-0} ))")"
       if [[ "${FOREIGN:-0}" -gt 0 ]]; then
         warn "hermes_data has ${FOREIGN} entries owned by a UID other than HAVEN_UID=${CFG_UID}" \
              "Privately verify the intended owner, group, mount and read requirements for each affected entry, including credentials. Use the reviewed identity procedure for any targeted correction. Legacy root-owned 0755 secret-guard copies are not counted."

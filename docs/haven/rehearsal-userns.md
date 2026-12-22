@@ -191,7 +191,7 @@ the control refused. FAIL = any of them not. SKIP = that image is not in the tar
 (not a pass). A FAIL report appends the last 20 log lines of the failed container
 to the existing masked log tail; leave that block out when pasting.
 
-**Not covered:** `docker-proxy`, `status` (the app), Canvas and Hermes. They need
+**Not covered:** `status` (the app), Canvas and Hermes. They need
 the real stack (the Docker socket, the Caddy ingress, the Hermes overlay) and
 their remap behavior belongs to the stage 2 seams and the cutover. Open WebUI runs
 with `HF_HUB_OFFLINE=1` and `ENABLE_OLLAMA_API=false` because the container has
