@@ -47,6 +47,7 @@ The PR gate calls `validate.yml`.
 | `pip install httpx==0.28.1` | Installs the pinned dependency the behavioural tests import (`runpod_core.py` imports `httpx`, which the job does not otherwise install) |
 | `test_refactor.py` | Regressions in mesh enforcement, credential scrubbing, truncation detection |
 | `scripts/test-bootstrap.sh` | Regressions in the one-time host bootstrap: account/layout creation, the layout/stack env split, migration moves, refusal exit codes, and no-secret-in-output |
+| `scripts/test-userns-setup.sh` | New-host `userns-remap` setup (#554): new host, re-run on a remapped host, existing hosts left unchanged, id range and `daemon.json` conflicts, mapped owners for new data directories; offline, with stubs |
 | `docker compose config`, both files | Malformed compose file or Hermes overlay |
 | **Caddy allowlist assertion** | A sensitive route losing its `trusted_only` IP allowlist |
 | **Hermes gateway pin assertion** | The `hermes -p default gateway run --replace` CMD being dropped from `hermes/Dockerfile` |

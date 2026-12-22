@@ -351,12 +351,14 @@
 - scripts/test-userns-base.sh - Offline tests for the single mapped-offset reader (ADR-0013 B, #532).
 - scripts/test-userns-cutover.sh - userns-cutover.sh on a scratch copy of a host: real files and owners, stub
 - scripts/test-userns-root.sh - Root half of test-userns-base.sh: real owners in a temporary directory.
+- scripts/test-userns-setup.sh - Offline tests for scripts/lib/userns-setup.sh and scripts/userns-init.sh (#554).
 - scripts/tls-alert.sh - FILE: scripts/tls-alert.sh
 - scripts/tls-audit.sh - FILE: scripts/tls-audit.sh
 - scripts/tls-check.sh - FILE: scripts/tls-check.sh
 - scripts/tls-dry-run-renewal.sh - FILE: scripts/tls-dry-run-renewal.sh
 - scripts/uninstall.sh - FILE: scripts/uninstall.sh
 - scripts/userns-cutover.sh - Move the production Docker daemon to userns-remap, or back (ADR-0013, #534).
+- scripts/userns-init.sh - Turn on Docker userns-remap on a NEW host (ADR-0013, #554). Run it before
 ## scripts/lib
 
 - scripts/lib/admin-network.sh - FILE: scripts/lib/admin-network.sh
@@ -376,6 +378,7 @@
 - scripts/lib/tailscale-resolve.sh - FILE: scripts/lib/tailscale-resolve.sh
 - scripts/lib/tls.sh - FILE: scripts/lib/tls.sh
 - scripts/lib/userns-base.sh - ADR-0013 option B, stage 2 (#532). Source it; do not run it.
+- scripts/lib/userns-setup.sh - ADR-0013 option B (#554). Source it; do not run it.
 ## status
 
 - status/.dockerignore

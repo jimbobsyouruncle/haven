@@ -119,6 +119,14 @@ jobs:
         if: steps.components.outputs.full == 'true'
         run: bash scripts/test-userns-base.sh
 
+      - name: userns-remap new-host setup tests
+        if: steps.components.outputs.full == 'true'
+        # Offline, non-root. docker, systemctl, useradd, getent and chown are
+        # stubs on PATH and every path is a scratch directory: a new host, a
+        # re-run on a remapped host, existing hosts left alone, id range and
+        # daemon.json conflicts, and mapped owners for new data directories.
+        run: bash scripts/test-userns-setup.sh
+
       - name: Persona provisioning and Canvas setup fixtures
         if: steps.components.outputs.full == 'true'
         run: |

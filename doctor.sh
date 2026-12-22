@@ -675,7 +675,7 @@ fi
 # ---------------------------------------------------------------------------
 section "Containers"
 
-# Runtime mode (ADR-0013 B, #532): reported only; nothing here changes the checks.
+# Runtime mode (ADR-0013 B, #532, #554): remap is the supported mode; rootful is a warning.
 if ! USERNS_BASE="$(haven_userns_base)"; then
   warn "HAVEN_USERNS_BASE is not a valid mapped-ID offset" "Unset it, or set the first ID of the daemon's remap range."
 elif [[ "$(docker info --format '{{.SecurityOptions}}' 2>/dev/null)" == *userns* ]]; then
@@ -683,7 +683,7 @@ elif [[ "$(docker info --format '{{.SecurityOptions}}' 2>/dev/null)" == *userns*
   else warn "Docker runs userns-remap but HAVEN_USERNS_BASE is unset" "Set it to the remap range's first ID, or Haven treats IDs as unmapped."; fi
 elif (( USERNS_BASE != 0 )); then
   warn "HAVEN_USERNS_BASE is set but Docker is not running userns-remap" "Unset it until the daemon is remapped."
-else info "Runtime mode: rootful (no userns-remap)"; fi
+else warn "Haven runs without userns-remap (rootful runtime)" "A new host gets the remap from install.sh. An existing host is moved by the owner: sudo bash scripts/userns-cutover.sh check"; fi
 # #544: the owner-set file and the offset install.sh rendered into the agent env must agree.
 if ! FILE_BASE="$(haven_userns_base --file 2>&1)"; then
   fail "Mapped-ID offset file is unsafe or invalid: ${FILE_BASE}" "Fix or remove it, then re-run install.sh."

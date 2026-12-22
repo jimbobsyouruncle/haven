@@ -30,9 +30,11 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$script_dir/lib/haven-env.sh"
 # shellcheck source=scripts/lib/userns-base.sh
 source "$script_dir/lib/userns-base.sh"
+# shellcheck source=scripts/lib/userns-setup.sh
+source "$script_dir/lib/userns-setup.sh"
 
-BASE=196608
-REMAP_USER=haven-remap
+BASE=$USERNS_DEFAULT_BASE
+REMAP_USER=$USERNS_REMAP_USER
 MIN_FREE_GB=40
 data="$HAVEN_DATA_DIR"
 declarations="${HAVEN_PERSONA_DECLARATIONS:-/etc/haven/personas}"
@@ -91,24 +93,13 @@ problems=0
 ok() { printf '  OK    %s\n' "$*"; }
 bad() { printf '  STOP  %s\n' "$*"; problems=$(( problems + 1 )); }
 
-remap_on() { [[ "$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null)" == *name=userns* ]]; }
+remap_on() { userns_remap_on; }
 
 check_ids() {
-  local file name start count used
-  for file in "$subid_dir/subuid" "$subid_dir/subgid"; do
-    [[ -e "$file" ]] || continue
-    while IFS=: read -r name start count; do
-      [[ "$start" =~ ^[0-9]+$ && "$count" =~ ^[0-9]+$ ]] || continue
-      if [[ "$name" == "$REMAP_USER" ]]; then
-        [[ "$start:$count" == "$BASE:65536" ]] || { bad "$file has another range for $REMAP_USER"; return; }
-      elif (( start < BASE + 65536 && start + count > BASE )); then
-        bad "$file: the range of $name overlaps $BASE"; return
-      fi
-    done < "$file"
-  done
-  used="$( { getent passwd; getent group; } | awk -F: -v b="$BASE" '$3 >= b && $3 < b + 65536 { print $1 }')"
-  [[ -z "$used" ]] || { bad "an account already uses an id in the range: ${used//$'\n'/ }"; return; }
-  ok "id range $BASE-$(( BASE + 65535 )) is free"
+  local why
+  if why="$(userns_check_ids "$subid_dir" "$BASE" "$REMAP_USER" 2>&1)"; then
+    ok "id range $BASE-$(( BASE + 65535 )) is free"
+  else bad "${why//$'\n'/; }"; fi
 }
 
 check_backup() {
@@ -139,10 +130,7 @@ run_check() {
   else ok "Docker runs without userns-remap"; fi
   if [[ "$(haven_userns_base --file 2>/dev/null || echo invalid)" == 0 ]]; then ok "no offset is set"
   else bad "$base_file already exists"; fi
-  if [[ ! -e "$daemon_json" ]] || python3 -I -c '
-import json, sys
-c = json.load(open(sys.argv[1]))
-sys.exit(not isinstance(c, dict) or "userns-remap" in c)' "$daemon_json" 2>/dev/null; then
+  if userns_check_daemon_json "$daemon_json"; then
     ok "$daemon_json can be extended"
   else bad "$daemon_json is not a plain JSON object without userns-remap"; fi
   check_ids
@@ -234,7 +222,7 @@ hold_deploys() {  # a merge must not deploy in the middle; same locks as deploy-
 new_ledgers() { mkdir -p -- "$state"; mktemp -d -- "$state/$1.XXXXXXXX"; }
 
 do_switch() {
-  local ledgers file
+  local ledgers
   hold_deploys
   run_check || die "not ready."
   trap 'printf "\nSWITCH FAILED. Go back with: sudo bash %s/userns-cutover.sh rollback\n" "$script_dir" >&2' ERR
@@ -246,26 +234,8 @@ do_switch() {
   say "Giving the data its mapped owners"
   reown to-mapped "$ledgers"
   say "Turning userns-remap on"
-  getent passwd "$REMAP_USER" >/dev/null ||
-    useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$REMAP_USER"
-  for file in "$subid_dir/subuid" "$subid_dir/subgid"; do
-    grep -qs "^$REMAP_USER:" "$file" || ( umask 022; printf '%s:%s:65536\n' "$REMAP_USER" "$BASE" >> "$file" )
-  done
-  python3 -I - "$daemon_json" "$REMAP_USER" <<'PY'
-import json, os, sys
-path, user = sys.argv[1:]
-conf = json.load(open(path)) if os.path.exists(path) else {}
-conf["userns-remap"] = user
-os.makedirs(os.path.dirname(path), exist_ok=True)
-with open(path + ".new", "w") as fh:
-    json.dump(conf, fh, indent=2)
-    fh.write("\n")
-os.chmod(path + ".new", 0o644)
-os.replace(path + ".new", path)
-PY
-  printf '%s\n' "$BASE" > "$base_file.new"
-  chmod 0644 -- "$base_file.new"
-  mv -fT -- "$base_file.new" "$base_file"
+  userns_enable "$daemon_json" "$subid_dir" "$BASE" "$REMAP_USER"
+  userns_write_base "$base_file" "$BASE"
   systemctl restart docker
   remap_on || { printf 'Docker did not turn the remap on.\n' >&2; false; }
   ask_reboot SWITCHED
