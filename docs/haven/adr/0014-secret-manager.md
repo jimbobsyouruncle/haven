@@ -1,0 +1,235 @@
+# ADR-0014 — Secret manager in the admin console
+
+**Status:** Proposed, 2026-12-22. The direction is the owner's decision of 2026-12-22: rotate
+credentials in the existing env files, restart the affected container when needed, and build the
+secret manager into the admin console instead of adding a vault product or a key broker. The same day
+the owner chose OpenRouter **and** Cloudflare as the providers Haven manages, with their management
+keys on the Pi, and asked for a Status page section on manual keys nearing expiry. The rest is a
+proposal until the owner merges it. Nothing is implemented, deployed or verified.
+**Amends:** [ADR-0002](0002-persona-credentials.md), which left automatic rotation and credential
+migration unapproved, and [ADR-0009](0009-web-admin-console.md), whose operation allowlist grows.
+**Related:** [ADR-0008](0008-persona-runtime-isolation.md), [ADR-0011](0011-persona-encryption-at-rest.md),
+[#375](https://github.com/jimbobsyouruncle/haven/issues/375) (earlier write-up, parked in
+[#450](https://github.com/jimbobsyouruncle/haven/issues/450)),
+[#562](https://github.com/jimbobsyouruncle/haven/issues/562).
+
+## Context
+
+Provider keys are pasted by hand into each persona's Hermes and into the stack env file. Nobody
+rotates them, and a new persona cannot reach a model until the owner makes a key for it. The owner
+wants one management key per provider that creates and rotates the others, and a new persona that
+gets its own key automatically.
+
+## Options considered
+
+| Option | Result |
+| --- | --- |
+| **Console secret manager writing env files (chosen)** | Reuses the console, the host agent and the hardware-bound key wrapping. Apps are unchanged. A rotation restarts the app |
+| Broker that adds the key to each model call | Keeps the key away from the agent, but adds a service every model call depends on and a firewall opening. The owner rejected it as too complicated |
+| OpenBao or HashiCorp Vault | Another server to run and unlock. Provider rotation, env files and restarts would still be Haven code |
+| Infisical | Rotates OpenRouter and Cloudflare keys itself, but its documented minimum memory does not fit beside Ollama on the Pi |
+| Delinea Secret Server, CyberArk Conjur | Delinea needs Windows Server and SQL Server. Conjur has no comparable built-in rotation |
+| LastPass as the runtime source | Its command-line tool needs a full account login and has no scoped machine credential. It stays the owner's own safe for the management keys |
+
+## Decision
+
+### Components
+
+- **Store.** `/etc/haven/secrets/`, `root:root` `0700`, one `0600` file per secret. Values are
+  encrypted with AES-256-GCM under a key derived from the Pi's OTP device key, as in ADR-0011 but
+  with its own HKDF info string. The associated data binds the format version and secret name. The
+  store is outside every container mount, every persona directory and the backup set.
+- **Tool.** One root-run script, `scripts/haven-secrets.py`, owns the store, the provider calls and
+  the env file writes. The admin agent runs it with fixed arguments and passes a typed value on
+  standard input only. A daily systemd timer runs the same tool for due rotations.
+- **Console.** A Secrets page lists each secret's name, provider, where it is used, last rotation,
+  next rotation and last result. The owner can paste a value, rotate now and set the schedule.
+  **There is no reveal**: a stored value is never sent back to the console.
+
+### GitHub fine-grained tokens
+
+Owner request of 2026-12-22. GitHub lets a person create a fine-grained token only in its web page, so
+Haven makes the manual step short instead of automatic:
+
+1. The console offers a link to GitHub's token page with the name, expiry and permissions filled in, from
+   two presets: **read only**, or **code** (contents, issues and pull requests, read and write). GitHub's
+   link cannot choose repositories, so the console lists the ones to select. No preset includes
+   administration, workflows or secrets.
+2. The owner pastes the token. The tool accepts only the `github_pat_` form, never a classic token, and
+   checks that it signs in and can reach the repositories named for it.
+3. It writes `GH_TOKEN` to that persona's env file, restarts the app and undoes both if the app does not
+   come back, as in [Rotation](#rotation).
+4. It then revokes the old token through GitHub's credential revocation API. A hand-entered token that
+   Haven never held is left for the owner to delete, and the console says so.
+
+Each persona has its own token. The expiry date comes from the `GitHub-Authentication-Token-Expiration`
+response header, so the token appears under **Keys to renew** without the owner typing a date. GitHub does
+not report a token's permissions back, so the console shows the chosen preset as "requested", not as
+verified. To renew, the owner creates a new token rather than regenerating the old one, so the old one
+works until the switch.
+
+A GitHub App would issue one-hour tokens with no manual renewal, as ADR-0002 prefers. It stays deferred:
+it needs a private key on the Pi and a refresh job for every persona that uses GitHub.
+
+### Status page: keys nearing expiry
+
+The console's Status page gets a **Keys to renew** section for every key that Haven does not rotate:
+management keys, pasted keys and tracked keys. It is sorted by date, soonest first, and shows the name,
+where the key is used, days left and a link to the provider page where a new one is made.
+
+| State | When |
+| --- | --- |
+| Expired | The date has passed |
+| Renew now | 7 days or fewer |
+| Renew soon | 30 days or fewer |
+| OK | More than 30 days |
+| No date set | Neither the provider nor the owner gave a date. Shown as a warning, never as OK |
+
+The date comes from the provider where its API reports one, and otherwise from the owner. A key that
+never expires can carry a "replace by" date. The daily timer refreshes the dates, so opening the page
+makes no provider call, and a date older than 3 days is marked stale. An automated key appears here
+only when its rotation failed or is overdue. Doctor reports the same states: a warning for renew soon
+and no date, a failure for renew now and expired.
+
+The section uses `secrets_list` through the agent. The status service gets no key data, and the public
+status API shows none.
+
+### Kinds of secret
+
+| Kind | Examples | Rotation |
+| --- | --- | --- |
+| Management key | OpenRouter management key, Cloudflare account token with API Tokens edit | Pasted by the owner. Never written outside the store |
+| Managed key | One OpenRouter key per persona, the Cloudflare DNS token, the R2 backup token | Created, limited, rotated and deleted by Haven |
+| Pasted key | RunPod key and GitHub fine-grained tokens, which have no documented creation API | Haven reminds the owner, tests the pasted value and installs it |
+| Tracked key | A Tailscale key, or the GitHub Actions secret `PR_UPDATE_TOKEN`, which Haven does not hold | Name and expiry date only, never the value. Haven only reminds the owner |
+
+### Cloudflare keys
+
+Haven creates Cloudflare tokens only from two fixed templates in the tool. No request can add a
+permission, zone or bucket. The owner sets the zone and the bucket once, on the host.
+
+| Token | Grants | Written to | Before the old token is deleted |
+| --- | --- | --- | --- |
+| DNS | DNS edit on the one Haven zone | The root-owned file `HAVEN_TLS_TOKEN_FILE` names, and its mapped copy under `userns-remap` | Cloudflare reports the new token active, Caddy has loaded it, and a test DNS record was created and removed |
+| R2 backup | Object access to the one backup bucket, with delete only if the current token has it | `r2.env` in the backup credential directory; the repository URL and other lines are unchanged | A full backup finished as complete with the new token |
+
+R2's access key ID is the token's ID and its secret is the SHA-256 of the token's value. The rotation
+holds the backup lock while it writes, so it never changes keys under a running backup. The admin agent
+still never reads backup credentials: only the tool does, started as its own systemd unit. This changes
+ADR-0009's rule that only the backup units load them. Until a backup completes, both tokens work and
+the console shows the rotation as waiting. If the backup fails, the tool restores the old value.
+
+Out of scope: the restic repository password (losing it loses every backup), the auth cookie secret,
+deploy and SSH keys, GitHub Actions secrets, and the shared Hermes that #562 retires.
+
+### Where values are written
+
+Destinations are a fixed table in the tool: a persona app's env file with a named variable, a
+named variable in the stack env file, or one of the two Cloudflare files above. A request can never supply a path or a variable name.
+
+A persona's env file is in a directory the persona can write, so root must not trust it. The tool
+opens each path component without following symlinks, requires a regular file with one link and the
+persona's owner, changes only the managed variable, keeps every other line, and replaces the file
+atomically with the same owner and mode `0600`. If the managed value was changed outside Haven, for
+example in the Hermes WebUI, the tool stops for that secret and the console asks whether to take over.
+
+### Rotation
+
+These steps are for a persona's OpenRouter key. Cloudflare tokens follow the same order, with the
+checks in the table above in place of steps 4 and 5.
+
+1. Take the persona apply lock. If it is held, try again at the next run.
+2. Create the new key at the provider, with the persona's monthly limit and an expiry date 30 days
+   after the next planned rotation. Record it as pending before writing any env file.
+3. Test the new key against the provider. If that fails, delete it and change nothing.
+4. Write the env file and restart only the app that uses it.
+5. Check that the app is running. If it is not, put the old value back, restart, and delete the new key.
+6. Delete the old key at the provider and clear the pending record.
+
+An interrupted run is finished or undone from the pending record on the next run. The old key works
+until step 6. The default schedule is every 90 days at a quiet hour, settable per secret, with an off
+switch. The restart ends whatever the agent is doing, so the hour must avoid its scheduled jobs.
+Doctor warns about a failed or overdue rotation and about a key close to expiry.
+
+A narrow restart subcommand is added to the persona launcher. ADR-0009 lists `restart_app`, but the
+agent does not have it yet. The restart verifies the persona firewall before the app starts, as `up`
+does today.
+
+### Persona lifecycle
+
+| Event | Key |
+| --- | --- |
+| Create with Hermes and internet on | Create a key with a monthly limit and install it. If the provider is unreachable the persona is still created and the console shows the key as missing |
+| Archive | Disable the key |
+| Rehydrate | Enable the key, or create a new one if it is gone |
+| Delete | Delete the key. A provider failure never blocks the delete; it is reported and retried |
+| Restore from backup | Rotate, because the restored env file may hold a deleted key |
+
+Existing personas keep their hand-entered keys until the owner chooses **Manage this key**. Haven
+cannot delete the old hand-made key unless the owner does so at the provider.
+
+### New operations in the ADR-0009 allowlist
+
+| Operation | Kind | Effect |
+| --- | --- | --- |
+| `secrets_list` | read | Names, states and dates only. Also feeds the Status page section |
+| `secret_set` | secret | Stores and tests a pasted value. The value is never returned, logged, audited or put in a job or argument |
+| `secret_rotate` | write | Runs the rotation above for one secret |
+| `secret_policy_set` | write | Sets the interval, hour, monthly limit or off switch, within fixed bounds |
+| `key_reminder_set` | write | Adds, changes or removes a tracked key's name, use and date. Refuses text shaped like a key |
+
+They use the existing admin session, exact `Origin` and CSRF checks. The tool calls only fixed
+provider hosts over verified HTTPS and never sends anything but key-management requests.
+
+## Risks the owner accepts by merging
+
+- **The agent can read its own key.** The value is in its env file, so a malicious prompt could leak
+  it. The monthly limit bounds the cost and rotation bounds the time. This is unchanged from today.
+- **The OpenRouter management key is on the Pi.** Root on the Pi could use it to create or change any
+  key on the account, including limits. Capping automatic top-up at OpenRouter bounds the loss.
+- **The Cloudflare management token is on the Pi.** It can create a token with more access than its own
+  job needs, including to every DNS zone and R2 bucket in the account. Someone with root on the Pi could
+  use it to redirect the domain or destroy the backups. This weakens the backup guide's advice to give
+  the Pi a token that cannot delete. The owner chose this on 2026-12-22 with that warning. Give the
+  token an expiry date, and keep an occasional copy of the backups outside this Cloudflare account.
+- **A persona's agent can read its own GitHub token** and use it on every repository the token covers until
+  it expires or is revoked. Select only the repositories that persona needs. Branch protection still
+  applies.
+- **Control of the console** can replace, rotate or stop rotating keys, but not read them.
+- **Env files stay in backups**, inside restic's encryption. Rotated keys in old snapshots are dead.
+- **A new Pi cannot open the store.** The owner pastes the management keys again, so they must also
+  be kept in the owner's password manager.
+
+## Delivery
+
+Four issues, filed once this ADR is merged. An issue may take more than one PR:
+
+1. Store, tool, OpenRouter provider, launcher restart subcommand and rotation with rollback.
+2. Agent operations, Secrets page, persona lifecycle hooks and the Status page section.
+3. Timer, doctor checks and pasted keys: RunPod and GitHub fine-grained tokens.
+4. Cloudflare: DNS token first, then the R2 token. Last, because a mistake here can stop certificate
+   renewal or backups.
+
+Agent Canvas as a persona app (#564) keeps its provider settings differently from Hermes. How it
+receives a managed key is decided there.
+
+## Acceptance
+
+- Offline tests cover: a symlinked, hard-linked or wrongly owned env file is refused; other lines are
+  unchanged; a failure or kill at every rotation step leaves one working key; no value appears in
+  output, logs, jobs, arguments or audit lines; unknown secrets, fields and destinations are refused.
+- One rotation of a test persona on Jarvis: Hermes answers with the new key, the old key is refused by
+  the provider, and other personas are not restarted.
+- Offline tests prove the Cloudflare templates cannot be widened by a request, and that a failed backup
+  restores the old R2 token. On Jarvis, one DNS rotation and one R2 rotation finish with a certificate
+  check and a complete backup, and the restore test passes afterwards.
+- A classic GitHub token, a token that cannot reach a named repository and a token without an expiry date
+  are covered by tests: the first two are refused and the third shows as no date set.
+- The Status page shows each state above from fixture dates, including no date and stale.
+- Open WebUI's RunPod function takes its key from the environment only as a default, so a saved setting
+  may win. Issue 3 must prove that a changed env value reaches it before calling that rotation supported.
+
+## Rollback
+
+Turn rotation off in the console. Env files keep working keys, and hand entry in the Hermes WebUI
+works as it does today. Set new keys before the managed ones reach their expiry date.
