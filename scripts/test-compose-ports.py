@@ -11,8 +11,6 @@ import re
 import sys
 from pathlib import Path
 
-import yaml
-
 REPO = Path(__file__).resolve().parent.parent
 FILES = [
     "docker-compose.yml",
@@ -62,8 +60,30 @@ def violations(doc, label):
 
 
 def load(rel):
-    text = re.sub(r"%[A-Z_]+%", "x", (REPO / rel).read_text())  # template placeholders
-    return yaml.safe_load(text)
+    """Minimal line parser (no PyYAML on the CI runner): services -> ports.
+
+    Handles block-style ``ports:`` lists of short-syntax strings, which every
+    Compose file here uses; a long-form mapping entry is kept verbatim so the
+    check rejects it rather than silently skipping it.
+    """
+    services, name, in_ports = {}, None, False
+    in_services = False
+    for raw in (REPO / rel).read_text().splitlines():
+        line = raw.split(" #")[0].rstrip() if not raw.lstrip().startswith("#") else ""
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0:
+            in_services = line.strip() == "services:"
+            name, in_ports = None, False
+        elif in_services and indent == 2 and line.strip().endswith(":"):
+            name, in_ports = line.strip()[:-1], False
+            services[name] = {"ports": []}
+        elif in_services and name and indent == 4:
+            in_ports = line.strip() == "ports:"
+        elif in_ports and name and line.strip().startswith("- "):
+            services[name]["ports"].append(line.strip()[2:].strip().strip("\"'"))
+    return {"services": services}
 
 
 def published(doc, svc):
