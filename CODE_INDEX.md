@@ -129,37 +129,7 @@
 
 ## admin/agent/test_haven_admin_agent.py
 - class AgentTests(TestCase)
-  - def setUp()
-  - def start_server()
-  - def tearDown()
-  - def raw(payload)
-  - def call(**request)
-  - def audit_lines()
-  - def calls(path)
-  - def declare(name, text, mode)
-  - def wait_job(job_id)
-  - def docker_calls()
-  - def bulk_declare(names, apps)
-  - def raw_call(**request)
-  - def make_archive(name)
-  - def forget_setup(body, rc)
-  - def forget_body(names, status, code, reason)
-  - def forget_starts()
-  - def delete_backup(**fields)
-  - def backups(job)
-  - def jobs_latest(persona)
-  - def archive_dir(name)
-  - def bulk_archives(names)
-  - def credential_persona(record, apps, mode)
-  - def everything_written()
-  - def tearDown_state()
-  - def use_fake_systemctl()
-  - def deploy_log_dir(sha, text, mode)
-  - def encryption(ready, marker)
-  - def enc_persona(name, state, leftover, data)
-  - def jobs_started()
 - class MappedPeerTests(TestCase)
-  - def cfg(**more)
 - class UnitTests(TestCase)
 
 ## admin/docker-compose.admin.yml
@@ -323,43 +293,9 @@
 - def main()
 
 ## admin/web/test_haven_admin_web.py
-- def persona(name, apps, routes, internet, **more)
 - class FakeAgent(ThreadingMixIn, UnixStreamServer)
-  - def __init__(path)
 - class FakeStatus(ThreadingHTTPServer)
-  - def __init__()
 - class ConsoleTests(TestCase)
-  - def setUp()
-  - def tearDown()
-  - def personas(*entries)
-  - def get(path, method, headers, body)
-  - def post(path, fields, token, cookie, origin, extra)
-  - def writes()
-  - def shell_pages()
-  - def current_items(body)
-  - def token_from(body)
-  - def lifecycle_agent(apps)
-  - def archives_agent(*archives, personas)
-  - def listed(name, persona, **more)
-  - def assert_page_safe(headers, body)
-  - def credential_agent(apps)
-  - def create_section(body)
-  - def job(state, steps, message, op, name)
-  - def doctor_job(**more)
-  - def status_calls()
-  - def agent_ops()
-  - def serve(proxy)
-  - def raw(port, method, path, headers, body)
-  - def enc_status(marker, ready, personas, **host)
-  - def enc(name, state, plaintext)
-  - def delete_job(state, name, message)
-  - def delete_pages()
-  - def bulk_agent()
-  - def bulk_fields(names, typed, extra)
-  - def bulk_job(op, states, message)
-  - def bulk_archives_agent(personas)
-  - def archive_fields(names, typed, extra)
-  - def archive_bulk_job(op, states, message)
 - class ConfigTests(TestCase)
 
 ## auth/Dockerfile
@@ -414,36 +350,15 @@
 - def main(argv)
 
 ## auth/test_auth.py
-- def base_env(**overrides)
 - class ServerCase(TestCase)
-  - def setUp()
-  - def request(method, path, body, headers)
-  - def post(username, password, next_url)
-  - def verify(value, headers)
-  - def signed(exp)
-  - def assert_login(location, original)
 - class VerifyTests(ServerCase)
 - class LoginTests(ServerCase)
 - class RateLimitTests(ServerCase)
 - class ReauthTests(ServerCase)
-  - def cookie(exp)
-  - def fresh_until(value)
-  - def reauth(value, password, origin, next_url)
 - class AdminSessionTests(ServerCase)
-  - def haven(exp)
-  - def cookies(haven, admin)
-  - def make_fresh(haven)
-  - def issue(haven, host, query)
-  - def admin_cookie(headers)
-  - def gate(haven, admin, extra)
-  - def session()
-  - def at(offset)
-  - def logout(admin, origin, host)
 - class FreshSessionsTests(TestCase)
 - class StartupTests(TestCase)
-  - def child_env(**overrides)
 - class ImageHealthcheckTests(ServerCase)
-  - def probe(port)
 
 ## backup/backup-containers.sh
 - log()
@@ -557,9 +472,6 @@
 
 ## docs/haven/identity/test_inventory.py
 - class InventoryTests(TestCase)
-  - def setUp()
-  - def git(*args)
-  - def commit()
 
 ## docs/haven/rename/audit.py
 - def git(*args)
@@ -618,25 +530,14 @@
 
 ## hermes/test_dependency_guard.py
 - class DependencyGuardTest(TestCase)
-  - def setUp()
-  - def stub(body)
-  - def run_guard(mode)
 
 ## hermes/test_verify_pinned_extras.py
 - class VerifyPinnedExtrasTest(TestCase)
-  - def setUp()
-  - def record(extras)
-  - def dist(site, name, version)
-  - def verify(path)
 
 ## hermes/test_webui_agent_guard.py
-- def _module_source()
 - class _Spec()
-  - def __init__(event, command, matcher)
 - class _Stubs()
-  - def __init__()
 - class HavenAgentGuardTest(TestCase)
-  - def setUp()
 
 ## hermes/verify-pinned-extras.py
 - def _marker_applies(marker)
@@ -681,13 +582,8 @@
 - run_backup()
 
 ## openhands/scripts/test-canvas-offline.sh
-- cleanup()
 
 ## openhands/scripts/test-canvas-personas.sh
-- podman_local()
-- cleanup()
-- start_persona()
-- probe()
 
 ## openwebui/build_pipe.py
 - def build()
@@ -754,20 +650,8 @@
   - async def pipe(body, __event_emitter__, **kwargs)
 
 ## openwebui/test_refactor.py
-- def check(name, condition, detail)
-- def cfg(**kw)
-- async def _get(ep)
 - class FakeStream()
-  - def __init__(lines, status)
-  - async def __aenter__()
-  - async def __aexit__(*a)
-  - async def aiter_lines()
-  - async def aread()
 - class FakeClient()
-  - def __init__(stream)
-  - def stream(*a, **k)
-- def sse(text, finish)
-- async def collect(lines, status)
 
 ## persona-apps/files/compose.yml
 - files
@@ -1401,708 +1285,168 @@
 - inv_add()
 
 ## scripts/test-auth-render.sh
-- pass()
-- fail()
-- render()
-- wildcard_block()
-- check_fail_closed()
 
 ## scripts/test-b77-port80-dynamic.sh
-- pass()
-- fail()
-- render_variant()
-- http_probe()
-- wait_ready()
-- start_proxy()
-- check_redir()
 
 ## scripts/test-backup-containers.sh
-- run_helper()
 
 ## scripts/test-backup-mode-timers.sh
-- run_doctor()
-- run_deploy()
-- run_collect()
-- run_backup()
 
 ## scripts/test-backup-system-units.sh
-- cleanup_tmp()
-- skip()
-- has_line()
-- hasnt_regex()
-- run_env_probe()
-- unit_backup_log()
-- run_verify()
 
 ## scripts/test-backup.sh
-- mkwal()
-- run_backup()
-- run_backup_env()
-- log_has()
-- log_lacks()
-- sqlite_log_has()
-- sqlite_log_lacks()
-- docker_log_has()
-- docker_log_lacks()
-- run_safety_restore()
-- run_restore_env()
-- own_counts()
-- own_real()
-- own_restore()
-- event()
-- mkfrepo()
-- frepo_lists()
-- forget_request()
-- run_forget()
-- no_leak()
-- bad_request()
-- forget_cli()
-- run_sched()
-- rt_scratch()
-- rt_result_has()
-- rt_no_secret()
 
 ## scripts/test-bootstrap.sh
-- have()
-- pub_ed25519()
-- priv_ed25519()
-- new_root()
-- run_bootstrap()
-- setup_doctor_migration_root()
-- assert_no_cutoff()
-- run_real_install()
 
 ## scripts/test-canvas-deploy-order.sh
-- first_line()
-- before()
-- scenario()
-- state()
-- wait_state()
-- real()
 
 ## scripts/test-canvas-firewall.py
 - class CanvasFirewallTests(TestCase)
-  - def host_input_boundary(peer, fixture)
 
 ## scripts/test-canvas-recovery.sh
-- wait_for()
-- retry_pending()
-- tried_at_least_twice()
 
 ## scripts/test-check-agent-context.sh
-- greet()
-- fixture_helper()
-- regen_into_repo()
-- commit_if_staged()
-- restore_fresh()
-- run_check()
-- check_case()
-- extra_fn()
 
 ## scripts/test-check-git-remotes.sh
-- pass()
-- fail()
-- mk_repo()
-- run_check()
-- no_leak()
 
 ## scripts/test-check-no-ip-literals.sh
-- quad()
-- new_fixture()
-- run_check()
-- check_case()
-- check_mentions()
-- check_absent()
 
 ## scripts/test-check-no-masked-literals.sh
-- new_fixture()
-- run_check()
-- check_case()
-- check_mentions()
-- check_absent()
-- fingerprint()
-- write_baseline()
 
 ## scripts/test-ci-components.py
 - class SelectionTests(TestCase)
-  - def selected(*paths)
 
 ## scripts/test-ci-parity.sh
-- record()
-- run_runner()
-- new_case()
 
 ## scripts/test-container-upgrade.sh
-- render()
-- start()
 
 ## scripts/test-deploy-build-gate.sh
-- decide()
-- current_sha()
 
 ## scripts/test-deploy-forced-command.sh
-- skip()
-- has_line()
-- hasnt_regex()
-- run()
-- run_split()
 
 ## scripts/test-deploy-host.py
 - class DeploymentTests(TestCase)
-  - def setUp()
-  - def write(path, content)
-  - def git(cwd, *args)
-  - def commit()
-  - def deploy(fail)
-  - def assert_persistent_data()
 
 ## scripts/test-deploy-provenance.sh
-- (no symbols)
 
 ## scripts/test-deploy-trigger.sh
-- has_line()
-- hasnt_regex()
-- run()
-- ssh_called()
-- key_left()
 
 ## scripts/test-deploy-wiring-install.sh
-- admin_code_sha()
-- reset_nss()
-- run_install()
-- reset_state()
-- reset_admin()
-- stack_get()
-- expect_no_identity()
-- refuse_case()
-- net_case()
-- net_run()
-- event()
-- only_admin()
-- verify_run()
 
 ## scripts/test-doctor-agent-repos.sh
-- pass()
-- fail()
-- head_of()
-- inventory()
-- summary_count()
-- run_doctor()
-- expect()
 
 ## scripts/test-doctor-b87-tooling.sh
-- pass()
-- fail()
-- run_fixture()
-- run_doctor()
-- count_kind()
-- failure_count()
-- count_line()
-- run_deploy()
 
 ## scripts/test-doctor-backup-counts.sh
-- pass()
-- fail()
-- summary_count()
-- run_doctor()
-- write_rt()
 
 ## scripts/test-doctor-backup-probe.sh
-- pass()
-- fail()
 
 ## scripts/test-doctor-lease-less.sh
-- pass()
-- fail()
-- summary_count()
-- run_doctor()
 
 ## scripts/test-doctor-personas.sh
-- pass()
-- fail()
-- summary_count()
-- run_doctor()
-- expect()
-- capture()
-- declare_alpha()
-- pk()
-- expect_fail()
-- rd_state()
-- rd_expect()
-- rd_absent()
-- hs_has()
-- hs_lacks()
-- hs_run()
-- hs_warn()
 
 ## scripts/test-doctor-proxy-b77.sh
-- pass()
-- fail()
-- summary_count()
-- run_doctor()
-- write_env_tls()
 
 ## scripts/test-doctor-resolv-conf.sh
-- pass()
-- fail()
-- count_of()
-- run_doctor()
 
 ## scripts/test-doctor-runpod-key.sh
-- pass()
-- fail()
-- write_env()
-- run_doctor()
 
 ## scripts/test-doctor-sandbox-firewall.sh
-- pass()
-- fail()
-- run_parent_apply()
-- count_of()
-- run_doctor()
-- assert_warn()
-- check_skip_flavour()
 
 ## scripts/test-doctor-webui-agent-guard.sh
-- pass()
-- fail()
-- docker()
 
 ## scripts/test-env-pin-migration.sh
-- run_install()
-- env_value()
-- env_value_of_old()
-- write_old_env()
 
 ## scripts/test-git-reason.sh
-- pass()
-- fail()
-- expect_eq()
-- mkrepo()
-- run_sync()
 
 ## scripts/test-haven-env.sh
-- resolve()
-- resolve_rc()
-- fb_resolve()
-- fb_rc()
 
 ## scripts/test-hermes-nonroot-preflight.sh
-- run_check()
-- run_split()
-- pass()
-- fail()
-- root_case()
-- fn_body()
 
 ## scripts/test-install-auth-env-leak.sh
-- seed_stack()
-- run_install()
 
 ## scripts/test-install-health.sh
-- run_install()
-- firewall_sudo()
-- set_stack_tls()
-- have_line()
-- enc_install()
 
 ## scripts/test-install-tailscale-migration.sh
-- run_install()
-- env_value()
-- normalise()
 
 ## scripts/test-persona-app-check.py
-- def route_ip(slot, uid)
-- def bind(source, target, **extra)
-- def hardened(**service)
-- def configs(root, data)
-- def document(services)
-- def committed_definitions()
-- def rendered_config_checks()
-- def main()
 
 ## scripts/test-persona-archive.sh
-- finish()
-- archive()
-- provision()
-- reject()
-- declare_persona()
-- listing()
 
 ## scripts/test-persona-boot-units.sh
-- has()
-- lacks()
-- directives()
 
 ## scripts/test-persona-boot-unlock.sh
-- finish()
-- set_device()
-- keys()
-- boot()
-- run_boot()
-- state()
-- reboot()
-- fail()
-- expect_state()
-- leak()
 
 ## scripts/test-persona-delete.sh
-- finish()
-- keys_mode()
-- del()
-- reject()
-- make_archive()
-- snapshot()
-- links()
-- arm()
 
 ## scripts/test-persona-encrypt.sh
-- finish()
-- set_device()
-- provision()
-- keys()
-- encrypt()
-- raw_policy()
-- expected_policy()
-- reject()
-- declare_persona()
-- listing()
-- listing_files()
-- fixture_persona()
-- no_stage()
-- shape()
-- plain_sums()
 
 ## scripts/test-persona-encryption.sh
-- finish()
-- set_device()
-- provision()
-- keys()
-- raw_policy()
-- raw_key_status()
-- expected_policy()
-- reject()
-- key_id()
 
 ## scripts/test-persona-firewall.py
-- def check(label, condition)
-- def prepare(networks, routes)
-- def installed(bridge)
-- def merge(*states)
-- def remove(state, current)
 
 ## scripts/test-persona-hermes.sh
-- wait_for_webui()
-- verify_mounts()
-- container_id()
 
 ## scripts/test-persona-keys.py
 - class DeviceKey(TestCase)
 - class Wrapping(TestCase)
-  - def setUp()
 - class Names(TestCase)
-- def ioc(direction, number, size)
 - class KernelInterface(TestCase)
 - class TestOnlyOverrides(TestCase)
 - class Store(TestCase)
 - class UnprivilegedCaller(TestCase)
-  - def setUp()
-  - def tearDown()
 - class CryptoErase(TestCase)
-  - def setUp()
-  - def run_erase(*args)
-  - def make_persona(present, record)
 
 ## scripts/test-persona-launcher.sh
-- launch()
-- calls()
-- first_line()
-- route_ip()
 
 ## scripts/test-persona-network.sh
-- launch_http()
-- launch_client()
-- request()
-- deny()
-- same_persona()
-- bridge_of()
-- rules()
 
 ## scripts/test-persona-reown.py
-- def check(label, condition)
-- def fake_lstat(path, *a, **k)
-- def fake_lchown(path, uid, gid)
-- def run(fn, *args, root, docker, rc)
-- def tree(tmp, name)
 
 ## scripts/test-persona-restore.sh
-- finish()
-- archive()
-- provision()
-- reject()
-- declare_persona()
-- listing()
-- restore()
-- refuse()
-- snapshot()
-- now()
-- gone()
-- put_key()
-- size()
 
 ## scripts/test-persona-routes.sh
-- calls()
 
 ## scripts/test-pr-update-train.py
-- def run_script()
-- def job_env()
-- def pr(number, sha, auto, draft, fork, labels)
-- def checks(conclusion, status, app, names)
-- def deploy_run(conclusion, status, run_id)
 - class Harness()
-  - def __init__()
-  - def run(pulls, behind, check_map, update, token, deploy)
-- def writes(calls)
-- def put(number, sha)
-- def label(number)
-- def comment(calls, number)
-- def unlabel(number)
-- def case(name, condition, proc)
-- def static_checks()
-- def behaviour_checks(h)
-- def main()
 
 ## scripts/test-provision-persona.sh
-- provision()
-- reject()
-- snapshot()
-- refuse_new()
-- declare_persona()
-- declare_internet()
-- setup_reject()
-- setup_terminal()
 
 ## scripts/test-prune-conversations.sh
-- skip()
-- case_begin()
-- case_end()
-- new_tree()
-- write_lease()
-- age_dir()
-- run_prune()
-- counter()
-- refusals_of()
 
 ## scripts/test-prune-docker-cache.sh
-- has()
-- cache_only_offenders()
-- run_prune()
-- prune_invocations()
-- service_line()
-- timer_line()
-- run_install()
-- env_value()
 
 ## scripts/test-read-probe.sh
-- skip()
-- run_find_unreadable()
 
 ## scripts/test-rehearsal-helpers.py
-- def check(label, condition)
-- def load(name, path)
-- def fake_load()
-- def load_real()
-- def fake_add(mount, key)
-- def fake_set(path, identifier)
-- def forbidden(*args, **kwargs)
 
 ## scripts/test-rehearsal-userns.sh
-- rc_is()
-- rc_is_one()
-- out_root_message()
-- out_confirm_message()
-- result_is_r1_fail()
-- out_has_production_changed()
-- out_docker_host()
-- out_base_name()
-- rc_not()
-- out_has()
-- out_lacks()
-- err_has()
-- err_lacks()
-- calls_has()
-- calls_lacks()
-- result_is()
-- file_exists()
-- file_absent()
-- mode_is()
-- both()
-- new_world()
-- run_mode()
-- run_harness()
-- negatives()
-- result_of()
-- nothing_left()
-- no_violations()
-- prod_only_listed()
-- every_docker_call_has_host()
-- firewall_helper_in_namespace()
-- firewall_helper_never_prod()
-- no_production_secrets()
-- ascii_only()
-- no_host_details()
-- remap_range_clear()
-- three_ok()
-- twelve_rows()
-- dockerd_in_ns()
-- cgroup_restored()
-- containerd_hidden()
-- mounts_are_private()
-- no_prod_paths()
-- prod_socket_guarded()
-- dockerd_only_in_ns()
-- image_dirs_open()
-- one_network_per_probe()
 
 ## scripts/test-repository-identity.sh
-- (no symbols)
 
 ## scripts/test-reset-passwords.sh
-- fresh_fixture()
-- hermes_config_with_password()
-- hermes_config_without_auth()
-- run_reset()
-- run_reset_tty()
-- _wrap_mutator()
-- _wrap_chown_logger()
-- output_of()
-- env_value()
-- yaml_value()
-- mode_of()
 
 ## scripts/test-same-origin-guard.sh
-- pass()
-- fail()
-- render()
-- block()
-- ok_if()
-- order_ok()
-- free_port()
-- send()
-- refused()
-- passes()
-- redirects()
 
 ## scripts/test-sandbox-firewall.sh
-- have()
-- absent()
-- chain_exists()
-- normalise()
-- new_fixture()
-- run_firewall()
-- rules_of()
-- accept_app_to_sandbox()
-- accept_sandbox_to_app()
-- drop_stack()
-- drop_dest()
-- accept_sandbox_dns()
-- norm_retired_sandbox_to_app()
-- seed_retired_policy()
-- run_firewall_with()
-- written_rules()
-- seed_partial()
-- norm_accept_sandbox_to_app()
-- norm_accept_sandbox_dns()
-- norm_drop_dest()
-- write_normalised_chain()
-- ip_to_int()
-- cidr_matches()
-- tokens_match()
-- first_match()
-- rule_matches()
-- drop_matches()
-- accept_matches()
-- line_of()
 
 ## scripts/test-secret-guard.sh
-- run_guard()
-- assert_block()
-- reset_ctr()
-- integ()
-- extract_function()
-- pass()
-- fail()
-- doc()
-- event()
-- deploy_run()
-- legacy()
 
 ## scripts/test-status-backup-log-env.sh
-- write_layout()
-- run_install()
-- env_value()
 
 ## scripts/test-status-backup-probe.sh
-- (no symbols)
 
 ## scripts/test-sync-agent-repos.sh
-- pass()
-- fail()
-- new_repo()
-- commit_push()
-- advance_remote()
-- run_sync()
-- run_check()
-- inv_rows()
 
 ## scripts/test-tls-caddy-validation.sh
-- pass()
-- fail()
-- assert_envs_in_file()
-- docker()
-- caddy()
-- assert_token_failure()
-- image_for_render()
-- run_order_case()
-- normalized_ca()
-- b77_render_on()
-- b77_block_ok()
-- b77_render_off()
 
 ## scripts/test-tls-check.sh
-- skipped()
-- make_ca()
-- make_leaf()
-- build_leaf()
-- free_port()
-- start_server()
-- stop_server()
-- run_check()
-- assert_exit()
 
 ## scripts/test-tls-dry-run-renewal.sh
-- assert_exit()
 
 ## scripts/test-tls-installer-render.sh
-- pass()
-- fail()
-- render()
-- admin_render()
-- check_named_matcher_placement()
-- expect()
-- reject()
-- try_prepare()
-- site_block()
-- check_redir()
 
 ## scripts/test-uninstall.sh
-- have()
-- have_not()
-- new_root()
-- write_layout()
-- write_full_install()
-- write_data_dirs()
-- write_siblings()
 
 ## scripts/test-userns-base.sh
 
@@ -2245,50 +1589,18 @@
 - def main()
 
 ## status/test_backup_probe.py
-- def ok(msg)
-- def bad(msg)
-- def check(label, got, want)
-- def write(text)
-- def remove()
-- def shape(tile)
-- def ts_hours_ago(hours)
-- def probe_backups_as(uid, gid)
 
 ## status/test_backup_socket.py
 - class BackupSocketTests(TestCase)
-  - def setUp()
-  - def request(path, method)
-  - def write_success(age)
 
 ## status/test_docker_proxy.py
 - class FakeDocker(Thread)
-  - def __init__(path)
-  - def run()
 - class ProxyTests(TestCase)
-  - def setUp()
-  - def send(raw)
-  - def get(target, version, extra)
-  - def assertRefused(out)
 
 ## status/test_hub_urls.py
-- def ok(msg)
-- def bad(msg)
-- def check(label, got, want)
-- def load(tls_enabled, tls_domain)
 - class Server()
-  - def __init__(mod)
-  - def request(method, path, headers)
-  - def close()
 
 ## status/test_pod_probe.py
-- def ok(msg)
-- def bad(msg)
-- def check(label, got, want)
-- def load_app()
-- def set_env(host, key_present)
-- def stub_getaddrinfo(behavior)
-- def shape(tile)
-- def no_leak(label, tile)
 
 ## tests/qualification/ollama.sh
 - cleanup()

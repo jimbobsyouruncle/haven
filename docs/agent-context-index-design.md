@@ -431,6 +431,30 @@ Every tracked README, with the decision for this commit:
 pin and the same 24576 budget, because this commit adds a tracked path. That is
 a mechanical regeneration, not a format change.
 
+## 8. Addendum: test-file normalization in the wrapper (#549)
+
+The sections above describe the design as proposed. The budget has since moved
+to `MAX_BYTES = 49152` in `scripts/generate-agent-context.py`, which runs the
+pinned generator and then normalizes `CODE_INDEX.md`. When it reached 49145
+bytes, test-file helper names were the cheapest content to drop. The rule is:
+
+* **Test files** are paths whose basename is `test-*.sh`, `test-*.py` or
+  `test_*.py`, at any depth. They keep their `## path` heading. Python test
+  files also keep class names. All function, method and case names under them
+  are omitted.
+* **Production files are never normalized this way.** That includes files that
+  only resemble tests (`attest-tool.sh`, `contest.py`, `test_support/util.py`)
+  and production functions named `test_*`. The existing image-pin and
+  `self`/`cls` normalizations are unchanged.
+* The limit stays 49152 and is enforced after normalization; an over-limit map
+  still fails regeneration and the freshness check. The pinned generator and
+  workflow are unchanged. Output is deterministic and rollback is a revert.
+
+Measured on the base tree: `CODE_INDEX.md` 49145 → 36408 bytes (12744 bytes of
+headroom). Savings: shell test files 7262 bytes, Python test files 5475 bytes.
+`scripts/test-check-agent-context.sh` covers the dropped helpers, retained
+production symbols, determinism and the ceiling.
+
 ## Appendix A: candidate recipe (standalone)
 
 Save as `candidate_gen.py` anywhere, then run the four commands below from a

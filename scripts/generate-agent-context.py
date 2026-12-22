@@ -49,19 +49,19 @@ def main():
 
     original = index.read_text(encoding="utf-8")
     content = reference.sub(strip_pin, original)
-    # Keep shell fixtures and their specific helpers indexed. Omit common
-    # assertion, logging and cleanup names to leave room for production symbols.
-    fixture = re.compile(r"^## scripts/test-[^\n]+\.sh\n(?:- [^\n]*\n)+", re.MULTILINE)
-    boilerplate = re.compile(r"^- (?:ok|bad|cleanup|assert|die|warn|log|check)\(\)\n", re.MULTILINE)
-    content = fixture.sub(lambda match: boilerplate.sub("", match[0]), content)
-    # Keep Python test files, classes and helpers indexed. Omit individual
-    # test case names; they are easy to find in the file and crowd the budget.
-    pytest_file = re.compile(
+    # Test files keep their heading (and, for Python, class names) but drop
+    # every helper and case name: they are easy to find in the file and crowd
+    # the budget (#549). Production files are never touched; only paths whose
+    # basename is test-*.sh, test-*.py or test_*.py are normalized.
+    shell_test = re.compile(
+        r"^## (?:[^\n]*/)?test-[^/\n]*\.sh\n(?:- [^\n]*\n)+", re.MULTILINE)
+    content = shell_test.sub(lambda match: match[0].partition("\n")[0] + "\n", content)
+    python_test = re.compile(
         r"^## (?:[^\n]*/)?(?:test_[^/\n]*|test-[^/\n]*)\.py\n(?:[ ]*- [^\n]*\n)+",
         re.MULTILINE,
     )
-    test_case = re.compile(r"^[ ]*- (?:async )?def test_[^\n]*\n", re.MULTILINE)
-    content = pytest_file.sub(lambda match: test_case.sub("", match[0]), content)
+    python_function = re.compile(r"^[ ]*- (?:async )?def [^\n]*\n", re.MULTILINE)
+    content = python_test.sub(lambda match: python_function.sub("", match[0]), content)
     # Drop the implicit self/cls parameter from method signatures. The class
     # heading above each method already says what it belongs to.
     method = re.compile(r"^([ ]*- (?:async )?def [^\s(]+\()(?:self|cls)(?:, |(?=\)))", re.MULTILINE)

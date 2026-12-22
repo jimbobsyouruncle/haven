@@ -109,6 +109,14 @@ def test_shape(value):
     return bool(value)
 EOF
 
+# Test-file helpers are dropped (#549); similarly named production files are not.
+mkdir -p "$TMP_REPO/sub/test_support" "$TMP_REPO/lib"
+printf '#!/usr/bin/env bash\nnested_helper() {\n  true\n}\n' > "$TMP_REPO/sub/test-nested.sh"
+printf 'class NestedTests:\n    def nested_py_helper(self):\n        pass\n\ndef module_py_helper():\n    pass\n' > "$TMP_REPO/sub/test_nested.py"
+printf '#!/usr/bin/env bash\nattest_helper() {\n  true\n}\n' > "$TMP_REPO/lib/attest-tool.sh"
+printf 'def support_helper():\n    pass\n' > "$TMP_REPO/sub/test_support/util.py"
+printf 'def contest_helper():\n    pass\n' > "$TMP_REPO/lib/contest.py"
+
 git -C "$TMP_REPO" init -q
 git -C "$TMP_REPO" config user.name "fixture"
 git -C "$TMP_REPO" config user.email "fixture@example.com"
@@ -206,23 +214,44 @@ if ! grep -Fxq -- "- FROM --platform=\$BUILDPLATFORM registry.example:5000/libra
 fi
 
 if ! grep -Fxq '## scripts/test-fixture.sh' "$TMP_REPO/CODE_INDEX.md" ||
-   ! grep -Fxq -- '- fixture_helper()' "$TMP_REPO/CODE_INDEX.md" ||
+   grep -Fxq -- '- fixture_helper()' "$TMP_REPO/CODE_INDEX.md" ||
    grep -Fxq -- '- check()' "$TMP_REPO/CODE_INDEX.md" ||
    ! grep -Fxq -- '- greet()' "$TMP_REPO/CODE_INDEX.md"; then
-  echo "FAIL: fixture paths and production symbols must remain discoverable"
+  echo "FAIL: shell test helpers must be dropped and production symbols kept"
   exit 1
 fi
 
-# Python test files keep their path, classes and helpers; individual test
-# case names are omitted. Non-test modules keep every symbol. Methods are
-# listed without the implicit self/cls parameter.
+# Nested test paths are normalized too; production lookalikes are not.
+if ! grep -Fxq '## sub/test-nested.sh' "$TMP_REPO/CODE_INDEX.md" ||
+   ! grep -Fxq '## sub/test_nested.py' "$TMP_REPO/CODE_INDEX.md" ||
+   ! grep -Fq -- '- class NestedTests' "$TMP_REPO/CODE_INDEX.md" ||
+   grep -Fq -- 'nested_helper' "$TMP_REPO/CODE_INDEX.md" ||
+   grep -Fq -- 'nested_py_helper' "$TMP_REPO/CODE_INDEX.md" ||
+   grep -Fq -- 'module_py_helper' "$TMP_REPO/CODE_INDEX.md" ||
+   ! grep -Fxq -- '- attest_helper()' "$TMP_REPO/CODE_INDEX.md" ||
+   ! grep -Fq -- 'def support_helper(' "$TMP_REPO/CODE_INDEX.md" ||
+   ! grep -Fq -- 'def contest_helper(' "$TMP_REPO/CODE_INDEX.md"; then
+  echo "FAIL: nested test files must drop helpers; production lookalikes stay indexed"
+  exit 1
+fi
+
+# Output is deterministic: a second generation is byte-identical.
+mkdir -p "$TMP_DIR/again"
+python3 "$SCRIPT_DIR/generate-agent-context.py" "$GENERATOR" --root "$TMP_REPO" --output-dir "$TMP_DIR/again" >/dev/null
+if ! cmp -s "$TMP_DIR/again/CODE_INDEX.md" "$TMP_REPO/CODE_INDEX.md" ||
+   ! cmp -s "$TMP_DIR/again/REPO_MAP.md" "$TMP_REPO/REPO_MAP.md"; then
+  echo "FAIL: regeneration is not deterministic"
+  exit 1
+fi
+
+# Python test files keep their path and classes; helper and test case names
+# are omitted. Non-test modules keep every symbol.
 if ! grep -Fxq '## test_module.py' "$TMP_REPO/CODE_INDEX.md" ||
    ! grep -Fq -- '- class ModuleTests(TestCase)' "$TMP_REPO/CODE_INDEX.md" ||
-   ! grep -Fq -- '- def fixture_setup()' "$TMP_REPO/CODE_INDEX.md" ||
-   grep -Fq -- 'def fixture_setup(self' "$TMP_REPO/CODE_INDEX.md" ||
+   grep -Fq -- 'fixture_setup' "$TMP_REPO/CODE_INDEX.md" ||
    grep -Fq -- '- def test_add(' "$TMP_REPO/CODE_INDEX.md" ||
    ! grep -Fq -- '- def test_shape(value)' "$TMP_REPO/CODE_INDEX.md"; then
-  echo "FAIL: Python test files must keep classes and helpers, and modules every symbol"
+  echo "FAIL: Python test files must keep classes only, and modules every symbol"
   exit 1
 fi
 
