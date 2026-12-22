@@ -738,11 +738,24 @@ migration.
 **Cannot reach the page from another device**
 
 ```bash
-curl -fsS http://localhost:3000/health       # works locally?
+curl -fsS http://127.0.0.1:3000/health       # works locally? (3000 is loopback-only)
 tailscale ip -4                              # use THIS address from elsewhere
 ```
 
 If it works locally but not remotely, the other device is not on your tailnet.
+
+**Caddy is down and the chat site will not open**
+
+Port `3000` is published on `127.0.0.1` only, so `http://<pi>:3000` no longer works from
+other devices. Open an SSH tunnel from your own machine instead, then browse locally:
+
+```bash
+ssh -L 3000:127.0.0.1:3000 <user>@<pi>
+# then open http://localhost:3000
+```
+
+Hermes (`8501`) is loopback-only the same way (`ssh -L 8501:127.0.0.1:8501 <user>@<pi>`);
+its gateway API port `8642` is not published.
 
 **Logged out after a deploy**
 

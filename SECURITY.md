@@ -149,7 +149,7 @@ later phase.
 
 | Gap | Detail |
 |---|---|
-| Hermes ports bind all interfaces | `HERMES_PORT` (default `8501`) and `HERMES_API_PORT` (default `8642`) are published on `0.0.0.0`. |
+| Hermes ports bind all interfaces | **Fixed.** `HERMES_PORT` (default `8501`) is published on `127.0.0.1` only and the gateway API port `8642` is not published; the LAN and tailnet reach Hermes through Caddy. `scripts/test-compose-ports.py` fails if any service other than the proxy (80, 443) publishes on a non-loopback address. |
 | Hermes mounts the data directory read-write | `${HAVEN_DATA_DIR}/hermes_data` is writable at `/root/.hermes`. With the default layout that directory is inside the deployment directory. |
 | Hermes runs as root | **Fixed in the image**; active on a host once `HAVEN_UID` is set. `hermes/Dockerfile` now creates a dedicated `hermes` group/user and adds `USER ${HAVEN_UID}:${HAVEN_GID}` (default `10001`), and the compose overlay passes the ids through and pins `no-new-privileges`. A host keeps the legacy uid 0 until the account migration sets `HAVEN_UID` in `.env`. Verbatim proof: the `hermes-nonroot-smoke` CI job builds the image as `10001` and runs it there. That job runs on every pull request that can change the image (its `changes` job diffs the PR base for `hermes/` and the workflow), and unconditionally on the weekly schedule and manual dispatch. |
 | OpenHands sandbox ports publish on all interfaces | **Fixed** by `scripts/sandbox-firewall.sh`: a tagged rule set in `DOCKER-USER` closes ports on `docker0` to the LAN and keeps anything on it off the stack's Docker networks, with one named ACCEPT exception: a port-scoped sandbox-to-resolver ACCEPT on UDP/TCP 53 that sits above the CIDR DROPs. The app control-path ACCEPTs went with the retired runtime (ADR-0012). See [Sandbox port containment](#sandbox-port-containment) below. |
@@ -729,7 +729,7 @@ Access control is by source address only. That stops the internet; it does not s
 | Slow render during an outage | Probes run in parallel via a thread pool — measured 20s → 5s under total failure |
 | One failing probe breaking the page | Every probe is individually wrapped; failures degrade to a single visible row |
 | Render exception returning a blank 500 | The exception is displayed (redacted) instead — a status page that goes silent when things break is worse than useless |
-| Proxy misconfiguration locking you out | Open WebUI remains directly reachable on `:3000`; `install.sh` treats proxy failure as a warning, not a fatal error |
+| Proxy misconfiguration locking you out | Open WebUI remains reachable on `127.0.0.1:3000` from the Pi itself (SSH tunnel: `ssh -L 3000:127.0.0.1:3000 <user>@<pi>`, then `http://localhost:3000`); it is no longer reachable on `:3000` from the LAN or tailnet; `install.sh` treats proxy failure as a warning, not a fatal error |
 
 ## Diagnostic collection
 

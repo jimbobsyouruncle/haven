@@ -28,8 +28,9 @@ services:
     # and then execs the WebUI. Keeping the start command in exactly one place
     # is what validate.yml and the smoke job assert against hermes/Dockerfile.
     ports:
-      - "${HERMES_PORT:-8501}:8501"
-      - "${HERMES_API_PORT:-8642}:8642"
+      # Loopback only (install/doctor probes); Caddy reaches hermes:8501 by
+      # service name. The gateway API port 8642 is deliberately not published.
+      - "127.0.0.1:${HERMES_PORT:-8501}:8501"
     volumes:
       - type: bind
         source: ${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/hermes_data

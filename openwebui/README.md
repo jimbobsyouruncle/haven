@@ -57,7 +57,7 @@ means nothing to configure.
 
 ## The admin login
 
-The Open WebUI admin account is the login for `http://<pi>:3000`. To change its
+The Open WebUI admin account is the login for the chat site (`http://<pi>/` through Caddy; `http://localhost:3000` over an SSH tunnel, since `3000` is bound to `127.0.0.1` only). To change its
 password, run [`../scripts/reset-passwords.sh`](../scripts/reset-passwords.sh)
 on the host: it resets the EXISTING admin row in-container through the app's own
 `open_webui.utils.auth.get_password_hash`, never creates, deletes, promotes or
