@@ -111,13 +111,18 @@
 #                  every Open WebUI / Chroma database under webui_data and every
 #                  Hermes SQLite database under hermes_data (state.db, kanban.db,
 #                  cron/*.db, per-profile state across profiles/*).
-#   - files/       Uploads, non-DB vector data, and the WHOLE durable
-#                  hermes_data tree minus rebuildable/volatile content (see the
-#                  HERMES_EXCLUDES array). Captured by exclusion, not by an
-#                  allow-list, so new durable state is never silently missed.
+#   - files/       Uploads, the rest of webui_data (minus model caches and the
+#                  legacy caddy tree), and the WHOLE durable hermes_data tree
+#                  minus rebuildable/volatile content (see the HERMES_EXCLUDES
+#                  array). Captured by exclusion, not by an allow-list, so new
+#                  durable state is never silently missed. Inside a Hermes
+#                  workspace only rebuildable content and live SQLite files are
+#                  left out. Non-SQLite files named *.db are copied as plain files.
 #   - hermes/      Durable ~/.hermes state (caches/runtimes excluded)
 #   - host/        Compose files, scripts, Caddyfile, model list, metadata
-#   - env/         Your .env configuration
+#   - env/         Your .env configuration; stack.env (API keys, 0600) when it is
+#                  a separate file; personas/<name>.env declarations. Nothing
+#                  else under /etc/haven is read -- never persona-keys/ (ADR-0011).
 #
 # WHAT DOES NOT:
 #   - ollama_data/ -- model weights, tens of GB, freely re-downloadable.
@@ -188,6 +193,11 @@ COMPOSE=(docker compose -p haven --env-file "$HAVEN_STACK_ENV_FILE"
          --project-directory "$HAVEN_APP_DIR"
          -f "$HAVEN_APP_DIR/docker-compose.yml"
          -f "$HAVEN_APP_DIR/hermes/docker-compose.hermes.yml")
+
+# Persona declarations (root-owned, one <name>.env per persona). Only this
+# directory is read from /etc/haven. The key store beside it
+# (/etc/haven/persona-keys, ADR-0011) is never read, listed or staged.
+PERSONA_DECLARATIONS="${HAVEN_PERSONA_DECLARATIONS:-/etc/haven/personas}"
 
 # Container names (not compose service names) that write durable state.
 APP_CONTAINERS=(open-webui hermes-agent)
@@ -502,6 +512,7 @@ cleanup() {
   local rc=$?
   unpause_webui || rc=1
   restart_stopped
+  rm -rf -- "${STAGING_DIR}.qcheck" 2>/dev/null || true
   if [[ "$RUN_PHASE" == "both" ]] && [[ -d "$STAGING_DIR" ]]; then
     rm -rf "$STAGING_DIR" 2>/dev/null || true
   fi
@@ -930,9 +941,16 @@ fi
 # discover_databases below), never copied while in use.
 # ---------------------------------------------------------------------------
 HERMES_DATA="${HAVEN_DATA_DIR}/hermes_data"
-WEBUI_DB_PATHS=(
-  "${HAVEN_DATA_DIR}/webui_data/webui.db"
-  "${HAVEN_DATA_DIR}/webui_data/vector_db/chroma.sqlite3"
+WEBUI_DATA="${HAVEN_DATA_DIR}/webui_data"
+# Live SQLite files and their sidecars. They are captured as consistent
+# snapshots by the database step, never copied by rsync. Sidecars are matched
+# with their database suffix, so an ordinary file such as "notes-journal" is
+# not mistaken for one.
+SQLITE_LIVE_PATTERNS=(
+  '*.db' '*.sqlite' '*.sqlite3'
+  '*.db-wal' '*.db-shm' '*.db-journal'
+  '*.sqlite-wal' '*.sqlite-shm' '*.sqlite-journal'
+  '*.sqlite3-wal' '*.sqlite3-shm' '*.sqlite3-journal'
 )
 HERMES_EXCLUDES=(
   'tools/' 'hermes-agent/' 'installs/' 'cache/' 'image_cache/' 'audio_cache/'
@@ -940,17 +958,39 @@ HERMES_EXCLUDES=(
   'runtime/' 'sandboxes/' 'terminal-sessions/' 'profiles/*/home/'
   # Backups are never captured into backups (self-recursion). Deliberately a
   # BARE name, so hermes_prune_names prunes every directory named exactly
-  # "backups" under hermes_data.
+  # "backups" under hermes_data -- except inside a workspace (below).
   'backups/'
   '*.pyc' '*.log' '*.lock' '*.pid' '*.sock'
   'models_dev_cache.json' 'models_dev_cache.etag' 'provider_models_cache.json'
   '*.db' '*.sqlite' '*.sqlite3' '*-wal' '*-shm' '*-journal'
 )
+# Workspaces hold the user's own projects, so the list above does NOT apply
+# inside them: a project may legitimately own a tools/, logs/, backups/ or
+# .git/ directory, a Cargo.lock or a *.log file. Only rebuildable content
+# (below) and live SQLite files are left out of a workspace.
+HERMES_WORKSPACES=('workspace' 'profiles/*/workspace')
+WORKSPACE_REBUILDABLE=('node_modules/' 'venv/' '.venv/' '__pycache__/' '.cache/' '*.pyc' '*.sock')
+# webui_data is captured by exclusion too. uploads/ keeps its own plain copy
+# (user file names are not restricted), and the legacy webui_data/caddy tree
+# and re-downloadable model caches are left out.
+WEBUI_EXCLUDES=('/uploads/' '/caddy/' '/cache/' '/models/' '__pycache__/' '*.pyc' '*.sock')
 
-# rsync arguments for the list above (null-separated for mapfile).
+# rsync arguments for the lists above (null-separated for mapfile). rsync takes
+# the FIRST matching rule, so the workspace rules come before the general list.
 hermes_rsync_excludes() {
-  local x
+  local x w
+  for w in "${HERMES_WORKSPACES[@]}"; do
+    for x in "${WORKSPACE_REBUILDABLE[@]}" "${SQLITE_LIVE_PATTERNS[@]}"; do
+      printf '%s\0' "--exclude=/${w}/${x}" "--exclude=/${w}/**/${x}"
+    done
+  done
+  for w in "${HERMES_WORKSPACES[@]}"; do printf '%s\0' "--include=/${w}/***"; done
   for x in "${HERMES_EXCLUDES[@]}"; do printf '%s\0' "--exclude=${x}"; done
+}
+
+webui_rsync_excludes() {
+  local x
+  for x in "${WEBUI_EXCLUDES[@]}" "${SQLITE_LIVE_PATTERNS[@]}"; do printf '%s\0' "--exclude=${x}"; done
 }
 
 # Bare directory names to prune during discovery -- derived from the SAME list
@@ -969,6 +1009,7 @@ hermes_prune_names() {
 # Directory entries that carry a '/', e.g. 'profiles/*/home/'. Emitted for use
 # as -path predicates, so per-profile home is pruned by its PATH pattern -- NOT
 # by a bare -name home, which would wrongly prune every directory named home.
+# The workspace roots are pruned here too: they get their own traversal.
 hermes_prune_paths() {
   local x pat
   for x in "${HERMES_EXCLUDES[@]}"; do
@@ -976,6 +1017,9 @@ hermes_prune_paths() {
     pat="${x%/}"
     [[ "$pat" == */* ]] || continue
     printf '%s\0' "$pat"
+  done
+  for pat in "${HERMES_WORKSPACES[@]}"; do
+    [[ "$pat" == */* ]] && printf '%s\0' "$pat"
   done
 }
 
@@ -1050,9 +1094,16 @@ snapshot_one_db() {
 # problem: it is counted, makes the run INCOMPLETE, and is reported.
 discover_databases() {
   DISCOVERED_DBS=()
-  local prune=() p args=() first=1
+  local prune=() p args=() first=1 db root
   local err_file="${STAGING_DIR}/.discovery.errors"
+  local webui_err="${STAGING_DIR}/.discovery.webui.errors"
+  local -a db_names=() rebuild=() workspaces=()
   : > "$err_file" 2>/dev/null || true
+  : > "$webui_err" 2>/dev/null || true
+  for p in '*.db' '*.sqlite' '*.sqlite3'; do
+    (( ${#db_names[@]} )) && db_names+=(-o)
+    db_names+=(-name "$p")
+  done
 
   if [[ -d "$HERMES_DATA" ]]; then
     while IFS= read -r -d '' p; do
@@ -1066,38 +1117,97 @@ discover_databases() {
       prune+=( \( "${args[@]}" \) )
       first=0
     done < <(hermes_prune_paths)
+    (( first )) || prune+=(-o)
+    prune+=(-path "${HERMES_DATA}/workspace")
     while IFS= read -r -d '' db; do
       DISCOVERED_DBS+=("$db")
     done < <(find "$HERMES_DATA" \( "${prune[@]}" \) -prune -o \
-               -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print0 \
+               -type f \( "${db_names[@]}" \) -print0 \
                2>>"$err_file" || true)
+
+    # Workspaces: only rebuildable directories are skipped, the same set the
+    # file copy leaves out (hermes_rsync_excludes), so both traversals agree.
+    first=1
+    for p in "${WORKSPACE_REBUILDABLE[@]}"; do
+      [[ "$p" == */ ]] || continue
+      (( first )) || rebuild+=(-o)
+      rebuild+=(-name "${p%/}")
+      first=0
+    done
+    [[ -d "${HERMES_DATA}/workspace" && ! -L "${HERMES_DATA}/workspace" ]] &&
+      workspaces+=("${HERMES_DATA}/workspace")
+    if [[ -d "${HERMES_DATA}/profiles" && ! -L "${HERMES_DATA}/profiles" ]]; then
+      while IFS= read -r -d '' root; do
+        workspaces+=("$root")
+      done < <(find "${HERMES_DATA}/profiles" -mindepth 2 -maxdepth 2 -type d -name workspace -print0 \
+                 2>>"$err_file" || true)
+    fi
+    for root in "${workspaces[@]}"; do
+      while IFS= read -r -d '' db; do
+        DISCOVERED_DBS+=("$db")
+      done < <(find "$root" \( "${rebuild[@]}" \) -type d -prune -o \
+                 -type f \( "${db_names[@]}" \) -print0 \
+                 2>>"$err_file" || true)
+    done
   elif [[ -e "$HERMES_DATA" ]]; then
     printf 'hermes_data exists but is not a readable directory\n' >> "$err_file"
   fi
 
-  local extra
-  for extra in "${WEBUI_DB_PATHS[@]}"; do
-    [[ -f "$extra" ]] && DISCOVERED_DBS+=("$extra")
-  done
+  # webui_data: webui.db, vector_db/chroma.sqlite3 and any other SQLite file,
+  # skipping the same trees the file copy leaves out.
+  if [[ -d "$WEBUI_DATA" ]]; then
+    local wprune=() wfirst=1
+    for p in "${WEBUI_EXCLUDES[@]}"; do
+      [[ "$p" == */ ]] || continue
+      (( wfirst )) || wprune+=(-o)
+      if [[ "$p" == /* ]]; then
+        wprune+=(-path "${WEBUI_DATA}${p%/}")
+      else
+        wprune+=(-name "${p%/}")
+      fi
+      wfirst=0
+    done
+    while IFS= read -r -d '' db; do
+      DISCOVERED_DBS+=("$db")
+    done < <(find "$WEBUI_DATA" \( "${wprune[@]}" \) -prune -o \
+               -type f \( "${db_names[@]}" \) -print0 \
+               2>>"$webui_err" || true)
+  fi
 
   if [[ -s "$err_file" ]]; then
     event "hermes_data_unreadable" "count=1"
     mark_incomplete "hermes_data_unreadable"
     warn "Some durable-state entries could not be read; this run is INCOMPLETE."
   fi
-  rm -f "$err_file" 2>/dev/null || true
+  if [[ -s "$webui_err" ]]; then
+    event "webui_data_unreadable" "count=1"
+    mark_incomplete "webui_data_unreadable"
+    warn "Some webui_data entries could not be read; this run is INCOMPLETE."
+  fi
+  rm -f "$err_file" "$webui_err" 2>/dev/null || true
   return 0
 }
 
 DB_COUNT=0
 DB_FAILED=0
 DB_NONSQLITE=0
+DB_PLAIN_FAILED=0
 DB_REJECTED=0
 FAILED_DBS=()
 NONSQLITE_DBS=()
 
 # Paths are staged RELATIVE TO THE REPO (e.g. databases/webui_data/webui.db).
 # restore.sh relies on this layout.
+# Copy a validated, regular, non-symlink file into files/ at its repo-relative
+# path -- where rsync would have put it had its name not matched a database
+# pattern. The caller has already run valid_rel_path and classify_db_file.
+copy_plain_file() {  # <abs path> <repo-relative path>
+  local dest="${STAGING_DIR}/files/$2"
+  [[ -f "$1" && ! -L "$1" ]] || return 1
+  mkdir -p -- "$(dirname -- "$dest")" || return 1
+  cp --no-dereference --preserve=mode,timestamps -- "$1" "$dest" 2>/dev/null
+}
+
 discover_databases
 if (( ${#DISCOVERED_DBS[@]} > 0 )); then
   [[ "$MODE" == "dryrun" ]] || log "Found ${#DISCOVERED_DBS[@]} database file(s) to snapshot."
@@ -1111,7 +1221,14 @@ for db in "${DISCOVERED_DBS[@]}"; do
     1) DB_FAILED=$(( DB_FAILED + 1 )); FAILED_DBS+=("$db")
        warn "Could not capture ${SNAPSHOT_REL} via SQLite." ;;
     2) DB_NONSQLITE=$(( DB_NONSQLITE + 1 )); NONSQLITE_DBS+=("$SNAPSHOT_REL")
-       warn "${SNAPSHOT_REL} is not a SQLite database (header); skipping its snapshot." ;;
+       # Not SQLite by its header, so there is nothing to snapshot. The file
+       # was left out of the rsync (by name), so copy it as a plain file.
+       if copy_plain_file "$db" "$SNAPSHOT_REL"; then
+         warn "${SNAPSHOT_REL} is not a SQLite database (header); copied as a plain file."
+       else
+         DB_PLAIN_FAILED=$(( DB_PLAIN_FAILED + 1 ))
+         warn "${SNAPSHOT_REL} is not a SQLite database (header) and could not be copied."
+       fi ;;
     3) DB_REJECTED=$(( DB_REJECTED + 1 ))
        # Count only. The raw name is attacker-controlled and is NEVER logged.
        warn "A discovered path failed the name allow-list; skipping it." ;;
@@ -1120,6 +1237,10 @@ done
 if (( DB_REJECTED > 0 )); then
   event "db_path_rejected" "count=${DB_REJECTED}"
   mark_incomplete "db_path_rejected"
+fi
+if (( DB_PLAIN_FAILED > 0 )); then
+  event "plain_db_copy_failed" "count=${DB_PLAIN_FAILED}"
+  mark_incomplete "plain_db_copy_failed"
 fi
 
 # --- Allow-list durable non-database state ---------------------------------
@@ -1144,15 +1265,18 @@ if [[ -d "${HAVEN_DATA_DIR}/webui_data/uploads" ]]; then
   rsync_classify "$rc" "Open WebUI uploads" "webui_uploads"
 fi
 
-if [[ -d "${HAVEN_DATA_DIR}/webui_data/vector_db" ]]; then
-  mkdir -p "${STAGING_DIR}/files/webui_data/vector_db"
+# The rest of webui_data is captured by exclusion, so new durable state is never
+# silently missed. Left out: uploads/ (copied above), re-downloadable model
+# caches, the legacy webui_data/caddy tree, and live SQLite files (the database
+# step snapshots those).
+if [[ -d "$WEBUI_DATA" ]]; then
+  mkdir -p "${STAGING_DIR}/files/webui_data"
+  mapfile -d '' -t WEBUI_RSYNC_EXCL < <(webui_rsync_excludes)
   rc=0
-  rsync -a \
-    --exclude='*.db' --exclude='*.sqlite' --exclude='*.sqlite3' \
-    --exclude='*.db-wal' --exclude='*.db-shm' --exclude='*.db-journal' \
-    --exclude='*-wal' --exclude='*-shm' \
-    "${HAVEN_DATA_DIR}/webui_data/vector_db/" "${STAGING_DIR}/files/webui_data/vector_db/" 2>/dev/null || rc=$?
-  rsync_classify "$rc" "Open WebUI vector data" "webui_vector_db"
+  rsync -a "${WEBUI_RSYNC_EXCL[@]}" \
+    "${WEBUI_DATA}/" "${STAGING_DIR}/files/webui_data/" 2>/dev/null || rc=$?
+  rsync_classify "$rc" "Open WebUI data" "webui_data"
+  unset WEBUI_RSYNC_EXCL
 fi
 
 # Durable hermes_data: capture the WHOLE tree by exclusion (see HERMES_EXCLUDES).
@@ -1210,6 +1334,87 @@ if [[ -e "$identity_record" || -L "$identity_record" ]]; then
     rm -f -- "$identity_copy"
     mark_incomplete "persona_identities_incomplete"
   fi
+fi
+
+# Persona declarations (/etc/haven/personas/*.env) are staged under env/personas
+# and nothing else under /etc/haven is read: above all not persona-keys/ (ADR-0011).
+# Only a fixed-name glob of that one directory is opened, never a listing of
+# /etc/haven, and names must pass persona_valid_name before they are used.
+# The name validator is loaded only when a declaration or persona storage exists.
+need_persona_lib() {
+  declare -F persona_valid_name >/dev/null && return 0
+  # shellcheck source=scripts/lib/persona-reservations.sh
+  source "${HAVEN_LIB_DIR}/persona-reservations.sh"
+}
+local decl_state=absent decl_count=0 decl_file decl_name
+local -a decl_names=()
+if [[ -e "$PERSONA_DECLARATIONS" || -L "$PERSONA_DECLARATIONS" ]]; then
+  decl_state=complete
+  if [[ -d "$PERSONA_DECLARATIONS" && ! -L "$PERSONA_DECLARATIONS" ]]; then
+    for decl_file in "$PERSONA_DECLARATIONS"/*.env; do
+      [[ -e "$decl_file" || -L "$decl_file" ]] || continue
+      decl_name="${decl_file##*/}"; decl_name="${decl_name%.env}"
+      need_persona_lib
+      if ! persona_valid_name "$decl_name" || [[ "$decl_name" == canvas ]]; then
+        decl_state=incomplete
+        continue
+      fi
+      decl_names+=("$decl_name")
+      decl_count=$(( decl_count + 1 ))
+      if [[ -f "$decl_file" && ! -L "$decl_file" ]] &&
+         mkdir -p -- "$STAGING_DIR/env/personas" &&
+         (umask 077; install -m 0600 -- "$decl_file" "$STAGING_DIR/env/personas/$decl_name.env") 2>/dev/null; then
+        :
+      else
+        rm -f -- "$STAGING_DIR/env/personas/$decl_name.env"
+        decl_state=incomplete
+      fi
+    done
+  else
+    decl_state=incomplete
+  fi
+  if [[ "$decl_state" == incomplete ]]; then
+    mark_incomplete "persona_declarations_incomplete"
+    event "persona_declarations" "status=incomplete" "count=${decl_count}"
+  fi
+fi
+
+# A reservation record that is missing while a persona is declared, or while
+# persona storage exists, would leave a snapshot that cannot restore ownership.
+if [[ "$identity_capture" == absent ]]; then
+  data_dir_personas=0
+  for _pd in "$HAVEN_DATA_DIR"/*_data; do
+    [[ -d "$_pd" ]] || continue
+    _pn="${_pd##*/}"; _pn="${_pn%_data}"
+    case "$_pn" in hermes|webui|ollama|canvas|backup|deploy) continue ;; esac
+    need_persona_lib
+    persona_valid_name "$_pn" && [[ "$_pn" != canvas ]] && data_dir_personas=$(( data_dir_personas + 1 ))
+  done
+  unset _pd _pn
+  if (( decl_count > 0 || data_dir_personas > 0 )); then
+    identity_capture=incomplete
+    mark_incomplete "persona_identities_missing"
+    event "persona_identities_missing" "declared=${decl_count}" "data_dirs=${data_dir_personas}"
+    warn "Persona declarations or storage exist but the identity reservation record is missing."
+  fi
+  unset data_dir_personas
+fi
+# Each declared persona needs its storage and a reservation.
+local decl_no_data=0 decl_no_reservation=0
+for decl_name in "${decl_names[@]}"; do
+  [[ -d "$HAVEN_DATA_DIR/${decl_name}_data" && ! -L "$HAVEN_DATA_DIR/${decl_name}_data" ]] ||
+    decl_no_data=$(( decl_no_data + 1 ))
+  if [[ "$identity_capture" == complete ]] && ! grep -q -- "^${decl_name}:" "$identity_copy"; then
+    decl_no_reservation=$(( decl_no_reservation + 1 ))
+  fi
+done
+if (( decl_no_data > 0 )); then
+  mark_incomplete "persona_declared_no_data"
+  event "persona_declared_no_data" "count=${decl_no_data}"
+fi
+if (( decl_no_reservation > 0 )); then
+  mark_incomplete "persona_declared_no_reservation"
+  event "persona_declared_no_reservation" "count=${decl_no_reservation}"
 fi
 
 local canvas_state=absent canvas_ids=none canvas_owner canvas_key canvas_path
@@ -1278,7 +1483,10 @@ local persona_state persona_state_out persona_skipped=""
 if [[ "$identity_capture" == incomplete ]]; then
   persona_capture=incomplete
 elif [[ "$identity_capture" == complete ]]; then
-  if (( EXTERNAL_CONTROL )) && [[ -f "$CONTROL_RUN_DIR/persona-paused" && ! -L "$CONTROL_RUN_DIR/persona-paused" ]]; then
+  # "paused" only when the root helper recorded a pause with no failure: a
+  # failed pause or container listing leaves persona-pause-failed (#560).
+  if (( EXTERNAL_CONTROL )) && [[ -f "$CONTROL_RUN_DIR/persona-paused" && ! -L "$CONTROL_RUN_DIR/persona-paused" &&
+        ! -e "$CONTROL_RUN_DIR/persona-pause-failed" && ! -L "$CONTROL_RUN_DIR/persona-pause-failed" ]]; then
     persona_consistency=paused
   fi
   while IFS=: read -r persona_name persona_uid persona_gid; do
@@ -1332,6 +1540,57 @@ if [[ "$persona_capture" == incomplete ]]; then
 fi
 [[ "$persona_capture" == absent ]] ||
   event "persona_capture" "status=$persona_capture" "personas=${persona_list:-none}" "consistency=$persona_consistency" "skipped=${persona_skipped:-none}"
+
+# Persona and Canvas databases are checked in staging (the weekly restore test
+# does not read persona data). A copy is checked, never the staged file itself,
+# so the staged WAL is left as captured. A failure under a projects/ tree is an
+# event only: a user project may hold a deliberately broken fixture.
+check_staged_databases() {
+  local root f head16 rel sfx qdir="${STAGING_DIR}.qcheck" res
+  local checked=0 bad=0 bad_projects=0 unverifiable=0
+  [[ "$MODE" != dryrun ]] || return 0
+  for root in "$STAGING_DIR/files/personas" "$STAGING_DIR/files/canvas_data"; do
+    [[ -d "$root" ]] || continue
+    while IFS= read -r -d '' f; do
+      head16="$(od -An -v -tx1 -N16 -- "$f" 2>/dev/null)" || continue
+      head16="${head16//[[:space:]]/}"
+      [[ "$head16" == "$SQLITE_MAGIC" ]] || continue
+      if ! command -v sqlite3 >/dev/null 2>&1; then
+        unverifiable=1
+        break 2
+      fi
+      checked=$(( checked + 1 ))
+      rel="/${f#"$STAGING_DIR/files/"}"
+      rm -rf -- "$qdir"
+      mkdir -m 0700 -- "$qdir" || { unverifiable=1; break 2; }
+      res=""
+      if cp --no-dereference -- "$f" "$qdir/db" 2>/dev/null; then
+        for sfx in -wal -shm -journal; do
+          [[ -f "${f}${sfx}" && ! -L "${f}${sfx}" ]] && cp --no-dereference -- "${f}${sfx}" "${qdir}/db${sfx}" 2>/dev/null
+        done
+        res="$(sqlite3 "$qdir/db" 'PRAGMA quick_check;' 2>/dev/null | head -n1)" || res=""
+      fi
+      if [[ "$res" != ok ]]; then
+        if [[ "$rel" == */projects/* ]]; then bad_projects=$(( bad_projects + 1 )); else bad=$(( bad + 1 )); fi
+      fi
+    done < <(find "$root" -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print0 2>/dev/null)
+  done
+  rm -rf -- "$qdir"
+  if (( unverifiable )); then
+    event "db_quick_check_unavailable" "reason=no_sqlite3"
+    mark_incomplete "db_quick_check_unavailable"
+  fi
+  if (( bad_projects > 0 )); then
+    event "db_quick_check_failed" "scope=projects" "count=${bad_projects}" "severity=low"
+  fi
+  if (( bad > 0 )); then
+    event "db_quick_check_failed" "scope=state" "count=${bad}" "severity=high"
+    mark_incomplete "db_quick_check_failed"
+    warn "${bad} persona or Canvas database(s) failed quick_check in staging; this run is INCOMPLETE."
+  fi
+  return 0
+}
+check_staged_databases
 
 unpause_webui || die "Could not resume app containers after capture."
 [[ "$MODE" == "dryrun" ]] || ok "Capture complete; application services resumed."
@@ -1472,10 +1731,18 @@ if (( DB_FAILED > 0 )); then
   fi
 fi
 
+# Open WebUI's own database is the chat history. A run without it is not
+# complete, whatever else was captured (a missing, replaced or uncapturable file).
+if [[ ! -s "${STAGING_DIR}/databases/webui_data/webui.db" ]]; then
+  event "webui_db_missing" "severity=high"
+  mark_incomplete "webui_db_missing"
+  warn "webui.db is not in this snapshot; the run is INCOMPLETE."
+fi
+
 if (( DB_NONSQLITE > 0 )); then
   event "non_sqlite_db_skipped" "count=${DB_NONSQLITE}" \
         "paths=$(printf '%s,' "${NONSQLITE_DBS[@]}" | cut -c1-160)"
-  warn "${DB_NONSQLITE} file(s) matched a database extension but are not SQLite; skipped."
+  warn "${DB_NONSQLITE} file(s) matched a database extension but are not SQLite; copied as plain files."
 fi
 
 [[ "$MODE" == "dryrun" ]] || ok "Captured ${DB_COUNT} database(s) (${CONSISTENCY})."
@@ -1565,6 +1832,28 @@ fi
 chmod -R go-rwx "$HOST_DIR" 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
+# STEP 4c. Stage the stack settings file (API keys and sign-in settings).
+# On a bootstrapped system-mode host env/.env below is a copy of the paths-only
+# layout file (HAVEN_ENV_FILE); the secrets live in HAVEN_STACK_ENV_FILE, a
+# different file. It is staged 0600 as env/stack.env when it is a regular file
+# (never a symlink). If it is a different file and cannot be copied, the run is
+# INCOMPLETE. Its content is never printed, logged or put in the manifest.
+# ---------------------------------------------------------------------------
+stack_env_state=same_as_env
+if [[ "$HAVEN_STACK_ENV_FILE" != "$HAVEN_ENV_FILE" && ! "$HAVEN_STACK_ENV_FILE" -ef "$HAVEN_ENV_FILE" ]]; then
+  stack_env_state=incomplete
+  if [[ -f "$HAVEN_STACK_ENV_FILE" && ! -L "$HAVEN_STACK_ENV_FILE" ]] &&
+     (umask 077; install -m 0600 -- "$HAVEN_STACK_ENV_FILE" "${STAGING_DIR}/env/stack.env") 2>/dev/null; then
+    stack_env_state=complete
+  else
+    rm -f -- "${STAGING_DIR}/env/stack.env"
+    mark_incomplete "stack_env_incomplete"
+    warn "The stack settings file could not be copied; this run is INCOMPLETE."
+  fi
+  event "stack_env_capture" "status=${stack_env_state}"
+fi
+
+# ---------------------------------------------------------------------------
 # STEP 5. Write a manifest
 # ---------------------------------------------------------------------------
 cat > "${STAGING_DIR}/MANIFEST.txt" <<MANIFEST
@@ -1576,6 +1865,8 @@ consistency_method : ${CONSISTENCY}
 run_status         : $( (( INCOMPLETE_COUNT > 0 )) && echo "incomplete" || echo "complete" )
 databases_captured : ${DB_COUNT}
 persona_identities : ${identity_capture}
+persona_declarations: ${decl_state} (${decl_count})
+stack_env          : ${stack_env_state}
 canvas_capture     : ${canvas_state}
 canvas_owner       : $( [[ "$canvas_state" == complete ]] && printf '%s' "$canvas_ids" || printf '%s' n/a )
 persona_capture    : ${persona_capture} (${persona_list:-none}; ${persona_consistency})
@@ -1595,7 +1886,10 @@ files/       Uploads, vector data, and the whole durable hermes_data tree
              ownership comes from persona-identities on restore.
 hermes/      Durable ~/.hermes state; runtime/cache content excluded.
 host/        Compose files, scripts, Caddyfile, model list, host metadata.
-env/         Active .env configuration.
+env/         Active .env configuration (paths and names only on a bootstrapped host).
+             stack.env is the stack settings file (API keys, sign-in settings) when
+             it is a separate file; restore.sh saves it as .restored-<stamp>.
+             personas/<name>.env are the persona declarations.
              canvas-state-key accompanies a complete Canvas cold copy.
              persona-identities records reserved host persona UID/GID pairs.
 

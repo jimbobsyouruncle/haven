@@ -131,7 +131,7 @@ def apply(family, table, bridge, hooks, chains):
         raise ValueError("persona firewall policy failed verification")
 
 
-def apply_proxy_prerouting(bridge, backends):
+def proxy_policy(bridge, backends):
     # Docker can drop directly routed traffic to NAT bridge endpoints in raw
     # PREROUTING, before the verified mangle and filter policy sees it.
     # This early ACCEPT only ends processing in raw. Forwarding still requires
@@ -145,6 +145,11 @@ def apply_proxy_prerouting(bridge, backends):
                "--dport", port, *TAG, "-j", "ACCEPT") for backend, port in backends),
             (*TAG, "-j", "RETURN"),
         ]
+    return hooks, chains
+
+
+def apply_proxy_prerouting(bridge, backends):
+    hooks, chains = proxy_policy(bridge, backends)
     apply("iptables", "raw", bridge, hooks, chains)
 
 
@@ -244,6 +249,43 @@ def prepare(name, internet, uid=None, routes=()):
     return backends
 
 
+def check(name, internet, uid=None, routes=()):
+    """Read-only: compare the live network and rules with what prepare() installs.
+
+    Nothing is created, changed or removed. Returns fixed labels for every part
+    that differs, or [] when the policy is verified. Reads Docker's network
+    metadata and `iptables -S` only.
+    """
+    bridge = bridge_name(name)
+    subnet = IPv4Network((int(ROUTE_RANGE.network_address) + uid * 16, 28)) \
+        if uid is not None else None
+    ip_range = list(subnet.subnets())[1] if subnet else None
+    backends = [(str(subnet.network_address + slot), port) for slot, port in routes]
+    try:
+        current = network(name, bridge)
+    except ValueError:
+        return ["network"]
+    if current is None or current["Internal"]:
+        return ["network"]
+    expected_ipam = {"Subnet": str(subnet), "IPRange": str(ip_range)}
+    if subnet and not any(all(entry.get(key) == value for key, value in expected_ipam.items())
+                          for entry in current["IPAM"]["Config"]):
+        return ["network-addressing"]
+    uplink, blocked = firewall.public_uplink() if internet else (None, ())
+    problems = []
+    for family in ("ip6tables", "iptables"):
+        ipv4 = family == "iptables"
+        hooks, chains = policy(bridge, uplink if ipv4 else None, blocked,
+                               backends if ipv4 else ())
+        for table in ("mangle", "filter"):
+            if not verify(firewall.rules(family, table), bridge, hooks, chains):
+                problems.append(f"{family}-{table}")
+    hooks, chains = proxy_policy(bridge, backends)
+    if not verify(firewall.rules("iptables", "raw"), bridge, hooks, chains):
+        problems.append("iptables-raw")
+    return problems
+
+
 def parse_routes(values):
     """SLOT:PORT arguments: distinct slots 2-7, ports 1-65535."""
     routes = []
@@ -266,6 +308,21 @@ if __name__ == "__main__":
             reason = str(error) if type(error) is ValueError else type(error).__name__
             sys.exit(f"Persona firewall: removal failed ({reason})")
         sys.exit(0)
+    if sys.argv[1:2] == ["--check"]:
+        # Read-only verification: the same arguments as a setup run, after --check.
+        args = sys.argv[2:]
+        checked = len(args) > 2
+        parsed = parse_routes(args[3:]) if checked else ()
+        if (len(args) < 2 or not re.fullmatch(r"haven-persona-[a-z][a-z0-9-]{0,25}", args[0])
+                or args[1] not in ("true", "false")
+                or (checked and (not re.fullmatch(r"[1-9][0-9]{2}", args[2]) or parsed is None))):
+            sys.exit("usage: persona-firewall.py --check haven-persona-NAME {true|false} [UID SLOT:PORT...]")
+        try:
+            problems = check(args[0], args[1] == "true", int(args[2]) if checked else None, parsed)
+        except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+            sys.exit(f"Persona firewall: check failed ({type(error).__name__})")
+        print("verified" if not problems else "mismatch: " + ",".join(problems))
+        sys.exit(1 if problems else 0)
     routed = len(sys.argv) > 3
     routes = parse_routes(sys.argv[4:]) if routed else ()
     if (len(sys.argv) < 3

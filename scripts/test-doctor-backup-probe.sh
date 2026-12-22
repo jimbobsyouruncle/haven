@@ -105,6 +105,33 @@ else
   fail "probe no longer ends in a warn for repository failures"
 fi
 
+# --- #560: an empty repository must not pass the probe ----------------------
+# The probe has to ask for a complete snapshot (complete:true), judge its age
+# with the nightly threshold (36 h, as for the log) and stay warn-only. The
+# deprecated --last flag is gone. Behaviour is exercised in
+# test-doctor-backup-counts.sh with a fake restic.
+PROBE_ALL="$(sed -n "${PROBE_START},$((PROBE_END + 40))p" "$DOCTOR")"
+if grep -q -- '--tag haven,complete:true' <<<"$PROBE" && grep -q -- '--json' <<<"$PROBE"; then
+  pass "probe asks restic for complete:true snapshots as JSON"
+else
+  fail "probe does not ask for complete:true snapshots"
+fi
+if grep -q -- 'snapshots --last' "$DOCTOR"; then
+  fail "doctor.sh still uses the deprecated 'restic snapshots --last'"
+else
+  pass "the deprecated 'restic snapshots --last' is gone"
+fi
+if grep -q -- '-le 36\|<= 36' <<<"$PROBE_ALL"; then
+  pass "probe judges the newest snapshot with the 36-hour threshold"
+else
+  fail "probe has no 36-hour age threshold"
+fi
+if grep -q 'holds no complete snapshot' <<<"$PROBE_ALL"; then
+  pass "probe reports an empty repository"
+else
+  fail "probe does not report an empty repository"
+fi
+
 if (( FAILURES != 0 )); then
   echo "FAILURES: ${FAILURES}" >&2
   exit 1

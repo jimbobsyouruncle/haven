@@ -82,7 +82,9 @@ case "$1" in
   unpause) [[ "${2:-}" != "${FAIL_UNPAUSE:-}" ]] ;;
   ps)
     if [[ "$*" == *haven-canvas* ]]; then printf '%s' "${CANVAS_WRITERS:-}"
-    elif [[ "$*" == *com.docker.compose.project* ]]; then printf '%b' "${PERSONA_PS:-}"
+    elif [[ "$*" == *com.docker.compose.project* ]]; then
+      [[ "${FAIL_PERSONA_PS:-0}" != 1 ]] || exit 1
+      printf '%b' "${PERSONA_PS:-}"
     else printf '%s\n' "${STILL_PAUSED:-}"; fi ;;
   exec)
     # ollama list -> a header plus one model name
@@ -305,6 +307,22 @@ assert "unpause resumes the recorded persona container" grep -qx 'unpause aaaaaa
 assert "unpause clears the persona record" test ! -e "$RUN_DIR/persona-paused"
 run_helper "${PERSONA_ENV[@]}" BACKUP_NO_PAUSE=1 -- pause
 assert "BACKUP_NO_PAUSE also leaves personas running" bash -c "! grep -q '^pause aaaa' '$DOCKER_LOG'"
+assert "a clean persona pause leaves no failure marker" test ! -e "$RUN_DIR/persona-pause-failed"
+
+# i) a failed persona pause, or a failed container listing, is recorded in a
+#    fixed marker so backup.sh reports "online" instead of "paused".
+rm -rf "$RUN_DIR"
+run_helper "${PERSONA_ENV[@]}" FAIL_PAUSE=aaaaaaaaaaaa -- pause
+assert "a failed persona pause does not fail the helper" test "$HELPER_RC" -eq 0
+assert "a failed persona pause leaves a failure marker" test -f "$RUN_DIR/persona-pause-failed"
+assert "the container ID is still recorded so unpause can retry" test "$(cat "$RUN_DIR/persona-paused")" = aaaaaaaaaaaa
+run_helper "${PERSONA_ENV[@]}" -- unpause
+assert "a successful resume clears the failure marker" test ! -e "$RUN_DIR/persona-pause-failed"
+rm -rf "$RUN_DIR"
+run_helper "${PERSONA_ENV[@]}" FAIL_PERSONA_PS=1 -- pause
+assert "a failed container listing leaves a failure marker" test -f "$RUN_DIR/persona-pause-failed"
+run_helper "${PERSONA_ENV[@]}" BACKUP_NO_PAUSE=1 -- pause
+assert "a later opt-out run clears a stale failure marker" test ! -e "$RUN_DIR/persona-pause-failed"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

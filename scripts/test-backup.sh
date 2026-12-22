@@ -39,8 +39,11 @@
 #   u1/u2) the backup log's mode is 0600 in user mode, 0640 in system mode
 #   v2) --dry-run reaches its staged report and exits 0
 #   w1-w3) a real --stage-only capture stages nothing from a top-level or nested
-#      backups/ (file and database traversals), keeps similarly named
-#      directories and their content, and still captures ordinary state
+#      backups/ outside a workspace (file and database traversals), keeps similarly
+#      named directories and their content, and still captures ordinary state.
+#      Inside hermes_data/workspace and profiles/*/workspace a project's own
+#      backups/, tools/, logs/, .git/, *.lock, *.log and *-journal are captured;
+#      only rebuildable content and live SQLite files are left out (w4-w6)
 #   x1) the retired OpenHands state (ADR-0012) is no longer staged at all, and
 #      the state directory on the host is left exactly as it was
 #   y2) a staging tree far larger than 40 entries still reaches "Repository:"
@@ -233,6 +236,14 @@ export BACKUP_NO_PAUSE=1
 
 BACKUP="$REPO/backup/backup.sh"
 
+# A healthy Open WebUI database is part of every clean fixture: a run without
+# webui.db is incomplete (#560). Cases that need it absent remove it.
+sqlite3 "$REPO/webui_data/webui.db" 'CREATE TABLE base(k); INSERT INTO base VALUES (1);'
+# Persona declarations live outside the repository. Never read the host's.
+PERSONA_DECL="$TMPROOT/persona-declarations"
+mkdir -p "$PERSONA_DECL"
+export HAVEN_PERSONA_DECLARATIONS="$PERSONA_DECL"
+
 mkwal() {  # mkwal <path> <rows>
   python3 - "$1" "$2" <<'PY'
 import sqlite3, os, sys
@@ -312,7 +323,7 @@ assert "case a: db_path_rejected emitted"        log_has 'db_path_rejected'
 assert "case a: backup_failed NOT emitted"       log_lacks 'backup_failed'
 assert "case a: backup_incomplete emitted"       log_has 'backup_incomplete'
 assert "case a: raw name never logged"           bash -c "! grep -qF \"evil'x\" '$LOG'"
-assert "case a: no database staged"              bash -c "[[ -z \"\$(find '$CAPTURE/databases' -type f 2>/dev/null)\" ]]"
+assert "case a: no database staged"              bash -c "[[ -z \"\$(find '$CAPTURE/databases/hermes_data' -type f 2>/dev/null)\" ]]"
 assert "case a: name never reached sqlite3"      bash -c "! grep -qF 'ATTACH DATABASE' '$SQLITE_LOG'"
 rm -f "$REPO/hermes_data/${EVIL}"
 
@@ -330,7 +341,7 @@ run_backup "case-a2"
 check "case a2: incomplete exit code" 3 "$RUN_RC"
 assert "case a2: db_path_rejected emitted"  log_has 'db_path_rejected'
 assert "case a2: backup_failed NOT emitted" log_lacks 'backup_failed'
-assert "case a2: no database staged"        bash -c "[[ -z \"\$(find '$CAPTURE/databases' -type f 2>/dev/null)\" ]]"
+assert "case a2: no database staged"        bash -c "[[ -z \"\$(find '$CAPTURE/databases/hermes_data' -type f 2>/dev/null)\" ]]"
 assert "case a2: no copy was ever opened"   bash -c "! grep -qE '(star|q\\?|dash)' '$SQLITE_LOG'"
 rm -rf "$REPO/hermes_data"
 
@@ -1034,12 +1045,17 @@ check "case w1: capture over a tree with backups/ exits 0" 0 "$RUN_RC"
 W_FILES="$W_STAGE/files/hermes_data"
 W_DBS="$W_STAGE/databases/hermes_data"
 # w1: nothing from any backups/ directory is staged, by either traversal.
-for d in backups profiles/p1/backups workspace/proj/backups; do
+for d in backups profiles/p1/backups; do
   assert "case w1: file traversal does not stage $d/" test ! -e "$W_FILES/$d"
   assert "case w1: database discovery does not stage $d/" test ! -e "$W_DBS/$d"
 done
-assert "case w1: no directory named backups anywhere in staging" \
-  bash -c "[[ -z \"\$(find '$W_STAGE' -name backups -print -quit)\" ]]"
+# A workspace holds the user's own projects: its backups/ is user data (#560).
+assert "case w1: a workspace project's backups/ file is staged" \
+  cmp -s "$W_DATA/workspace/proj/backups/old.txt" "$W_FILES/workspace/proj/backups/old.txt"
+assert "case w1: a workspace project's backups/ database is snapshotted" \
+  bash -c "[[ \"\$('$REAL_SQLITE3' '$W_DBS/workspace/proj/backups/snap.db' 'SELECT k FROM s')\" == 1 ]]"
+assert "case w1: no backups directory outside a workspace in staging" \
+  bash -c "[[ -z \"\$(find '$W_STAGE' -name backups -not -path '*/workspace/*' -print -quit)\" ]]"
 # w2: similarly named directories survive both traversals, with their content.
 assert "case w2: backups-notes/keep.txt is staged intact" \
   cmp -s "$W_DATA/backups-notes/keep.txt" "$W_FILES/backups-notes/keep.txt"
@@ -1050,8 +1066,113 @@ assert "case w2: backups-notes/notes.db is snapshotted with its row" \
 # w3: ordinary durable state alongside is still captured.
 assert "case w3: state.db is snapshotted" test -f "$W_DBS/state.db"
 assert "case w3: STATUS is complete" bash -c "grep -qx 'status=complete' '$W_STAGE/STATUS'"
+
+# w4: inside a workspace only rebuildable content and live SQLite files are
+# left out. Everything a project may own is captured, at any depth, in the shared
+# workspace and in a profile workspace.
+rm -rf "$W_DATA" "$W_WORK"; mkdir -p "$W_WORK"
+for ws in workspace profiles/p1/workspace; do
+  for d in tools cache runtime logs installs lsp backups .git deep/nested/tools; do
+    mkdir -p "$W_DATA/$ws/proj/$d"
+    printf 'user data %s\n' "$d" > "$W_DATA/$ws/proj/$d/keep.txt"
+  done
+  printf 'lock\n' > "$W_DATA/$ws/proj/Cargo.lock"
+  printf 'poetry\n' > "$W_DATA/$ws/proj/deep/poetry.lock"
+  printf 'log\n' > "$W_DATA/$ws/proj/build.log"
+  printf 'notes\n' > "$W_DATA/$ws/proj/work-journal"
+  # rebuildable content and live SQLite files stay out
+  mkdir -p "$W_DATA/$ws/proj/node_modules/x" "$W_DATA/$ws/proj/venv" "$W_DATA/$ws/proj/.venv" \
+    "$W_DATA/$ws/proj/__pycache__" "$W_DATA/$ws/proj/.cache"
+  for d in node_modules/x venv .venv __pycache__ .cache; do
+    printf 'rebuild\n' > "$W_DATA/$ws/proj/$d/junk.txt"
+    sqlite3 "$W_DATA/$ws/proj/$d/junk.db" 'CREATE TABLE j(k);'
+  done
+  printf 'bytecode\n' > "$W_DATA/$ws/proj/mod.pyc"
+  # databases at the same places the files sit: logs/, tools/, backups/
+  for d in logs tools backups; do
+    sqlite3 "$W_DATA/$ws/proj/$d/app.db" "CREATE TABLE a(k); INSERT INTO a VALUES ('$ws-$d');"
+  done
+done
+sqlite3 "$W_DATA/state.db" 'CREATE TABLE s(k); INSERT INTO s VALUES (1);'
+# Outside a workspace today's list still applies, including *.lock and logs/.
+mkdir -p "$W_DATA/logs" "$W_DATA/profiles/p1/logs"
+printf 'x\n' > "$W_DATA/logs/a.txt"; printf 'x\n' > "$W_DATA/profiles/p1/logs/a.txt"
+printf 'x\n' > "$W_DATA/outside.lock"; printf 'x\n' > "$W_DATA/outside.log"
+sqlite3 "$W_DATA/logs/out.db" 'CREATE TABLE o(k);'
+run_backup_env BACKUP_CONF_DIR="$EMPTYCONF" HAVEN_WORK_DIR="$W_WORK" BACKUP_NO_PAUSE=1 -- --non-interactive --stage-only
+check "case w4: capture over workspaces exits 0" 0 "$RUN_RC"
+W_FILES="$W_STAGE/files/hermes_data"
+W_DBS="$W_STAGE/databases/hermes_data"
+for ws in workspace profiles/p1/workspace; do
+  for d in tools cache runtime logs installs lsp backups .git deep/nested/tools; do
+    assert "case w4: $ws/proj/$d/ is staged" cmp -s "$W_DATA/$ws/proj/$d/keep.txt" "$W_FILES/$ws/proj/$d/keep.txt"
+  done
+  for f in Cargo.lock deep/poetry.lock build.log work-journal; do
+    assert "case w4: $ws/proj/$f is staged" cmp -s "$W_DATA/$ws/proj/$f" "$W_FILES/$ws/proj/$f"
+  done
+  for d in logs tools backups; do
+    assert "case w4: $ws/proj/$d/app.db is snapshotted (find follows rsync)" \
+      bash -c "[[ \"\$('$REAL_SQLITE3' '$W_DBS/$ws/proj/$d/app.db' 'SELECT k FROM a')\" == '$ws-$d' ]]"
+  done
+  for d in node_modules venv .venv __pycache__ .cache; do
+    assert "case w4: $ws/proj/$d/ rebuildable content is not staged" \
+      bash -c "[[ ! -e '$W_FILES/$ws/proj/$d' && ! -e '$W_DBS/$ws/proj/$d' ]]"
+  done
+  assert "case w4: $ws/proj/mod.pyc is not staged" test ! -e "$W_FILES/$ws/proj/mod.pyc"
+  # live SQLite files come only from the database step, never as a raw copy
+  assert "case w4: no raw database file under files/ for $ws" \
+    bash -c "[[ -z \"\$(find '$W_FILES/$ws' -name '*.db' -print -quit)\" ]]"
+done
+assert "case w4: outside a workspace logs/ is still dropped" \
+  bash -c "[[ ! -e '$W_FILES/logs' && ! -e '$W_FILES/profiles/p1/logs' && ! -e '$W_DBS/logs' ]]"
+assert "case w4: outside a workspace *.lock and *.log are still dropped" \
+  bash -c "[[ ! -e '$W_FILES/outside.lock' && ! -e '$W_FILES/outside.log' ]]"
+assert "case w4: STATUS is complete" bash -c "grep -qx 'status=complete' '$W_STAGE/STATUS'"
+
+# w5: a non-SQLite file with a database name is copied as a plain file (it is
+# excluded from rsync by name and skipped by the database step).
+printf 'plain text, not sqlite\n' > "$W_DATA/notes.db"
+printf 'plain too\n' > "$W_DATA/workspace/proj/export.db"
+run_backup_env BACKUP_CONF_DIR="$EMPTYCONF" HAVEN_WORK_DIR="$W_WORK" BACKUP_NO_PAUSE=1 -- --non-interactive --stage-only
+check "case w5: capture with non-SQLite *.db exits 0" 0 "$RUN_RC"
+assert "case w5: outside file copied as a plain file" cmp -s "$W_DATA/notes.db" "$W_FILES/notes.db"
+assert "case w5: workspace file copied as a plain file" \
+  cmp -s "$W_DATA/workspace/proj/export.db" "$W_FILES/workspace/proj/export.db"
+assert "case w5: not staged as a database snapshot" test ! -e "$W_DBS/notes.db"
+assert "case w5: skipped-as-database event is still logged" log_has 'non_sqlite_db_skipped'
+rm -f "$W_DATA/notes.db" "$W_DATA/workspace/proj/export.db"
+
+# w6: the rest of webui_data is captured by exclusion. Model caches and the
+# legacy caddy tree stay out; other SQLite databases are snapshotted.
+WU="$REPO/webui_data"
+mkdir -p "$WU/uploads" "$WU/vector_db/u1" "$WU/cache/embedding" "$WU/models" "$WU/caddy/caddy" "$WU/docs" "$WU/extra"
+printf 'upload\n' > "$WU/uploads/a file.txt"
+printf 'bin\n' > "$WU/vector_db/u1/data.bin"
+printf 'model\n' > "$WU/cache/embedding/m.bin"
+printf 'model\n' > "$WU/models/m.bin"
+printf 'acme\n' > "$WU/caddy/caddy/key.pem"
+printf 'doc\n' > "$WU/docs/readme.md"
+printf 'secret-looking\n' > "$WU/.webui_secret_key"
+sqlite3 "$WU/extra/other.db" 'CREATE TABLE o(k); INSERT INTO o VALUES (7);'
+sqlite3 "$WU/vector_db/chroma.sqlite3" 'CREATE TABLE c(k);'
+run_backup_env BACKUP_CONF_DIR="$EMPTYCONF" HAVEN_WORK_DIR="$W_WORK" BACKUP_NO_PAUSE=1 -- --non-interactive --stage-only
+check "case w6: capture with a full webui_data exits 0" 0 "$RUN_RC"
+W_WF="$W_STAGE/files/webui_data"
+assert "case w6: uploads are staged" cmp -s "$WU/uploads/a file.txt" "$W_WF/uploads/a file.txt"
+assert "case w6: vector data is staged" cmp -s "$WU/vector_db/u1/data.bin" "$W_WF/vector_db/u1/data.bin"
+assert "case w6: other durable webui_data is staged" cmp -s "$WU/docs/readme.md" "$W_WF/docs/readme.md"
+assert "case w6: the dot files are staged" cmp -s "$WU/.webui_secret_key" "$W_WF/.webui_secret_key"
+assert "case w6: model caches are not staged" bash -c "[[ ! -e '$W_WF/cache' && ! -e '$W_WF/models' ]]"
+assert "case w6: the legacy caddy tree is not staged" bash -c "[[ ! -e '$W_WF/caddy' && ! -e '$W_STAGE/databases/webui_data/caddy' ]]"
+assert "case w6: webui.db is snapshotted" test -f "$W_STAGE/databases/webui_data/webui.db"
+assert "case w6: chroma.sqlite3 is snapshotted" test -f "$W_STAGE/databases/webui_data/vector_db/chroma.sqlite3"
+assert "case w6: another webui_data database is snapshotted" \
+  bash -c "[[ \"\$('$REAL_SQLITE3' '$W_STAGE/databases/webui_data/extra/other.db' 'SELECT k FROM o')\" == 7 ]]"
+assert "case w6: no raw database under files/webui_data" \
+  bash -c "[[ -z \"\$(find '$W_WF' -name '*.db' -o -name '*.sqlite3' | head -n1)\" ]]"
+rm -rf "$WU/uploads" "$WU/cache" "$WU/models" "$WU/caddy" "$WU/docs" "$WU/extra" "$WU/.webui_secret_key" "$WU/vector_db/u1" "$WU/vector_db/chroma.sqlite3"
 rm -rf "$W_WORK"
-unset W_WORK W_STAGE W_DATA W_FILES W_DBS
+unset W_WORK W_STAGE W_DATA W_FILES W_DBS W_WF WU
 
 # ---------------------------------------------------------------------------
 # Cases x1, y2, z1-z3: the b87 follow-up defects, asserted against the
@@ -1331,6 +1452,194 @@ run_backup_env "${canvas_args[@]}" HAVEN_USERNS_BASE=12 -- --non-interactive --s
 check "An invalid offset is incomplete" 3 "$RUN_RC"
 run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only
 check "Capture without an offset succeeds again" 0 "$RUN_RC"
+
+# ---------------------------------------------------------------------------
+# #560 sections 1 and 2: stack.env, persona declarations, and runs that must
+# not report "complete". The fixtures are synthetic; the key store below is a
+# trap that backup.sh must never open, list or stage.
+# ---------------------------------------------------------------------------
+status_has_reason() { grep -qx "reason=$1" "$STAGE/STATUS"; }
+status_lacks_reason() { ! grep -qx "reason=$1" "$STAGE/STATUS"; }
+no_secret_anywhere() {  # no value from the fixtures appears in the output, log, STATUS, manifest or staging
+  local needle
+  for needle in "$@"; do
+    ! grep -rqF -- "$needle" "$TMPROOT/out" "$LOG" "$STAGE/STATUS" "$STAGE/MANIFEST.txt" 2>/dev/null || return 1
+  done
+}
+
+# Layout file and stack file are two different files (a bootstrapped host).
+STACK_LAYOUT="$TMPROOT/layout-haven.env"
+printf 'HAVEN_DATA_DIR=%s\n' "$REPO" > "$STACK_LAYOUT"
+chmod 644 "$STACK_LAYOUT"
+STACK_SECRET="SYNTH-API-KEY-$(openssl rand -hex 8)"
+STACK_FILE="$TMPROOT/stack-fixture.env"
+printf 'CANVAS_ENABLED=on\nCANVAS_UID=23456\nCANVAS_GID=23456\nCANVAS_STATE_KEY=%s\nOPENAI_API_KEY=%s\n' "$fixture_key" "$STACK_SECRET" > "$STACK_FILE"
+chmod 600 "$STACK_FILE"
+stack_args=("${canvas_args[@]}")
+for i in "${!stack_args[@]}"; do
+  [[ "${stack_args[$i]}" == HAVEN_STACK_ENV_FILE=* ]] && stack_args[i]="HAVEN_STACK_ENV_FILE=$STACK_FILE"
+done
+run_backup_env "${stack_args[@]}" HAVEN_ENV_FILE="$STACK_LAYOUT" -- --non-interactive --stage-only
+check "#560 s1: a separate stack file is captured, run complete" 0 "$RUN_RC"
+assert "#560 s1: env/stack.env is staged with the stack settings" cmp -s "$STACK_FILE" "$STAGE/env/stack.env"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "#560 s1: staged stack.env is a 0600 regular file" \
+  bash -c '[[ -f "$1" && ! -L "$1" && "$(stat -c %a "$1")" == 600 ]]' _ "$STAGE/env/stack.env"
+assert "#560 s1: the layout file is still staged as env/.env" cmp -s "$STACK_LAYOUT" "$STAGE/env/.env"
+assert "#560 s1: manifest records the stack file as captured" grep -Eq '^stack_env +: complete$' "$STAGE/MANIFEST.txt"
+assert "#560 s1: no stack secret in output, log, STATUS or manifest" no_secret_anywhere "$STACK_SECRET" "$fixture_key"
+# A stack file that cannot be copied as a regular file makes the run incomplete.
+# (haven-env canonicalises the setting, so a symlink is resolved before this
+# script sees it; the staging step still refuses a link, and any non-regular
+# file, as defence in depth.)
+STACK_DIR_AS_FILE="$TMPROOT/stack-not-a-file.env"
+mkdir -p "$STACK_DIR_AS_FILE"
+stack_link_args=("${stack_args[@]}")
+for i in "${!stack_link_args[@]}"; do
+  [[ "${stack_link_args[$i]}" == HAVEN_STACK_ENV_FILE=* ]] && stack_link_args[i]="HAVEN_STACK_ENV_FILE=$STACK_DIR_AS_FILE"
+done
+run_backup_env "${stack_link_args[@]}" HAVEN_ENV_FILE="$STACK_LAYOUT" -- --non-interactive --stage-only
+check "#560 s1: a stack file that is not a regular file makes the run incomplete" 3 "$RUN_RC"
+assert "#560 s1: nothing is staged for it" test ! -e "$STAGE/env/stack.env"
+assert "#560 s1: fixed reason code stack_env_incomplete" status_has_reason stack_env_incomplete
+assert "#560 s1: manifest says incomplete" grep -Eq '^stack_env +: incomplete$' "$STAGE/MANIFEST.txt"
+assert "#560 s1: no stack secret leaks on failure" no_secret_anywhere "$STACK_SECRET"
+# The same file for both settings: nothing extra is staged.
+run_backup_env "${stack_args[@]}" HAVEN_ENV_FILE="$STACK_FILE" -- --non-interactive --stage-only
+check "#560 s1: stack file equal to the layout file is complete" 0 "$RUN_RC"
+assert "#560 s1: no duplicate env/stack.env when the files are the same" test ! -e "$STAGE/env/stack.env"
+
+# Declarations. The key store is a trap: unreadable, and never staged or listed.
+ETC_FAKE="$TMPROOT/etc-haven"
+mkdir -p "$ETC_FAKE/personas" "$ETC_FAKE/persona-keys"
+KEY_MARK="SYNTH-PERSONA-KEY-$(openssl rand -hex 8)"
+printf '%s\n' "$KEY_MARK" > "$ETC_FAKE/persona-keys/alpha.key"
+printf 'PERSONA_NAME=alpha\nPERSONA_APPS=hermes\n' > "$ETC_FAKE/personas/alpha.env"
+printf 'PERSONA_NAME=retired\nPERSONA_APPS=\n' > "$TMPROOT/unused-declaration.env"
+chmod 600 "$ETC_FAKE/personas/alpha.env"
+if (( EUID != 0 )); then chmod 000 "$ETC_FAKE/persona-keys" "$ETC_FAKE/persona-keys/alpha.key"; fi
+decl_args=("${canvas_args[@]}" HAVEN_PERSONA_DECLARATIONS="$ETC_FAKE/personas")
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s1: a declared persona with data and a reservation is complete" 0 "$RUN_RC"
+assert "#560 s1: the declaration is staged under env/personas" cmp -s "$ETC_FAKE/personas/alpha.env" "$STAGE/env/personas/alpha.env"
+assert "#560 s1: the staged declaration is private" test "$(stat -c %a "$STAGE/env/personas/alpha.env")" = 600
+assert "#560 s1: manifest counts the declarations" grep -Eq '^persona_declarations: complete \(1\)$' "$STAGE/MANIFEST.txt"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "#560 s1: nothing from persona-keys is staged or named" \
+  bash -c 'cd "$1" && ! grep -rqF -- "$2" env files databases && [[ -z "$(find env files databases \( -name "*.key" -o -name persona-keys \) | head -n1)" ]]' _ "$STAGE" "$KEY_MARK"
+assert "#560 s1: the key marker is absent from output and log" no_secret_anywhere "$KEY_MARK"
+# A declaration that is a symlink is not followed.
+ln -s "$CONF/repo-password" "$ETC_FAKE/personas/evil.env"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s1: a symlinked declaration makes the run incomplete" 3 "$RUN_RC"
+assert "#560 s1: the symlinked declaration is not staged" test ! -e "$STAGE/env/personas/evil.env"
+assert "#560 s1: fixed reason persona_declarations_incomplete" status_has_reason persona_declarations_incomplete
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "#560 s1: the repository password is not staged" bash -c 'cd "$1" && ! grep -rqF -- "test-password" env files databases' _ "$STAGE"
+rm -f "$ETC_FAKE/personas/evil.env"
+
+# Section 2: a declared persona needs storage and a reservation.
+printf 'PERSONA_NAME=ghost\nPERSONA_APPS=hermes\n' > "$ETC_FAKE/personas/ghost.env"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: a declared persona with no data directory and no reservation is incomplete" 3 "$RUN_RC"
+assert "#560 s2: reason persona_declared_no_data" status_has_reason persona_declared_no_data
+assert "#560 s2: reason persona_declared_no_reservation" status_has_reason persona_declared_no_reservation
+assert "#560 s2: the declared name is not in the STATUS file, log or output" no_secret_anywhere ghost
+# A reservation with data but no declaration is fine, as is a retired reservation.
+rm -f "$ETC_FAKE/personas/ghost.env"
+mkdir -m 0700 "$REPO/ghost_data"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: persona storage without a declaration stays complete" 0 "$RUN_RC"
+rmdir "$REPO/ghost_data"
+# A declaration with storage but no reservation.
+printf 'PERSONA_NAME=beta\nPERSONA_APPS=hermes\n' > "$ETC_FAKE/personas/beta.env"
+mkdir -m 0700 "$REPO/beta_data"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: a declared persona with storage but no reservation is incomplete" 3 "$RUN_RC"
+assert "#560 s2: reason persona_declared_no_reservation (storage present)" status_has_reason persona_declared_no_reservation
+assert "#560 s2: no_data is not reported when the data directory exists" status_lacks_reason persona_declared_no_data
+rm -f "$ETC_FAKE/personas/beta.env"; rmdir "$REPO/beta_data" 2>/dev/null || true
+
+# Section 2: identity record missing while a declaration or persona storage exists.
+mv "$PERSONA_FIXTURE_RECORD" "$PERSONA_FIXTURE_RECORD.away"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: missing .persona-identities with a declaration is incomplete" 3 "$RUN_RC"
+assert "#560 s2: reason persona_identities_missing (declaration)" status_has_reason persona_identities_missing
+mkdir -p "$TMPROOT/no-decl"
+run_backup_env "${canvas_args[@]}" HAVEN_PERSONA_DECLARATIONS="$TMPROOT/no-decl" -- --non-interactive --stage-only
+check "#560 s2: missing .persona-identities with persona storage is incomplete" 3 "$RUN_RC"
+assert "#560 s2: reason persona_identities_missing (storage)" status_has_reason persona_identities_missing
+mv "$PERSONA_FIXTURE_RECORD.away" "$PERSONA_FIXTURE_RECORD"
+
+# Section 2: webui.db is missing.
+mv "$REPO/webui_data/webui.db" "$REPO/webui_data/webui.db.away"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: a run without webui.db is incomplete" 3 "$RUN_RC"
+assert "#560 s2: reason webui_db_missing" status_has_reason webui_db_missing
+assert "#560 s2: the event is logged" log_has webui_db_missing
+mv "$REPO/webui_data/webui.db.away" "$REPO/webui_data/webui.db"
+
+# Section 2: persona and Canvas databases are quick_checked in staging.
+corrupt_db() { { printf 'SQLite format 3\0'; head -c 8192 /dev/urandom; } > "$1"; }
+corrupt_db "$PERSONA_FIXTURE_ROOT/notes/broken.db"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: a corrupt persona database makes the run incomplete" 3 "$RUN_RC"
+assert "#560 s2: reason db_quick_check_failed" status_has_reason db_quick_check_failed
+assert "#560 s2: event names a count and scope, never a path" grep -Eq 'event=db_quick_check_failed scope=state count=1' "$LOG"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "#560 s2: the database name is not logged" bash -c '! grep -q "broken" "$1" "$2"' _ "$LOG" "$STAGE/STATUS"
+assert "#560 s2: the staged WAL of a healthy persona database is left as captured" test -f "$STAGE/files/personas/alpha/persona/state.db-wal"
+rm -f "$PERSONA_FIXTURE_ROOT/notes/broken.db"
+corrupt_db "$CANVAS_FIXTURE_ROOT/persona/broken.sqlite"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: a corrupt Canvas database makes the run incomplete" 3 "$RUN_RC"
+assert "#560 s2: Canvas corruption uses the same reason" status_has_reason db_quick_check_failed
+rm -f "$CANVAS_FIXTURE_ROOT/persona/broken.sqlite"
+# Under projects/ a broken file is an event only (a deliberate fixture).
+corrupt_db "$PERSONA_FIXTURE_ROOT/projects/fixture.db"
+corrupt_db "$CANVAS_FIXTURE_ROOT/projects/fixture.sqlite"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: a broken database under projects/ stays complete" 0 "$RUN_RC"
+assert "#560 s2: it is logged as an event" grep -Eq 'event=db_quick_check_failed scope=projects count=2' "$LOG"
+assert "#560 s2: no incomplete reason for it" status_lacks_reason db_quick_check_failed
+rm -f "$PERSONA_FIXTURE_ROOT/projects/fixture.db" "$CANVAS_FIXTURE_ROOT/projects/fixture.sqlite"
+
+# Failed persona pause: the helper's failure marker turns "paused" into "online".
+touch "$CONTROL_DRY/persona-pause-failed"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#560 s2: a failed persona pause still captures" 0 "$RUN_RC"
+assert "#560 s2: persona_capture reports consistency=online" grep -Eq 'event=persona_capture .*consistency=online' "$LOG"
+assert "#560 s2: the manifest says online" grep -Eq '^persona_capture +: complete \(alpha; online\)$' "$STAGE/MANIFEST.txt"
+rm -f "$CONTROL_DRY/persona-pause-failed"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+assert "#560 s2: without the marker the capture reports paused" grep -Eq 'event=persona_capture .*consistency=paused' "$LOG"
+if (( EUID != 0 )); then chmod 700 "$ETC_FAKE/persona-keys"; chmod 600 "$ETC_FAKE/persona-keys/alpha.key"; fi
+
+# restore.sh saves env/stack.env beside the live file and never over it.
+STACK_RESTORE_SH="$TMPROOT/stack-restore-block.sh"
+sed -n '/^# --- stack\.env (API keys/,/^fi$/p' "$REPO_SRC/backup/restore.sh" > "$STACK_RESTORE_SH"
+assert "#560 restore: the stack.env block was found in restore.sh" test -s "$STACK_RESTORE_SH"
+SR="$TMPROOT/stack-restore"; rm -rf "$SR"; mkdir -p "$SR/etc" "$SR/staged/env"
+printf 'LIVE=unchanged\n' > "$SR/etc/stack.env"; chmod 600 "$SR/etc/stack.env"
+printf 'OLD_BACKUP_KEY=%s\n' "$STACK_SECRET" > "$SR/staged/env/stack.env"
+run_stack_restore() {
+  bash -c 'ok() { printf "OK %s\n" "$*"; }; warn() { printf "WARN %s\n" "$*" >&2; }
+    source "$1"' _ "$STACK_RESTORE_SH" > "$TMPROOT/out" 2>&1
+}
+export STAGED_ROOT="$SR/staged" HAVEN_STACK_ENV_FILE="$SR/etc/stack.env" HAVEN_ENV_FILE="$SR/etc/haven.env" STAMP=20260101-000000
+run_stack_restore
+assert "#560 restore: the staged stack file is saved as .restored-<stamp>" cmp -s "$SR/staged/env/stack.env" "$SR/etc/stack.env.restored-20260101-000000"
+assert "#560 restore: the saved copy is 0600" test "$(stat -c %a "$SR/etc/stack.env.restored-20260101-000000")" = 600
+assert "#560 restore: the live stack file is untouched" grep -qx 'LIVE=unchanged' "$SR/etc/stack.env"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "#560 restore: the secret is not printed" bash -c '! grep -qF -- "$2" "$1"' _ "$TMPROOT/out" "$STACK_SECRET"
+printf 'SECOND=attempt\n' > "$SR/staged/env/stack.env"
+run_stack_restore
+assert "#560 restore: an existing saved copy is never overwritten" grep -q 'OLD_BACKUP_KEY' "$SR/etc/stack.env.restored-20260101-000000"
+rm -f "$SR/staged/env/stack.env"; ln -s "$SR/etc/stack.env" "$SR/staged/env/stack.env"
+STAMP=20260101-000001 run_stack_restore
+assert "#560 restore: a staged symlink is refused" test ! -e "$SR/etc/stack.env.restored-20260101-000001"
+unset STAGED_ROOT HAVEN_STACK_ENV_FILE HAVEN_ENV_FILE STAMP
 
 CANVAS_CAPTURE="$TMPROOT/canvas-capture"
 cp -a "$STAGE" "$CANVAS_CAPTURE"
@@ -1642,7 +1951,10 @@ case "$1" in
     for d in "$FREPO"/*/; do
       for pat in "${pats[@]}"; do
         persona="${pat##*/}"
-        grep -vE "/files/personas/${persona}(/|\$)" "${d}paths" > "${d}paths.new" || true
+        case "$pat" in
+          */env/personas/*.env) grep -vxE ".*/env/personas/${persona}" "${d}paths" > "${d}paths.new" || true ;;
+          *) grep -vE "/files/personas/${persona}(/|\$)" "${d}paths" > "${d}paths.new" || true ;;
+        esac
         mv -f "${d}paths.new" "${d}paths"
       done
     done
@@ -1665,6 +1977,7 @@ mkfrepo() {  # fresh fixture repository with two snapshots and several personas
   for d in s1 s2; do
     {
       printf '%s\n' "$base/env/persona-identities" "$base/files/hermes/state.db"
+      printf '%s\n' "$base/env/personas/alpha.env" "$base/env/personas/alpha-two.env" "$base/env/personas/beta.env"
       printf '%s\n' "$base/files/personas/alpha/files/a.txt" "$base/files/personas/alpha/hermes/x.db"
       printf '%s\n' "$base/files/personas/alpha-two/files/keep.txt" "$base/files/personas/beta/files/b.txt"
     } > "$FREPO/$d/paths"
@@ -1692,7 +2005,9 @@ assert "forget: alpha-two (same prefix) intact" frepo_lists alpha-two
 assert "forget: beta intact" frepo_lists beta
 assert "forget: env/persona-identities and shared files intact" bash -c "grep -q 'env/persona-identities' '$FREPO/s1/paths' && grep -q 'hermes/state.db' '$FREPO/s2/paths'"
 assert "forget: prune ran after the rewrite" bash -c "[[ -e '$FREPO/.pruned' ]] && [[ \"\$(head -1 '$FLOG' | cut -d' ' -f1)\" == rewrite ]]"
-assert "forget: rewrite is scoped to this host and the haven tags" grep -qE '^rewrite --forget --host .+ --tag haven --tag hybrid-ai --exclude /\*\*/files/personas/alpha$' "$FLOG"
+assert "forget: rewrite is scoped to this host and the haven tags" grep -qE '^rewrite --forget --host .+ --tag haven --tag hybrid-ai --exclude /\*\*/files/personas/alpha --exclude /\*\*/env/personas/alpha\.env$' "$FLOG"
+assert "forget: the persona's declaration is removed from every snapshot" bash -c "! grep -rq 'env/personas/alpha.env' '$FREPO'/*/paths"
+assert "forget: other declarations (alpha-two, beta) intact" bash -c "grep -q 'env/personas/alpha-two.env' '$FREPO/s1/paths' && grep -q 'env/personas/beta.env' '$FREPO/s2/paths'"
 assert "forget: result file says removed" grep -qx 'persona=alpha status=removed reason=rewrite_and_prune_ok' "$FWORK/forget-result"
 assert "forget: result file is world-readable, not writable" test "$(stat -c %a "$FWORK/forget-result")" = 644
 assert "forget: request file consumed" test ! -e "$FWORK/forget-request"

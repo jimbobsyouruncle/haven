@@ -417,12 +417,16 @@
 - prepare_restic_cache()
 - stage_backup()
 - hermes_rsync_excludes()
+- webui_rsync_excludes()
 - hermes_prune_names()
 - hermes_prune_paths()
 - hermes_prune_path_args()
 - snapshot_one_db()
 - discover_databases()
+- copy_plain_file()
 - rsync_classify()
+- need_persona_lib()
+- check_staged_databases()
 - dry_run_report()
 - upload_backup()
 
@@ -505,6 +509,8 @@
 - proxy_https_full_not_served()
 - proxy_http_redirect_only()
 - resolv_skip()
+- persona_coverage()
+- persona_firewall_check()
 
 ## hermes/Dockerfile
 - FROM python
@@ -1021,11 +1027,13 @@
 - def policy(bridge, uplink, blocked, backends)
 - def verify(listing, bridge, hooks, chains)
 - def apply(family, table, bridge, hooks, chains)
+- def proxy_policy(bridge, backends)
 - def apply_proxy_prerouting(bridge, backends)
 - def bridge_name(name)
 - def strip(family, table, bridge, chains)
 - def remove(name)
 - def prepare(name, internet, uid, routes)
+- def check(name, internet, uid, routes)
 - def parse_routes(values)
 
 ## scripts/persona-hermes.sh
