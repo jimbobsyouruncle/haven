@@ -1718,6 +1718,47 @@ if [[ -f "${BACKUP_CONF}/r2.env" && -f "${BACKUP_CONF}/repo-password" ]]; then
          "Remove it: sudo /opt/haven/backup/restore.sh --clean-scratch"
   fi
 
+  # Encrypted backup staging (#561, ADR-0011). The capture stages persona plaintext
+  # under an fscrypt directory with a throwaway key, and haven-backup-cleanup.service
+  # crypto-erases it. Report a directory left over with no backup unit active, and a
+  # plain one on a host with persona encryption on (encrypted personas would then be
+  # skipped). Reads only the directory's own attributes; it never opens it or a key.
+  ST_DIR="${BACKUP_STATE_DIR}/.backup-staging"
+  if [[ "$BACKUP_MODE" == "system" ]] && { [[ -e "$ST_DIR" ]] || [[ -L "$ST_DIR" ]]; }; then
+    ST_MARKER=/etc/haven/persona-encryption
+    ST_OWNER=0
+    if [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 && -n "${HAVEN_PERSONA_ENCRYPTION:-}" ]]; then
+      ST_MARKER="$HAVEN_PERSONA_ENCRYPTION"
+      ST_OWNER="$(id -u)"
+    fi
+    ST_ENCRYPTION_ON=0
+    ST_CAN_READ=0
+    if (( EUID == 0 )) || [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]]; then ST_CAN_READ=1; fi
+    if [[ -f "$ST_MARKER" && ! -L "$ST_MARKER" && "$(stat -c %u -- "$ST_MARKER" 2>/dev/null)" == "$ST_OWNER" ]]; then
+      ST_ENCRYPTION_ON=1
+    fi
+    # Active, activating (also waiting to retry) or unreadable counts as running.
+    ST_IDLE=1
+    for ST_UNIT in haven-backup-capture.service haven-backup-upload.service haven-backup-cleanup.service; do
+      case "$(systemctl "${HAVEN_BACKUP_SYSTEMCTL_SCOPE:---system}" show -p ActiveState --value "$ST_UNIT" 2>/dev/null)" in
+        inactive|failed) ;;
+        *) ST_IDLE=0 ;;
+      esac
+    done
+    ST_FLAGS="$(lsattr -d -- "$ST_DIR" 2>/dev/null | awk '{print $1}' | head -n1 || true)"
+    if [[ -L "$ST_DIR" || ! -d "$ST_DIR" ]]; then
+      ST_FLAGS=""
+    fi
+    if (( ST_IDLE )); then
+      warn "A backup staging directory is left over and no backup unit is active" \
+           "It holds staged data. Clear it: sudo systemctl start haven-backup-cleanup.service (the next capture also clears it)."
+    fi
+    if (( ST_ENCRYPTION_ON && ST_CAN_READ )) && [[ "$ST_FLAGS" != *E* ]]; then
+      warn "The backup staging directory is not encrypted although persona encryption is on" \
+           "Encrypted personas are not captured into it. Check: findmnt -no SOURCE,FSTYPE -T ${BACKUP_STATE_DIR} matches /var/lib/haven (ext4 with encrypt); journalctl -u haven-backup-capture.service -n 30"
+    fi
+  fi
+
   if (( ! NO_CLOUD )); then
     # RESTIC_PASSWORD_FILE is resolved here with backup.sh's precedence (a
     # CREDENTIALS_DIRECTORY from systemd wins, else ${BACKUP_CONF}) so all three
@@ -1833,7 +1874,7 @@ if (( ${#PERSONA_FILES[@]} )); then
            "Persona storage is captured by the system-mode backup. Review: grep 'event=persona_' \"\$BACKUP_LOG\" | tail -5"
     elif skip_reason="$(grep -oE "(^|,)${pn}:[a-z]+" <<< "$PC_SKIPPED" | head -1 | cut -d: -f2)" && [[ -n "$skip_reason" ]]; then
       warn "Persona ${pn} data was skipped by the latest backup capture (${PC_TS}): ${skip_reason}" \
-           "A locked or unverifiable encrypted persona is not captured. Check: systemctl status haven-persona-keys"
+           "A locked or unverifiable encrypted persona, or one with no encrypted staging to copy into, is not captured. Check: systemctl status haven-persona-keys; journalctl -u haven-backup-capture.service -n 30"
     elif [[ "$PC_LIST" != *",${pn},"* ]]; then
       warn "Persona ${pn} data was not in the latest backup capture (${PC_TS})" \
            "Persona storage is captured by the system-mode backup. Review: grep 'event=persona_capture' \"\$BACKUP_LOG\" | tail -3"
