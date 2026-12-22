@@ -86,7 +86,7 @@ problems=0
 ok() { printf '  OK    %s\n' "$*"; }
 bad() { printf '  STOP  %s\n' "$*"; problems=$(( problems + 1 )); }
 
-remap_on() { docker info --format '{{json .SecurityOptions}}' 2>/dev/null | grep -q 'name=userns'; }
+remap_on() { [[ "$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null)" == *name=userns* ]]; }
 
 check_ids() {
   local file name start count used
