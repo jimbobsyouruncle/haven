@@ -1930,8 +1930,17 @@ OTHER diagnostic is a real failure, alone or mixed with the host-path line.
 | `backup_cache_ownership_repaired` | `install.sh` chowned the cache tree to `hybrid-ai-backup`; `path` names the cache | None; a second run repairs nothing |
 | `backup_cache_reconcile_skipped` | `install.sh` skipped the reconcile (`reason=no_account`, `reason=install_dir_failed` or `reason=chown_failed`) | Create the `hybrid-ai-backup` account, or run `./install.sh` again as root |
 | `backup_cache_symlink_ignored` | `install.sh` found a symlink inside the cache; it is reported and never followed | Remove it if it is not intended |
-| `retention_failed` | Pruning failed — backup itself is safe | Check R2 permissions |
-| `check_failed` | **Repository integrity failure** | **Do not prune.** See below |
+| `retention_failed` | Pruning failed — backup itself is safe. `doctor.sh` warns while it is the last retention event | Check R2 permissions |
+| `webui_db_missing` | `webui.db` is not in the snapshot; the run is incomplete | Check `webui_data/webui.db` exists and is a SQLite file; look for `Could not capture` in the output |
+| `stack_env_capture` | `status=incomplete`: the separate stack file (`/etc/haven/stack.env`) could not be staged as a regular file | Check it is a regular, readable file (not a link) and run the backup again |
+| `persona_declarations` | `status=incomplete`: a declaration under `/etc/haven/personas` could not be staged | `ls -l /etc/haven/personas`: every entry must be a regular `<name>.env` with a valid persona name |
+| `persona_identities_missing` | A persona is declared, or persona storage exists, but `.persona-identities` is missing | Do not delete the reservation record; restore it from a snapshot or see the persona guide |
+| `persona_declared_no_data` / `persona_declared_no_reservation` | A declared persona has no data directory, or no reservation (`count=` only, no names) | Run `sudo scripts/provision-persona.sh --declaration --check < /etc/haven/personas/<name>.env` for each declared persona |
+| `db_quick_check_failed` | A persona or Canvas database fails `quick_check` in staging (`scope=state`: the run is incomplete; `scope=projects`: event only) | Restore the database from an earlier snapshot; for `scope=state` the live file may be damaged |
+| `plain_db_copy_failed` | A file named `*.db` that is not SQLite could not be copied as a plain file | Check its permissions |
+| `webui_data_unreadable` | Part of `webui_data` could not be read | Fix ownership/permissions; the files are missing from this snapshot |
+| `persona_capture` with `consistency=online` | The root helper could not pause a persona container (or list them), so persona databases came from SQLite's online backup. `doctor.sh` warns | `journalctl -u haven-backup-capture.service -n 30`; check `docker ps` |
+| `check_failed` | **Repository integrity failure.** `doctor.sh` keeps warning until a later `check_success`, whatever the nightly backups do | **Do not prune.** See below |
 | `restore_test_success` | Rehearsal passed; backups are restorable | — |
 | `restore_test_failed` | **Recovered databases are corrupt** | Investigate immediately |
 

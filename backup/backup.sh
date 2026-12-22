@@ -111,13 +111,18 @@
 #                  every Open WebUI / Chroma database under webui_data and every
 #                  Hermes SQLite database under hermes_data (state.db, kanban.db,
 #                  cron/*.db, per-profile state across profiles/*).
-#   - files/       Uploads, non-DB vector data, and the WHOLE durable
-#                  hermes_data tree minus rebuildable/volatile content (see the
-#                  HERMES_EXCLUDES array). Captured by exclusion, not by an
-#                  allow-list, so new durable state is never silently missed.
+#   - files/       Uploads, the rest of webui_data (minus model caches and the
+#                  legacy caddy tree), and the WHOLE durable hermes_data tree
+#                  minus rebuildable/volatile content (see the HERMES_EXCLUDES
+#                  array). Captured by exclusion, not by an allow-list, so new
+#                  durable state is never silently missed. Inside a Hermes
+#                  workspace only rebuildable content and live SQLite files are
+#                  left out. Non-SQLite files named *.db are copied as plain files.
 #   - hermes/      Durable ~/.hermes state (caches/runtimes excluded)
 #   - host/        Compose files, scripts, Caddyfile, model list, metadata
-#   - env/         Your .env configuration
+#   - env/         Your .env configuration; stack.env (API keys, 0600) when it is
+#                  a separate file; personas/<name>.env declarations. Nothing
+#                  else under /etc/haven is read -- never persona-keys/ (ADR-0011).
 #
 # WHAT DOES NOT:
 #   - ollama_data/ -- model weights, tens of GB, freely re-downloadable.

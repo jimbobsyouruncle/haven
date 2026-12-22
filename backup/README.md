@@ -46,7 +46,12 @@ Open WebUI stores essentially all of its state in SQLite, not in config files. T
 |---|---|
 | Uploaded documents | `webui_data/uploads/` |
 | **ChromaDB binary vector index** | `webui_data/vector_db/<uuid>/*.bin` |
-| `.env` configuration | Repo root — encrypted in the backup |
+| `.env` configuration | Repo root — encrypted in the backup. On a bootstrapped host this is the paths-only `/etc/haven/haven.env` |
+| **`stack.env`** (API keys and sign-in settings) | `/etc/haven/stack.env`, staged as `env/stack.env` (0600, regular file, never a symlink) when it is a different file from the layout file. If it cannot be copied the run is **incomplete** (`stack_env_incomplete`). The file holds credentials: it is inside the encrypted snapshot, so protect the repository password accordingly |
+| Persona declarations | `/etc/haven/personas/*.env`, staged as `env/personas/<name>.env`. Only that directory is read |
+| The rest of `webui_data` | Everything except `uploads/` (copied on its own), model caches (`cache/`, `models/`), the legacy `caddy/` tree and the SQLite files the database step snapshots |
+| Shared Hermes projects | `hermes_data/workspace` and `hermes_data/profiles/<p>/workspace` in full. Inside a workspace only `node_modules`, `venv`, `.venv`, `__pycache__`, `.cache`, `*.pyc`, sockets and live SQLite files (with their sidecars) are left out, so a project's own `tools/`, `logs/`, `backups/`, `.git/`, `Cargo.lock` or `*.log` are kept. Outside the workspaces the volatile-state list still applies |
+| Files named `*.db` that are not SQLite | Copied as plain files (they used to be dropped) |
 | Ollama **model list** and custom Modelfiles | `host/` — used by `restore.sh` to re-pull automatically |
 | Container image versions in use | `host/container-images.txt` |
 | Local edits to compose files and the pipe | `host/` |
@@ -63,6 +68,9 @@ Open WebUI stores essentially all of its state in SQLite, not in config files. T
 | Docker images | Pinned by version in `docker-compose.yml` | `install.sh` pulls them |
 | systemd units, linger | Generated deterministically | `install.sh` reinstalls them |
 | Cached embeddings model | Re-downloaded on first use | Nothing |
+| The ACME DNS token (`/etc/haven/acme/…`) | A credential used only by the certificate renewer; never staged | Recreate it from the Cloudflare dashboard (see [TLS](../docs/tls-acme-design.md)) |
+| Persona **archives** and archived personas | Archived personas stay out of new backups ([persona guide](../persona-apps/GUIDE.md)); an archive is a separate owner-held copy | Keep the archive; restore it with `scripts/persona-restore.sh` |
+| **Persona encryption keys** (`/etc/haven/persona-keys/`) | They are wrapped by the Pi's one-time-programmable device key and never leave the host ([ADR-0011](../docs/haven/adr/0011-persona-encryption-at-rest.md)). `backup.sh` reads nothing under `/etc/haven` except `personas/*.env` and the stack file; the key store is never read, listed or staged | Provision the persona again on the new Pi; it gets a new key |
 | Legacy OpenHands state (`OPENHANDS_STATE_DIR`) and conversations | The legacy OpenHands runtime is retired ([ADR-0012](../docs/haven/adr/0012-retire-legacy-openhands.md), PR #434, 2026-12-19), so new snapshots **no longer capture** its state, `.keys/`, `openhands.db` or `settings.json`. They stay in place on the host as retained data. Snapshots taken before that date still hold an `openhands/` copy until they age out, and `restore.sh` still restores it from one. The orphaned `v1_conversations/` tree (about 6.2 GiB) was never worth capturing | Nothing for new snapshots. Keep your own copy if you want the retained data off the host |
 
 **Net effect:** a bare new Pi needs the prerequisites installed, the repo cloned, your backup credentials recreated, and one `restore.sh` run. Then `sudo tailscale up` and `./install.sh`. Everything else returns on its own.
@@ -116,6 +124,21 @@ Some runs cannot capture everything. A discovered path fails the allow-list, an 
 - it still uploads what it has, tagged `complete:false`;
 - it logs `backup_incomplete` (never `backup_success`);
 - it exits with code **3**. No unit retries it: every unit except the capture unit lists 3 in `RestartPreventExitStatus=`, and the capture unit has no `Restart=` policy at all. The system-mode units also list 3 in `SuccessExitStatus=` (so systemd does not report a successful-but-INCOMPLETE run as a failed unit); the upload and check units gained that line so an INCOMPLETE upload or check is no longer shown as a failure. It is the user-mode units that carry `RestartPreventExitStatus=` alone, with no `SuccessExitStatus=`.
+
+Further cases are incomplete too, each with a **fixed reason code and no discovered name** in the event, `STATUS` and manifest:
+
+| Reason | Meaning |
+|---|---|
+| `webui_db_missing` | `webui.db` is not in the snapshot |
+| `stack_env_incomplete` | the separate stack file could not be staged as a regular file |
+| `persona_declarations_incomplete` | a declaration is unreadable, a link, or has an invalid name |
+| `persona_identities_missing` | `.persona-identities` is absent while a persona is declared or persona storage exists |
+| `persona_declared_no_data` / `persona_declared_no_reservation` | a declared persona has no data directory, or no reservation (a retired reservation with no declaration stays fine) |
+| `db_quick_check_failed` | a persona or Canvas SQLite database fails `quick_check` in staging (a database under a `projects/` tree is only logged as an event, `scope=projects`) |
+| `plain_db_copy_failed` | a non-SQLite `*.db` file could not be copied as a plain file |
+| `webui_data_unreadable` | part of `webui_data` could not be read |
+
+If the helper that pauses persona containers fails to pause one, or cannot list them, the persona capture is recorded as `consistency=online`, never `paused`.
 
 `backup_failed` (exit 1) stays reserved for a run that aborted. An incomplete run is a distinct, non-retryable outcome. `doctor.sh` counts both `backup_failed` and `backup_incomplete` **since the last `backup_success`**, so a clean run resets the counters, and it counts **distinct runs** (distinct `ts=` values), not lines: a failed run writes two `backup_failed` lines, so the count is per run.
 
@@ -387,6 +410,16 @@ Pick a snapshot. The script verifies the recovered databases **before** touching
 6. During the restore, answer **yes** when it offers to re-pull your Ollama models — it knows which ones you had
 7. `sudo tailscale up` — machine identity is not transferable, so the new Pi must re-authenticate
 8. `./install.sh`
+
+**Using the restored `stack.env` on a new Pi.** `restore.sh` never overwrites a live file. When the snapshot holds `env/stack.env`, it saves it next to the live stack file as `stack.env.restored-<stamp>` (0600), and prints only that file's name. On a new Pi that has run `scripts/bootstrap.sh`, compare it with the generated `/etc/haven/stack.env` and copy over what you need, for example:
+
+```bash
+sudo diff <(cut -d= -f1 /etc/haven/stack.env | sort) <(cut -d= -f1 /etc/haven/stack.env.restored-<stamp> | sort)
+sudo install -m 0600 -o root -g root /etc/haven/stack.env.restored-<stamp> /etc/haven/stack.env
+sudo shred -u /etc/haven/stack.env.restored-<stamp>
+```
+
+Do not paste its contents anywhere. Before `./install.sh`, check that the layout paths in `/etc/haven/haven.env` still point at the new Pi's directories. If the host is not bootstrapped (the stack file is the same file as `.env`), the copy is saved as `.env.stack-restored-<stamp>`. Persona declarations are in the snapshot under `env/personas/`; restore one with `restic restore SNAPSHOT --target "$SCRATCH" --include '/**/env/personas'`, then place it in `/etc/haven/personas/` after review.
 
 At that point the UI should show your chats, documents, knowledge bases, connections, users, and your RunPod pipe already enabled with its valve settings intact.
 
