@@ -114,6 +114,7 @@ mkdir -p "$APP/status"
 cp "$REPO/scripts/lib/tls.sh" "$APP/scripts/lib/"
 cp "$REPO/scripts/lib/installer-env-render.sh" "$APP/scripts/lib/"
 cp "$REPO/scripts/lib/secret-guard-integrity.sh" "$APP/scripts/lib/"
+cp "$REPO/scripts/lib/userns-base.sh" "$APP/scripts/lib/"
 cp "$REPO/scripts/lib/admin-network.sh" "$APP/scripts/lib/"
 cp "$REPO/status/Caddyfile.tmpl" "$APP/status/Caddyfile.tmpl"
 cp "$REPO/docker-compose.yml.tmpl" "$APP/docker-compose.yml.tmpl"
@@ -1149,6 +1150,56 @@ if grep -qE 'admin_network_verify "\$APP_DIR' "$REPO/install.sh" \
    && awk '/"\$\{COMPOSE\[@\]\}" up "\$\{UP_ARGS/{u=NR} /admin_network_verify "\$APP_DIR/{v=NR} END{exit !(u && v && u<v)}' "$REPO/install.sh"; then
   ok "(l) install.sh runs the post-up check after compose up and dies on failure"
 else bad "(l) install.sh lacks the post-up check"; fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "== (m) the owner-set mapped-ID offset file is validated and rendered (#544) =="
+UB_FILE="$WORK/userns-base"
+export HAVEN_USERNS_BASE_FILE="$UB_FILE"
+# Each row: label|content|mode|how. A fresh deploy with a console identity per row.
+for row in 'absent||-|absent' 'zero|0\n|644|ok' 'valid|165536\n|644|ok' 'valid, no newline|165536|600|ok' \
+  'junk|junk\n|644|bad' 'below range|65535\n|644|bad' 'above range|4294901760\n|644|bad' \
+  'two lines|165536\n0\n|644|bad' 'empty||644|bad' 'leading zero|01\n|644|bad' 'leading space| 165536\n|644|bad' \
+  'group-writable|165536\n|664|bad' 'world-writable|165536\n|646|bad' \
+  'symlink|165536\n|644|link' 'not root-owned|165536\n|644|owner' 'directory||755|dir'; do
+  IFS='|' read -r label content mode how <<< "$row"
+  rm -rf "$UB_FILE"; reset_admin; reset_nss; rm -f "$ADMIN_ENV"; : > "$WORK/m.log"; rc=0
+  case "$how" in
+    absent) ;;
+    link) printf '%b' "$content" > "$WORK/ub-target"; chmod 644 "$WORK/ub-target"; ln -s "$WORK/ub-target" "$UB_FILE" ;;
+    dir) mkdir "$UB_FILE" ;;
+    *) printf '%b' "$content" > "$UB_FILE"; chmod "$mode" "$UB_FILE" ;;
+  esac
+  if [[ "$how" == owner ]]; then STAT_FAKE_UID=1000 run_install "$WORK/m.log" --no-start || rc=$?
+  else run_install "$WORK/m.log" --no-start || rc=$?; fi
+  ids="HAVEN_ADMIN_UID=$(stack_get HAVEN_ADMIN_UID)"$'\n'"HAVEN_ADMIN_GID=$(stack_get HAVEN_ADMIN_GID)"
+  env_now="$(grep -v '^#' "$ADMIN_ENV" 2>/dev/null)"
+  case "$how" in
+    absent) check "(m) $label: exits 0, agent env as before" "0 $ids" "$rc $env_now" ;;
+    ok) want="$ids"; [[ "$content" == 0* ]] || want="$ids"$'\n'"HAVEN_USERNS_BASE=165536"
+        check "(m) $label: exits 0, offset rendered only when set" "0 $want" "$rc $env_now"
+        check "(m) $label: agent env stays 0600" "600" "$(stat -c '%a' "$ADMIN_ENV" 2>/dev/null)" ;;
+    *) check "(m) $label: the deploy fails" "1" "$rc"
+       if [[ -e "$ADMIN_ENV" ]] || grep -q "restart $AGENT_UNIT" "$SYSTEMCTL_ARGV"; then bad "(m) $label: the run still changed the agent"
+       else ok "(m) $label: nothing was rendered or restarted"; fi
+       if grep -q 'mapped-ID offset file' "$WORK/m.log"; then ok "(m) $label: the message names the file"
+       else bad "(m) $label: no clear message"; fi ;;
+  esac
+  rm -rf "$UB_FILE"
+done
+# A re-deploy keeps the value byte-identical; removing the file drops it.
+reset_admin; reset_nss; printf '165536\n' > "$UB_FILE"; chmod 644 "$UB_FILE"; rm -f "$ADMIN_ENV"
+: > "$WORK/m.log"; run_install "$WORK/m.log" --no-start; cp "$ADMIN_ENV" "$WORK/m-first"
+: > "$WORK/m2.log"; rc=0; run_install "$WORK/m2.log" --no-start || rc=$?
+check "(m) re-deploy exits 0" "0" "$rc"
+if cmp -s "$WORK/m-first" "$ADMIN_ENV"; then ok "(m) a re-deploy keeps the value, byte-identical"; else bad "(m) the re-deploy changed the agent env"; fi
+rm -f "$UB_FILE"; : > "$WORK/m3.log"; run_install "$WORK/m3.log" --no-start
+check "(m) removing the file drops the offset on the next deploy" "0" "$(grep -c USERNS "$ADMIN_ENV")"
+# No console identity: the offset alone still reaches the agent.
+printf '165536\n' > "$UB_FILE"; chmod 644 "$UB_FILE"; reset_admin; reset_nss "" "haven-admin:x:995:"; rm -f "$ADMIN_ENV"
+: > "$WORK/m4.log"; run_install "$WORK/m4.log" --no-start
+check "(m) valid file without an identity: the agent env holds only the offset" "HAVEN_USERNS_BASE=165536" "$(grep -v '^#' "$ADMIN_ENV" 2>/dev/null)"
+rm -f "$UB_FILE"; unset HAVEN_USERNS_BASE_FILE
 
 # ---------------------------------------------------------------------------
 echo

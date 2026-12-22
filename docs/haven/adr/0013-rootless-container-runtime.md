@@ -732,6 +732,15 @@ Source only; nothing here is deployed or runtime-verified.
   `scripts/lib/userns-base.sh` (shell) and `validated_userns_base()` in the
   admin agent. Unset, empty or `0` is today's rootful runtime. Otherwise a
   plain decimal 65536 to 4294901759; anything else is refused, never read as 0.
+- **Where the offset lives (#544).** The owner creates `/etc/haven/userns-base`
+  (root-owned, 0644 or tighter, one decimal line) before the cutover; absent
+  means rootful. `install.sh` validates it on every deploy (a symlink, a
+  non-root owner, group or other write, or a bad value fails the deploy) and
+  renders `HAVEN_USERNS_BASE=` into `/etc/haven/admin-agent.env`. With the
+  variable unset, the shell scripts read the file. Owner step on the host, then
+  deploy: `echo <base> | sudo tee /etc/haven/userns-base`, `sudo chmod 0644`,
+  `sudo chown root:root`. `doctor.sh` fails if the file and the agent env
+  disagree. Remove the file and redeploy to roll back.
 - **Persona scripts.** `provision-persona.sh` expects child directories owned
   by `(uid + base):(gid + base)`; the `0:0:700` parents are unchanged. With an
   offset the unmapped owner fails closed. `persona-delete.sh` requires the

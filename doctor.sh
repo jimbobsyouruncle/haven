@@ -684,6 +684,14 @@ elif [[ "$(docker info --format '{{.SecurityOptions}}' 2>/dev/null)" == *userns*
 elif (( USERNS_BASE != 0 )); then
   warn "HAVEN_USERNS_BASE is set but Docker is not running userns-remap" "Unset it until the daemon is remapped."
 else info "Runtime mode: rootful (no userns-remap)"; fi
+# #544: the owner-set file and the offset install.sh rendered into the agent env must agree.
+if ! FILE_BASE="$(haven_userns_base --file 2>&1)"; then
+  fail "Mapped-ID offset file is unsafe or invalid: ${FILE_BASE}" "Fix or remove it, then re-run install.sh."
+elif AGENT_ENV="${HAVEN_ADMIN_AGENT_ENV:-/etc/haven/admin-agent.env}"; [[ -r "$AGENT_ENV" ]]; then
+  AGENT_BASE="$(sed -n 's/^HAVEN_USERNS_BASE=//p' "$AGENT_ENV" | tail -n 1)"
+  [[ "${AGENT_BASE:-0}" == "$FILE_BASE" ]] ||
+    fail "Mapped-ID offset differs: file ${FILE_BASE}, admin agent env ${AGENT_BASE:-0}" "Re-run install.sh so the agent env is rendered from the file."
+fi
 
 for svc in ollama open-webui haven-status haven-docker-proxy haven-proxy; do
   STATE="$(docker inspect -f '{{.State.Status}}' "$svc" 2>/dev/null)"
