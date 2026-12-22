@@ -257,7 +257,11 @@ case "$sub" in
       python3 -c 'import os,socket,sys
 uid=int(sys.argv[2])
 if os.geteuid()==0 and "FAKEROOTKEY" not in os.environ and not os.path.exists(sys.argv[3]):
-    os.setgid(uid); os.setuid(uid)
+    os.chmod(os.path.dirname(sys.argv[1]), 0o711)   # the harness keeps its run dir 0700; let the mapped uid traverse it
+    try:
+        os.setgid(uid); os.setuid(uid)
+    except OSError:
+        pass   # cannot switch (for example in a user namespace): connect anyway, as whoever we are
 s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]+"/peer.sock"); s.send(b"x")' "$peer_dir" "$((b + 998))" "$STUB/peer-unmapped" || true
       exit 0
     fi
@@ -385,7 +389,7 @@ run_harness() { # extra args...; output in $W/out, status in $RC
   RC=0
   PATH="$W/bin:$PATH" HAVEN_REHEARSAL_TEST=1 HAVEN_REHEARSAL_ROOT="$W/root" HAVEN_REHEARSAL_BB_STUB=1 \
     HAVEN_REHEARSAL_FW_HELPER="$W/fw.py" HAVEN_REHEARSAL_FS_HELPER="$W/fs.py" \
-    bash "$harness" run --i-am-the-owner --busybox "$W/busybox" --base "$W/root/var/lib/haven-rehearsal" "$@" > "$W/out" 2> "$W/err" || RC=$?
+    timeout 300 bash "$harness" run --i-am-the-owner --busybox "$W/busybox" --base "$W/root/var/lib/haven-rehearsal" "$@" > "$W/out" 2> "$W/err" || RC=$?
 }
 negatives() { # make every must-fail probe fail, as the real kernel would
   local id
