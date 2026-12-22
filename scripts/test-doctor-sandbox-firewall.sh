@@ -379,6 +379,7 @@ printf '{"items":[{"id":"t-ok","status":"COMPLETED","updated_at":"%s","error":nu
 cp "$REPO_ROOT/scripts/lib/haven-env.sh" "$APPD/scripts/lib/"
 # doctor.sh resolves the pod MagicDNS name through this shared lib.
 cp "$REPO_ROOT/scripts/lib/tailscale-resolve.sh" "$APPD/scripts/lib/"
+cp "$REPO_ROOT/scripts/lib/userns-base.sh" "$APPD/scripts/lib/"
 cp "$PARENT_SCRIPT" "$APPD/scripts/sandbox-firewall.sh"
 cp "$DOCTOR" "$APPD/doctor.sh"
 chmod +x "$APPD/doctor.sh"
