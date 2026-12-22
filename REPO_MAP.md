@@ -288,6 +288,7 @@
 - scripts/test-check-no-masked-literals.sh - Fixture test for scripts/check-no-masked-literals.sh.
 - scripts/test-ci-components.py - Offline selector and workflow safety regressions. No third-party modules.
 - scripts/test-ci-parity.sh - Offline fixture harness for scripts/ci-parity.sh.
+- scripts/test-compose-ports.py - Offline check: only the Caddy proxy may publish host ports off loopback.
 - scripts/test-container-upgrade.sh - CI smoke: a pinned image replacement preserves data, unrelated services and rollback.
 - scripts/test-deploy-build-gate.sh - FILE: scripts/test-deploy-build-gate.sh
 - scripts/test-deploy-forced-command.sh

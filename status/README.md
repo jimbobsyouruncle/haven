@@ -31,7 +31,7 @@ Two more site blocks: `http://status.{$LOCAL_DOMAIN}` proxies only `/`, `/status
 
 Open WebUI is a SvelteKit app requesting assets from absolute root paths (`/_app/…`, `/static/…`) with no base-path setting. Serve it under a prefix and strip that prefix, and the HTML arrives but every asset request lands at the root, misses the route, and 404s — a blank page. This is a long-standing upstream limitation, not a misconfiguration here.
 
-So the Caddyfile serves it from the site root: the `http://{$LOCAL_DOMAIN}` block's catch-all `handle` proxies to `open-webui:8080` with no prefix to strip. There is no `/app/` prefix. The friendly `/openwebui` and `/chat` aliases exist again: each answers with a 302 to the site root, and a deep link such as `/openwebui/some/path?q=1` redirects to `/some/path?q=1`, keeping the query string. Port `3000` also stays published, so a direct address keeps working.
+So the Caddyfile serves it from the site root: the `http://{$LOCAL_DOMAIN}` block's catch-all `handle` proxies to `open-webui:8080` with no prefix to strip. There is no `/app/` prefix. The friendly `/openwebui` and `/chat` aliases exist again: each answers with a 302 to the site root, and a deep link such as `/openwebui/some/path?q=1` redirects to `/some/path?q=1`, keeping the query string. Port `3000` is published on `127.0.0.1` only (SSH tunnel), not on the LAN or tailnet.
 
 The Ollama API is a plain REST API with no asset loading, so it *is* served properly under the `/ollama/` prefix.
 
@@ -56,7 +56,7 @@ The full data covers:
 - **Log tails** — collapsible, last 40 lines per service
 - **Diagnostic bundle** — built for the console's download button
 
-`http://<your-pi>/` now serves Open WebUI through the same proxy. Port `3000` stays published, so existing bookmarks keep working.
+`http://<your-pi>/` now serves Open WebUI through the same proxy. Port `3000` is no longer reachable from other devices; bookmarks to `http://<your-pi>:3000` must move to the proxy address.
 
 > **TLS on:** the `http://<your-pi>/…` URLs above answer `308` and point at
 > the certificate-bearing name (`https://<TLS_DOMAIN>/…`,

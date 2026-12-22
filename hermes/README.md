@@ -429,11 +429,12 @@ only so Hermes could reach the legacy OpenHands API, was removed with that retir
 
 | Variable | Default | Container port | Host bind | Reached by |
 |---|---|---|---|---|
-| `HERMES_PORT` | `8501` | `8501` | `8501` on **all interfaces** | browser, LAN + tailnet |
-| `HERMES_API_PORT` | `8642` | `8642` | `8642` on **all interfaces** | browser, LAN + tailnet |
+| `HERMES_PORT` | `8501` | `8501` | `127.0.0.1:8501` | the Pi only; the LAN and tailnet use Caddy |
+| (none) | | `8642` | not published | nothing on the host |
 
-The container listens on `0.0.0.0` (`--host 0.0.0.0`), and the host binds are published on
-every interface. See the gaps below.
+The container listens on `0.0.0.0` (`--host 0.0.0.0`) on the container network; the host
+bind is loopback only and the gateway API port is not published. `HERMES_API_PORT` is no
+longer read by the overlay.
 
 ---
 
@@ -722,7 +723,7 @@ something this change introduced. They are addressed in a later phase.
 
 | Gap | Detail | Why it is not fixed here |
 |---|---|---|
-| Hermes ports bind all interfaces | `8501` and `8642` are published on `0.0.0.0`, so anyone on the LAN or tailnet can reach them. | Narrowing the binds is out of scope; this change adds no binds and does not widen any. |
+| Hermes ports bind all interfaces | **Fixed.** `8501` is published on `127.0.0.1` only and `8642` is not published. | Closed by #555. |
 | Hermes mounts the deployment directory read-write | `./hermes_data` is a subdirectory of the deployment directory, mounted read-write at `/root/.hermes`. | The memory store must be writable; relocating it is a later phase. |
 | Hermes runs as root | **Fixed in the image.** `hermes/Dockerfile` creates a dedicated `hermes` group/user and ends with `USER ${HAVEN_UID}:${HAVEN_GID}` (default `10001`); the compose overlay passes the ids through from `.env`, sets `user:`, and pins `no-new-privileges`. A host keeps the legacy uid 0 until the account migration sets `HAVEN_UID`. | Merging needs no admin action: unset keeps uid 0. |
 

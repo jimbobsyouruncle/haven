@@ -100,9 +100,9 @@ Host ports, and who can reach them:
 
 | Service | Host bind | Reached by |
 |---|---|---|
-| Open WebUI | `3000` on all interfaces | your browser, on the LAN and tailnet |
-| Hermes Agent UI | `${HERMES_PORT:-8501}` on all interfaces | your browser, on the LAN and tailnet |
-| Hermes Agent API | `${HERMES_API_PORT:-8642}` on all interfaces | your browser, on the LAN and tailnet |
+| Open WebUI | `127.0.0.1:3000` | the Pi only (SSH tunnel; the LAN and tailnet use Caddy) |
+| Hermes Agent UI | `127.0.0.1:${HERMES_PORT:-8501}` | the Pi only (the LAN and tailnet use Caddy) |
+| Hermes Agent API | not published (`8642`) | nothing on the host |
 | Ollama | `127.0.0.1:11434` | the Pi only |
 | Caddy proxy | `80` on all interfaces | your browser, on the LAN and the tailnet |
 | Caddy proxy | `443` on all interfaces, only when `TLS_ENABLED=yes` | your browser, on the LAN and the tailnet |
