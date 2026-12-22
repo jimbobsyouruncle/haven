@@ -100,6 +100,8 @@ source "${SCRIPT_DIR}/scripts/lib/build-gate.sh"
 source "${SCRIPT_DIR}/scripts/lib/installer-env-render.sh"
 # shellcheck source=scripts/lib/secret-guard-integrity.sh
 source "${SCRIPT_DIR}/scripts/lib/secret-guard-integrity.sh"
+# shellcheck source=scripts/lib/userns-base.sh
+source "${SCRIPT_DIR}/scripts/lib/userns-base.sh"
 
 APP_DIR="$HAVEN_APP_DIR"
 # The stack's env file: the one handed to `docker compose --env-file` and the
@@ -197,6 +199,11 @@ event() {
 }
 touch "$INSTALL_LOG" 2>/dev/null && chmod 600 "$INSTALL_LOG" 2>/dev/null || true
 event "install_start" "args=$*" "user=${USER:-unknown}"
+
+# ADR-0013 B (#544): the owner-set mapped-ID offset, validated before anything
+# changes. Absent is rootful (0). An unsafe or invalid file fails the deploy.
+USERNS_BASE_VALUE="$(haven_userns_base --file)" ||
+  die "Refusing to deploy: the mapped-ID offset file (${HAVEN_USERNS_BASE_FILE:-/etc/haven/userns-base}) is unsafe or invalid. Fix or remove it, then re-run."
 
 trap 'event "install_aborted" "line=${LINENO}"; die "Failed at line ${LINENO}: ${BASH_COMMAND}"' ERR
 # The progress heartbeat must never outlive the run that started it.
@@ -1947,10 +1954,14 @@ install_admin_agent() {
     event "admin_agent_install_failed" "reason=unsafe_env_file"
     return 0
   fi
-  if (( sock_gid != 0 )); then
+  if (( sock_gid != 0 )) || [[ "$USERNS_BASE_VALUE" != 0 ]]; then
     if ! { ( umask 077
              { printf '# Written by install.sh (ADR-0009, #378). Not a secret.\n'
-               printf 'HAVEN_ADMIN_UID=%s\nHAVEN_ADMIN_GID=%s\n' "$HAVEN_ADMIN_UID" "$HAVEN_ADMIN_GID"
+               if (( sock_gid != 0 )); then
+                 printf 'HAVEN_ADMIN_UID=%s\nHAVEN_ADMIN_GID=%s\n' "$HAVEN_ADMIN_UID" "$HAVEN_ADMIN_GID"
+               fi
+               # #544: the offset from /etc/haven/userns-base; no line when rootful.
+               if [[ "$USERNS_BASE_VALUE" != 0 ]]; then printf 'HAVEN_USERNS_BASE=%s\n' "$USERNS_BASE_VALUE"; fi
              } > "${agent_env}.tmp" ) &&
            chown root:root "${agent_env}.tmp" &&
            chmod 0600 "${agent_env}.tmp" &&
