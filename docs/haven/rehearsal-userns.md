@@ -316,3 +316,36 @@ an owner that is neither the recorded old nor new one, and finishes a part-appli
 run. Offline tests: `scripts/test-persona-reown.py`. Not tested offline: real
 `chown` on a mapped daemon and `backup/restore.sh`; the owner's rehearsal run
 covers those.
+
+### Root-written data directories (#543, ADR-0013 "What changes" items 1 and 5)
+
+`persona-reown.py apply` never moves id 0. Images that run as container root
+(Ollama, Open WebUI, Caddy, and Hermes when `HAVEN_UID` is unset) write
+`0:0` data, which a remapped container root (host uid `<base>`) cannot write.
+`apply-root` is the separate, explicit step. It is **dormant** like the rest of
+the tool, and the same ledger, dry run, `reverse` and refusals apply.
+
+```
+persona-reown.py apply-root DIR/ollama_data DIR/webui_data DIR/caddy --data-dir DIR --base N --ledger FILE --dry-run
+persona-reown.py reverse --ledger FILE                                  # rollback, restores 0:0
+```
+
+`DIR` is `HAVEN_DATA_DIR` (absolute, no symlink). The one list of directories it
+accepts, each exactly `DIR/<name>` (kept in `ROOT_OWNED_DIRS` in the script, and
+checked by `scripts/test-persona-reown.py` against the compose bind sources):
+
+| Directory | Written by | Compose source |
+| --- | --- | --- |
+| `ollama_data` | Ollama (container root) | `docker-compose.yml` |
+| `webui_data` | Open WebUI (container root) | `docker-compose.yml` |
+| `caddy` | Caddy (container root) | `docker-compose.yml` |
+| `hermes_data` | Hermes (root when `HAVEN_UID` is unset; the dry run refuses it if not `0:0`) | `hermes/docker-compose.hermes.yml` |
+
+Not in the list, by design: persona parents (`<p>_data`), the key store, the
+archives directory and the ledger (all stay `0:0:700`), `status-verifier`,
+`admin-agent` and `canvas_data` (owned by non-root ids, so plain `apply`). Pass
+only the directories that exist on the host. The tool refuses any other path, a
+nested directory, a symlink, a mount point, and any entry that is not exactly
+`0:0` (mixed ownership is listed by the dry run and settled by the owner first),
+all before any `chown`. Root-written directories not in compose (none known) need
+the list and the test updated together.

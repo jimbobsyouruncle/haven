@@ -173,6 +173,72 @@ with tempfile.TemporaryDirectory() as tmp:
     n, err = run(reown.reverse, led5, False)
     check("reverse refuses a group/world-readable ledger", err is not None)
 
+# --- apply-root: host-root-owned directories (#543) ---
+import re
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = os.path.realpath(tmp)
+    data = os.path.join(tmp, "data")
+    owners[tmp] = owners[data] = (0, 0)
+    for name in ("ollama_data", "caddy", "alice_data", "keys", "archives", "other", "ledgers"):
+        os.makedirs(os.path.join(data, name, "sub"))
+        Path(data, name, "sub", "f").write_text("x")
+        for p in (Path(data, name), Path(data, name, "sub"), Path(data, name, "sub", "f")):
+            owners[str(p)] = (0, 0)
+    oll, cad = os.path.join(data, "ollama_data"), os.path.join(data, "caddy")
+    snap = dict(owners)
+    led = os.path.join(tmp, "ledger-root")
+    root_apply = lambda roots, dry, l=led, d=data, **kw: run(reown.apply, roots, BASE, l, "to-mapped", dry, d, **kw)
+
+    seen = len(chowns)
+    n, err = root_apply([oll], True)
+    check("apply-root dry run counts and changes nothing", err is None and n == 3 and len(chowns) == seen and owners == snap and not os.path.exists(led))
+    n, err = root_apply([oll, cad], False)
+    check("apply-root moves 0:0 to base:base for the named directories only",
+          err is None and n == 6 and owners[oll + "/sub/f"] == (BASE, BASE) and owners[cad] == (BASE, BASE)
+          and owners[data] == (0, 0) and owners[data + "/alice_data"] == (0, 0) and owners[data + "/keys"] == (0, 0))
+    owners[led] = (0, 0)
+    n, err = run(reown.reverse, led, False)
+    check("reverse restores 0:0 exactly", err is None and n == 6 and owners == {**snap, led: (0, 0)})
+
+    for label, roots in (("a persona parent", [data + "/alice_data"]), ("the key store", [data + "/keys"]),
+                         ("the archives directory", [data + "/archives"]), ("the ledger directory", [data + "/ledgers"]),
+                         ("a path outside the allowlist", [data + "/other"]),
+                         ("the data dir itself", [data]), ("a nested subdirectory", [oll + "/sub"]),
+                         ("a path outside the data dir", [tmp])):
+        n, err = root_apply(roots, False, l=os.path.join(tmp, "l-neg"))
+        check(f"apply-root refuses {label}", err is not None and not os.path.exists(os.path.join(tmp, "l-neg")))
+    os.symlink(oll, data + "/webui_data")
+    n, err = root_apply([data + "/webui_data"], True)
+    check("apply-root refuses a symlinked root", err is not None)
+    n, err = root_apply([oll], True, d=os.path.join(data, "..", "data"))
+    check("apply-root refuses a non-normal data dir", err is not None)
+    with mock.patch.object(os.path, "ismount", lambda p: p == oll):
+        n, err = root_apply([oll], True)
+    check("apply-root refuses a mount point", err is not None and "mount" in err)
+    owners[oll + "/sub/f"] = (998, 998)
+    n, err = root_apply([oll], False, l=os.path.join(tmp, "l-neg"))
+    check("apply-root refuses a non-0:0 entry before any chown", err is not None and "0:0" in err and not os.path.exists(os.path.join(tmp, "l-neg")))
+    owners[oll + "/sub/f"] = (0, 0)
+    for label, kwargs in (("a running container", dict(docker="abc\n")), ("a non-root caller", dict(root=False))):
+        n, err = root_apply([oll], False, l=os.path.join(tmp, "l-neg"), **kwargs)
+        check(f"apply-root refuses {label}", err is not None and not os.path.exists(os.path.join(tmp, "l-neg")))
+    n, err = root_apply([oll], False, l=os.path.join(oll, "ledger"))
+    check("apply-root refuses a ledger inside a root", err is not None)
+    n, err = run(reown.apply, [oll], BASE, os.path.join(tmp, "l-neg"), "to-mapped", True)
+    check("plain apply still never accepts 0:0 data as a root-owned move", err is None and n == 0)
+
+    # The allowlist and its documentation match the compose bind sources, so a new
+    # root-written directory cannot be forgotten.
+    repo = Path(__file__).parent.parent
+    src = set()
+    for f in ("docker-compose.yml", "docker-compose.yml.tmpl", "hermes/docker-compose.hermes.yml", "admin/docker-compose.admin.yml"):
+        src |= set(re.findall(r"source:\s*\$\{HAVEN_DATA_DIR[^}]*\}/([^/\s]+)", (repo / f).read_text()))
+    known = set(reown.ROOT_OWNED_DIRS) | set(reown.OTHER_DATA_DIRS)
+    check("every HAVEN_DATA_DIR bind source is classified as root-owned or not", src <= known and bool(src))
+    check("every allowlisted directory is a compose bind source", set(reown.ROOT_OWNED_DIRS) <= src)
+    doc = (repo / "docs/haven/rehearsal-userns.md").read_text()
+    check("the runbook lists every allowlisted directory", all(f"`{n}`" in doc for n in reown.ROOT_OWNED_DIRS))
+
 # The command line: refusal exits 2 and names nothing it did not do.
 proc = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("persona-reown.py")), "apply",
                        "/nonexistent-haven-root", "--base", "100000", "--ledger", "/tmp/never", "--dry-run"],
