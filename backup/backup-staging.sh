@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# ---------------------------------------------------------------------------
+# FILE: backup/backup-staging.sh
+# PURPOSE (plain English):
+#   The root half of the encrypted backup staging directory (#561, ADR-0011
+#   "Amendment 2026-12-22"). The capture unit stages a plaintext copy of every
+#   unlocked persona under /var/lib/haven-backup/.backup-staging. That directory
+#   is an fscrypt v2 directory under a NEW random key for each run. The key
+#   lives only in kernel memory, so removing it (or rebooting) makes whatever is
+#   staged unreadable. All key and directory work is done by scripts/persona-keys.py;
+#   this script only decides WHEN, under a lock.
+#
+#     prepare   run by the capture unit's ExecStartPre with the leading "+":
+#               refuse while an upload is active, clear any leftover, then
+#               create the encrypted directory and hand it to haven-backup.
+#               If encryption cannot be set up it leaves NO staging directory,
+#               prints a fixed reason and succeeds: backup.sh then captures
+#               everything except encrypted personas and marks the run incomplete.
+#     destroy   run by haven-backup-cleanup.service after the upload succeeds
+#               or finally fails, and after a failed capture: remove the
+#               recorded key, delete the tree, confirm the key is gone. It does
+#               nothing while a capture or an upload is active, so it keeps the
+#               data between the upload unit's own retries and never touches a
+#               newer run.
+#
+# WHAT IT WILL NOT DO:
+#   * It takes no path, key, unit or name from its arguments: one fixed verb.
+#   * It never reads, prints or stores a key. The record it relies on holds only
+#     the key's public identifier and lives in the root-owned
+#     /run/haven-backup-control; it destroys only the key recorded there, never
+#     one read from the (account-writable) staging directory.
+#   * It refuses to run as a non-root account.
+#
+# USAGE:
+#   backup/backup-staging.sh prepare
+#   backup/backup-staging.sh destroy
+#
+# EXIT CODES:
+#   0  done, nothing to do, or (destroy only) deferred because a backup is active
+#   1  refused or failed: an upload is active, a leftover could not be cleared,
+#      or the key could not be removed. The next run retries.
+#   2  usage error
+# ---------------------------------------------------------------------------
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/haven-env.sh
+source "${SCRIPT_DIR}/../scripts/lib/haven-env.sh"
+
+STAGING_DIR="$HAVEN_BACKUP_STAGING_DIR"
+CONTROL_RUN_DIR=/run/haven-backup-control
+CONTROL_GROUP=haven-backup
+PERSONA_MARKER=/etc/haven/persona-encryption
+KEYS_TOOL="${SCRIPT_DIR}/../scripts/persona-keys.py"
+CAPTURE_UNIT=haven-backup-capture.service
+UPLOAD_UNIT=haven-backup-upload.service
+# Only the test flag may relocate host paths or swap the key tool for a stub.
+if [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]]; then
+  [[ -z "${HAVEN_BACKUP_CONTROL_DIR:-}" ]] || CONTROL_RUN_DIR="$HAVEN_BACKUP_CONTROL_DIR"
+  [[ -z "${HAVEN_PERSONA_ENCRYPTION:-}" ]] || PERSONA_MARKER="$HAVEN_PERSONA_ENCRYPTION"
+  [[ -z "${HAVEN_PERSONA_KEYS_TOOL:-}" ]] || KEYS_TOOL="$HAVEN_PERSONA_KEYS_TOOL"
+fi
+RECORD="${CONTROL_RUN_DIR}/staging"
+umask 027
+
+log() { printf '[ * ] %s\n' "$*"; }
+die() { printf '[ X ] %s\n' "$*" >&2; exit 1; }
+
+keys() { python3 -IB "$KEYS_TOOL" "$@"; }
+
+# Same trust rule as backup-containers.sh: a root-owned directory, never a symlink.
+ensure_run_dir() {
+  if [[ ! -e "$CONTROL_RUN_DIR" && ! -L "$CONTROL_RUN_DIR" ]]; then
+    mkdir -m 0700 -- "$CONTROL_RUN_DIR"
+  fi
+  [[ ! -L "$CONTROL_RUN_DIR" && -d "$CONTROL_RUN_DIR" ]] || die "reason=unsafe_control_dir"
+  case "$(stat -c '%u:%a' -- "$CONTROL_RUN_DIR")" in
+    "$(id -u):700"|"$(id -u):2750") ;;
+    *) die "reason=unsafe_control_dir" ;;
+  esac
+  chgrp --no-dereference -- "$CONTROL_GROUP" "$CONTROL_RUN_DIR" 2>/dev/null || true
+  chmod 2750 -- "$CONTROL_RUN_DIR"
+}
+
+# One decision at a time, so a prepare and a destroy never interleave.
+take_lock() {
+  exec 8>"${CONTROL_RUN_DIR}/staging.lock"
+  flock -x -w 120 8 || die "reason=lock_timeout"
+}
+
+# A unit that is running, starting, stopping or waiting for an automatic restart
+# is busy. An unreadable state counts as busy: fail closed.
+unit_busy() {
+  local state
+  state="$(systemctl show -p ActiveState --value "$1" 2>/dev/null)" || return 0
+  case "$state" in
+    inactive|failed) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+cmd_prepare() {
+  ensure_run_dir
+  take_lock
+  if unit_busy "$UPLOAD_UNIT"; then
+    die "staging_prepare_refused reason=upload_active"
+  fi
+  keys staging-destroy "$STAGING_DIR" "$RECORD" >/dev/null ||
+    die "staging_prepare_refused reason=leftover_not_cleared"
+  # Hosts without persona encryption keep exactly the plain staging they had.
+  [[ -f "$PERSONA_MARKER" && ! -L "$PERSONA_MARKER" ]] || return 0
+  if ! keys staging-create "$STAGING_DIR" "$RECORD" >/dev/null 2>&1; then
+    # staging-create undid everything it did. Make sure nothing is left behind.
+    keys staging-destroy "$STAGING_DIR" "$RECORD" >/dev/null 2>&1 || true
+    log "staging_encrypt_unavailable: encrypted personas will not be captured this run."
+  fi
+  return 0
+}
+
+cmd_destroy() {
+  ensure_run_dir
+  take_lock
+  if unit_busy "$UPLOAD_UNIT" || unit_busy "$CAPTURE_UNIT"; then
+    log "staging_cleanup_deferred reason=backup_active"
+    return 0
+  fi
+  keys staging-destroy "$STAGING_DIR" "$RECORD" >/dev/null ||
+    die "staging_cleanup_failed reason=destroy_failed"
+  log "staging_cleanup_done"
+}
+
+if (( $# != 1 )); then
+  printf 'usage: %s prepare|destroy\n' "${0##*/}" >&2
+  exit 2
+fi
+
+[[ "$(id -u)" == "0" || "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]] ||
+  die "This helper manages encrypted staging and must run as root."
+
+case "$1" in
+  prepare) cmd_prepare ;;
+  destroy) cmd_destroy ;;
+  *) printf 'usage: %s prepare|destroy\n' "${0##*/}" >&2; exit 2 ;;
+esac

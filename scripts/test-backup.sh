@@ -1345,6 +1345,11 @@ printf 'alpha=unencrypted\n' > "$PERSONA_STATE_FILE"
 cat > "$HAVEN_PERSONA_KEYS_TOOL" <<'PYEOF'
 import os, sys
 state = dict(l.strip().split('=', 1) for l in open(os.environ['PERSONA_STATE_FILE']) if '=' in l)
+if sys.argv[1] == 'staging-status':
+    # #561: the state of the staging directory, one fixed word.
+    word = state.get('staging', 'unverified')
+    print(word)
+    sys.exit(0 if word in ('absent', 'unencrypted', 'encrypted') else 3)
 word = state.get(sys.argv[2], 'error')
 if word == 'error':
     sys.exit(1)
@@ -1418,9 +1423,20 @@ rmdir "$PERSONA_FIXTURE_ROOT/stray"
 
 # ADR-0011: an unlocked encrypted persona is captured as plaintext with no key
 # material; a locked or unverifiable one is skipped and recorded, never silent.
-printf 'alpha=encrypted\n' > "$PERSONA_STATE_FILE"
+persona_marker561="haven-561-persona-marker-$RANDOM$RANDOM"
+printf '%s\n' "$persona_marker561" > "$PERSONA_FIXTURE_ROOT/projects/marker561.txt"
+printf 'alpha=encrypted\nstaging=encrypted\n' > "$PERSONA_STATE_FILE"
+# #561: the prepared (encrypted) directory is reused, emptied, not replaced.
+printf 'stale\n' > "$STAGE/stale-from-an-earlier-run"
+staged_inode_before="$(stat -c %i "$STAGE")"
 run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only
 check "Unlocked encrypted persona is captured" 0 "$RUN_RC"
+assert "#561: with encrypted staging the persona marker is captured (control)" grep -rqF -- "$persona_marker561" "$STAGE/files/personas/alpha"
+assert "#561: backup.sh reuses the prepared staging directory" test "$(stat -c %i "$STAGE")" = "$staged_inode_before"
+assert "#561: the reused staging directory started empty" test ! -e "$STAGE/stale-from-an-earlier-run"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "#561: no quick_check copy is left beside or inside staging" \
+  bash -c '[[ ! -e "$1.qcheck" && ! -e "$1/.qcheck" ]]' _ "$STAGE"
 assert "Unlocked encrypted persona files are readable in the snapshot" cmp -s \
   "$PERSONA_FIXTURE_ROOT/projects/shared.txt" "$STAGE/files/personas/alpha/projects/shared.txt"
 # shellcheck disable=SC2016 # Arguments are passed to the child shell.
@@ -1434,6 +1450,41 @@ for locked_state in locked error; do
     grep -Eq "^persona_skipped +: alpha:(locked|unverified) " "$STAGE/MANIFEST.txt"
   assert "Persona in state $locked_state: capture event is incomplete" \
     grep -Eq 'event=persona_capture status=incomplete .*skipped=alpha:' "$LOG"
+done
+# #561: an encrypted persona is copied only into encrypted staging whose key is
+# present. In any other state it is skipped with a fixed reason, the run is
+# incomplete, everything else is still captured, and no byte of the persona is
+# written to the (unencrypted) staging directory.
+for staging_word in unencrypted locked unverified absent; do
+  printf 'alpha=encrypted\nstaging=%s\n' "$staging_word" > "$PERSONA_STATE_FILE"
+  printf 'stale\n' > "$STAGE/stale-from-an-earlier-run"
+  run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only
+  check "#561 staging $staging_word: encrypted persona makes the run incomplete" 3 "$RUN_RC"
+  # shellcheck disable=SC2016 # Arguments are passed to the child shell.
+  assert "#561 staging $staging_word: the persona is never written to staging" \
+    bash -c '[[ ! -e "$1/files/personas/alpha" ]] && ! grep -rqF -- "$2" "$1"' _ "$STAGE" "$persona_marker561"
+  assert "#561 staging $staging_word: a fixed reason is recorded" grep -qx "reason=persona_staging_$staging_word" "$STAGE/STATUS"
+  # shellcheck disable=SC2016 # Arguments are passed to the child shell.
+  assert "#561 staging $staging_word: manifest and event name the skip" \
+    bash -c 'grep -Eq "^persona_skipped +: alpha:unstaged " "$1/MANIFEST.txt" && grep -Eq "event=persona_capture status=incomplete .*skipped=alpha:unstaged" "$2"' _ "$STAGE" "$LOG"
+  # shellcheck disable=SC2016 # Arguments are passed to the child shell.
+  assert "#561 staging $staging_word: the rest of the capture still ran" \
+    bash -c '[[ -f "$1/MANIFEST.txt" && -f "$1/env/persona-identities" ]]' _ "$STAGE"
+  assert "#561 staging $staging_word: stale data from an earlier run is gone" test ! -e "$STAGE/stale-from-an-earlier-run"
+done
+# A plaintext persona does not depend on encrypted staging.
+printf 'alpha=unencrypted\nstaging=unencrypted\n' > "$PERSONA_STATE_FILE"
+run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only
+check "#561: an unencrypted persona is captured to plain staging" 0 "$RUN_RC"
+# An upload never sends an encrypted staging directory whose key is gone.
+for staging_word in locked unverified; do
+  printf 'alpha=unencrypted\nstaging=%s\n' "$staging_word" > "$PERSONA_STATE_FILE"
+  run_backup_env BACKUP_CONF_DIR="$CONF" HAVEN_WORK_DIR="$STAGE_WORK" BACKUP_CONTROL_RUN_DIR="$CONTROL_DRY" -- --non-interactive --upload-only
+  check "#561 upload with $staging_word staging is refused" 1 "$RUN_RC"
+  assert "#561 upload with $staging_word staging: the reason is fixed" grep -Fq 'reason=staging_locked' "$TMPROOT/out"
+  # shellcheck disable=SC2016 # Arguments are passed to the child shell.
+  assert "#561 upload with $staging_word staging: nothing was uploaded and the data was kept" \
+    bash -c '! grep -q "event=backup_success\|event=backup_incomplete" "$1" && [[ -d "$2" ]]' _ "$LOG" "$STAGE"
 done
 printf 'alpha=unencrypted\n' > "$PERSONA_STATE_FILE"
 run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only

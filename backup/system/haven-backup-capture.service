@@ -15,6 +15,9 @@
 #   A root helper (backup-containers.sh, run via the leading "+" on the Exec
 #   lines below, which alone lifts the sandbox for one fixed command) pauses the
 #   legacy containers, holds Canvas stopped through its supervisor, and collects host facts.
+#   A second root helper (backup-staging.sh prepare) creates the staging
+#   directory as an fscrypt directory under a throwaway key (#561); the root
+#   cleanup unit (OnFailure= below) crypto-erases it after a failed capture.
 #
 #   ONE capability is granted: CAP_DAC_READ_SEARCH, so the account can read the
 #   container-owned data. Nothing else.
@@ -38,6 +41,10 @@ Wants=network-online.target
 # upload unit. OnSuccess lives in the [Unit] section.
 OnSuccess=haven-backup-upload.service
 
+# A capture that failed leaves staged plaintext behind: the root cleanup unit
+# crypto-erases it (it does nothing while an upload is active). #561.
+OnFailure=haven-backup-cleanup.service
+
 [Service]
 Type=oneshot
 User=haven-backup
@@ -47,6 +54,11 @@ Group=haven-backup
 # sandbox restriction for that single command so it can talk to Docker. It only
 # coordinates the fixed writer set and reads host facts.
 ExecStartPre=+/opt/haven/backup/backup-containers.sh host-info
+# Encrypted staging (#561): refuse while an upload is active, clear any
+# leftover, then create .backup-staging as an fscrypt directory under a new
+# key that is never written anywhere. Runs before the pause so a refusal
+# never pauses a container.
+ExecStartPre=+/opt/haven/backup/backup-staging.sh prepare
 ExecStartPre=+/opt/haven/backup/backup-containers.sh pause
 ExecStart=/opt/haven/backup/backup.sh --stage-only
 # Always unpause, whether the capture succeeded, failed, or was killed.

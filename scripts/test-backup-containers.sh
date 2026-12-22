@@ -324,5 +324,9 @@ assert "a failed container listing leaves a failure marker" test -f "$RUN_DIR/pe
 run_helper "${PERSONA_ENV[@]}" BACKUP_NO_PAUSE=1 -- pause
 assert "a later opt-out run clears a stale failure marker" test ! -e "$RUN_DIR/persona-pause-failed"
 
+# The other root helper of the capture unit (encrypted staging, #561) has its own
+# offline test; run it here so CI covers it with this step.
+bash "$SCRIPT_DIR/test-backup-staging.sh" || FAIL=$(( FAIL + 1 ))
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

@@ -386,6 +386,16 @@
 - read_request_file()
 - run_restic()
 
+## backup/backup-staging.sh
+- log()
+- die()
+- keys()
+- ensure_run_dir()
+- take_lock()
+- unit_busy()
+- cmd_prepare()
+- cmd_destroy()
+
 ## backup/backup.sh
 - path_within()
 - log()
@@ -409,6 +419,8 @@
 - readable_path()
 - write_status()
 - read_status()
+- staging_state()
+- prepare_staging_dir()
 - _cred_file_mode_ok()
 - _haven_cache_dir_writable()
 - _haven_cache_offender()
@@ -1327,6 +1339,8 @@
 ## scripts/test-backup-mode-timers.sh
 
 ## scripts/test-backup-staging-fscrypt.sh
+
+## scripts/test-backup-staging.sh
 
 ## scripts/test-backup-system-units.sh
 
