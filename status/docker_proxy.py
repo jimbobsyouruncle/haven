@@ -177,8 +177,9 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
     def server_bind(self):
         super().server_bind()
-        # The directory is setgid, so the socket already has the status group.
-        os.chmod(self.server_address, 0o660)
+        # Only root and the status group can reach it: the directory is root-owned,
+        # setgid and 2750, so the socket already has that group.
+        os.chmod(self.server_address, 0o660)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
 
 
 def prepare(listen):

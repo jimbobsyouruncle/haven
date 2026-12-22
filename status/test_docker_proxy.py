@@ -235,7 +235,7 @@ class ProxyTests(unittest.TestCase):
             if gid is None:
                 self.skipTest("needs root or a second group")
             os.chown(run, -1, gid)
-            os.chmod(run, 0o2750)
+            os.chmod(run, 0o2750)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
             path = os.path.join(run, "docker.sock")
             proxy.prepare(path)
             with proxy.Server(path, proxy.Handler):
