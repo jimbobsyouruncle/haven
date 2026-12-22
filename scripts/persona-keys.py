@@ -853,8 +853,8 @@ def staging_create(path, record_path):
             fail('The staging encryption policy could not be verified.')
         if not key_present(identifier, fd):
             fail('The staging key is not present.')
+        # The directory was created 0700 and verified so above; chown keeps the mode.
         os.fchown(fd, uid, gid)
-        os.fchmod(fd, 0o700)
         publish_staging_record(record_path, identifier, gid)
     except BaseException:
         # Undo everything: the key, the directory, any record.

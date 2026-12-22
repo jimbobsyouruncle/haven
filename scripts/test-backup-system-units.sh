@@ -204,7 +204,7 @@ for list_file in "${REPO}/install.sh" "${REPO}/scripts/uninstall.sh"; do
   missing_units=""
   for unit_path in "${UNITS}"/*.service "${UNITS}"/*.timer; do
     unit_name="$(basename -- "$unit_path")"
-    installed_units "$list_file" | grep -qx -- "$unit_name" || missing_units+=" ${unit_name}"
+    grep -qx -- "$unit_name" <<< "$(installed_units "$list_file")" || missing_units+=" ${unit_name}"
   done
   if [[ -z "$missing_units" ]]; then
     ok "$(basename -- "$list_file") lists every backup system unit, including the cleanup unit"
