@@ -221,6 +221,12 @@ sudo bash scripts/rehearsal-userns.sh teardown --i-am-the-owner   # only if a ru
 sudo rm -f /root/rehearsal-real-images.tar
 ```
 
+Two things to adjust on a deployed host. With TLS on, the rendered
+`docker-compose.yml` pins the proxy as `haven-caddy:2.11.9-dns`, so save that
+name instead of `caddy:2.11.9-alpine` or `IMG-caddy` is skipped. Images pulled
+by digest have no tag: run `docker tag <repo>@<digest> <repo>:<tag>` first, and
+remove the tag afterwards.
+
 The `IMAGES` tags must equal the pins in `docker-compose.yml` (an offline test
 checks this page against them; an `.env` override of `OLLAMA_IMAGE` or
 `WEBUI_IMAGE` is not used by the harness). Paste the new rows with the rest of the

@@ -756,6 +756,66 @@ Source only; nothing here is deployed or runtime-verified.
   volume. Residual risk: a filter bug is root-equivalent API access.
 - `doctor.sh` reports the runtime mode.
 
+## Rehearsal results (stage 1, #535)
+
+Run by the owner on 2026-12-22 (UTC), from 2112c1d5c3c47333a859ea0f125f1549d7e3e315, harness hash as printed
+below. Mechanism: second `dockerd` in its own network namespace (see
+docs/haven/rehearsal-userns.md); the production daemon and chains were only
+read.
+
+Two runs are combined here, because Caddy was not in the first run's image tar.
+Rows are as printed; only terminal line wrapping was repaired. Each run on its
+own ended `Overall: INCOMPLETE` because of the images it did not carry.
+
+Run A:
+
+- Run (UTC): 2026-12-22T02:57Z; harness sha256 abb43f3d099b
+- Isolation: dockerd in its own network namespace, rules private to it
+- Docker: 29.10.1; kernel 6.18.60+rpt-rpi-2712; arch aarch64
+- Remap: user haven-rehearsal, one daemon-wide range of 65536 IDs; storage driver overlay2
+- Real images: from an owner-supplied tar, no network; data directories made base:base by the harness (stand-in for #543)
+
+| ID | Result | Evidence |
+| --- | --- | --- |
+| R1 | PASS | own namespace, remap on; production iptables v4/v6, host links, containers and networks identical before, after start, at the end and after teardown |
+| R2 | PASS | container uid 998 runs as host uid base+998; write outside its mounts refused; writable mount is writable; image built on the rehearsal data-root by import (no registry pull) |
+| R3 | PASS | named bridge present; fixed address pin holds; persona chains are in the namespace; same-persona control reachable; second persona server up; second persona control reachable; persona-to-persona blocked; host listener up (control); host-gateway blocked |
+| R4 | PASS | source address survives DNAT for a trusted and an untrusted client; trusted_only ranges of Caddyfile.tmpl admit the trusted source and refuse the other; Caddy itself not run (no egress to pull it): this is the DNAT and range model, not the Caddy binary |
+| R5 | PASS | 0:0:700 parents hold; mapped child writable by its persona; other personas child not readable; parent unchanged after use |
+| R6 | PASS | repo file readable read-only as a mapped uid; read-only bind enforced; 0444 firewall-ready style marker readable; measured read-only mount works; missing bind source refused, not created |
+| R7 | PASS | pause accepted; pause freezes the workload; unpause accepted; unpause resumes it; memory limit effective; pids limit effective; cpu limit effective |
+| R8 | PASS | fixture is owned by a mapped id; capture-style account reads a mapped-owner file; same account without the capability is refused (control); read-probe walk of the persona tree finds nothing unreadable; production backup.sh not run (it writes production state and R2) |
+| R9 | PASS | mapped restore opens as the persona in a container; inverse mapping reproduces the original listing (owner, mode, type); unmapped restore is owned by the plain persona uid and its mode admits the owner; capture is tar, not backup/restore.sh (that touches production state and R2) |
+| R10 | PASS | re-ownership applied to 4 ledger entries, symlink itself included; reversal listing identical to the original |
+| R11 | PASS | old docker-group arrangement fails closed under remap; control: the same probe succeeds when the socket is world-readable; SO_PEERCRED shows the mapped host uid to a root listener; read-only status proxy not built yet (stage 2, 532) |
+| R12 | PASS | locked start refused by the guard; an unguarded start also fails closed (no plaintext over ciphertext); no files created while locked; starts after unlock; teardown left no process, socket, namespace, cgroup, account or data |
+| IMG-caddy | SKIP | image not in the supplied tar |
+| IMG-ollama | PASS | control: container root is refused in a root-owned directory; started and healthy by its own healthcheck; container root is host uid 1048576; the service itself created 6 entries; wrote its data directory as host uid 1048576 |
+| IMG-open-webui | PASS | control: container root is refused in a root-owned directory; started and healthy by its own healthcheck; container root is host uid 1048576; the service itself created 11 entries; wrote its data directory as host uid 1048576 |
+
+Run B (`haven-caddy:2.11.9-dns`, the image the TLS-rendered Compose pins for
+the proxy, and the status image):
+
+- Run (UTC): 2026-12-22T03:14Z; harness sha256 abb43f3d099b
+- Isolation: dockerd in its own network namespace, rules private to it
+- Docker: 29.10.1; kernel 6.18.60+rpt-rpi-2712; arch aarch64
+- Remap: user haven-rehearsal, one daemon-wide range of 65536 IDs; storage driver overlay2
+- Real images: from an owner-supplied tar, no network; data directories made base:base by the harness (stand-in for #543)
+
+R1 to R12 PASS again, including R11.
+
+| ID | Result | Evidence |
+| --- | --- | --- |
+| IMG-caddy | PASS | control: container root is refused in a root-owned directory; started and healthy by its own healthcheck; container root is host uid 1048576; the service itself created 4 entries; wrote its data directory as host uid 1048576 |
+
+Owner notes: the data directory for the harness was the default
+`/var/lib/haven-rehearsal`; R11 peer credentials were run. Not covered: Canvas,
+Hermes, the status application and `docker-proxy` were not started under remap,
+and `backup.sh` / `restore.sh` were not run (see R8, R9).
+
+Decision: all rows PASS across the two runs. Stage 4 still needs its own
+separate approval.
+
 ## Not changed by this ADR
 
 Runtime on Jarvis, `install.sh`, Compose files, deploy units, firewall rules,
