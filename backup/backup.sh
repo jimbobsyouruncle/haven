@@ -189,6 +189,11 @@ COMPOSE=(docker compose -p haven --env-file "$HAVEN_STACK_ENV_FILE"
          -f "$HAVEN_APP_DIR/docker-compose.yml"
          -f "$HAVEN_APP_DIR/hermes/docker-compose.hermes.yml")
 
+# Persona declarations (root-owned, one <name>.env per persona). Only this
+# directory is read from /etc/haven. The key store beside it
+# (/etc/haven/persona-keys, ADR-0011) is never read, listed or staged.
+PERSONA_DECLARATIONS="${HAVEN_PERSONA_DECLARATIONS:-/etc/haven/personas}"
+
 # Container names (not compose service names) that write durable state.
 APP_CONTAINERS=(open-webui hermes-agent)
 PAUSED_CONTAINERS=()
@@ -930,9 +935,16 @@ fi
 # discover_databases below), never copied while in use.
 # ---------------------------------------------------------------------------
 HERMES_DATA="${HAVEN_DATA_DIR}/hermes_data"
-WEBUI_DB_PATHS=(
-  "${HAVEN_DATA_DIR}/webui_data/webui.db"
-  "${HAVEN_DATA_DIR}/webui_data/vector_db/chroma.sqlite3"
+WEBUI_DATA="${HAVEN_DATA_DIR}/webui_data"
+# Live SQLite files and their sidecars. They are captured as consistent
+# snapshots by the database step, never copied by rsync. Sidecars are matched
+# with their database suffix, so an ordinary file such as "notes-journal" is
+# not mistaken for one.
+SQLITE_LIVE_PATTERNS=(
+  '*.db' '*.sqlite' '*.sqlite3'
+  '*.db-wal' '*.db-shm' '*.db-journal'
+  '*.sqlite-wal' '*.sqlite-shm' '*.sqlite-journal'
+  '*.sqlite3-wal' '*.sqlite3-shm' '*.sqlite3-journal'
 )
 HERMES_EXCLUDES=(
   'tools/' 'hermes-agent/' 'installs/' 'cache/' 'image_cache/' 'audio_cache/'
@@ -940,17 +952,39 @@ HERMES_EXCLUDES=(
   'runtime/' 'sandboxes/' 'terminal-sessions/' 'profiles/*/home/'
   # Backups are never captured into backups (self-recursion). Deliberately a
   # BARE name, so hermes_prune_names prunes every directory named exactly
-  # "backups" under hermes_data.
+  # "backups" under hermes_data -- except inside a workspace (below).
   'backups/'
   '*.pyc' '*.log' '*.lock' '*.pid' '*.sock'
   'models_dev_cache.json' 'models_dev_cache.etag' 'provider_models_cache.json'
   '*.db' '*.sqlite' '*.sqlite3' '*-wal' '*-shm' '*-journal'
 )
+# Workspaces hold the user's own projects, so the list above does NOT apply
+# inside them: a project may legitimately own a tools/, logs/, backups/ or
+# .git/ directory, a Cargo.lock or a *.log file. Only rebuildable content
+# (below) and live SQLite files are left out of a workspace.
+HERMES_WORKSPACES=('workspace' 'profiles/*/workspace')
+WORKSPACE_REBUILDABLE=('node_modules/' 'venv/' '.venv/' '__pycache__/' '.cache/' '*.pyc' '*.sock')
+# webui_data is captured by exclusion too. uploads/ keeps its own plain copy
+# (user file names are not restricted), and the legacy webui_data/caddy tree
+# and re-downloadable model caches are left out.
+WEBUI_EXCLUDES=('/uploads/' '/caddy/' '/cache/' '/models/' '__pycache__/' '*.pyc' '*.sock')
 
-# rsync arguments for the list above (null-separated for mapfile).
+# rsync arguments for the lists above (null-separated for mapfile). rsync takes
+# the FIRST matching rule, so the workspace rules come before the general list.
 hermes_rsync_excludes() {
-  local x
+  local x w base
+  for w in "${HERMES_WORKSPACES[@]}"; do
+    for x in "${WORKSPACE_REBUILDABLE[@]}" "${SQLITE_LIVE_PATTERNS[@]}"; do
+      printf '%s\0' "--exclude=/${w}/${x}" "--exclude=/${w}/**/${x}"
+    done
+  done
+  for w in "${HERMES_WORKSPACES[@]}"; do printf '%s\0' "--include=/${w}/***"; done
   for x in "${HERMES_EXCLUDES[@]}"; do printf '%s\0' "--exclude=${x}"; done
+}
+
+webui_rsync_excludes() {
+  local x
+  for x in "${WEBUI_EXCLUDES[@]}" "${SQLITE_LIVE_PATTERNS[@]}"; do printf '%s\0' "--exclude=${x}"; done
 }
 
 # Bare directory names to prune during discovery -- derived from the SAME list
@@ -969,6 +1003,7 @@ hermes_prune_names() {
 # Directory entries that carry a '/', e.g. 'profiles/*/home/'. Emitted for use
 # as -path predicates, so per-profile home is pruned by its PATH pattern -- NOT
 # by a bare -name home, which would wrongly prune every directory named home.
+# The workspace roots are pruned here too: they get their own traversal.
 hermes_prune_paths() {
   local x pat
   for x in "${HERMES_EXCLUDES[@]}"; do
@@ -976,6 +1011,9 @@ hermes_prune_paths() {
     pat="${x%/}"
     [[ "$pat" == */* ]] || continue
     printf '%s\0' "$pat"
+  done
+  for pat in "${HERMES_WORKSPACES[@]}"; do
+    [[ "$pat" == */* ]] && printf '%s\0' "$pat"
   done
 }
 
@@ -1050,9 +1088,16 @@ snapshot_one_db() {
 # problem: it is counted, makes the run INCOMPLETE, and is reported.
 discover_databases() {
   DISCOVERED_DBS=()
-  local prune=() p args=() first=1
+  local prune=() p args=() first=1 db root
   local err_file="${STAGING_DIR}/.discovery.errors"
+  local webui_err="${STAGING_DIR}/.discovery.webui.errors"
+  local -a db_names=() rebuild=() workspaces=()
   : > "$err_file" 2>/dev/null || true
+  : > "$webui_err" 2>/dev/null || true
+  for p in '*.db' '*.sqlite' '*.sqlite3'; do
+    (( ${#db_names[@]} )) && db_names+=(-o)
+    db_names+=(-name "$p")
+  done
 
   if [[ -d "$HERMES_DATA" ]]; then
     while IFS= read -r -d '' p; do
@@ -1066,38 +1111,97 @@ discover_databases() {
       prune+=( \( "${args[@]}" \) )
       first=0
     done < <(hermes_prune_paths)
+    (( first )) || prune+=(-o)
+    prune+=(-path "${HERMES_DATA}/workspace")
     while IFS= read -r -d '' db; do
       DISCOVERED_DBS+=("$db")
     done < <(find "$HERMES_DATA" \( "${prune[@]}" \) -prune -o \
-               -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print0 \
+               -type f \( "${db_names[@]}" \) -print0 \
                2>>"$err_file" || true)
+
+    # Workspaces: only rebuildable directories are skipped, the same set the
+    # file copy leaves out (hermes_rsync_excludes), so both traversals agree.
+    first=1
+    for p in "${WORKSPACE_REBUILDABLE[@]}"; do
+      [[ "$p" == */ ]] || continue
+      (( first )) || rebuild+=(-o)
+      rebuild+=(-name "${p%/}")
+      first=0
+    done
+    [[ -d "${HERMES_DATA}/workspace" && ! -L "${HERMES_DATA}/workspace" ]] &&
+      workspaces+=("${HERMES_DATA}/workspace")
+    if [[ -d "${HERMES_DATA}/profiles" && ! -L "${HERMES_DATA}/profiles" ]]; then
+      while IFS= read -r -d '' root; do
+        workspaces+=("$root")
+      done < <(find "${HERMES_DATA}/profiles" -mindepth 2 -maxdepth 2 -type d -name workspace -print0 \
+                 2>>"$err_file" || true)
+    fi
+    for root in "${workspaces[@]}"; do
+      while IFS= read -r -d '' db; do
+        DISCOVERED_DBS+=("$db")
+      done < <(find "$root" \( "${rebuild[@]}" \) -type d -prune -o \
+                 -type f \( "${db_names[@]}" \) -print0 \
+                 2>>"$err_file" || true)
+    done
   elif [[ -e "$HERMES_DATA" ]]; then
     printf 'hermes_data exists but is not a readable directory\n' >> "$err_file"
   fi
 
-  local extra
-  for extra in "${WEBUI_DB_PATHS[@]}"; do
-    [[ -f "$extra" ]] && DISCOVERED_DBS+=("$extra")
-  done
+  # webui_data: webui.db, vector_db/chroma.sqlite3 and any other SQLite file,
+  # skipping the same trees the file copy leaves out.
+  if [[ -d "$WEBUI_DATA" ]]; then
+    local wprune=() wfirst=1
+    for p in "${WEBUI_EXCLUDES[@]}"; do
+      [[ "$p" == */ ]] || continue
+      (( wfirst )) || wprune+=(-o)
+      if [[ "$p" == /* ]]; then
+        wprune+=(-path "${WEBUI_DATA}${p%/}")
+      else
+        wprune+=(-name "${p%/}")
+      fi
+      wfirst=0
+    done
+    while IFS= read -r -d '' db; do
+      DISCOVERED_DBS+=("$db")
+    done < <(find "$WEBUI_DATA" \( "${wprune[@]}" \) -prune -o \
+               -type f \( "${db_names[@]}" \) -print0 \
+               2>>"$webui_err" || true)
+  fi
 
   if [[ -s "$err_file" ]]; then
     event "hermes_data_unreadable" "count=1"
     mark_incomplete "hermes_data_unreadable"
     warn "Some durable-state entries could not be read; this run is INCOMPLETE."
   fi
-  rm -f "$err_file" 2>/dev/null || true
+  if [[ -s "$webui_err" ]]; then
+    event "webui_data_unreadable" "count=1"
+    mark_incomplete "webui_data_unreadable"
+    warn "Some webui_data entries could not be read; this run is INCOMPLETE."
+  fi
+  rm -f "$err_file" "$webui_err" 2>/dev/null || true
   return 0
 }
 
 DB_COUNT=0
 DB_FAILED=0
 DB_NONSQLITE=0
+DB_PLAIN_FAILED=0
 DB_REJECTED=0
 FAILED_DBS=()
 NONSQLITE_DBS=()
 
 # Paths are staged RELATIVE TO THE REPO (e.g. databases/webui_data/webui.db).
 # restore.sh relies on this layout.
+# Copy a validated, regular, non-symlink file into files/ at its repo-relative
+# path -- where rsync would have put it had its name not matched a database
+# pattern. The caller has already run valid_rel_path and classify_db_file.
+copy_plain_file() {  # <abs path> <repo-relative path>
+  local dest="${STAGING_DIR}/files/$2"
+  [[ -f "$1" && ! -L "$1" ]] || return 1
+  mkdir -p -- "$(dirname -- "$dest")" || return 1
+  cp --no-dereference --preserve=mode,timestamps -- "$1" "$dest" 2>/dev/null
+}
+
 discover_databases
 if (( ${#DISCOVERED_DBS[@]} > 0 )); then
   [[ "$MODE" == "dryrun" ]] || log "Found ${#DISCOVERED_DBS[@]} database file(s) to snapshot."
@@ -1111,7 +1215,14 @@ for db in "${DISCOVERED_DBS[@]}"; do
     1) DB_FAILED=$(( DB_FAILED + 1 )); FAILED_DBS+=("$db")
        warn "Could not capture ${SNAPSHOT_REL} via SQLite." ;;
     2) DB_NONSQLITE=$(( DB_NONSQLITE + 1 )); NONSQLITE_DBS+=("$SNAPSHOT_REL")
-       warn "${SNAPSHOT_REL} is not a SQLite database (header); skipping its snapshot." ;;
+       # Not SQLite by its header, so there is nothing to snapshot. The file
+       # was left out of the rsync (by name), so copy it as a plain file.
+       if copy_plain_file "$db" "$SNAPSHOT_REL"; then
+         warn "${SNAPSHOT_REL} is not a SQLite database (header); copied as a plain file."
+       else
+         DB_PLAIN_FAILED=$(( DB_PLAIN_FAILED + 1 ))
+         warn "${SNAPSHOT_REL} is not a SQLite database (header) and could not be copied."
+       fi ;;
     3) DB_REJECTED=$(( DB_REJECTED + 1 ))
        # Count only. The raw name is attacker-controlled and is NEVER logged.
        warn "A discovered path failed the name allow-list; skipping it." ;;
@@ -1120,6 +1231,10 @@ done
 if (( DB_REJECTED > 0 )); then
   event "db_path_rejected" "count=${DB_REJECTED}"
   mark_incomplete "db_path_rejected"
+fi
+if (( DB_PLAIN_FAILED > 0 )); then
+  event "plain_db_copy_failed" "count=${DB_PLAIN_FAILED}"
+  mark_incomplete "plain_db_copy_failed"
 fi
 
 # --- Allow-list durable non-database state ---------------------------------
@@ -1144,15 +1259,18 @@ if [[ -d "${HAVEN_DATA_DIR}/webui_data/uploads" ]]; then
   rsync_classify "$rc" "Open WebUI uploads" "webui_uploads"
 fi
 
-if [[ -d "${HAVEN_DATA_DIR}/webui_data/vector_db" ]]; then
-  mkdir -p "${STAGING_DIR}/files/webui_data/vector_db"
+# The rest of webui_data is captured by exclusion, so new durable state is never
+# silently missed. Left out: uploads/ (copied above), re-downloadable model
+# caches, the legacy webui_data/caddy tree, and live SQLite files (the database
+# step snapshots those).
+if [[ -d "$WEBUI_DATA" ]]; then
+  mkdir -p "${STAGING_DIR}/files/webui_data"
+  mapfile -d '' -t WEBUI_RSYNC_EXCL < <(webui_rsync_excludes)
   rc=0
-  rsync -a \
-    --exclude='*.db' --exclude='*.sqlite' --exclude='*.sqlite3' \
-    --exclude='*.db-wal' --exclude='*.db-shm' --exclude='*.db-journal' \
-    --exclude='*-wal' --exclude='*-shm' \
-    "${HAVEN_DATA_DIR}/webui_data/vector_db/" "${STAGING_DIR}/files/webui_data/vector_db/" 2>/dev/null || rc=$?
-  rsync_classify "$rc" "Open WebUI vector data" "webui_vector_db"
+  rsync -a "${WEBUI_RSYNC_EXCL[@]}" \
+    "${WEBUI_DATA}/" "${STAGING_DIR}/files/webui_data/" 2>/dev/null || rc=$?
+  rsync_classify "$rc" "Open WebUI data" "webui_data"
+  unset WEBUI_RSYNC_EXCL
 fi
 
 # Durable hermes_data: capture the WHOLE tree by exclusion (see HERMES_EXCLUDES).

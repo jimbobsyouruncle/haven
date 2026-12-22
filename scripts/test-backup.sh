@@ -39,8 +39,11 @@
 #   u1/u2) the backup log's mode is 0600 in user mode, 0640 in system mode
 #   v2) --dry-run reaches its staged report and exits 0
 #   w1-w3) a real --stage-only capture stages nothing from a top-level or nested
-#      backups/ (file and database traversals), keeps similarly named
-#      directories and their content, and still captures ordinary state
+#      backups/ outside a workspace (file and database traversals), keeps similarly
+#      named directories and their content, and still captures ordinary state.
+#      Inside hermes_data/workspace and profiles/*/workspace a project's own
+#      backups/, tools/, logs/, .git/, *.lock, *.log and *-journal are captured;
+#      only rebuildable content and live SQLite files are left out (w4-w6)
 #   x1) the retired OpenHands state (ADR-0012) is no longer staged at all, and
 #      the state directory on the host is left exactly as it was
 #   y2) a staging tree far larger than 40 entries still reaches "Repository:"
@@ -233,6 +236,14 @@ export BACKUP_NO_PAUSE=1
 
 BACKUP="$REPO/backup/backup.sh"
 
+# A healthy Open WebUI database is part of every clean fixture: a run without
+# webui.db is incomplete (#560). Cases that need it absent remove it.
+sqlite3 "$REPO/webui_data/webui.db" 'CREATE TABLE base(k); INSERT INTO base VALUES (1);'
+# Persona declarations live outside the repository. Never read the host's.
+PERSONA_DECL="$TMPROOT/persona-declarations"
+mkdir -p "$PERSONA_DECL"
+export HAVEN_PERSONA_DECLARATIONS="$PERSONA_DECL"
+
 mkwal() {  # mkwal <path> <rows>
   python3 - "$1" "$2" <<'PY'
 import sqlite3, os, sys
@@ -312,7 +323,7 @@ assert "case a: db_path_rejected emitted"        log_has 'db_path_rejected'
 assert "case a: backup_failed NOT emitted"       log_lacks 'backup_failed'
 assert "case a: backup_incomplete emitted"       log_has 'backup_incomplete'
 assert "case a: raw name never logged"           bash -c "! grep -qF \"evil'x\" '$LOG'"
-assert "case a: no database staged"              bash -c "[[ -z \"\$(find '$CAPTURE/databases' -type f 2>/dev/null)\" ]]"
+assert "case a: no database staged"              bash -c "[[ -z \"\$(find '$CAPTURE/databases/hermes_data' -type f 2>/dev/null)\" ]]"
 assert "case a: name never reached sqlite3"      bash -c "! grep -qF 'ATTACH DATABASE' '$SQLITE_LOG'"
 rm -f "$REPO/hermes_data/${EVIL}"
 
@@ -330,7 +341,7 @@ run_backup "case-a2"
 check "case a2: incomplete exit code" 3 "$RUN_RC"
 assert "case a2: db_path_rejected emitted"  log_has 'db_path_rejected'
 assert "case a2: backup_failed NOT emitted" log_lacks 'backup_failed'
-assert "case a2: no database staged"        bash -c "[[ -z \"\$(find '$CAPTURE/databases' -type f 2>/dev/null)\" ]]"
+assert "case a2: no database staged"        bash -c "[[ -z \"\$(find '$CAPTURE/databases/hermes_data' -type f 2>/dev/null)\" ]]"
 assert "case a2: no copy was ever opened"   bash -c "! grep -qE '(star|q\\?|dash)' '$SQLITE_LOG'"
 rm -rf "$REPO/hermes_data"
 
@@ -1034,12 +1045,17 @@ check "case w1: capture over a tree with backups/ exits 0" 0 "$RUN_RC"
 W_FILES="$W_STAGE/files/hermes_data"
 W_DBS="$W_STAGE/databases/hermes_data"
 # w1: nothing from any backups/ directory is staged, by either traversal.
-for d in backups profiles/p1/backups workspace/proj/backups; do
+for d in backups profiles/p1/backups; do
   assert "case w1: file traversal does not stage $d/" test ! -e "$W_FILES/$d"
   assert "case w1: database discovery does not stage $d/" test ! -e "$W_DBS/$d"
 done
-assert "case w1: no directory named backups anywhere in staging" \
-  bash -c "[[ -z \"\$(find '$W_STAGE' -name backups -print -quit)\" ]]"
+# A workspace holds the user's own projects: its backups/ is user data (#560).
+assert "case w1: a workspace project's backups/ file is staged" \
+  cmp -s "$W_DATA/workspace/proj/backups/old.txt" "$W_FILES/workspace/proj/backups/old.txt"
+assert "case w1: a workspace project's backups/ database is snapshotted" \
+  bash -c "[[ \"\$('$REAL_SQLITE3' '$W_DBS/workspace/proj/backups/snap.db' 'SELECT k FROM s')\" == 1 ]]"
+assert "case w1: no backups directory outside a workspace in staging" \
+  bash -c "[[ -z \"\$(find '$W_STAGE' -name backups -not -path '*/workspace/*' -print -quit)\" ]]"
 # w2: similarly named directories survive both traversals, with their content.
 assert "case w2: backups-notes/keep.txt is staged intact" \
   cmp -s "$W_DATA/backups-notes/keep.txt" "$W_FILES/backups-notes/keep.txt"
@@ -1050,8 +1066,113 @@ assert "case w2: backups-notes/notes.db is snapshotted with its row" \
 # w3: ordinary durable state alongside is still captured.
 assert "case w3: state.db is snapshotted" test -f "$W_DBS/state.db"
 assert "case w3: STATUS is complete" bash -c "grep -qx 'status=complete' '$W_STAGE/STATUS'"
+
+# w4: inside a workspace only rebuildable content and live SQLite files are
+# left out. Everything a project may own is captured, at any depth, in the shared
+# workspace and in a profile workspace.
+rm -rf "$W_DATA" "$W_WORK"; mkdir -p "$W_WORK"
+for ws in workspace profiles/p1/workspace; do
+  for d in tools cache runtime logs installs lsp backups .git deep/nested/tools; do
+    mkdir -p "$W_DATA/$ws/proj/$d"
+    printf 'user data %s\n' "$d" > "$W_DATA/$ws/proj/$d/keep.txt"
+  done
+  printf 'lock\n' > "$W_DATA/$ws/proj/Cargo.lock"
+  printf 'poetry\n' > "$W_DATA/$ws/proj/deep/poetry.lock"
+  printf 'log\n' > "$W_DATA/$ws/proj/build.log"
+  printf 'notes\n' > "$W_DATA/$ws/proj/work-journal"
+  # rebuildable content and live SQLite files stay out
+  mkdir -p "$W_DATA/$ws/proj/node_modules/x" "$W_DATA/$ws/proj/venv" "$W_DATA/$ws/proj/.venv" \
+    "$W_DATA/$ws/proj/__pycache__" "$W_DATA/$ws/proj/.cache"
+  for d in node_modules/x venv .venv __pycache__ .cache; do
+    printf 'rebuild\n' > "$W_DATA/$ws/proj/$d/junk.txt"
+    sqlite3 "$W_DATA/$ws/proj/$d/junk.db" 'CREATE TABLE j(k);'
+  done
+  printf 'bytecode\n' > "$W_DATA/$ws/proj/mod.pyc"
+  # databases at the same places the files sit: logs/, tools/, backups/
+  for d in logs tools backups; do
+    sqlite3 "$W_DATA/$ws/proj/$d/app.db" "CREATE TABLE a(k); INSERT INTO a VALUES ('$ws-$d');"
+  done
+done
+sqlite3 "$W_DATA/state.db" 'CREATE TABLE s(k); INSERT INTO s VALUES (1);'
+# Outside a workspace today's list still applies, including *.lock and logs/.
+mkdir -p "$W_DATA/logs" "$W_DATA/profiles/p1/logs"
+printf 'x\n' > "$W_DATA/logs/a.txt"; printf 'x\n' > "$W_DATA/profiles/p1/logs/a.txt"
+printf 'x\n' > "$W_DATA/outside.lock"; printf 'x\n' > "$W_DATA/outside.log"
+sqlite3 "$W_DATA/logs/out.db" 'CREATE TABLE o(k);'
+run_backup_env BACKUP_CONF_DIR="$EMPTYCONF" HAVEN_WORK_DIR="$W_WORK" BACKUP_NO_PAUSE=1 -- --non-interactive --stage-only
+check "case w4: capture over workspaces exits 0" 0 "$RUN_RC"
+W_FILES="$W_STAGE/files/hermes_data"
+W_DBS="$W_STAGE/databases/hermes_data"
+for ws in workspace profiles/p1/workspace; do
+  for d in tools cache runtime logs installs lsp backups .git deep/nested/tools; do
+    assert "case w4: $ws/proj/$d/ is staged" cmp -s "$W_DATA/$ws/proj/$d/keep.txt" "$W_FILES/$ws/proj/$d/keep.txt"
+  done
+  for f in Cargo.lock deep/poetry.lock build.log work-journal; do
+    assert "case w4: $ws/proj/$f is staged" cmp -s "$W_DATA/$ws/proj/$f" "$W_FILES/$ws/proj/$f"
+  done
+  for d in logs tools backups; do
+    assert "case w4: $ws/proj/$d/app.db is snapshotted (find follows rsync)" \
+      bash -c "[[ \"\$('$REAL_SQLITE3' '$W_DBS/$ws/proj/$d/app.db' 'SELECT k FROM a')\" == '$ws-$d' ]]"
+  done
+  for d in node_modules venv .venv __pycache__ .cache; do
+    assert "case w4: $ws/proj/$d/ rebuildable content is not staged" \
+      bash -c "[[ ! -e '$W_FILES/$ws/proj/$d' && ! -e '$W_DBS/$ws/proj/$d' ]]"
+  done
+  assert "case w4: $ws/proj/mod.pyc is not staged" test ! -e "$W_FILES/$ws/proj/mod.pyc"
+  # live SQLite files come only from the database step, never as a raw copy
+  assert "case w4: no raw database file under files/ for $ws" \
+    bash -c "[[ -z \"\$(find '$W_FILES/$ws' -name '*.db' -print -quit)\" ]]"
+done
+assert "case w4: outside a workspace logs/ is still dropped" \
+  bash -c "[[ ! -e '$W_FILES/logs' && ! -e '$W_FILES/profiles/p1/logs' && ! -e '$W_DBS/logs' ]]"
+assert "case w4: outside a workspace *.lock and *.log are still dropped" \
+  bash -c "[[ ! -e '$W_FILES/outside.lock' && ! -e '$W_FILES/outside.log' ]]"
+assert "case w4: STATUS is complete" bash -c "grep -qx 'status=complete' '$W_STAGE/STATUS'"
+
+# w5: a non-SQLite file with a database name is copied as a plain file (it is
+# excluded from rsync by name and skipped by the database step).
+printf 'plain text, not sqlite\n' > "$W_DATA/notes.db"
+printf 'plain too\n' > "$W_DATA/workspace/proj/export.db"
+run_backup_env BACKUP_CONF_DIR="$EMPTYCONF" HAVEN_WORK_DIR="$W_WORK" BACKUP_NO_PAUSE=1 -- --non-interactive --stage-only
+check "case w5: capture with non-SQLite *.db exits 0" 0 "$RUN_RC"
+assert "case w5: outside file copied as a plain file" cmp -s "$W_DATA/notes.db" "$W_FILES/notes.db"
+assert "case w5: workspace file copied as a plain file" \
+  cmp -s "$W_DATA/workspace/proj/export.db" "$W_FILES/workspace/proj/export.db"
+assert "case w5: not staged as a database snapshot" test ! -e "$W_DBS/notes.db"
+assert "case w5: skipped-as-database event is still logged" log_has 'non_sqlite_db_skipped'
+rm -f "$W_DATA/notes.db" "$W_DATA/workspace/proj/export.db"
+
+# w6: the rest of webui_data is captured by exclusion. Model caches and the
+# legacy caddy tree stay out; other SQLite databases are snapshotted.
+WU="$REPO/webui_data"
+mkdir -p "$WU/uploads" "$WU/vector_db/u1" "$WU/cache/embedding" "$WU/models" "$WU/caddy/caddy" "$WU/docs" "$WU/extra"
+printf 'upload\n' > "$WU/uploads/a file.txt"
+printf 'bin\n' > "$WU/vector_db/u1/data.bin"
+printf 'model\n' > "$WU/cache/embedding/m.bin"
+printf 'model\n' > "$WU/models/m.bin"
+printf 'acme\n' > "$WU/caddy/caddy/key.pem"
+printf 'doc\n' > "$WU/docs/readme.md"
+printf 'secret-looking\n' > "$WU/.webui_secret_key"
+sqlite3 "$WU/extra/other.db" 'CREATE TABLE o(k); INSERT INTO o VALUES (7);'
+sqlite3 "$WU/vector_db/chroma.sqlite3" 'CREATE TABLE c(k);'
+run_backup_env BACKUP_CONF_DIR="$EMPTYCONF" HAVEN_WORK_DIR="$W_WORK" BACKUP_NO_PAUSE=1 -- --non-interactive --stage-only
+check "case w6: capture with a full webui_data exits 0" 0 "$RUN_RC"
+W_WF="$W_STAGE/files/webui_data"
+assert "case w6: uploads are staged" cmp -s "$WU/uploads/a file.txt" "$W_WF/uploads/a file.txt"
+assert "case w6: vector data is staged" cmp -s "$WU/vector_db/u1/data.bin" "$W_WF/vector_db/u1/data.bin"
+assert "case w6: other durable webui_data is staged" cmp -s "$WU/docs/readme.md" "$W_WF/docs/readme.md"
+assert "case w6: the dot files are staged" cmp -s "$WU/.webui_secret_key" "$W_WF/.webui_secret_key"
+assert "case w6: model caches are not staged" bash -c "[[ ! -e '$W_WF/cache' && ! -e '$W_WF/models' ]]"
+assert "case w6: the legacy caddy tree is not staged" bash -c "[[ ! -e '$W_WF/caddy' && ! -e '$W_STAGE/databases/webui_data/caddy' ]]"
+assert "case w6: webui.db is snapshotted" test -f "$W_STAGE/databases/webui_data/webui.db"
+assert "case w6: chroma.sqlite3 is snapshotted" test -f "$W_STAGE/databases/webui_data/vector_db/chroma.sqlite3"
+assert "case w6: another webui_data database is snapshotted" \
+  bash -c "[[ \"\$('$REAL_SQLITE3' '$W_STAGE/databases/webui_data/extra/other.db' 'SELECT k FROM o')\" == 7 ]]"
+assert "case w6: no raw database under files/webui_data" \
+  bash -c "[[ -z \"\$(find '$W_WF' -name '*.db' -o -name '*.sqlite3' | head -n1)\" ]]"
+rm -rf "$WU/uploads" "$WU/cache" "$WU/models" "$WU/caddy" "$WU/docs" "$WU/extra" "$WU/.webui_secret_key" "$WU/vector_db/u1" "$WU/vector_db/chroma.sqlite3"
 rm -rf "$W_WORK"
-unset W_WORK W_STAGE W_DATA W_FILES W_DBS
+unset W_WORK W_STAGE W_DATA W_FILES W_DBS W_WF WU
 
 # ---------------------------------------------------------------------------
 # Cases x1, y2, z1-z3: the b87 follow-up defects, asserted against the
