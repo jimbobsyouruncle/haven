@@ -35,4 +35,6 @@ The broker in this ADR remains a **proposal**, not a deployed or prerequisite ca
 - Automatic credential rotation.
 - Any live credential migration.
 
+**Proposed change, 2026-12-22:** [ADR-0014](0014-secret-manager.md) proposes automatic rotation in the existing env files and drops the broker. It takes effect only when the owner merges it. Until then the list above stands.
+
 The earlier sections of this ADR keep their text as the historical proposal. Where they describe the broker, rotation or migration as the target, read them as unapproved proposals.
