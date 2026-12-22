@@ -556,6 +556,7 @@
 - _apt_install()
 - prompt_secret()
 - query_tailnet()
+- mkdir_mapped()
 - admin_identity_check()
 - admin_identity_resolve()
 - ensure_admin_identity()
@@ -950,6 +951,16 @@
 
 ## scripts/lib/userns-base.sh
 - haven_userns_base()
+
+## scripts/lib/userns-setup.sh
+- userns_remap_on()
+- userns_check_ids()
+- userns_check_daemon_json()
+- userns_enable()
+- userns_write_base()
+- userns_host_fresh()
+- userns_fresh_setup()
+- userns_mkdir_mapped()
 
 ## scripts/persona-app-check.py
 - class Rejected(ValueError)
@@ -1457,6 +1468,8 @@
 
 ## scripts/test-userns-root.sh
 
+## scripts/test-userns-setup.sh
+
 ## scripts/tls-alert.sh
 - usage()
 - die_usage()
@@ -1552,6 +1565,9 @@
 - check_finish()
 - do_finish()
 - launch()
+
+## scripts/userns-init.sh
+- (no symbols)
 
 ## status/Dockerfile
 - FROM python

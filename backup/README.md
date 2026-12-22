@@ -380,10 +380,11 @@ Pick a snapshot. The script verifies the recovered databases **before** touching
    # then write the password into repo-password and chmod 600 it
    ```
 
-4. `./backup/restore.sh --latest` — this restores `.env` too, so your RunPod settings come back automatically
-5. During the restore, answer **yes** when it offers to re-pull your Ollama models — it knows which ones you had
-6. `sudo tailscale up` — machine identity is not transferable, so the new Pi must re-authenticate
-7. `./install.sh`
+4. **New machine only, before the restore:** `sudo bash scripts/userns-init.sh`. Haven runs Docker with `userns-remap`, and `restore.sh` gives the restored files their mapped owners only once `/etc/haven/userns-base` exists. This step creates it on a host with no Haven data and no Docker containers, images or volumes, and changes nothing otherwise. A machine restored without this step stays rootful (`./doctor.sh` warns); move it later with `sudo bash scripts/userns-cutover.sh check`.
+5. `sudo env HAVEN_ENV_FILE=/etc/haven/haven.env ./backup/restore.sh --latest` (as root: a remapped host needs it) — this restores `.env` too, so your RunPod settings come back automatically
+6. During the restore, answer **yes** when it offers to re-pull your Ollama models — it knows which ones you had
+7. `sudo tailscale up` — machine identity is not transferable, so the new Pi must re-authenticate
+8. `./install.sh`
 
 At that point the UI should show your chats, documents, knowledge bases, connections, users, and your RunPod pipe already enabled with its valve settings intact.
 

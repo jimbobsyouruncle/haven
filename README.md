@@ -508,6 +508,8 @@ It prompts for your local domain, OpenRouter API key, RunPod API key, and pod ID
 
 The installer only *looks* for the GPU pod on your tailnet (a read-only `tailscale status`). It does **not** start the paid pod, and neither does the CI deploy, which runs `./install.sh --non-interactive` after an owner merge with application changes. The pod starts on demand when you pick the cloud model in Open WebUI. To make the installer start an offline pod too, set `RUNPOD_AUTO_WAKE=1` (or `true`) in `.env`, or run `./install.sh --wake-runpod` for a single run. The default is `RUNPOD_AUTO_WAKE=0`.
 
+On a new host (no Haven data, no Docker containers, images or volumes), run as root, the installer first turns on Docker `userns-remap` (ADR-0013): it creates the `haven-remap` account and its id range, sets `/etc/docker/daemon.json`, writes `/etc/haven/userns-base` and restarts Docker before any image is pulled. It never changes a host that already has Haven data or Docker content; move such a host with `sudo bash scripts/userns-cutover.sh check`. An overlapping id range or an unreadable `daemon.json` stops the install with the reason. Not root: Docker stays rootful and `./doctor.sh` warns; run `sudo bash scripts/userns-init.sh` before any data exists.
+
 ### Step 4 — Verify Local DNS
 
 If `install.sh` flags that your subdomains (e.g., `hermes.yourhostname.com`) are missing, add the exact A-Records it prints to your local Pi-hole or DNS server, pointing to the Pi's local IP address.

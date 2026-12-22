@@ -1,7 +1,9 @@
 # ADR-0013 — Rootless container runtime: options and feasibility
 
-**Status: Approved by the owner: option B (`userns-remap`); implementation not
-started.** The owner chose B on 2026-12-21 (see
+**Status: Approved by the owner: option B (`userns-remap`). Implemented, and the
+default for new installs (#554, 2026-12-22). Jarvis was moved by the owner-run
+cutover (#534). A fresh install on a new host has not been run end to end.**
+The owner chose B on 2026-12-21 (see
 [Owner decision 2026-12-21](#owner-decision-2026-12-21)) and decided the
 remaining questions the same day (see
 [Owner decisions 2026-12-21 (remaining questions)](#owner-decisions-2026-12-21-remaining-questions)). The options analysis
@@ -848,8 +850,45 @@ and `backup.sh` / `restore.sh` were not run (see R8, R9).
 Decision: all rows PASS across the two runs. Stage 4 still needs its own
 separate approval.
 
+## New installs (#554)
+
+Owner request 2026-12-22, after the cutover in #534: the remap is the permissions
+model, so a new install gets it by default. Source and offline tests only; **a
+real fresh install on a new host (or a throwaway VM) has not been run.**
+
+- **One implementation.** `scripts/lib/userns-setup.sh` holds the account
+  (`haven-remap`), the subordinate id range (`196608`, 65536 ids), the
+  `daemon.json` key and the `/etc/haven/userns-base` write. `install.sh`,
+  `scripts/userns-init.sh` and `scripts/userns-cutover.sh` all call it.
+- **New hosts only.** `install.sh` turns the remap on, restarts Docker and only
+  then goes on to pull images, when the host has no Haven data (the data
+  directory is absent or empty) and no Docker containers, images or volumes, and
+  it is run as root. If it is not root, it warns and leaves Docker rootful.
+- **Existing hosts are never changed.** Any Haven data or Docker content leaves
+  the runtime as it is; the installer prints the pointer to
+  `scripts/userns-cutover.sh`, whose backup and restore-test gate is unchanged.
+  Re-running on a remapped host does nothing.
+- **Stops, with the reason:** an overlapping subordinate range, an account that
+  already uses an id in the range, another range for `haven-remap`, or a
+  `daemon.json` that is unreadable, not a JSON object, or already sets
+  `userns-remap`. If Docker does not start with the remap, the previous
+  `daemon.json` is put back and the install stops.
+- **Data folders.** A directory the installer creates (`caddy`, `ollama_data`,
+  `webui_data`, `hermes_data`) gets its mapped owner. One that exists is never
+  re-owned, except an empty one on a host that this same run just made remapped
+  (`scripts/bootstrap.sh` pre-creates an empty `hermes_data`).
+- **Restore onto a new host.** `restore.sh` writes mapped owners only when
+  `/etc/haven/userns-base` exists, so on a new host the guide runs
+  `sudo bash scripts/userns-init.sh` first (the same new-host step) and restores
+  as root afterwards ([backup README](../../../backup/README.md)).
+- **`doctor.sh`** warns, no longer only informs, when Haven runs rootful.
+- **Accepted risk, unchanged:** the daemon and socket stay root (decision 2).
+  The new surface is privileged host setup (an account, `/etc/subuid`,
+  `/etc/subgid`, `/etc/docker/daemon.json`) run by the installer as root on a
+  host with nothing to lose; the same code runs in the owner-run cutover.
+
 ## Not changed by this ADR
 
-Runtime on Jarvis, `install.sh`, Compose files, deploy units, firewall rules,
+(As first written; #554 above changes `install.sh` for new hosts.) Runtime on Jarvis, `install.sh`, Compose files, deploy units, firewall rules,
 backups, AGENTS.md, and the HAVEN-INF-008 row. The ADR-0008 and ADR-0011
 amendments are made separately (#531).

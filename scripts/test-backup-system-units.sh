@@ -458,6 +458,7 @@ D6B_APP="$D6B/app"; mkdir -p "$D6B_APP/scripts/lib" "$D6B_APP/backup" \
 cp "${REPO}/scripts/lib/haven-env.sh" "$D6B_APP/scripts/lib/"
 cp "${REPO}/scripts/lib/read-probe.sh" "$D6B_APP/scripts/lib/"
 cp "${REPO}/scripts/lib/userns-base.sh" "$D6B_APP/scripts/lib/"
+cp "${REPO}/scripts/lib/userns-setup.sh" "$D6B_APP/scripts/lib/"
 cp "${REPO}/backup/backup.sh" "$D6B_APP/backup/"
 : > "$D6B_APP/docker-compose.yml"
 chmod +x "$D6B_APP/backup/backup.sh"

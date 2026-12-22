@@ -102,6 +102,8 @@ source "${SCRIPT_DIR}/scripts/lib/installer-env-render.sh"
 source "${SCRIPT_DIR}/scripts/lib/secret-guard-integrity.sh"
 # shellcheck source=scripts/lib/userns-base.sh
 source "${SCRIPT_DIR}/scripts/lib/userns-base.sh"
+# shellcheck source=scripts/lib/userns-setup.sh
+source "${SCRIPT_DIR}/scripts/lib/userns-setup.sh"
 
 APP_DIR="$HAVEN_APP_DIR"
 # The stack's env file: the one handed to `docker compose --env-file` and the
@@ -275,6 +277,25 @@ fi
 
 if ! docker info >/dev/null 2>&1; then
   die "Cannot talk to the Docker daemon. Is it running, and is $USER in the 'docker' group?"
+fi
+
+# ADR-0013 (#554): a NEW host (no Haven data, no Docker containers, images or
+# volumes) gets userns-remap now, before any image is pulled. An existing host is
+# never changed here: the owner moves it with scripts/userns-cutover.sh. An
+# overlapping id range or an unreadable daemon.json stops the install.
+FRESH_REMAP=0
+if (( USERNS_BASE_VALUE == 0 )); then
+  fresh_rc=0
+  userns_fresh_setup "$DATA_DIR" "${HAVEN_USERNS_DAEMON_JSON:-/etc/docker/daemon.json}" \
+    "${HAVEN_USERNS_SUBID_DIR:-/etc}" "${HAVEN_USERNS_BASE_FILE:-/etc/haven/userns-base}" || fresh_rc=$?
+  case "$fresh_rc" in
+    0) ;;
+    10) USERNS_BASE_VALUE="$USERNS_NEW_BASE"; FRESH_REMAP=1
+        event "userns_remap_enabled" "base=${USERNS_BASE_VALUE}"
+        ok "Docker now runs userns-remap (mapped-ID base ${USERNS_BASE_VALUE})." ;;
+    11) warn "This is a new host but the installer is not root, so Docker stays rootful. Run: sudo bash scripts/userns-init.sh (before any data exists), then re-run." ;;
+    *) die "Refusing to continue: userns-remap could not be set up (see above). Nothing else was changed." ;;
+  esac
 fi
 
 # ADR-0011: persona encryption needs python3-cryptography for the root key
@@ -894,9 +915,15 @@ for f in "$HAVEN_INSTALL_LOG" "$BACKUP_LOG"; do
   fi
 done
 
-mkdir -p "$HAVEN_CADDY_DATA_DIR"
+# ADR-0013 (#554): under userns-remap a directory this run creates belongs to the
+# mapped owner of the container that writes it. One that already exists is never
+# re-owned, except an EMPTY one on a host this very run just made remapped (the
+# empty hermes_data that scripts/bootstrap.sh pre-creates).
+mkdir_mapped() { userns_mkdir_mapped "$1" "$2" "$3" "$USERNS_BASE_VALUE" "$FRESH_REMAP"; }  # DIR UID GID
+HERMES_CONTAINER_UID="${HAVEN_UID:-0}"; HERMES_CONTAINER_GID="${HAVEN_GID:-${HAVEN_UID:-0}}"
+mkdir_mapped "$HAVEN_CADDY_DATA_DIR" 0 0
 chmod 700 "$HAVEN_CADDY_DATA_DIR"
-mkdir -p "$HAVEN_HERMES_DATA_DIR"
+mkdir_mapped "$HAVEN_HERMES_DATA_DIR" "$HERMES_CONTAINER_UID" "$HERMES_CONTAINER_GID"
 
 # Private status-to-host verification transport. Never publish the status API
 # or grant the verifier access to Docker/session credentials.
@@ -942,7 +969,7 @@ for d in "$HAVEN_OLLAMA_DATA_DIR" "$HAVEN_WEBUI_DATA_DIR" "$HAVEN_HERMES_DATA_DI
   if [[ -d "$d" ]]; then
     ok "$d exists ($(du -sh "$d" 2>/dev/null | cut -f1 || echo '0') on disk) -- untouched."
   else
-    mkdir -p "$d"
+    mkdir_mapped "$d" 0 0
     ok "$d created."
   fi
 done
