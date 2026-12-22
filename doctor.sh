@@ -1529,6 +1529,15 @@ BACKUP_SERVICE_NAME="$HAVEN_BACKUP_SERVICE_UNIT"
 TIMER_SYSTEMCTL=(systemctl "$HAVEN_BACKUP_SYSTEMCTL_SCOPE")
 JOURNAL_SCOPE="$HAVEN_BACKUP_JOURNAL_SCOPE"
 BACKUP_CONF="$HAVEN_BACKUP_CRED_DIR"
+# The system units keep their state (restore-test-result, forget-result and any
+# .restore-test-* scratch copy) in StateDirectory=haven-backup, which is NOT the
+# HAVEN_WORK_DIR that bootstrap sets (/var/lib/haven/work). Read the units'
+# directory in system mode; user mode keeps HAVEN_WORK_DIR.
+if [[ "$BACKUP_MODE" == "system" ]]; then
+  BACKUP_STATE_DIR="${HAVEN_BACKUP_STATE_DIR:-/var/lib/haven-backup}"
+else
+  BACKUP_STATE_DIR="$HAVEN_WORK_DIR"
+fi
 if [[ -f "${BACKUP_CONF}/r2.env" && -f "${BACKUP_CONF}/repo-password" ]]; then
   pass "Backup credentials present"
 
@@ -1548,6 +1557,23 @@ if [[ -f "${BACKUP_CONF}/r2.env" && -f "${BACKUP_CONF}/repo-password" ]]; then
     else
       fail "Backup timer is not active" \
            "Enable it: ${TIMER_SYSTEMCTL[*]} enable --now ${BACKUP_TIMER_UNIT}"
+    fi
+
+    # The integrity check and (system mode) the weekly restore test only help if
+    # their timers run: a silent timer leaves no result to warn about.
+    if "${TIMER_SYSTEMCTL[@]}" is-active "$HAVEN_BACKUP_CHECK_TIMER_UNIT" >/dev/null 2>&1; then
+      pass "Integrity-check timer active"
+    else
+      warn "The backup integrity-check timer is not active" \
+           "Enable it: ${TIMER_SYSTEMCTL[*]} enable --now ${HAVEN_BACKUP_CHECK_TIMER_UNIT}"
+    fi
+    if [[ "$BACKUP_MODE" == "system" ]]; then
+      if "${TIMER_SYSTEMCTL[@]}" is-active haven-backup-restore-test.timer >/dev/null 2>&1; then
+        pass "Weekly restore-test timer active"
+      else
+        warn "The weekly restore-test timer is not active" \
+             "Enable it: ${TIMER_SYSTEMCTL[*]} enable --now haven-backup-restore-test.timer"
+      fi
     fi
 
     # In user mode, without linger, user timers do not run when you are logged
@@ -1608,13 +1634,34 @@ if [[ -f "${BACKUP_CONF}/r2.env" && -f "${BACKUP_CONF}/repo-password" ]]; then
       warn "${RECENT_INCOMPLETE} incomplete backup run(s) since the last successful backup" \
            "An incomplete run missed durable state. Review: grep 'event=backup_incomplete' \"\$BACKUP_LOG\" | tail -5"
     fi
+
+    # The integrity check is judged by its own last result. A later nightly
+    # backup_success does not make a failed check go away (#560): the warning
+    # stays until a later check_success.
+    CHECK_LAST="$(grep -E 'event=check_(failed|success)( |$)' "$BACKUP_LOG" 2>/dev/null | tail -1 || true)"
+    if [[ "$CHECK_LAST" == *"event=check_failed"* ]]; then
+      CHECK_TS="$(grep -o 'ts=[^ ]*' <<< "$CHECK_LAST" | head -1 | cut -d= -f2 || true)"
+      warn "The last repository integrity check FAILED (${CHECK_TS:-unknown time})" \
+           "Do not trust these backups until it passes. Review: grep 'event=check_' \"\$BACKUP_LOG\" | tail -5; then run ./backup/backup.sh --check"
+    elif [[ -z "$CHECK_LAST" ]]; then
+      info "No integrity check result recorded yet."
+    fi
+
+    # Retention: a failed prune leaves the repository growing. The last
+    # retention event decides.
+    RET_LAST="$(grep -E 'event=retention_(applied|failed)( |$)' "$BACKUP_LOG" 2>/dev/null | tail -1 || true)"
+    if [[ "$RET_LAST" == *"event=retention_failed"* ]]; then
+      RET_TS="$(grep -o 'ts=[^ ]*' <<< "$RET_LAST" | head -1 | cut -d= -f2 || true)"
+      warn "The last backup retention step FAILED (${RET_TS:-unknown time}); old snapshots are not being pruned" \
+           "The backup itself is safe. Review: grep 'event=retention_' \"\$BACKUP_LOG\" | tail -5"
+    fi
   fi
 
   # --- Last "remove a persona from backups" result (#507) -------------------
   # Reads only the fixed-format result file backup-forget-persona.sh writes (no
   # credential, URL, path or restic output). Absent = never requested. Every
   # field is matched against a fixed word list before it is shown.
-  FORGET_RESULT="${HAVEN_WORK_DIR}/forget-result"
+  FORGET_RESULT="${BACKUP_STATE_DIR}/forget-result"
   if [[ -f "$FORGET_RESULT" && ! -L "$FORGET_RESULT" ]]; then
     F_TIME="$(sed -n '1s/^time=\([0-9TZ:-]*\) .*/\1/p' "$FORGET_RESULT" 2>/dev/null | head -c 20)"
     F_REMOVED="$(grep -c '^persona=[a-z0-9-]* status=removed reason=' "$FORGET_RESULT" 2>/dev/null || true)"
@@ -1637,8 +1684,8 @@ if [[ -f "${BACKUP_CONF}/r2.env" && -f "${BACKUP_CONF}/repo-password" ]]; then
   # Reads only the fixed-format result restore.sh --scheduled writes (no
   # credential, path or restic output); every field is matched against a fixed
   # pattern before it is shown. Absent = no weekly test has run yet.
-  RT_FILE="${HAVEN_WORK_DIR}/restore-test-result"
-  RT_LEFT="$(find "${HAVEN_WORK_DIR}" -maxdepth 1 -name '.restore-test-*' -print -quit 2>/dev/null || true)"
+  RT_FILE="${BACKUP_STATE_DIR}/restore-test-result"
+  RT_LEFT="$(find "${BACKUP_STATE_DIR}" -maxdepth 1 -name '.restore-test-*' -print -quit 2>/dev/null || true)"
   RT_RUNNING=0
   if systemctl "${HAVEN_BACKUP_SYSTEMCTL_SCOPE:---system}" is-active --quiet haven-backup-restore-test.service 2>/dev/null; then RT_RUNNING=1; fi
   if [[ -f "$RT_FILE" && ! -L "$RT_FILE" ]]; then
@@ -1662,6 +1709,9 @@ if [[ -f "${BACKUP_CONF}/r2.env" && -f "${BACKUP_CONF}/repo-password" ]]; then
     else
       pass "Last weekly restore test (${RT_SUMMARY})"
     fi
+  elif [[ "$BACKUP_MODE" == "system" ]]; then
+    # Say so: silence here looked the same as "all good".
+    info "No weekly restore test result yet (the first run is scheduled weekly)."
   fi
   if [[ -n "$RT_LEFT" ]] && (( ! RT_RUNNING )); then
     fail "A restore-test scratch copy is still on disk" \
@@ -1688,11 +1738,32 @@ if [[ -f "${BACKUP_CONF}/r2.env" && -f "${BACKUP_CONF}/repo-password" ]]; then
         fi
         [[ -r "$RESTIC_PW_FILE" ]] || { printf "%s" "$RESTIC_PW_FILE"; exit 3; }
         export RESTIC_PASSWORD_FILE="$RESTIC_PW_FILE"
-        restic snapshots --last >/dev/null 2>&1' _ "${BACKUP_CONF}/r2.env" "${BACKUP_CONF}"
+        out="$(restic snapshots --json --tag haven,complete:true 2>/dev/null)" || exit 4
+        newest=0
+        while IFS= read -r t; do
+          e="$(date -d "$t" +%s 2>/dev/null || echo 0)"
+          (( e > newest )) && newest="$e"
+        done < <(grep -oE "\"time\":\"[^\"]+\"" <<< "$out" | sed -E "s/.*:\"(.*)\"/\1/")
+        printf "%s" "$newest"' _ "${BACKUP_CONF}/r2.env" "${BACKUP_CONF}"
     )"
     PROBE_RC=$?
     if (( PROBE_RC == 0 )); then
-      pass "Backup repository reachable"
+      # An empty repository answers the probe too. Reachable is not enough: a
+      # recent complete:true snapshot must exist. The nightly threshold (36 h)
+      # is the one used for the log above. Warn-only.
+      PROBE_NEWEST="${PW_FILE//[^0-9]/}"
+      if (( ${PROBE_NEWEST:-0} == 0 )); then
+        warn "Backup repository reachable, but it holds no complete snapshot" \
+             "Run one now and check it: ./backup/backup.sh; restic snapshots --tag haven,complete:true"
+      else
+        PROBE_AGE_H=$(( ( $(date +%s) - PROBE_NEWEST ) / 3600 ))
+        if (( PROBE_AGE_H <= 36 )); then
+          pass "Backup repository reachable; newest complete snapshot ${PROBE_AGE_H}h old"
+        else
+          warn "Backup repository reachable, but its newest complete snapshot is ${PROBE_AGE_H}h old" \
+               "Expected nightly. Check: journalctl ${JOURNAL_SCOPE} -u ${BACKUP_SERVICE_NAME} -n 50"
+        fi
+      fi
     elif (( PROBE_RC == 3 )); then
       warn "Backup repository password file is missing or unreadable: ${PW_FILE}" \
            "Fix: check ${BACKUP_CONF}/repo-password permissions"
@@ -1721,14 +1792,91 @@ PERSONA_FILES=("$PERSONA_DECLARATIONS"/*.env)
 shopt -u nullglob
 if (( ${#PERSONA_FILES[@]} )); then
   section "Personas"
+  # The capture that belongs to the LATEST run. A run is the capture events
+  # followed by its terminal event (backup_success, backup_incomplete or
+  # backup_failed; a failed run writes the last one twice). A persona_capture
+  # written before an earlier run's terminal event is not the latest run's, and
+  # one written after the last terminal event belongs to a run still in progress.
   PERSONA_CAPTURE=""
+  LAST_RUN_TS=""
   if [[ -r "$BACKUP_LOG" ]]; then
-    PERSONA_CAPTURE="$(grep 'event=persona_capture ' "$BACKUP_LOG" 2>/dev/null | tail -1 || true)"
+    PERSONA_CAPTURE="$(awk '
+      /event=persona_capture / { cap = $0; prevterm = 0; next }
+      /event=(backup_success|backup_incomplete|backup_failed)( |$)/ {
+        if (!prevterm) latest = cap
+        cap = ""; prevterm = 1; next }
+      /event=/ { prevterm = 0 }
+      END { print latest }' "$BACKUP_LOG" 2>/dev/null || true)"
+    LAST_RUN_TS="$(grep -E 'event=(backup_success|backup_incomplete)( |$)' "$BACKUP_LOG" 2>/dev/null | tail -1 | grep -o 'ts=[^ ]*' | cut -d= -f2 || true)"
   fi
   PC_TS="$(grep -o 'ts=[^ ]*' <<< "$PERSONA_CAPTURE" | cut -d= -f2 || true)"
   PC_STATUS="$(grep -o 'status=[a-z]*' <<< "$PERSONA_CAPTURE" | cut -d= -f2 || true)"
   PC_LIST=",$(grep -o 'personas=[a-z0-9,-]*' <<< "$PERSONA_CAPTURE" | cut -d= -f2 || true),"
-  PC_EPOCH="$(date -d "${PC_TS:-@0}" +%s 2>/dev/null || echo 0)"
+  PC_SKIPPED=",$(grep -o 'skipped=[a-z0-9:,-]*' <<< "$PERSONA_CAPTURE" | cut -d= -f2 || true),"
+  PC_CONSISTENCY="$(grep -o 'consistency=[a-z]*' <<< "$PERSONA_CAPTURE" | cut -d= -f2 || true)"
+  LAST_RUN_EPOCH="$(date -d "${LAST_RUN_TS:-@0}" +%s 2>/dev/null || echo 0)"
+  if [[ "$PC_CONSISTENCY" == online ]]; then
+    warn "Persona data was captured while its apps were running (consistency=online, ${PC_TS})" \
+         "The pause did not complete, so open databases came from SQLite's online backup. Review: journalctl -u haven-backup-capture.service -n 30"
+  fi
+
+  # Does the latest backup run cover persona $1 (declaration file $2)? A
+  # declaration newer than the last completed run only waits for the next run;
+  # after that, a persona missing from the run's capture is a warning.
+  persona_coverage() {
+    local pn="$1" pf="$2" decl_epoch skip_reason
+    decl_epoch="$(stat -c %Y -- "$pf" 2>/dev/null || echo 0)"
+    if (( LAST_RUN_EPOCH == 0 )) || (( decl_epoch > LAST_RUN_EPOCH )); then
+      info "Persona ${pn} is not yet in a backup capture; the next backup includes it."
+    elif [[ -z "$PERSONA_CAPTURE" ]]; then
+      warn "Persona ${pn} data was not in the latest backup capture (the latest run recorded no persona capture)" \
+           "Persona storage is captured by the system-mode backup. Review: grep 'event=persona_' \"\$BACKUP_LOG\" | tail -5"
+    elif skip_reason="$(grep -oE "(^|,)${pn}:[a-z]+" <<< "$PC_SKIPPED" | head -1 | cut -d: -f2)" && [[ -n "$skip_reason" ]]; then
+      warn "Persona ${pn} data was skipped by the latest backup capture (${PC_TS}): ${skip_reason}" \
+           "A locked or unverifiable encrypted persona is not captured. Check: systemctl status haven-persona-keys"
+    elif [[ "$PC_LIST" != *",${pn},"* ]]; then
+      warn "Persona ${pn} data was not in the latest backup capture (${PC_TS})" \
+           "Persona storage is captured by the system-mode backup. Review: grep 'event=persona_capture' \"\$BACKUP_LOG\" | tail -3"
+    elif [[ "$PC_STATUS" != complete ]]; then
+      warn "Latest persona backup capture was ${PC_STATUS:-unknown} (${PC_TS})" \
+           "Review: grep 'event=persona_capture' \"\$BACKUP_LOG\" | tail -3"
+    else
+      pass "Persona ${pn} data included in the latest backup capture"
+    fi
+  }
+
+  # Read-only: reuses persona-firewall.py's own verification (its policy and
+  # verify()) against the live rules. Nothing is created, changed or removed.
+  persona_firewall_check() {
+    local pn="$1" pf="$2" papps="$3" ident uid internet routes slot port fw_out fw_rc
+    local -a rargs=()
+    if ! ident="$("$SCRIPT_DIR/scripts/provision-persona.sh" --declaration --check < "$pf" 2>/dev/null)" ||
+       [[ ! "$ident" =~ ^persona=[a-z][a-z0-9-]*\ uid=([1-9][0-9][0-9])\ gid=[1-9][0-9][0-9]\ apps=[a-z][a-z0-9,-]*(\ internet=(true|false))?\ data_dir=/.+$ ]]; then
+      info "Persona ${pn}: firewall not checked (identity could not be verified)."
+      return 0
+    fi
+    uid="${BASH_REMATCH[1]}"; internet="${BASH_REMATCH[3]:-true}"
+    if ! routes="$(env -i PATH="$PATH" python3 -IB "$SCRIPT_DIR/scripts/persona-app-check.py" --routes "$papps" "$uid" 2>/dev/null)"; then
+      info "Persona ${pn}: firewall not checked (app routes could not be read)."
+      return 0
+    fi
+    while read -r _ _ slot _ port; do
+      [[ -n "${slot:-}" ]] && rargs+=("${slot}:${port}")
+    done <<< "$routes"
+    (( ${#rargs[@]} == 0 )) || rargs=("$uid" "${rargs[@]}")
+    fw_rc=0
+    fw_out="$(env -i PATH="$PATH" python3 -B "$SCRIPT_DIR/scripts/persona-firewall.py" --check \
+      "haven-persona-${pn}" "$internet" ${rargs[@]+"${rargs[@]}"} 2>/dev/null)" || fw_rc=$?
+    if (( fw_rc == 0 )) && [[ "$fw_out" == verified ]]; then
+      pass "Persona ${pn} network and firewall rules verified"
+    elif (( fw_rc == 1 )) && [[ "$fw_out" =~ ^mismatch:\ ([a-z0-9,-]+)$ ]]; then
+      warn "Persona ${pn} firewall differs from its policy: ${BASH_REMATCH[1]}" \
+           "Re-apply it: sudo ${SCRIPT_DIR}/scripts/persona-hermes.sh reconcile < ${pf}"
+    else
+      info "Persona ${pn}: firewall could not be verified."
+    fi
+  }
+
   for PF in "${PERSONA_FILES[@]}"; do
     PN="$(basename "$PF" .env)"
     if [[ ! -r "$PF" ]]; then
@@ -1747,6 +1895,8 @@ if (( ${#PERSONA_FILES[@]} )); then
     PAPPS="$(sed -n '2s/^PERSONA_APPS=//p' "$PF")"
     if [[ -z "$PAPPS" ]]; then
       info "Persona ${PN} is disabled; its storage is retained."
+      # Its storage is still captured, so its coverage is still checked.
+      persona_coverage "$PN" "$PF"
       continue
     fi
     if (( EUID == 0 )); then
@@ -1761,33 +1911,36 @@ if (( ${#PERSONA_FILES[@]} )); then
     fi
     if PRUNNING="$(docker ps --filter "label=com.docker.compose.project=haven-persona-${PN}" \
          --filter status=running --format '{{.Label "com.docker.compose.service"}}' 2>/dev/null)"; then
+      # A running app can still be unhealthy, and a restarting one is not
+      # "running": ask for the status text once and name those apps.
+      PSTATUS="$(docker ps --filter "label=com.docker.compose.project=haven-persona-${PN}" \
+         --format '{{.Label "com.docker.compose.service"}} {{.Status}}' 2>/dev/null || true)"
+      PBAD="$(grep -E '\(unhealthy\)|Restarting' <<< "$PSTATUS" | awk '{print $1}' \
+         | grep -E '^[A-Za-z0-9._-]+$' | sort -u | paste -sd, - || true)"
       PMISSING=()
       IFS=, read -r -a PAPP_LIST <<< "$PAPPS"
       for PA in "${PAPP_LIST[@]}"; do
-        grep -qxF -- "$PA" <<< "$PRUNNING" || PMISSING+=("$PA")
+        grep -qxF -- "$PA" <<< "$PRUNNING" || [[ ",${PBAD}," == *",${PA},"* ]] || PMISSING+=("$PA")
       done
+      if [[ -n "$PBAD" ]]; then
+        warn "Persona ${PN} apps unhealthy or restarting: ${PBAD}" \
+             "Check: docker ps --filter label=com.docker.compose.project=haven-persona-${PN}; then docker logs <container>"
+      fi
       if (( ${#PMISSING[@]} )); then
         warn "Persona ${PN} apps not running: ${PMISSING[*]}" \
              "Persona apps stay stopped after a host restart. Start them: sudo ${SCRIPT_DIR}/scripts/persona-hermes.sh reconcile < ${PF}"
-      else
+      elif [[ -z "$PBAD" ]]; then
         pass "Persona ${PN} apps running: ${PAPPS}"
       fi
     else
       info "Persona ${PN}: Docker is not readable by this account; app state not checked."
     fi
-    PDECL_EPOCH="$(stat -c %Y -- "$PF" 2>/dev/null || echo 0)"
-    if [[ -z "$PERSONA_CAPTURE" || "$PDECL_EPOCH" -gt "$PC_EPOCH" ]]; then
-      info "Persona ${PN} is not yet in a backup capture; the next backup includes it."
-    elif [[ "$PC_LIST" != *",${PN},"* ]]; then
-      warn "Persona ${PN} data was not in the latest backup capture (${PC_TS})" \
-           "Persona storage is captured by the system-mode backup. Review: grep 'event=persona_capture' \"\$BACKUP_LOG\" | tail -3"
-    elif [[ "$PC_STATUS" != complete ]]; then
-      warn "Latest persona backup capture was ${PC_STATUS:-unknown} (${PC_TS})" \
-           "Review: grep 'event=persona_capture' \"\$BACKUP_LOG\" | tail -3"
-    else
-      pass "Persona ${PN} data included in the latest backup capture"
+    if (( EUID == 0 )) || [[ "${DOCTOR_PERSONA_FIREWALL_TEST:-}" == 1 ]]; then
+      persona_firewall_check "$PN" "$PF" "$PAPPS"
     fi
+    persona_coverage "$PN" "$PF"
   done
+
   # ADR-0011: encryption state per declared persona. Only fixed state words are
   # printed, never key material. The root key tool does the reading; without
   # root the state is not checked. Without the host marker every persona is
@@ -2050,7 +2203,7 @@ fi
 
 # Distinguish recovery copies from test scratch. Host capacity is checked separately.
 RESTORE_ROLLBACK="$(find "$HAVEN_DATA_DIR" -maxdepth 1 -type d \( -name 'webui_data.pre-restore-*' -o -name 'hermes_data.pre-restore-*' \) 2>/dev/null | wc -l)"
-RESTORE_SCRATCH="$(find "$HAVEN_WORK_DIR" -maxdepth 1 -type d -name '.restore-test-*' 2>/dev/null | wc -l)"
+RESTORE_SCRATCH="$(find "$BACKUP_STATE_DIR" -maxdepth 1 -type d -name '.restore-test-*' 2>/dev/null | wc -l)"
 if (( RESTORE_ROLLBACK > 0 || RESTORE_SCRATCH > 0 )); then
   info "Retained restore data: ${RESTORE_ROLLBACK} rollback candidate(s), ${RESTORE_SCRATCH} test scratch candidate(s). See cleanup epic #215."
   info "Verify recovery and retention requirements and get owner authorization before any cleanup."

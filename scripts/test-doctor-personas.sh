@@ -25,6 +25,13 @@
 #         or non-directory is a warning without detail, an encrypted persona
 #         gets one flash-residue note, an unencrypted host gets neither, and
 #         doctor removes nothing.
+#    (10) #560: coverage uses the capture that belongs to the LATEST backup run
+#         (an old persona_capture line no longer passes), a persona never
+#         captured warns once a run has completed after its declaration,
+#         disabled personas are covered, a skipped persona's reason is named,
+#         consistency=online warns, unhealthy and restarting apps are reported
+#         once, and the firewall check calls persona-firewall.py --check
+#         (read-only) only with root.
 #
 # USAGE:
 #   bash scripts/test-doctor-personas.sh [path-to-doctor.sh]
@@ -73,7 +80,10 @@ case "$me" in
     tmpl=""; prev=""
     for a in "$@"; do [[ "$prev" == "-f" ]] && tmpl="$a"; prev="$a"; done
     case "$*" in
-      *"com.docker.compose.project=haven-persona-"*) printf '%b' "${PERSONA_RUNNING:-}"; exit 0 ;;
+      *"com.docker.compose.project=haven-persona-"*)
+        # The status listing asks for {{.Status}}; the running listing does not.
+        if [[ "$*" == *".Status"* ]]; then printf '%b' "${PERSONA_STATUS:-}"; else printf '%b' "${PERSONA_RUNNING:-}"; fi
+        exit 0 ;;
       *"top hermes-agent"*)  echo '7 hermes gateway run'; exit 0 ;;
       *"exec hermes-agent"*) exit 1 ;;
     esac
@@ -185,6 +195,7 @@ run_doctor() {
     cd "$APPD" || exit 1
     PATH="$BIN:$PATH" HOME="$WORK/home" SHELL=/bin/bash USER=fixture \
     REAL_JQ="$REAL_JQ" BRIDGE_IP="$BRIDGE_IP" PERSONA_RUNNING="${PERSONA_RUNNING:-}" \
+    PERSONA_STATUS="${PERSONA_STATUS:-}" DOCTOR_PERSONA_FIREWALL_TEST="${DOCTOR_PERSONA_FIREWALL_TEST:-}" \
     HAVEN_APP_DIR="$APPD" HAVEN_ENV_FILE="$APPD/.env" \
     HAVEN_DATA_DIR="$APPD" HAVEN_LOG_DIR="$APPD" HAVEN_WORK_DIR="$APPD" \
     HAVEN_HERMES_DATA_DIR="$APPD/hermes_data" HAVEN_PERSONA_DECLARATIONS="$2" \
@@ -209,9 +220,11 @@ expect() { # <label> <extra warnings> <pattern or ''>
     fail "$1: missing '$3'"
   fi
 }
-capture() { # <ts> <status> <personas>
-  printf 'EVENT ts=%s event=backup_success detail=stub\n' "$1" > "$LOG"
-  printf 'EVENT ts=%s event=persona_capture status=%s personas=%s consistency=paused\n' "$1" "$2" "$3" >> "$LOG"
+# A run logs its capture first and its terminal event after it, as backup.sh does.
+capture() { # <ts> <status> <personas> [consistency] [skipped]
+  printf 'EVENT ts=%s event=persona_capture status=%s personas=%s consistency=%s skipped=%s\n' \
+    "$1" "$2" "$3" "${4:-paused}" "${5:-none}" > "$LOG"
+  printf 'EVENT ts=%s event=backup_success detail=stub\n' "$1" >> "$LOG"
 }
 declare_alpha() { # <apps> <declaration time>
   printf 'PERSONA_ID=alpha\nPERSONA_APPS=%s\n' "$1" > "$DECL/alpha.env"
@@ -272,6 +285,111 @@ else
   expect "unreadable declaration, nothing running" 0 "Persona alpha apps running: none."
   chmod 600 "$DECL/alpha.env"
 fi
+
+# (10) #560: coverage by the capture of the LATEST run, disabled personas,
+# a skipped persona's reason, consistency=online, app health and the firewall.
+declare_alpha hermes,notes '5 hours ago'
+PERSONA_RUNNING='hermes\nnotes\n' run_doctor cov-base "$DECL"
+# An old capture that lists alpha, then a newer run with no persona capture at
+# all: the old line must not pass as "latest".
+{
+  printf 'EVENT ts=%s event=persona_capture status=complete personas=alpha consistency=paused skipped=none\n' "$TS_OLD"
+  printf 'EVENT ts=%s event=backup_success detail=stub\n' "$TS_OLD"
+  printf 'EVENT ts=%s event=retention_applied daily=7\n' "$TS_OLD"
+  printf 'EVENT ts=%s event=backup_success detail=stub\n' "$TS_NEW"
+} > "$LOG"
+PERSONA_RUNNING='hermes\nnotes\n' run_doctor stale-capture "$DECL"
+expect "old capture is not the latest run's" 1 "the latest run recorded no persona capture"
+if grep -q "Persona alpha data included in the latest backup capture" "$OUT"; then
+  fail "old capture: a persona_capture from an earlier run passed as the latest"
+else
+  pass "old capture: an earlier run's persona_capture does not pass as the latest"
+fi
+# A persona that was never captured, with runs completed after its declaration,
+# is a warning, not information forever.
+{
+  printf 'EVENT ts=%s event=persona_capture status=complete personas=beta consistency=paused skipped=none\n' "$TS_NEW"
+  printf 'EVENT ts=%s event=backup_success detail=stub\n' "$TS_NEW"
+} > "$LOG"
+PERSONA_RUNNING='hermes\nnotes\n' run_doctor never-captured "$DECL"
+expect "never captured persona" 1 "Persona alpha data was not in the latest backup capture"
+# A capture still in progress (after the last terminal event) is not final.
+{
+  printf 'EVENT ts=%s event=backup_success detail=stub\n' "$TS_NEW"
+  printf 'EVENT ts=%s event=persona_capture status=complete personas=alpha consistency=paused skipped=none\n' "$TS_NEW"
+} > "$LOG"
+PERSONA_RUNNING='hermes\nnotes\n' run_doctor in-progress "$DECL"
+expect "capture of a run in progress" 1 "recorded no persona capture"
+# Disabled personas keep their storage in the backup, so they are checked too.
+declare_alpha '' '5 hours ago'
+capture "$TS_NEW" complete beta
+run_doctor disabled-uncovered "$DECL"
+expect "disabled persona missing from the capture" 1 "Persona alpha data was not in the latest backup capture"
+capture "$TS_NEW" complete alpha
+run_doctor disabled-covered "$DECL"
+expect "disabled persona in the capture" 0 "Persona alpha data included in the latest backup capture"
+# A skipped persona is named with its reason.
+declare_alpha hermes,notes '5 hours ago'
+capture "$TS_NEW" incomplete alpha paused alpha:locked
+PERSONA_RUNNING='hermes\nnotes\n' run_doctor skipped "$DECL"
+expect "skipped persona" 1 "skipped by the latest backup capture (.*): locked"
+# consistency=online is a warning of its own.
+capture "$TS_NEW" complete alpha online
+PERSONA_RUNNING='hermes\nnotes\n' run_doctor online "$DECL"
+expect "online persona capture" 1 "captured while its apps were running (consistency=online"
+capture "$TS_NEW" complete alpha paused
+# App health: unhealthy or restarting apps are reported once, not as "not running".
+PERSONA_RUNNING='hermes\nnotes\n' PERSONA_STATUS='hermes Up 2 minutes (healthy)\nnotes Up 1 minute (unhealthy)\n' run_doctor unhealthy "$DECL"
+expect "unhealthy app" 1 "Persona alpha apps unhealthy or restarting: notes"
+if grep -q "Persona alpha apps running:" "$OUT"; then fail "unhealthy app: still reported as running"; else pass "unhealthy app: not reported as healthy"; fi
+PERSONA_RUNNING='hermes\n' PERSONA_STATUS='hermes Up 2 minutes\nnotes Restarting (1) 3 seconds ago\n' run_doctor restarting "$DECL"
+expect "restarting app" 1 "Persona alpha apps unhealthy or restarting: notes"
+if grep -q "apps not running" "$OUT"; then fail "restarting app: also reported as not running"; else pass "restarting app: reported once"; fi
+PERSONA_RUNNING='hermes\nnotes\n' PERSONA_STATUS='hermes Up 2 minutes (healthy)\nnotes Up 1 minute\n' run_doctor healthy-status "$DECL"
+expect "healthy status text" 0 "Persona alpha apps running: hermes,notes"
+
+# The firewall check reuses persona-firewall.py's verification in read-only
+# --check mode. The scripts below are stubs; the test flag stands in for root.
+FW_LOG="$WORK/fw.log"; FW_ANSWER="$WORK/fw.answer"
+cat > "$APPD/scripts/provision-persona.sh" <<'PROV'
+#!/usr/bin/env bash
+printf 'persona=alpha uid=900 gid=900 apps=hermes,notes internet=false data_dir=/srv/haven\n'
+PROV
+cat > "$APPD/scripts/persona-app-check.py" <<'APPCHK'
+import sys
+print("hermes alpha 2 10.231.120.66 8080")
+print("notes alpha 3 10.231.120.67 8000")
+APPCHK
+cat > "$APPD/scripts/persona-firewall.py" <<FWSTUB
+import sys
+open("$FW_LOG", "a").write(" ".join(sys.argv[1:]) + "\n")
+text = open("$FW_ANSWER").read().split("|")
+print(text[0])
+sys.exit(int(text[1]))
+FWSTUB
+chmod +x "$APPD/scripts/provision-persona.sh"
+: > "$FW_LOG"
+printf 'verified|0' > "$FW_ANSWER"
+DOCTOR_PERSONA_FIREWALL_TEST=1 PERSONA_RUNNING='hermes\nnotes\n' run_doctor fw-ok "$DECL"
+expect "firewall verified" 0 "Persona alpha network and firewall rules verified"
+if [[ "$(tail -1 "$FW_LOG")" == "--check haven-persona-alpha false 900 2:8080 3:8000" ]]; then
+  pass "firewall: the read-only --check mode is called with the persona's identity and routes"
+else
+  fail "firewall: unexpected arguments: $(tail -1 "$FW_LOG")"
+fi
+if grep -qv '^--check ' "$FW_LOG"; then fail "firewall: a non --check invocation reached persona-firewall.py"; else pass "firewall: only --check is ever invoked (nothing is changed)"; fi
+printf 'mismatch: iptables-filter,iptables-raw|1' > "$FW_ANSWER"
+DOCTOR_PERSONA_FIREWALL_TEST=1 PERSONA_RUNNING='hermes\nnotes\n' run_doctor fw-bad "$DECL"
+expect "firewall mismatch" 1 "Persona alpha firewall differs from its policy: iptables-filter,iptables-raw"
+printf 'Persona firewall: check failed (CalledProcessError)|1' > "$FW_ANSWER"
+DOCTOR_PERSONA_FIREWALL_TEST=1 PERSONA_RUNNING='hermes\nnotes\n' run_doctor fw-err "$DECL"
+expect "firewall could not be verified" 0 "Persona alpha: firewall could not be verified"
+if grep -q "CalledProcessError" "$OUT"; then fail "firewall: tool output was echoed"; else pass "firewall: tool output is never echoed"; fi
+: > "$FW_LOG"
+PERSONA_RUNNING='hermes\nnotes\n' run_doctor fw-nonroot "$DECL"
+if [[ ! -s "$FW_LOG" ]]; then pass "firewall: not run without root"; else fail "firewall: ran without root"; fi
+rm -f "$APPD/scripts/provision-persona.sh" "$APPD/scripts/persona-app-check.py" "$APPD/scripts/persona-firewall.py"
+capture "$TS_NEW" complete alpha
 
 # (8) Persona encryption. The key tool is a stub: its answer comes from files,
 # and it also writes a sentinel "key" to stdout and stderr so the test can prove

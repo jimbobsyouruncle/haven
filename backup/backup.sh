@@ -1335,8 +1335,12 @@ fi
 # and nothing else under /etc/haven is read: above all not persona-keys/ (ADR-0011).
 # Only a fixed-name glob of that one directory is opened, never a listing of
 # /etc/haven, and names must pass persona_valid_name before they are used.
-# shellcheck source=scripts/lib/persona-reservations.sh
-source "${HAVEN_LIB_DIR}/persona-reservations.sh"
+# The name validator is loaded only when a declaration or persona storage exists.
+need_persona_lib() {
+  declare -F persona_valid_name >/dev/null && return 0
+  # shellcheck source=scripts/lib/persona-reservations.sh
+  source "${HAVEN_LIB_DIR}/persona-reservations.sh"
+}
 local decl_state=absent decl_count=0 decl_file decl_name
 local -a decl_names=()
 if [[ -e "$PERSONA_DECLARATIONS" || -L "$PERSONA_DECLARATIONS" ]]; then
@@ -1345,6 +1349,7 @@ if [[ -e "$PERSONA_DECLARATIONS" || -L "$PERSONA_DECLARATIONS" ]]; then
     for decl_file in "$PERSONA_DECLARATIONS"/*.env; do
       [[ -e "$decl_file" || -L "$decl_file" ]] || continue
       decl_name="${decl_file##*/}"; decl_name="${decl_name%.env}"
+      need_persona_lib
       if ! persona_valid_name "$decl_name" || [[ "$decl_name" == canvas ]]; then
         decl_state=incomplete
         continue
@@ -1376,6 +1381,8 @@ if [[ "$identity_capture" == absent ]]; then
   for _pd in "$HAVEN_DATA_DIR"/*_data; do
     [[ -d "$_pd" ]] || continue
     _pn="${_pd##*/}"; _pn="${_pn%_data}"
+    case "$_pn" in hermes|webui|ollama|canvas|backup|deploy) continue ;; esac
+    need_persona_lib
     persona_valid_name "$_pn" && [[ "$_pn" != canvas ]] && data_dir_personas=$(( data_dir_personas + 1 ))
   done
   unset _pd _pn
