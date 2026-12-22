@@ -33,8 +33,8 @@ approved by the owner the same day); see
 [Starting a backup and reading the deploy log](#starting-a-backup-and-reading-the-deploy-log). Amended on
 2026-12-21 so `archive_persona` accepts an enabled persona and disables it first in the same job
 ([#518](https://github.com/jimbobsyouruncle/haven/issues/518), on the owner's request of the same day); see
-[Archiving a running persona](#archiving-a-running-persona). A Secrets page and four operations
-are proposed in [ADR-0014](0014-secret-manager.md) and are not implemented.
+[Archiving a running persona](#archiving-a-running-persona). A Secrets page, a Status page
+section and five operations are proposed in [ADR-0014](0014-secret-manager.md) and are not implemented.
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0006](0006-installation-root.md),
 [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294) and the
