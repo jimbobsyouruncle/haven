@@ -191,7 +191,7 @@ the control refused. FAIL = any of them not. SKIP = that image is not in the tar
 (not a pass). A FAIL report appends the last 20 log lines of the failed container
 to the existing masked log tail; leave that block out when pasting.
 
-**Not covered:** `docker-proxy`, `status` (the app), Canvas and Hermes. They need
+**Not covered:** `status` (the app), Canvas and Hermes. They need
 the real stack (the Docker socket, the Caddy ingress, the Hermes overlay) and
 their remap behavior belongs to the stage 2 seams and the cutover. Open WebUI runs
 with `HF_HUB_OFFLINE=1` and `ENABLE_OLLAMA_API=false` because the container has
@@ -220,6 +220,12 @@ sudo bash scripts/rehearsal-userns.sh run --i-am-the-owner --real-images-tar /ro
 sudo bash scripts/rehearsal-userns.sh teardown --i-am-the-owner   # only if a run was interrupted
 sudo rm -f /root/rehearsal-real-images.tar
 ```
+
+Two things to adjust on a deployed host. With TLS on, the rendered
+`docker-compose.yml` pins the proxy as `haven-caddy:2.11.9-dns`, so save that
+name instead of `caddy:2.11.9-alpine` or `IMG-caddy` is skipped. Images pulled
+by digest have no tag: run `docker tag <repo>@<digest> <repo>:<tag>` first, and
+remove the tag afterwards.
 
 The `IMAGES` tags must equal the pins in `docker-compose.yml` (an offline test
 checks this page against them; an `.env` override of `OLLAMA_IMAGE` or

@@ -27,6 +27,9 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 declarations="${HAVEN_PERSONA_DECLARATIONS:-/etc/haven/personas}"
 # shellcheck source=scripts/lib/haven-env.sh
 source "$script_dir/lib/haven-env.sh"
+# shellcheck source=scripts/lib/userns-base.sh
+source "$script_dir/lib/userns-base.sh"
+userns_base="$(haven_userns_base)" || die "HAVEN_USERNS_BASE is not a valid mapped-ID offset."
 caddy_dir="$HAVEN_DATA_DIR/caddy"
 routes_dir="$caddy_dir/persona-files"
 docker_cli=(docker --host unix:///var/run/docker.sock)
@@ -36,8 +39,12 @@ reload=("${docker_cli[@]}" exec haven-proxy caddy reload "${caddy_args[@]}")
 local_env=(env -i PATH="$PATH")
 
 # Declarations and route files decide what Caddy serves, so only root may change them.
-trusted() {
-  [[ ! -L "$1" && "$(stat -c '%u' -- "$1")" == 0 ]] &&
+# Files in Caddy's own data directory may also belong to its mapped root (ADR-0013):
+# that is the same account that serves them. OWNER 0 is rootful.
+trusted() {  # PATH [OWNER]
+  local owner
+  owner="$(stat -c '%u' -- "$1")" || return 1
+  [[ ! -L "$1" && ( "$owner" == 0 || "$owner" == "${2:-0}" ) ]] &&
     (( (8#$(stat -c '%a' -- "$1") & 022) == 0 ))
 }
 if [[ ! -d "$declarations" ]] || ! trusted "$declarations"; then
@@ -45,11 +52,12 @@ if [[ ! -d "$declarations" ]] || ! trusted "$declarations"; then
 fi
 [[ -d "$caddy_dir" && ! -L "$caddy_dir" ]] || die "$caddy_dir must be an existing directory."
 if [[ -e "$routes_dir" || -L "$routes_dir" ]]; then
-  if [[ ! -d "$routes_dir" ]] || ! trusted "$routes_dir"; then
+  if [[ ! -d "$routes_dir" ]] || ! trusted "$routes_dir" "$userns_base"; then
     die "$routes_dir must be a root-controlled directory."
   fi
 elif (( ! dry_run )); then
   mkdir -m 0755 -- "$routes_dir"
+  if (( userns_base != 0 )); then chown -h -- "$userns_base:$userns_base" "$routes_dir"; fi
 fi
 
 work="$(mktemp -d)"
@@ -98,7 +106,7 @@ for file in "${files[@]}"; do
     failed+=("$name"); continue
   fi
   if [[ -e "$target" || -L "$target" ]] &&
-     ! { [[ -f "$target" ]] && trusted "$target" && [[ "$(stat -c '%h' -- "$target")" == 1 ]]; }; then
+     ! { [[ -f "$target" ]] && trusted "$target" "$userns_base" && [[ "$(stat -c '%h' -- "$target")" == 1 ]]; }; then
     printf 'persona %s: %s must be a root-controlled regular file; left unchanged.\n' "$name" "$target" >&2
     failed+=("$name"); continue
   fi
@@ -176,7 +184,7 @@ if (( ${#changed[@]} )); then
     fi
     if [[ -s "$work/$name.caddy" ]]; then
       cp -- "$work/$name.caddy" "$stage/$name.new"
-      chown -- 0:0 "$stage/$name.new"
+      chown -h -- "$userns_base:$userns_base" "$stage/$name.new"
       chmod -- "$mode" "$stage/$name.new"
       mv -T -- "$stage/$name.new" "$target"
       printf 'persona %s: route file updated\n' "$name"

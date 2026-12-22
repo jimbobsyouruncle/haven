@@ -97,6 +97,7 @@ run_check() {
     HOME="$WORKDIR" \
     HAVEN_UID="$uid" \
     HERMES_DATA_DIR="$data_dir" \
+    HAVEN_USERNS_BASE="${TEST_USERNS_BASE:-}" \
     LOGIN_DEFS="$LOGIN_DEFS" \
     GETENT_MAP="$GETENT_MAP" \
     "$CHECK" >"$OUT_FILE" 2>&1
@@ -160,6 +161,21 @@ if [[ "$OUT_RC" -ne 0 ]] && grep -q "does not resolve" "$OUT_FILE"; then
   pass "c) an unresolved uid is refused"
 else
   fail "c) an unresolved uid should be refused (got $OUT_RC)"
+fi
+
+# --- c2) userns-remap: the expected owner is base + uid ----------------------
+printf 'svcuser:x:%s:%s::/nonexistent:/usr/sbin/nologin\n' "$GETENT_UID" "$GETENT_UID" > "$GETENT_MAP"
+TEST_USERNS_BASE=165536 run_check "$GETENT_UID" "$WORKDIR/hdata_owned"
+if [[ "$OUT_RC" -ne 0 ]] && grep -q "not owned by uid $(( GETENT_UID + 165536 ))" "$OUT_FILE"; then
+  pass "c2) under userns-remap the mapped owner is required"
+else
+  fail "c2) the mapped owner should be required (got $OUT_RC)"
+fi
+TEST_USERNS_BASE=12 run_check "$GETENT_UID" "$WORKDIR/hdata_owned"
+if [[ "$OUT_RC" -ne 0 ]] && grep -q "offset is unsafe or invalid" "$OUT_FILE"; then
+  pass "c3) an invalid offset is refused"
+else
+  fail "c3) an invalid offset should be refused (got $OUT_RC)"
 fi
 
 # --- d) foreign-owned entries -> refuse, count only, no names ----------------

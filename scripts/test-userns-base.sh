@@ -51,5 +51,16 @@ mkdir "$tmp/bin"; printf '#!/bin/sh\n[ "$*" = "-c %%u %%g %%a -- %s" ] && echo "
 [[ "$(HAVEN_USERNS_BASE='' HAVEN_USERNS_BASE_FILE="$f" haven_userns_base)" == 0 ]] || { echo 'FAIL: empty variable read the file'; fail=1; }
 printf 'junk\n' > "$f"
 (unset HAVEN_USERNS_BASE; HAVEN_USERNS_BASE_FILE="$f" haven_userns_base >/dev/null 2>&1) && { echo 'FAIL: invalid file read as a value'; fail=1; }
+
+# Real ownership checks need root: the proxy's token copy and the Canvas tree.
+as_root=()
+(( me == 0 )) || as_root=(sudo -n)
+if (( me == 0 )) || sudo -n true 2>/dev/null; then
+  "${as_root[@]}" env PATH=/usr/sbin:/usr/bin:/sbin:/bin bash "$here/test-userns-root.sh" || fail=1
+elif [[ -n "${CI:-}" ]]; then
+  echo 'FAIL: CI must run the root ownership checks'; fail=1
+else
+  echo 'skip: root ownership checks need passwordless sudo'
+fi
 (( fail == 0 )) && echo 'userns-base: all checks passed'
 exit "$fail"

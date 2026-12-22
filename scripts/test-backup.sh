@@ -1236,10 +1236,10 @@ case "${*: -1}" in
   "$PERSONA_FIXTURE_RECORD") [[ "$2" == '%u:%g:%a:%h' ]] && { echo 0:0:600:1; exit; } ;;
   "$CANVAS_FIXTURE_ROOT") [[ "$2" == '%u:%a' ]] && { echo 0:700; exit; } ;;
   "$CANVAS_FIXTURE_ROOT/persona"|"$CANVAS_FIXTURE_ROOT/projects")
-    [[ "$2" == '%u:%g:%a' ]] && { echo 23456:23456:700; exit; } ;;
+    [[ "$2" == '%u:%g:%a' ]] && { id=$(( 23456 + ${STUB_BASE:-0} )); echo "$id:$id:700"; exit; } ;;
   "$PERSONA_FIXTURE_ROOT"|"$PERSONA_FIXTURE_ROOT/.secrets") [[ "$2" == '%u:%g:%a' ]] && { echo 0:0:700; exit; } ;;
   "$PERSONA_FIXTURE_ROOT/persona"|"$PERSONA_FIXTURE_ROOT/projects"|"$PERSONA_FIXTURE_ROOT/notes")
-    [[ "$2" == '%u:%g:%a' ]] && { echo 995:995:700; exit; } ;;
+    [[ "$2" == '%u:%g:%a' ]] && { id=$(( 995 + ${STUB_BASE:-0} )); echo "$id:$id:700"; exit; } ;;
 esac
 exec /usr/bin/stat "$@"
 EOF
@@ -1317,6 +1317,20 @@ done
 printf 'alpha=unencrypted\n' > "$PERSONA_STATE_FILE"
 run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only
 check "Canvas cold capture succeeds again without backup credentials" 0 "$RUN_RC"
+
+# ADR-0013: under userns-remap the captured children belong to base + id. The
+# manifest keeps plain ids, and an owner from the other mode fails closed.
+run_backup_env "${canvas_args[@]}" HAVEN_USERNS_BASE=165536 STUB_BASE=165536 -- --non-interactive --stage-only
+check "Mapped owners are captured under an offset" 0 "$RUN_RC"
+assert "The manifest keeps the plain Canvas ids" grep -Eq '^canvas_owner +: 23456:23456$' "$STAGE/MANIFEST.txt"
+run_backup_env "${canvas_args[@]}" HAVEN_USERNS_BASE=165536 -- --non-interactive --stage-only
+check "Unmapped owners under an offset are incomplete" 3 "$RUN_RC"
+run_backup_env "${canvas_args[@]}" STUB_BASE=165536 -- --non-interactive --stage-only
+check "Mapped owners without an offset are incomplete" 3 "$RUN_RC"
+run_backup_env "${canvas_args[@]}" HAVEN_USERNS_BASE=12 -- --non-interactive --stage-only
+check "An invalid offset is incomplete" 3 "$RUN_RC"
+run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only
+check "Capture without an offset succeeds again" 0 "$RUN_RC"
 
 CANVAS_CAPTURE="$TMPROOT/canvas-capture"
 cp -a "$STAGE" "$CANVAS_CAPTURE"

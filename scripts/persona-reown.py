@@ -43,7 +43,7 @@ HEADER = "# haven-reown v1"
 # other first path component of a compose bind source must be in
 # OTHER_DATA_DIRS (a test checks both against the compose files).
 ROOT_OWNED_DIRS = ("caddy", "hermes_data", "ollama_data", "webui_data")
-OTHER_DATA_DIRS = ("admin-agent", "canvas_data", "status-verifier")
+OTHER_DATA_DIRS = ("admin-agent", "canvas_data", "docker-proxy", "status-verifier")
 
 
 class Refused(Exception):

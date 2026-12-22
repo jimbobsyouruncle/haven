@@ -126,13 +126,21 @@ fi
 
 # shellcheck source=scripts/lib/hermes-data-ownership.sh
 source "${SCRIPT_DIR}/lib/hermes-data-ownership.sh"
-read -r FOREIGN GUARD_ENTRIES <<<"$(hermes_data_ownership_counts "$HERMES_DATA_DIR" "$HAVEN_UID")"
+# shellcheck source=scripts/lib/userns-base.sh
+source "${SCRIPT_DIR}/lib/userns-base.sh"
+if ! USERNS_BASE="$(haven_userns_base)"; then
+  err "The mapped-ID offset is unsafe or invalid."
+  exit 1
+fi
+# Under userns-remap the container's uid is base + uid on the host (ADR-0013).
+DATA_UID=$(( HAVEN_UID + USERNS_BASE ))
+read -r FOREIGN GUARD_ENTRIES <<<"$(hermes_data_ownership_counts "$HERMES_DATA_DIR" "$DATA_UID")"
 if [[ ! "${FOREIGN:-}" =~ ^[0-9]+$ || ! "${GUARD_ENTRIES:-}" =~ ^[0-9]+$ ]]; then
   err "Could not count the ownership of ${HERMES_DATA_DIR}."
   exit 1
 fi
 if (( FOREIGN > 0 )); then
-  err "${HERMES_DATA_DIR} has ${FOREIGN} entr(ies) not owned by uid ${HAVEN_UID}."
+  err "${HERMES_DATA_DIR} has ${FOREIGN} entr(ies) not owned by uid ${DATA_UID}."
   err "Legacy root-owned 0755 secret-guard entries are not counted. Privately verify"
   err "the intended owner of each affected entry and correct it with the reviewed"
   err "identity procedure before starting; run ./doctor.sh to recheck."

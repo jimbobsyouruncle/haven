@@ -1185,6 +1185,16 @@ fi
 # OPENHANDS_STATE_DIR is no longer captured: the legacy OpenHands runtime is
 # retired (ADR-0012) and its state stays in place on the host.
 
+# The userns-remap offset (ADR-0013): 0 is rootful. An unsafe or invalid source
+# is never read as 0 silently; the run is marked incomplete.
+local userns_base
+# shellcheck source=scripts/lib/userns-base.sh
+source "${HAVEN_LIB_DIR}/userns-base.sh"
+if ! userns_base="$(haven_userns_base 2>/dev/null)"; then
+  userns_base=0
+  mark_incomplete "userns_base_invalid"
+fi
+
 local identity_record="$HAVEN_DATA_DIR/.persona-identities"
 local identity_capture=absent identity_copy="$STAGING_DIR/env/persona-identities"
 if [[ -e "$identity_record" || -L "$identity_record" ]]; then
@@ -1202,7 +1212,7 @@ if [[ -e "$identity_record" || -L "$identity_record" ]]; then
   fi
 fi
 
-local canvas_state=absent canvas_ids=none canvas_key canvas_path
+local canvas_state=absent canvas_ids=none canvas_owner canvas_key canvas_path
 local canvas_root="$HAVEN_DATA_DIR/canvas_data"
 if [[ "$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_ENABLED)" == on ||
       -e "$canvas_root" || -L "$canvas_root" ]]; then
@@ -1218,6 +1228,12 @@ if [[ "$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_ENABLED)" == on ||
   else
     canvas_key="$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_STATE_KEY)"
   fi
+  # Under userns-remap the mounted children carry base + id (ADR-0013). The
+  # manifest keeps the plain ids; a restore adds the base of its own host.
+  canvas_owner="$canvas_ids"
+  if (( userns_base != 0 )) && [[ "$canvas_ids" =~ ^([1-9][0-9]*):([1-9][0-9]*)$ ]]; then
+    canvas_owner="$(( BASH_REMATCH[1] + userns_base )):$(( BASH_REMATCH[2] + userns_base ))"
+  fi
   # Only the system capture helper may attest that there are no writers.
   # Copy each authorized root separately so relative symlinks cannot escape it.
   if (( EXTERNAL_CONTROL )) && [[ "$MODE" != dryrun &&
@@ -1229,7 +1245,7 @@ if [[ "$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_ENABLED)" == on ||
     for canvas_path in persona projects; do
       if [[ ! -d "$canvas_root/$canvas_path" ||
             "$(realpath -e -- "$canvas_root/$canvas_path" 2>/dev/null)" != "$canvas_root/$canvas_path" ||
-            "$(stat -c '%u:%g:%a' -- "$canvas_root/$canvas_path" 2>/dev/null)" != "$canvas_ids:700" ]] ||
+            "$(stat -c '%u:%g:%a' -- "$canvas_root/$canvas_path" 2>/dev/null)" != "$canvas_owner:700" ]] ||
          ! mkdir -p -- "$STAGING_DIR/files/canvas_data/$canvas_path" ||
          ! rsync -ax --safe-links --no-devices --no-specials --no-owner --no-group \
             --chmod=Du=rwx,Dgo=,Fu+rw,Fgo= "$canvas_root/$canvas_path/" \
@@ -1294,7 +1310,7 @@ elif [[ "$identity_capture" == complete ]]; then
     fi
     while IFS= read -r -d '' persona_child; do
       # The root-owned secrets directory (#428) is captured too; other children are persona-owned.
-      persona_owner="$persona_uid:$persona_gid"
+      persona_owner="$(( persona_uid + userns_base )):$(( persona_gid + userns_base ))"
       [[ "$persona_child" != .secrets ]] || persona_owner=0:0
       # The provisioner admits only app-shaped, persona-owned private directories.
       if [[ ! "$persona_child" =~ ^[a-z][a-z0-9-]{0,15}$ && "$persona_child" != .secrets || -L "$persona_root/$persona_child" ||

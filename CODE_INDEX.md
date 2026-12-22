@@ -460,7 +460,6 @@
 - ollama
 - open-webui
 - status
-- docker-proxy
 - proxy
 
 ## docs/haven/identity/inventory.py
@@ -571,6 +570,7 @@
 - retire_conversation_prune()
 - verify_secret_guard_integrity()
 - install_admin_agent()
+- install_docker_proxy()
 - retire_legacy_openhands()
 - print_phase_summary()
 - wait_for()
@@ -919,6 +919,7 @@
 - tls_validate_dns_provider()
 - tls_validate_ca()
 - tls_validate_token_file()
+- tls_prepare_token_mount()
 - tls_apply_flags()
 - tls_validate_settings()
 - tls_prompt_value()
@@ -1449,6 +1450,8 @@
 ## scripts/test-uninstall.sh
 
 ## scripts/test-userns-base.sh
+
+## scripts/test-userns-root.sh
 
 ## scripts/tls-alert.sh
 - usage()

@@ -750,11 +750,103 @@ Source only; nothing here is deployed or runtime-verified.
   admin_uid}`, never a range; with no offset it is `{0, admin_uid}`. The admin
   UID and GID must lie in the 65536-ID range, and the socket group becomes
   `base + admin_gid`.
-- **Status container.** A second compose service, `docker-proxy`, built from
-  the status image, is the only holder of the Docker socket (GET allowlist,
-  see `status/docker_proxy.py`). Status reaches it over a private tmpfs
-  volume. Residual risk: a filter bug is root-equivalent API access.
+- **Status container.** `status/docker_proxy.py` is the only Docker socket
+  client for status (GET allowlist). #532 ran it as a second container; the
+  2026-12-22 notes below move it to the host. Residual risk: a filter bug is
+  root-equivalent API access.
 - `doctor.sh` reports the runtime mode.
+
+## Pre-cutover source fixes (2026-12-22, #534)
+
+Reading the stage 2 code against the cutover steps found paths that worked
+rootful but would break, or be undone by the next deploy, under remap. All are
+no-ops while the offset is 0, except the first, which applies in both modes.
+
+- **Docker proxy on the host.** A remapped container cannot open the root-owned
+  Docker socket, and `userns_mode: host` for one container would give up the
+  protection this ADR adds. `haven-docker-proxy.service` runs the same filter as
+  root with an empty capability set, no network and one writable directory. Its
+  socket directory is root-owned and setgid to the status container's group as
+  the host sees it. The trade-off: a process outside any container now holds the
+  socket, where a filter bug was already root-equivalent.
+- **DNS-01 token.** Caddy's mapped root cannot read the root-owned 0600 token.
+  `install.sh` keeps a 0400 copy owned by the offset in a root-only directory and
+  mounts that. The original stays the file the owner edits; the copy is removed
+  when the offset is 0. The secret therefore exists twice on the host.
+- **Deploy.** `install.sh` applies mapped owners to `status-verifier`, the
+  admin-agent socket directory and the backup log's group, and the Canvas,
+  Hermes and Caddyfile preflights expect mapped owners instead of refusing.
+- **Persona routes.** `persona-routes.sh` accepts and writes route files owned by
+  Caddy's mapped root.
+- **Backup and restore.** Capture accepts mapped Canvas and persona owners, and
+  manifests keep plain IDs. Restore writes the owners of the host it runs on. An
+  invalid offset marks the backup incomplete and stops a restore.
+
+Checked on a remapped Docker 29.9.3 (amd64, not Jarvis): the status app through
+the host proxy, the admin console through the agent, and the token copy. Not
+checked under remap: Canvas, Hermes, Caddy with the token, a full `install.sh`,
+and real `backup.sh` / `restore.sh` runs. The proxy unit has not yet run under
+systemd.
+
+## Rehearsal results (stage 1, #535)
+
+Run by the owner on 2026-12-22 (UTC), from 2112c1d5c3c47333a859ea0f125f1549d7e3e315, harness hash as printed
+below. Mechanism: second `dockerd` in its own network namespace (see
+docs/haven/rehearsal-userns.md); the production daemon and chains were only
+read.
+
+Two runs are combined here, because Caddy was not in the first run's image tar.
+Rows are as printed; only terminal line wrapping was repaired. Each run on its
+own ended `Overall: INCOMPLETE` because of the images it did not carry.
+
+Run A:
+
+- Run (UTC): 2026-12-22T02:57Z; harness sha256 abb43f3d099b
+- Isolation: dockerd in its own network namespace, rules private to it
+- Docker: 29.10.1; kernel 6.18.60+rpt-rpi-2712; arch aarch64
+- Remap: user haven-rehearsal, one daemon-wide range of 65536 IDs; storage driver overlay2
+- Real images: from an owner-supplied tar, no network; data directories made base:base by the harness (stand-in for #543)
+
+| ID | Result | Evidence |
+| --- | --- | --- |
+| R1 | PASS | own namespace, remap on; production iptables v4/v6, host links, containers and networks identical before, after start, at the end and after teardown |
+| R2 | PASS | container uid 998 runs as host uid base+998; write outside its mounts refused; writable mount is writable; image built on the rehearsal data-root by import (no registry pull) |
+| R3 | PASS | named bridge present; fixed address pin holds; persona chains are in the namespace; same-persona control reachable; second persona server up; second persona control reachable; persona-to-persona blocked; host listener up (control); host-gateway blocked |
+| R4 | PASS | source address survives DNAT for a trusted and an untrusted client; trusted_only ranges of Caddyfile.tmpl admit the trusted source and refuse the other; Caddy itself not run (no egress to pull it): this is the DNAT and range model, not the Caddy binary |
+| R5 | PASS | 0:0:700 parents hold; mapped child writable by its persona; other personas child not readable; parent unchanged after use |
+| R6 | PASS | repo file readable read-only as a mapped uid; read-only bind enforced; 0444 firewall-ready style marker readable; measured read-only mount works; missing bind source refused, not created |
+| R7 | PASS | pause accepted; pause freezes the workload; unpause accepted; unpause resumes it; memory limit effective; pids limit effective; cpu limit effective |
+| R8 | PASS | fixture is owned by a mapped id; capture-style account reads a mapped-owner file; same account without the capability is refused (control); read-probe walk of the persona tree finds nothing unreadable; production backup.sh not run (it writes production state and R2) |
+| R9 | PASS | mapped restore opens as the persona in a container; inverse mapping reproduces the original listing (owner, mode, type); unmapped restore is owned by the plain persona uid and its mode admits the owner; capture is tar, not backup/restore.sh (that touches production state and R2) |
+| R10 | PASS | re-ownership applied to 4 ledger entries, symlink itself included; reversal listing identical to the original |
+| R11 | PASS | old docker-group arrangement fails closed under remap; control: the same probe succeeds when the socket is world-readable; SO_PEERCRED shows the mapped host uid to a root listener; read-only status proxy not built yet (stage 2, 532) |
+| R12 | PASS | locked start refused by the guard; an unguarded start also fails closed (no plaintext over ciphertext); no files created while locked; starts after unlock; teardown left no process, socket, namespace, cgroup, account or data |
+| IMG-caddy | SKIP | image not in the supplied tar |
+| IMG-ollama | PASS | control: container root is refused in a root-owned directory; started and healthy by its own healthcheck; container root is host uid 1048576; the service itself created 6 entries; wrote its data directory as host uid 1048576 |
+| IMG-open-webui | PASS | control: container root is refused in a root-owned directory; started and healthy by its own healthcheck; container root is host uid 1048576; the service itself created 11 entries; wrote its data directory as host uid 1048576 |
+
+Run B (`haven-caddy:2.11.9-dns`, the image the TLS-rendered Compose pins for
+the proxy, and the status image):
+
+- Run (UTC): 2026-12-22T03:14Z; harness sha256 abb43f3d099b
+- Isolation: dockerd in its own network namespace, rules private to it
+- Docker: 29.10.1; kernel 6.18.60+rpt-rpi-2712; arch aarch64
+- Remap: user haven-rehearsal, one daemon-wide range of 65536 IDs; storage driver overlay2
+- Real images: from an owner-supplied tar, no network; data directories made base:base by the harness (stand-in for #543)
+
+R1 to R12 PASS again, including R11.
+
+| ID | Result | Evidence |
+| --- | --- | --- |
+| IMG-caddy | PASS | control: container root is refused in a root-owned directory; started and healthy by its own healthcheck; container root is host uid 1048576; the service itself created 4 entries; wrote its data directory as host uid 1048576 |
+
+Owner notes: the data directory for the harness was the default
+`/var/lib/haven-rehearsal`; R11 peer credentials were run. Not covered: Canvas,
+Hermes, the status application and the Docker proxy were not started in it,
+and `backup.sh` / `restore.sh` were not run (see R8, R9).
+
+Decision: all rows PASS across the two runs. Stage 4 still needs its own
+separate approval.
 
 ## Not changed by this ADR
 

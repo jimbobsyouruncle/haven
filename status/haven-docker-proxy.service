@@ -1,0 +1,44 @@
+# haven-docker-proxy: the read-only Docker API the status page uses (ADR-0013).
+# Installed by the deployment with @HAVEN_APP_DIR@ and @HAVEN_DATA_DIR@ rendered.
+# It runs on the host, not in a container: under userns-remap no container can
+# open the root-owned Docker socket, and none is exempted from the remap for it.
+# It answers three GET requests on a Unix socket that only the status container
+# mounts. A filter bug is root-equivalent, so it has no network, no capability
+# and one writable directory.
+[Unit]
+Description=Haven read-only Docker proxy for the status page
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+Environment=PROXY_SOCKET=@HAVEN_DATA_DIR@/docker-proxy/docker.sock
+Environment=DOCKER_SOCKET=/run/docker.sock
+ExecStart=/usr/bin/python3 -IBu @HAVEN_APP_DIR@/status/docker_proxy.py
+Restart=always
+RestartSec=5
+MemoryMax=64M
+TasksMax=32
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+ReadWritePaths=@HAVEN_DATA_DIR@/docker-proxy
+
+[Install]
+WantedBy=multi-user.target

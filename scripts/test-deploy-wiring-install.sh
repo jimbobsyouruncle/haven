@@ -121,6 +121,7 @@ cp "$REPO/docker-compose.yml.tmpl" "$APP/docker-compose.yml.tmpl"
 cp "$UNIT_SRC" "$RULE_SRC" "$APP/deploy/"
 mkdir -p "$APP/admin/agent"
 cp "$REPO/admin/agent/haven-admin-agent.service" "$APP/admin/agent/"
+mkdir -p "$APP/status"; cp "$REPO/status/haven-docker-proxy.service" "$APP/status/"
 [[ -f "$REPO/deploy/haven-firewall.service" ]] && \
   cp "$REPO/deploy/haven-firewall.service" "$APP/deploy/"
 mkdir -p "$APP/openhands" "$WORK/ws/.git/info"
@@ -754,6 +755,21 @@ fi
 reset_admin
 
 echo
+echo "== (i2) the read-only Docker proxy unit is rendered, enabled and restarted =="
+PROXY_UNIT="haven-docker-proxy.service"
+if diff <(sed -e "s|@HAVEN_APP_DIR@|$APP|g" -e "s|@HAVEN_DATA_DIR@|$WORK/data|g" "$REPO/status/$PROXY_UNIT") \
+     "$SYSD/$PROXY_UNIT" >/dev/null && ! grep -q '@HAVEN_' "$SYSD/$PROXY_UNIT"; then
+  ok "(i2) the unit differs from the template only by the rendered paths"
+else
+  bad "(i2) the unit was not rendered as expected"
+fi
+if grep -qxF "enable $PROXY_UNIT" "$SYSTEMCTL_ARGV" && grep -qxF "restart $PROXY_UNIT" "$SYSTEMCTL_ARGV"; then
+  ok "(i2) the unit is enabled and restarted"
+else
+  bad "(i2) the unit was not enabled and restarted"
+fi
+
+echo
 echo "== (j) the haven-admin console identity, socket group and admin-agent.env =="
 stack_get() { grep -E "^$1=" "$STACK" | tail -1 | cut -d= -f2-; }
 expect_no_identity() {  # LABEL LOG
@@ -911,6 +927,7 @@ haven-canvas.service scripts/canvas-runtime.sh
 haven-check.service backup/backup.sh
 haven-deploy@.service scripts/deploy-instance.sh
 haven-docker-prune.service scripts/prune-docker-cache.sh
+haven-docker-proxy.service status/docker_proxy.py
 haven-firewall.service scripts/sandbox-firewall.sh
 haven-persona-keys.service scripts/persona-unlock-boot.sh
 haven-persona-start.service scripts/persona-reconcile.sh
@@ -1192,8 +1209,10 @@ reset_admin; reset_nss; printf '165536\n' > "$UB_FILE"; chmod 644 "$UB_FILE"; rm
 : > "$WORK/m.log"; run_install "$WORK/m.log" --no-start; cp "$ADMIN_ENV" "$WORK/m-first"
 : > "$WORK/m2.log"; rc=0; run_install "$WORK/m2.log" --no-start || rc=$?
 check "(m) re-deploy exits 0" "0" "$rc"
+check "(m) the socket directory has the mapped console GID" "1" "$(grep -cxF -- "-d -o root -g $(( $(stack_get HAVEN_ADMIN_GID) + 165536 )) -m 0750 $AGENT_DIR" "$INSTALL_ARGV")"
 if cmp -s "$WORK/m-first" "$ADMIN_ENV"; then ok "(m) a re-deploy keeps the value, byte-identical"; else bad "(m) the re-deploy changed the agent env"; fi
 rm -f "$UB_FILE"; : > "$WORK/m3.log"; run_install "$WORK/m3.log" --no-start
+check "(m) removing the file returns the socket directory to the plain GID" "1" "$(grep -cxF -- "-d -o root -g $(stack_get HAVEN_ADMIN_GID) -m 0750 $AGENT_DIR" "$INSTALL_ARGV")"
 check "(m) removing the file drops the offset on the next deploy" "0" "$(grep -c USERNS "$ADMIN_ENV")"
 # No console identity: the offset alone still reaches the agent.
 printf '165536\n' > "$UB_FILE"; chmod 644 "$UB_FILE"; reset_admin; reset_nss "" "haven-admin:x:995:"; rm -f "$ADMIN_ENV"

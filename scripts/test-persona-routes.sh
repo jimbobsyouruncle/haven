@@ -26,7 +26,8 @@ trap 'rm -rf -- "$scratch"' EXIT
 root="$scratch/tree"
 mkdir -p "$root/scripts/lib" "$scratch/bin" "$scratch/data/caddy" "$scratch/personas"
 cp "$scripts/persona-routes.sh" "$scripts/persona-app-check.py" "$root/scripts/"
-cp "$scripts/lib/haven-env.sh" "$root/scripts/lib/"
+cp "$scripts/lib/haven-env.sh" "$scripts/lib/userns-base.sh" "$root/scripts/lib/"
+export HAVEN_USERNS_BASE_FILE="$scratch/userns-base"
 cp -R "$scripts/../persona-apps" "$root/persona-apps"
 log="$scratch/calls.log"
 : > "$log"
@@ -190,6 +191,32 @@ chmod 0664 "$scratch/personas/alpha.env"
 if "${run[@]}" alpha > /dev/null 2>&1; then check "a group-writable declaration is refused" false; fi
 check "a refused declaration writes no route" test ! -e "$routes/alpha.caddy"
 chmod 0644 "$scratch/personas/alpha.env"
+
+# ADR-0013: under userns-remap Caddy's root is host uid BASE, so route files go to
+# it. chown and the owner query are stubbed; a user namespace cannot hold BASE.
+cat > "$scratch/bin/chown" <<EOF
+#!/usr/bin/env bash
+printf 'chown %s\n' "\$*" >> "$log"
+EOF
+cat > "$scratch/bin/stat" <<EOF
+#!/usr/bin/env bash
+if [[ "\$2" == %u && "\${*: -1}" == "$scratch/data/caddy/"* && -e "$scratch/route-owner" ]]; then
+  cat "$scratch/route-owner"; exit
+fi
+exec /usr/bin/stat "\$@"
+EOF
+chmod +x "$scratch/bin/chown" "$scratch/bin/stat"
+: > "$log"; echo 165536 > "$scratch/route-owner"
+check "mapped: a route directory owned by the mapped root is accepted" \
+  env HAVEN_USERNS_BASE=165536 "${run[@]}" alpha > /dev/null
+check "mapped: a new route file goes to the mapped root" \
+  grep -q '^chown -h -- 165536:165536 .*/alpha.new$' "$log"
+if "${run[@]}" alpha > /dev/null 2>&1; then check "rootful: a mapped owner is refused" false; fi
+echo 165537 > "$scratch/route-owner"
+if HAVEN_USERNS_BASE=165536 "${run[@]}" alpha > /dev/null 2>&1; then check "mapped: another mapped id is refused" false; fi
+rm "$scratch/route-owner"
+if HAVEN_USERNS_BASE=12 "${run[@]}" alpha > /dev/null 2>&1; then check "an invalid offset is refused" false; fi
+rm "$scratch/bin/chown" "$scratch/bin/stat" "$routes/alpha.caddy"
 
 # An app route that fails the reviewed checker writes nothing for that persona.
 printf 'host=files-x slot=2 port=8080\n' > "$root/persona-apps/files/route"

@@ -79,6 +79,7 @@ APPD="$WORK/app"
 mkdir -p "$APPD/scripts/lib" "$APPD/backup" "$APPD/openhands" "$APPD/hermes" \
          "$APPD/webui_data" "$APPD/hermes_data"
 cp "$REPO_SRC/scripts/lib/haven-env.sh" "$APPD/scripts/lib/"
+cp "$REPO_SRC/scripts/lib/userns-base.sh" "$APPD/scripts/lib/"
 cp "$REPO_SRC/scripts/lib/repository-identity.sh" "$APPD/scripts/lib/"
 cp "$REPO_SRC/scripts/lib/read-probe.sh" "$APPD/scripts/lib/"
 cp "$REPO_SRC/backup/backup.sh" "$REPO_SRC/backup/restore.sh" "$APPD/backup/"

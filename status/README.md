@@ -183,7 +183,7 @@ Log lines pass through the same patterns as `collect-diagnostics.sh` — RunPod 
 
 ### The Docker socket caveat — read this
 
-The status container no longer mounts the Docker socket (#532). A second service, `docker-proxy`, built from this same image and the **only** holder of the real socket, answers `GET /containers/json`, `GET /containers/<name>/json` and `GET /containers/<name>/logs` (fixed query keys) on a private Unix socket shared with status, and refuses every other verb, path, query and `Upgrade`. It has no network, no capabilities and a read-only filesystem. Set `DOCKER_SOCKET` to point status at it (compose does).
+The status container does not mount the Docker socket, and neither does any other Haven service container. A small host service, `haven-docker-proxy.service`, answers `GET /containers/json`, `GET /containers/<name>/json` and `GET /containers/<name>/logs` (fixed query keys) on a Unix socket in `<data dir>/docker-proxy` that only status mounts, and refuses every other verb, path, query and `Upgrade`. It runs as root with no capability, no network and one writable directory. It is on the host because, under userns-remap (ADR-0013), a container cannot open the root-owned Docker socket. Set `DOCKER_SOCKET` to point status at the proxy (compose does).
 
 The residual risk is the proxy's filter. A bug there is root-equivalent Docker API access, so it is small (`docker_proxy.py`) and tested hard (`python3 status/test_docker_proxy.py`: refused verbs, paths, normalisation tricks, queries, upgrade, request smuggling). It builds its own upstream request, so client bytes never reach Docker.
 
@@ -294,8 +294,8 @@ Before rollout, record the current status image ID and retain the exact local ar
 |---|---|---|
 | `/status` returns 403 or nothing | Your client is outside the allowlist | Connect over the LAN or tailnet. Check the ranges in `Caddyfile` |
 | Port 80 already in use | Another web server is running | `sudo ss -tlnp \| grep :80`; stop it, or change the published port in `docker-compose.yml` |
-| Containers show "not found" | `docker-proxy` is down or cannot read the Docker socket | Confirm `DOCKER_GID` in `.env` matches `stat -c '%g' /var/run/docker.sock`, then re-run `./install.sh`; check `docker logs haven-docker-proxy` |
-| Logs are empty on the page | The app cannot reach the proxy socket | Same as above — check `docker compose --env-file .env logs docker-proxy status` |
+| Containers show "not found" | `haven-docker-proxy.service` is down | `sudo journalctl -u haven-docker-proxy -n 50`, then re-run `./install.sh`, which reinstalls and restarts it |
+| Logs are empty on the page | The app cannot reach the proxy socket | Same as above; also check `docker compose --env-file .env logs status` |
 | `backup.log` mounted as a directory | Docker created it before the file existed | `./install.sh` now detects and repairs this automatically. The host side is the resolved `BACKUP_LOG` (`${BACKUP_LOG:?BACKUP_LOG must be set - run ./install.sh}`) |
 | Backups says "no successful backup recorded" though backups succeed | The container is reading a different file than the units write | `BACKUP_LOG` must resolve to the units' log in system mode. Re-run `./install.sh` so the stack env file carries the resolved value; see `docs/TROUBLESHOOTING.md` |
 | Download button fails | The service errored while building | Check `docker compose --env-file .env logs status` |

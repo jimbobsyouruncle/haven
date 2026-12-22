@@ -139,6 +139,9 @@ if [[ "$#" == 2 && "$1" =~ ^1000:[0-9]+$ && "$2" == "$FIXTURE_DATA_DIR/status-ve
   printf '%s\n' "$*" >> "${SOCKET_CHOWN_ARGV_LOG:?}"
   exit 0
 fi
+if [[ "$#" == 2 && "$1" =~ ^0:[0-9]+$ && "$2" == "$FIXTURE_DATA_DIR/docker-proxy" ]]; then
+  exit 0
+fi
 printf '%s\n' "$*" >> "${CHOWN_ARGV_LOG:-/dev/null}"
 rm -f "${FOREIGN_MARKER:-/nonexistent}" 2>/dev/null || true
 exit 0

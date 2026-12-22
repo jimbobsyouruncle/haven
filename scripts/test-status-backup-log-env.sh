@@ -338,6 +338,29 @@ if grep -qxF "$(env_value "$STACK" STATUS_UID):$(env_value "$STACK" DOCKER_GID) 
 else
   bad "private socket directory identity was not assigned"
 fi
+check "the Docker proxy directory is setgid and closed to others" "2750" \
+      "$(stat -c '%a' "$WORK/data/docker-proxy")"
+
+# ADR-0013: under userns-remap every id the status container uses is BASE + id.
+BASE_FILE="$WORK/userns-base"
+printf '165536\n' > "$BASE_FILE"; chmod 644 "$BASE_FILE"
+cat > "$BIN/stat" <<EOF
+#!/usr/bin/env bash
+[[ "\$*" == "-c %u %g %a -- $BASE_FILE" ]] && { echo "0 0 644"; exit; }
+exec /usr/bin/stat "\$@"
+EOF
+chmod +x "$BIN/stat"
+: > "$CHOWN_LOG"
+rc=0
+HAVEN_USERNS_BASE_FILE="$BASE_FILE" ID_STUB_UID=0 CHOWN_LOG="$CHOWN_LOG" run_install "$LOG" || rc=$?
+check "install.sh exits 0 with an offset" "0" "$rc"
+su="$(( $(env_value "$STACK" STATUS_UID) + 165536 ))" dg="$(( $(env_value "$STACK" DOCKER_GID) + 165536 ))"
+for line in "$su:$dg $WORK/data/status-verifier" "0:$dg $WORK/data/docker-proxy" \
+            "haven-backup:$(( 982 + 165536 )) $SYSLOG"; do
+  if grep -qxF "$line" "$CHOWN_LOG"; then ok "mapped ids: ${line%% *} on ${line##*/}"
+  else bad "mapped ids: no chown $line"; fi
+done
+rm -f "$BASE_FILE" "$BIN/stat"
 write_layout user
 rm -f "$STACK"
 mv "$WORK/data/status-verifier" "$WORK/data/saved-verifier"
