@@ -80,6 +80,13 @@ NO_KEY_PROVIDERS = {'ollama', 'lmstudio', 'vllm', 'llamacpp', 'local', 'custom'}
 STACK_ENV_NAMES = ('OPENROUTER_API_KEY',)
 DEFAULT_PROVIDER = 'openrouter'
 NO_DELIVERY = {'', 'local', 'none', 'file', 'null'}
+# Platforms Hermes accepts as a job's origin but never delivers to, and that need no credential.
+# Pinned Hermes (HERMES_COMMIT in hermes/Dockerfile): the WebUI stamps origin platform `webui`
+# (hermes-webui api/streaming.py), but gateway/config.py Platform has no `webui` member, so
+# cron/scheduler_delivery.py (the Platform(platform_name) step of the delivery routine) records
+# "unknown platform 'webui'" and delivers nothing; the output stays in the job's saved output.
+# Nothing reads a WEBUI_* credential. Every other platform stays fail-closed.
+NO_CREDENTIAL_UNDELIVERABLE = {'webui'}
 CREDENTIAL_SUFFIXES = ('_API_KEY', '_TOKEN', '_SECRET', '_KEY', '_PASSWORD')
 
 ENV_RE = re.compile(r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=')
@@ -679,6 +686,13 @@ class Plan:
             if platform in NO_DELIVERY:
                 continue
             users = platforms[platform]
+            if platform in NO_CREDENTIAL_UNDELIVERABLE:
+                self.credentials.append(('delivery', platform,
+                    'no credential needed (Hermes has no %s delivery; the job\'s output stays in its saved output)' % platform))
+                for label, field in users:
+                    self.warnings.append(f'job "{label}" field {field}: {platform} delivery will fail on every run '
+                                         f'(Hermes cannot deliver to {platform}); the output stays in the job\'s saved output')
+                continue
             if platform == INVALID_DELIVERY or not re.fullmatch(r'[a-z][a-z0-9_-]*', platform):
                 for label, field in users:
                     self.blockers.append(f'job "{label}" field {field}: unrecognised delivery value; stopping')

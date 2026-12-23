@@ -531,6 +531,36 @@ class ImportTests(unittest.TestCase):
         self.assertNotIn('room-1', out)
         self.assertEqual(fx.calls(), [])
 
+    def test_webui_delivery_needs_no_credential_but_warns(self):
+        for fields in ({'failure_deliver': 'origin', 'origin': {'platform': 'webui', 'chat_id': 'c-1'}},
+                       {'deliver': 'webui'}, {'deliver': 'origin', 'origin': {'platform': 'webui', 'chat_id': 'c-1'}}):
+            with self.subTest(fields=fields):
+                fx = self.fixture()
+                self.set_delivery(fx, **fields)
+                field = 'failure_deliver' if 'failure_deliver' in fields else 'deliver'
+                out = fx.run('--check', 'ciso', 'ciso', expect=0).stdout
+                self.assertNotIn('WEBUI_', out)
+                self.assertIn('delivery: webui -> no credential needed (Hermes has no webui delivery; '
+                              "the job's output stays in its saved output)", out)
+                self.assertIn(f'WARNING: job "Daily security digest" field {field}: webui delivery will fail on every run', out)
+                self.assertNotIn('c-1', out)
+                fx.run('--apply', 'ciso', 'ciso', expect=2)
+                fx.run('--apply', '--accept-warnings', 'ciso', 'ciso', expect=0)
+                self.assertNotIn('WEBUI_', (fx.imported / '.env').read_text())
+                self.fx.cleanup()
+                self.fx = None
+
+    def test_real_external_platform_without_credentials_still_blocks_with_webui_present(self):
+        fx = self.fixture()
+        env_path = fx.profile / '.env'   # a profile with no telegram credentials
+        env_path.write_text(''.join(line for line in env_path.read_text().splitlines(True)
+                                    if not line.startswith('TELEGRAM_')))
+        self.set_delivery(fx, deliver='telegram', failure_deliver='origin', origin={'platform': 'webui', 'chat_id': 'c-1'})
+        out = fx.run('--check', 'ciso', 'ciso', expect=2).stdout
+        self.assertIn('TELEGRAM_*', out)
+        self.assertIn('job "Daily security digest" field deliver', out)
+        self.assertNotIn('WEBUI_*', out)
+
     def test_unknown_or_malformed_delivery_stays_blocked_and_names_job_and_field(self):
         for fields, expected in (
                 ({'failure_deliver': 'carrierpigeon:coop-7'}, 'CARRIERPIGEON_*'),
