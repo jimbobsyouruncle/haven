@@ -6,8 +6,9 @@
 # `nobody` stands in for the haven-backup capture account. Nothing touches
 # /etc, Docker, R2 or a backup repository. scripts/test-persona-encryption.sh
 # runs this file, so CI needs no extra step.
-set -euo pipefail
+set -Eeuo pipefail
 umask 022
+trap 'printf "staging fixture failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
 (( EUID == 0 )) || { echo 'This fixture needs root to mount a scratch filesystem.' >&2; exit 1; }
 for tool in mkfs.ext4 mount setpriv unshare lsattr; do
@@ -120,14 +121,6 @@ as_account sh -c 'printf "%s\n" "$1" > "$2"' _ "$marker_text" "$staging/files/$m
 [[ "$(as_account cat "$staging/files/$marker_name")" == "$marker_text" ]]
 [[ "$(cat "$staging/files/$marker_name")" == "$marker_text" ]]
 printf '%s\n' "$control_text" > "$work/control-plain"
-sync
-# The raw image holds the plaintext control but not the staged marker or its name.
-grep -aqF "$control_text" "$scratch/fs.img"
-for text in "$marker_text" "$marker_name"; do
-  if grep -aqF "$text" "$scratch/fs.img"; then
-    echo 'Staged data is readable on disk while only the key protects it.' >&2; exit 1
-  fi
-done
 destroy_out="$(keys staging-destroy "$staging" "$record" 2>&1)"
 [[ "$destroy_out" == staging=destroyed ]]
 [[ "$destroy_out" != *"$id1"* ]]
@@ -135,6 +128,9 @@ nothing_left
 [[ "$(raw_key_status "$id1" "$mnt")" == Absent ]]
 [[ "$(keys staging-destroy "$staging" "$record")" == staging=destroyed ]]   # repeatable
 remount
+# The unmount flushed everything: the image holds the plaintext control, but not the
+# destroyed staging data or its name.
+grep -aqF "$control_text" "$scratch/fs.img"
 for text in "$marker_text" "$marker_name"; do
   if grep -aqF "$text" "$scratch/fs.img"; then
     echo 'Destroyed staging data is readable on disk.' >&2; exit 1
@@ -242,8 +238,12 @@ keys staging-create "$staging" "$record" >/dev/null
 id8="$(recorded_id)"
 as_account mkdir "$staging/files"
 as_account sh -c 'printf "%s\n" "$1" > "$2"' _ "$marker_text" "$staging/files/$marker_name"
-sync
 remount
+for text in "$marker_text" "$marker_name"; do
+  if grep -aqF "$text" "$scratch/fs.img"; then
+    echo 'Staged data is readable on disk without its key.' >&2; exit 1
+  fi
+done
 [[ "$(raw_key_status "$id8" "$mnt")" == Absent ]]
 [[ "$(account_status || true)" == locked ]]
 [[ ! -e "$staging/files" ]]
