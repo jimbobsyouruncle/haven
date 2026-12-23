@@ -48,8 +48,10 @@ control="$scratch/control"
 record="$control/staging"
 outside="$scratch/outside"
 account=nobody
-account_uid="$(id -u "$account")"
-account_gid="$(id -g "$account")"
+# test-persona-encryption.sh puts a stub id on PATH; use the real one.
+account_uid="$(command -p id -u "$account")"
+account_gid="$(command -p id -g "$account")"
+[[ "$account_uid" =~ ^[0-9]+$ && "$account_gid" =~ ^[0-9]+$ ]] || { echo "Cannot resolve the fixture account." >&2; exit 1; }
 chgrp "$account_gid" "$control"
 chmod 2750 "$control"
 # haven-backup owns /var/lib/haven-backup, so the account can rename and replace entries in it.
