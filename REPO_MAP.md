@@ -334,6 +334,7 @@
 - scripts/test-persona-hermes.sh - Run on the disposable ARM runner beside the existing Hermes smoke container.
 - scripts/test-persona-import-hermes-image.sh - #563 acceptance: with the PINNED Hermes image, a copied job fires once from the
 - scripts/test-persona-import-hermes-profile.py - Offline tests for scripts/persona-import-hermes-profile.sh (#563, ADR-0003).
+- scripts/test-persona-import-locks.sh - Offline lock checks for scripts/persona-import-hermes-profile.sh (#583).
 - scripts/test-persona-keys.py - Offline unit tests for the persona key wrapping in persona-keys.py (ADR-0011).
 - scripts/test-persona-launcher.sh - Offline launcher and deployment-reconcile checks for declared persona apps.
 - scripts/test-persona-network.sh - Run only on a disposable CI Docker host. The firewall remains until teardown

@@ -586,7 +586,12 @@ created normally (console, app `hermes`, internet on), with no chats or jobs yet
 
    Add `--accept-warnings` once you have read the warnings. If a credential
    cannot be found the script stops and names it. `--allow-unresolved NAME`
-   accepts that one gap, for a name the script cannot check.
+   accepts that one gap, for a name the script cannot check. While it runs it
+   holds the persona apply lock, so a deployment waits and a console change is
+   refused, and it holds the data directory lock, so provisioning waits. If
+   either is busy it says what it is waiting for and gives up after two minutes
+   with nothing changed. Run it inside `tmux` and run it again when the other
+   change has finished.
 3. **Check it.** Open `https://ciso-hermes.<TLS_DOMAIN>`, choose the `ciso` profile
    and open a few old chats. Run the digest once by hand and compare it with a
    recent one. Keep the shared profile in place until the digest has arrived

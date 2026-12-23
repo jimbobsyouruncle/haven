@@ -735,5 +735,22 @@ class ImportTests(unittest.TestCase):
         self.assertTrue(fx.outputs)
 
 
+class RealLauncherLockTests(unittest.TestCase):
+    """#583: the real persona-hermes.sh and provision-persona.sh lock code runs from
+    --apply and --rollback (fake Docker, private mount namespace). A regression
+    fails inside the script's own timeout, it never hangs."""
+
+    def test_apply_and_rollback_do_not_deadlock_on_their_own_locks(self):
+        if not IS_ROOT:
+            probe = ['unshare', f'--map-users=0:{os.getuid()}:1', '--map-users=1:100000:65535',
+                     f'--map-groups=0:{os.getgid()}:1', '--map-groups=1:100000:65535', '--mount', 'true']
+            if shutil.which('unshare') is None or subprocess.run(probe, capture_output=True).returncode != 0:
+                self.skipTest('needs a user namespace with a mapped ID range (CI runs this as root)')
+        result = subprocess.run(['bash', str(SCRIPTS / 'test-persona-import-locks.sh')],
+                                capture_output=True, text=True, timeout=240)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('lock checks passed', result.stdout)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
