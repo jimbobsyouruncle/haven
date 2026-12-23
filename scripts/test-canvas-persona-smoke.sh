@@ -138,8 +138,8 @@ logs="$(docker logs "$c" 2>&1 || true)"
 printf 'Log lines naming the key file: %s; log lines with a long token near "key": %s\n' \
   "$(grep -ciF 'api-key.txt' <<< "$logs" || true)" \
   "$(grep -iE 'key' <<< "$logs" | grep -cE '[A-Za-z0-9+/_=-]{40,}' || true)"
-# shellcheck disable=SC2312
-read -r key < "$key_file"
+key="$(cat "$key_file")"
+[[ "$key" =~ ^[A-Za-z0-9_-]{32,}$ ]]
 if grep -qF -- "$key" <<< "$logs" || grep -qF -- "$(sed -n 's/^OH_SECRET_KEY=.\(.*\).$/\1/p' "$data/.secrets/canvas-env")" <<< "$logs"; then
   echo 'A key value appears in the container log.' >&2
   exit 1
@@ -194,7 +194,7 @@ echo 'The conversation is still there after recreation.'
 
 # 6. The owner can set the key: replace the file, restart the app, and the new value is used.
 new_key="$(python3 -IB -c 'import secrets; print(secrets.token_hex(32))')"
-printf '%s\n' "$new_key" > "$key_file"
+printf '%s' "$new_key" > "$key_file"
 compose up --detach --force-recreate canvas
 wait_healthy
 c="$(cname)"
