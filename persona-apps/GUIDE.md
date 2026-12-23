@@ -217,6 +217,8 @@ The console does not do these:
 
 - **Restart an app** or read its logs. Use `persona-hermes.sh up` from
   [step 3](#3-configure-and-use-each-app).
+- **Import a Hermes profile into a persona.** See
+  [Import a Hermes profile into a persona](#import-a-hermes-profile-into-a-persona).
 - **Restore an archived persona** and **remove an archived persona from
   backups.** Both are owner steps in
   [step 8](#8-archive-or-restore-a-persona).
@@ -521,6 +523,65 @@ removes the data on the Pi, and from backups only when **Also remove from backup
 backups, so run the steps above afterwards if the
 data must leave them too. As a root-only command line equivalent, `sudo scripts/persona-delete.sh
 --archive NAME` or `--persona NAME` does the same as the console job.
+
+### Import a Hermes profile into a persona
+
+One-time move of a named profile (for example `ciso`) from the shared Haven
+Hermes into a persona that runs Hermes ([ADR-0003](../docs/haven/adr/0003-ciso-persona.md)).
+It copies the profile's scheduled jobs, the credentials those jobs use and the
+profile's chats. It copies nothing from other profiles, and not the shared
+WebUI login. Run it as root on the host. The persona must be new and empty:
+created normally (console, app `hermes`, internet on), with no chats or jobs yet.
+
+1. **Check first.** This reads only and changes nothing:
+
+   ```bash
+   sudo ./scripts/persona-import-hermes-profile.sh ciso ciso
+   ```
+
+   The first name is the persona and the second is the Hermes profile. It lists
+   each job (name, schedule, enabled state, delivery type), the **names** of the
+   credentials and where each comes from, the chat counts, and anything the
+   persona cannot satisfy. It never prints a key value, a prompt or chat text.
+   Read the list against what you expect. `BLOCKED` lines must be fixed first.
+   `WARNING` lines (a job that uses `/agent-repos`, the shared stack network or a
+   tailnet address, which a persona does not have) need you to decide.
+2. **Import.** The persona's apps are stopped for the copy and started again
+   at the end:
+
+   ```bash
+   sudo ./scripts/persona-import-hermes-profile.sh --apply ciso ciso
+   ```
+
+   Add `--accept-warnings` once you have read the warnings. If a credential
+   cannot be found the script stops and names it. `--allow-unresolved NAME`
+   accepts that one gap, for a name the script cannot check.
+3. **Check it.** Open `https://ciso-hermes.<TLS_DOMAIN>`, choose the `ciso` profile
+   and open a few old chats. Run the digest once by hand and compare it with a
+   recent one. Keep the shared profile in place until the digest has arrived
+   from the persona for at least three days in a row.
+
+What the script does to the shared Hermes: it parks the profile (Hermes' own
+`gateway.parked` marker, so the shared gateway stops serving the profile's chat
+adapters and jobs) and pauses its jobs, and changes nothing else there. A job is
+never live in both places: the copy's jobs start only after the source is
+verified paused, and a crash, an interrupted run or a reboot leaves at most one
+live copy. To run it again after an interruption, repeat step 2.
+
+**Roll back.** This stops the persona, pauses its copy and then resumes the
+original jobs in the shared Hermes. It leaves the persona stopped and its copy
+paused:
+
+```bash
+sudo ./scripts/persona-import-hermes-profile.sh --rollback ciso ciso
+```
+
+A rolled-back persona cannot be imported into again. Delete it and create a new
+one first. The script refuses a persona that already has chats, jobs or another
+profile, a locked persona and one that is not encrypted. The copy is private to
+the persona (its own UID, modes `0700` and `0600`) and is never staged outside
+its encrypted directory. The import does not delete anything: deleting the old
+profile and the shared Hermes is a separate owner step after the digest check.
 
 ## Backups and recovery
 

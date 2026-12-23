@@ -170,6 +170,18 @@ jobs:
           python3 scripts/test-persona-app-check.py
           sudo -n bash scripts/test-persona-launcher.sh
 
+      - name: Hermes profile import fixtures (ADR-0003, #563)
+        if: steps.components.outputs.full == 'true'
+        # Offline. A synthetic multi-profile hermes_data. Covers job, key and
+        # chat selection, no other profile's data copied, the root-credential
+        # fallback, a refused non-empty persona, interruption and re-run at every
+        # step with one live copy at all times, rollback, private modes, and no
+        # secret in any output. The second run is root, so file ownership is
+        # really changed to the persona's mapped UID/GID and read back.
+        run: |
+          python3 scripts/test-persona-import-hermes-profile.py
+          sudo -n python3 scripts/test-persona-import-hermes-profile.py
+
       - name: Repository identity tests
         if: steps.components.outputs.full == 'true'
         # Offline selector validation and embedded alias consistency.

@@ -209,7 +209,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.hermes_image == 'true' }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 25
+    timeout-minutes: 35
     permissions:
       contents: read
     steps:
@@ -443,6 +443,12 @@ jobs:
 
       - name: Declared Hermes coexistence and recreation
         run: sudo --preserve-env=GITHUB_ACTIONS bash scripts/test-persona-hermes.sh
+
+      - name: A copied Hermes job fires once from the persona, not the source (#563)
+        # The pinned image just built above. Synthetic script-only job, no model,
+        # key or network. Proves the gateway serves a named profile beside
+        # default, and that the import leaves exactly one live copy.
+        run: sudo --preserve-env=GITHUB_ACTIONS bash scripts/test-persona-import-hermes-image.sh hermes-nonroot-smoke
 
       - name: Show what Hermes writes at first start (paths only)
         # Always runs, so a pull request shows what Hermes writes and where
