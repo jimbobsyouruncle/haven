@@ -10,7 +10,7 @@
 #  - the Canvas-generated Agent Server key and a conversation survive recreation.
 # It prints file names, sizes and fixed words only. Never a key value, and container
 # logs are shown only on failure, with every long token masked.
-set -euo pipefail
+set -Eeuo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && $EUID == 0 ]] || {
   printf 'This fixture needs a disposable GitHub Actions runner and root.\n' >&2
   exit 1
