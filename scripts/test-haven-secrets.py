@@ -42,6 +42,11 @@ MANAGEMENT = 'sk-or-v1-MGMTCANARY0123456789abcdef'
 HAND = 'sk-or-v1-HANDCANARY0123456789abcdef'
 OUTSIDE = 'sk-or-v1-OUTSIDECANARY0123456789ab'
 UID, GID = os.geteuid(), os.getegid()
+# Modes built from named bits, for the fixtures that make a path too open on purpose.
+PRIVATE_DIR = stat.S_IRWXU
+GROUP_DIR = stat.S_IRWXU | stat.S_IRWXG
+OPEN_DIR = stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH
+GROUP_WRITABLE_FILE = stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IWGRP | stat.S_IROTH
 STEPS = ['lock', 'intent', 'created', 'recorded', 'tested', 'written', 'restarted', 'checked',
          'stored', 'committed', 'deleted-old']
 
@@ -170,7 +175,7 @@ class Tree:
 
     def __init__(self, personas=('alpha', 'beta')):
         self.base = tempfile.mkdtemp(dir=SCRATCH)
-        os.chmod(self.base, 0o700)
+        os.chmod(self.base, PRIVATE_DIR)
         self.data = os.path.join(self.base, 'data')
         self.store_path = os.path.join(self.base, 'secrets')
         os.mkdir(self.data, 0o700)
@@ -299,10 +304,10 @@ class StoreTests(unittest.TestCase):
                 store.get('secret', 'openrouter-management')
             os.unlink(path)
             os.rename(path + '.real', path)
-            os.chmod(self.tree.store_path, 0o755)
+            os.chmod(self.tree.store_path, OPEN_DIR)
             with self.assertRaises(hs.Refusal):
                 store.get('secret', 'openrouter-management')
-            os.chmod(self.tree.store_path, 0o700)
+            os.chmod(self.tree.store_path, PRIVATE_DIR)
             alias = self.tree.store_path + '-link'
             os.symlink(self.tree.store_path, alias)
             with self.assertRaises(hs.Refusal):
@@ -427,10 +432,10 @@ class EnvTests(unittest.TestCase):
 
         def unsafe_data_directories_are_refused():
             data = os.path.join(self.tree.data, 'alpha_data')
-            os.chmod(data, 0o770)
+            os.chmod(data, GROUP_DIR)
             with self.assertRaises(hs.Refusal):
                 self.env.read_value()
-            os.chmod(data, 0o700)
+            os.chmod(data, PRIVATE_DIR)
             # The persona directory must belong to the persona (or root).
             with mock.patch.object(hs, 'ROOT_UID', UID + 1), self.assertRaises(hs.Refusal):
                 hs.EnvFile('alpha', hs.Identity(UID + 2, GID, self.tree.data)).read_value()
@@ -1010,7 +1015,7 @@ class NoLeaks(RotationBase):
                 with self.assertRaises(hs.Refusal):
                     hs.Host().restart('alpha', 'hermes')
                 open(path, 'w').write('PERSONA_ID=alpha\n')
-                os.chmod(path, 0o664)
+                os.chmod(path, GROUP_WRITABLE_FILE)
                 with self.assertRaises(hs.Refusal):
                     hs.Host().restart('alpha', 'hermes')
                 os.chmod(path, 0o600)
