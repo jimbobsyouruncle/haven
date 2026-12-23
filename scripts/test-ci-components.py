@@ -130,6 +130,7 @@ class SelectionTests(unittest.TestCase):
         keys = re.findall(r'\$\{\{ (.*?) \}\}', body)
         defaults = {key: 'success' for key in keys}
         defaults['needs.changes.outputs.hermes_image'] = 'true'
+        defaults['needs.changes.outputs.canvas_app'] = 'true'
 
         def run(overrides):
             values = dict(defaults, **overrides)
@@ -140,12 +141,20 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(run({}), 0)
         self.assertEqual(run({'needs.changes.outputs.hermes_image': 'false',
                               'needs.hermes-nonroot-smoke.result': 'skipped'}), 0)
+        # #564: the Canvas persona smoke follows the same rule as the Hermes smoke.
+        self.assertEqual(run({'needs.changes.outputs.canvas_app': 'false',
+                              'needs.canvas-persona-smoke.result': 'skipped'}), 0)
+        self.assertNotEqual(run({'needs.changes.outputs.canvas_app': 'false'}), 0)
+        self.assertNotEqual(run({'needs.changes.outputs.canvas_app': ''}), 0)
+        self.assertNotEqual(run({'needs.changes.outputs.canvas_app': 'true',
+                                 'needs.canvas-persona-smoke.result': 'skipped'}), 0)
         for state in ('failure', 'cancelled', 'skipped', ''):
             for key in keys:
                 if key.endswith('.result'):
                     with self.subTest(state=state, key=key):
                         self.assertNotEqual(run({key: state}), 0)
         self.assertNotEqual(run({'needs.changes.outputs.hermes_image': ''}), 0)
+        self.assertIn('canvas-persona-smoke', workflow.split('  gate:\n', 1)[1].split('needs: [', 1)[1].split(']', 1)[0])
 
     def test_workflow_contract(self):
         workflow = (ROOT / '.github/workflows/validate.yml').read_text()

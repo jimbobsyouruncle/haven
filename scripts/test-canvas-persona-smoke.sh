@@ -43,6 +43,8 @@ cleanup() {
   rm -rf -- "$scratch"
 }
 trap cleanup EXIT
+# BASH_COMMAND is the unexpanded command text, so it never holds a key value.
+trap 'printf "Smoke failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
 image="$(sed -n 's/^    image: \(ghcr.io\/openhands\/agent-canvas@sha256:[0-9a-f]\{64\}\)$/\1/p' "$apps/canvas/compose.yml")"
 [[ -n "$image" ]]
@@ -118,16 +120,84 @@ echo 'The UI answers on the persona network.'
 [[ "$(probe "$beta" "http://$ip:8000/canvas/")" == 000 ]]
 echo "Another persona's network cannot reach this Canvas."
 
-# 4. Facts for the guide: where the key is, by name only. Never a value.
-printf 'State directory (names, owner:group mode, bytes):\n'
-find "$data/canvas" -maxdepth 4 -printf '  %P %U:%G %m %s\n' | sort | head -60
-printf 'Files under the state directory that hold a long key-like token: '
-grep -rlEs '[0-9a-f]{32,}|[A-Za-z0-9+/]{40,}={0,2}' "$data/canvas" 2>/dev/null | sed "s|$data/canvas/||" | sort | tr '\n' ' ' || true
+# 4. The key is Canvas's own. The stock entrypoint generates it inside the persona's
+#    canvas directory and never prints its value; names and fixed words only below.
+key_file="$data/canvas/.openhands/agent-canvas/api-key.txt"
+[[ -f "$key_file" && ! -L "$key_file" && -s "$key_file" ]]
+printf 'Key file %s: owner %s, mode %s, %s lines\n' "${key_file#"$data"/canvas/}" \
+  "$(stat -c '%u:%g' "$key_file")" "$(stat -c '%a' "$key_file")" "$(wc -l < "$key_file")"
+[[ "$(stat -c '%u:%g' "$key_file")" == "$uid:$gid" ]]
+printf 'Other state files (name, mode, bytes), at most 40:\n'
+find "$data/canvas" -maxdepth 4 -type f -printf '  %P %m %s\n' | sort | head -40
+printf 'Files under the state directory holding a long key-like token: '
+grep -rlEs '[0-9a-f]{32,}|[A-Za-z0-9+/_-]{40,}={0,2}' "$data/canvas" 2>/dev/null | sed "s|$data/canvas/||" | sort | tr '\n' ' ' || true
 echo
 logs="$(docker logs "$c" 2>&1 || true)"
-printf 'Container log lines mentioning an API key: %s; with a long token on the line: %s\n' \
-  "$(grep -ciE 'api.?key|session.?key' <<< "$logs" || true)" \
-  "$(grep -iE 'api.?key|session.?key' <<< "$logs" | grep -cE '[A-Za-z0-9+/_=-]{32,}' || true)"
-printf 'API without a key answers: %s\n' "$(probe "$alpha" "http://$ip:8000/api/conversations/search")"
-grep -q "$key" <<< "$logs" && { echo 'The settings-encryption key appears in the container log.' >&2; exit 1; }
-echo 'The settings-encryption key is not in the container log.'
+printf 'Log lines naming the key file: %s; log lines with a long token near "key": %s\n' \
+  "$(grep -ciF 'api-key.txt' <<< "$logs" || true)" \
+  "$(grep -iE 'key' <<< "$logs" | grep -cE '[A-Za-z0-9+/_=-]{40,}' || true)"
+# shellcheck disable=SC2312
+read -r key < "$key_file"
+if grep -qF -- "$key" <<< "$logs" || grep -qF -- "$(sed -n 's/^OH_SECRET_KEY=.\(.*\).$/\1/p' "$data/.secrets/canvas-env")" <<< "$logs"; then
+  echo 'A key value appears in the container log.' >&2
+  exit 1
+fi
+echo 'No key value appears in the container log.'
+docker exec "$c" sh -c 'for f in /proc/[0-9]*/environ; do
+  if tr "\0" "\n" < "$f" 2>/dev/null | grep -q "^OH_SECRET_KEY=."; then exit 0; fi
+done; exit 1'
+echo 'The settings-encryption key reaches the Canvas processes through the entrypoint wrapper.'
+
+# api <key|-> <method> <path> [json body]: prints the HTTP status. Keys travel in the
+# environment of the helper container, never in its arguments or the output.
+api() {
+  KEY="$1" docker run --rm --network "$alpha" -e KEY --entrypoint node "$image" -e '
+    const [method, path, body] = process.argv.slice(1);
+    const headers = { accept: "application/json" };
+    if (process.env.KEY !== "-") headers["X-Session-API-Key"] = process.env.KEY;
+    if (body) headers["content-type"] = "application/json";
+    fetch(`http://'"$ip"':8000${path}`, { method, headers, body: body || undefined,
+        redirect: "manual", signal: AbortSignal.timeout(30000) })
+      .then(async r => { const t = await r.text(); console.log(r.status);
+        const m = t.match(/[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}/);
+        if (process.env.WANT_ID === "1" && m) console.log(m[0]); })
+      .catch(() => console.log("000"))' "$2" "$3" "${4:-}"
+}
+status_of() { head -n 1; }
+search=/api/conversations/search
+[[ "$(api "$key" GET "$search" | status_of)" == 200 ]]
+[[ "$(api - GET "$search" | status_of)" =~ ^40[13]$ ]]
+[[ "$(api not-the-key GET "$search" | status_of)" =~ ^40[13]$ ]]
+echo "The Agent Server accepts Canvas's own key and refuses a missing or wrong one."
+
+workspace="/home/openhands/.openhands/agent-canvas/workspaces/$(python3 -IB -c 'import secrets; print(secrets.token_hex(16))')"
+body='{"agent":{"kind":"Agent","tools":[],"llm":{"model":"openai/gpt-4o-mini","api_key":"synthetic-unused"}},"workspace":{"kind":"LocalWorkspace","working_dir":"'"$workspace"'"}}'
+created="$(WANT_ID=1 api "$key" POST /api/conversations "$body")"
+[[ "$(head -n 1 <<< "$created")" =~ ^20[01]$ ]]
+conversation="$(sed -n 2p <<< "$created")"
+[[ -n "$conversation" ]]
+[[ "$(api "$key" GET "/api/conversations/$conversation" | status_of)" == 200 ]]
+echo 'A conversation was created.'
+
+# 5. Recreation keeps the generated key and the conversation.
+digest_before="$(sha256sum "$key_file" | cut -d' ' -f1)"
+compose down --remove-orphans
+compose up --detach canvas
+wait_healthy
+c="$(cname)"
+[[ "$(sha256sum "$key_file" | cut -d' ' -f1)" == "$digest_before" ]]
+echo 'The generated key is unchanged after recreation.'
+[[ "$(api "$key" GET "/api/conversations/$conversation" | status_of)" == 200 ]]
+echo 'The conversation is still there after recreation.'
+
+# 6. The owner can set the key: replace the file, restart the app, and the new value is used.
+new_key="$(python3 -IB -c 'import secrets; print(secrets.token_hex(32))')"
+printf '%s\n' "$new_key" > "$key_file"
+compose up --detach --force-recreate canvas
+wait_healthy
+c="$(cname)"
+[[ "$(api "$new_key" GET "$search" | status_of)" == 200 ]]
+[[ "$(api "$key" GET "$search" | status_of)" =~ ^40[13]$ ]]
+echo "A key the owner writes to the key file is used after the app restarts."
+[[ "$(stat -c '%u:%g:%a' "$key_file")" == "$uid:$gid:600" || "$(stat -c '%u:%g' "$key_file")" == "$uid:$gid" ]]
+echo 'Canvas persona smoke passed.'
