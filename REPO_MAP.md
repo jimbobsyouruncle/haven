@@ -217,6 +217,10 @@
 
 - persona-apps/GUIDE.md - Persona operator guide
 - persona-apps/README.md - Persona app definitions
+## persona-apps/canvas
+
+- persona-apps/canvas/compose.yml - Haven persona app: Agent Canvas (#564). Paths are relative to persona-apps/.
+- persona-apps/canvas/route
 ## persona-apps/files
 
 - persona-apps/files/compose.yml - Haven persona app: FileBrowser Quantum. Paths are relative to persona-apps/.
@@ -289,6 +293,7 @@
 - scripts/test-bootstrap.sh - FILE: scripts/test-bootstrap.sh
 - scripts/test-canvas-deploy-order.sh - FILE: scripts/test-canvas-deploy-order.sh
 - scripts/test-canvas-firewall.py - Run only in a disposable network namespace (sudo unshare --net).
+- scripts/test-canvas-persona-smoke.sh - #564: run the pinned Agent Canvas image under the persona app contract on a
 - scripts/test-canvas-recovery.sh - Exercise the service manager on a disposable CI runner with no Docker or network.
 - scripts/test-check-agent-context.sh - Fixture test for scripts/check-agent-context.sh.
 - scripts/test-check-git-remotes.sh
