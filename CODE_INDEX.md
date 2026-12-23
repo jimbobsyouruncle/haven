@@ -829,6 +829,7 @@
 
 ## scripts/haven-secrets.py
 - def host_path(variable, default, environ)
+- def count(value)
 - class Refusal(Exception)
 - class Failed(Exception)
   - def __init__(message, retry)

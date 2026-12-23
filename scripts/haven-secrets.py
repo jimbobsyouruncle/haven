@@ -102,6 +102,17 @@ EXPIRY_MARGIN_DAYS = 30     # expiry is the next planned rotation plus this
 
 OK, REFUSED, FAILED, EXTERNAL, RETRY, BUSY = 0, 1, 2, 3, 4, 75
 
+# `list` prints only these fixed words and whole numbers, never a stored string.
+STATE_TEXT = {'active': 'active', 'disabled': 'disabled', 'deleting': 'deleting'}
+RESULT_TEXT = {text: text for text in (
+    'ok', 'enabled', 'disabled', 'delete pending', 'failed: the app did not come back',
+    'stopped: value changed outside Haven')}
+
+
+def count(value):
+    """A whole number as text, or '-'."""
+    return '%d' % value if isinstance(value, int) and not isinstance(value, bool) else '-'
+
 
 class Refusal(Exception):
     """An expected refusal. The message never carries a value."""
@@ -1018,8 +1029,8 @@ def run_command(argv, manager_factory=make_manager, stdin=None):
         for name in manager.store.names('secret'):
             data = manager.store.get('secret', name)
             pending = ' pending' if name in manager.store.names('pending') else ''
-            say(f'{name} state={data.get("state", "stored")} limit={data.get("limit", "-")} '
-                f'rotated={data.get("rotated", "-")} result={data.get("result", "-")}{pending}')
+            say(f'{name} state={STATE_TEXT.get(data.get("state"), "stored")} limit={count(data.get("limit"))} '
+                f'rotated={count(data.get("rotated"))} result={RESULT_TEXT.get(data.get("result"), "-")}{pending}')
         return OK
     if command == 'set-management':
         if positional[0] not in MANAGEMENT:
