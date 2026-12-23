@@ -40,6 +40,7 @@ import datetime
 import errno
 import fcntl
 import getpass
+import hashlib
 import importlib.util
 import json
 import os
@@ -141,18 +142,29 @@ class Killed(BaseException):
 # --- Output ------------------------------------------------------------------
 
 class Scrubber:
-    """Hides every secret value this process has seen, wherever it would be printed."""
+    """Hides every secret value this process has seen, wherever it would be printed.
+
+    It remembers only SHA-256 digests of value-like tokens (8 or more of
+    A-Z a-z 0-9 _ -), so the scrubber itself never holds a value, and it hides a
+    token wherever the digest matches. Anything shaped like an OpenRouter key is
+    hidden too, even one this process never saw.
+    """
+
+    TOKEN = re.compile(r'[A-Za-z0-9_-]{8,}')
 
     def __init__(self):
-        self.values = set()
+        self.digests = set()
+
+    @staticmethod
+    def digest(token):
+        return hashlib.sha256(token.encode('utf-8')).hexdigest()
 
     def add(self, value):
-        if value and len(value) >= 8:
-            self.values.add(value)
+        for token in self.TOKEN.findall(value or ''):
+            self.digests.add(self.digest(token))
 
     def clean(self, text):
-        for value in sorted(self.values, key=len, reverse=True):
-            text = text.replace(value, '[hidden]')
+        text = self.TOKEN.sub(lambda m: '[hidden]' if self.digest(m.group()) in self.digests else m.group(), text)
         return KEY_VALUE.sub('[hidden]', text)
 
 

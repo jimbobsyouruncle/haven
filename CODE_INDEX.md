@@ -837,6 +837,7 @@
 - class Killed(BaseException)
 - class Scrubber()
   - def __init__()
+  - def digest(token)
   - def add(value)
   - def clean(text)
 - def say(message, stream)

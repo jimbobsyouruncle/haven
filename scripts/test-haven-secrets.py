@@ -1035,7 +1035,14 @@ class NoLeaks(RotationBase):
                               'os.putenv', 'shell=True'):
                 self.assertNotIn(forbidden, source, forbidden)
 
-        cases = (flows_print_no_value, failures_print_no_value_even_if_a_message_carries_one, an_unexpected_exception_shows_its_type_only, files_hold_no_plaintext_value_outside_the_env_file, the_launcher_gets_no_value_in_arguments_or_environment, declaration_checks, source_never_prints_or_logs_directly,)
+        def scrubber_hides_what_it_has_seen_and_key_shapes():
+            scrubber = hs.Scrubber()
+            scrubber.add('plain-token-12345678')
+            self.assertEqual(scrubber.clean('a plain-token-12345678, b'), 'a [hidden], b')
+            self.assertEqual(scrubber.clean('other-token-12345678 and ' + HAND), 'other-token-12345678 and [hidden]')
+            self.assertFalse(any('plain-token' in digest for digest in scrubber.digests))
+
+        cases = (flows_print_no_value, failures_print_no_value_even_if_a_message_carries_one, an_unexpected_exception_shows_its_type_only, files_hold_no_plaintext_value_outside_the_env_file, the_launcher_gets_no_value_in_arguments_or_environment, declaration_checks, source_never_prints_or_logs_directly, scrubber_hides_what_it_has_seen_and_key_shapes,)
         for case in cases:
             with self.subTest(case=case.__name__):
                 self.setUp()
