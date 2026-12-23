@@ -345,6 +345,76 @@ for _ in 1 2; do declare_persona legacy hermes,files >/dev/null; done
 [[ ! -e "$data/legacy_data/.secrets" ]]
 [[ "$(cat "$data/legacy_data/files/database.sqlite")" == 'existing database' ]]
 declare_persona legacy hermes,files --check >/dev/null
+# Canvas (#564): a generated settings-encryption key, never regenerated or printed.
+# The app name canvas does not collide with the reserved persona name canvas.
+[[ "$(declare_persona dev canvas,files | sed 's/ uid=[0-9]* gid=[0-9]*//')" == "persona=dev apps=canvas,files data_dir=$data" ]]
+IFS=: read -r _ dev_uid dev_gid < <(awk -F: '$1 == "dev"' "$data/.persona-identities")
+dev_secrets="$data/dev_data/.secrets" key="$dev_secrets/canvas-settings-key" env_file="$dev_secrets/canvas-env"
+[[ "$(stat -c '%u:%g:%a' -- "$data/dev_data/canvas")" == "$dev_uid:$dev_gid:700" ]]
+[[ "$(stat -c '%u:%g:%a:%h' -- "$key")" == 0:0:600:1 ]]
+[[ "$(stat -c '%u:%g:%a:%h' -- "$env_file")" == "$dev_uid:$dev_gid:400:1" ]]
+grep -Eqx '[A-Za-z0-9+/]{43}=' "$key"
+[[ "$(cat "$env_file")" == "OH_SECRET_KEY='$(cat "$key")'" ]]
+cp -p -- "$key" "$scratch/canvas-key-before"
+canvas_leak="$(cat "$key")"
+before="$(stat -c '%i:%z' "$key" "$env_file")"
+for _ in 1 2; do
+  declare_persona dev canvas,files > "$scratch/out" 2>&1
+  declare_persona dev canvas,files --check >> "$scratch/out" 2>&1
+done
+cmp -s -- "$key" "$scratch/canvas-key-before"
+[[ "$(stat -c '%i:%z' "$key" "$env_file")" == "$before" ]]
+if grep -Fq -- "$canvas_leak" "$scratch/out"; then exit 1; fi
+# Canvas state that already exists never gets a new key, and a deleted derived file
+# is restored from the record rather than from a new key.
+rm -- "$env_file"
+declare_persona dev canvas,files > "$scratch/out" 2>&1
+cmp -s -- "$key" "$scratch/canvas-key-before"
+[[ "$(stat -c '%u:%g:%a:%h' -- "$env_file")" == "$dev_uid:$dev_gid:400:1" ]]
+if grep -Fq -- "$canvas_leak" "$scratch/out"; then exit 1; fi
+declare_persona legacy hermes,canvas >/dev/null
+IFS=: read -r _ legacy_uid legacy_gid < <(awk -F: '$1 == "legacy"' "$data/.persona-identities")
+printf 'existing conversation\n' > "$data/legacy_data/canvas/state"
+chown "$legacy_uid:$legacy_gid" "$data/legacy_data/canvas/state"
+rm -f -- "$data/legacy_data/.secrets/canvas-"*
+declare_persona legacy hermes,canvas >/dev/null
+[[ ! -e "$data/legacy_data/.secrets/canvas-settings-key" ]]
+# A different persona gets a different key and a record it alone owns.
+declare_persona dev2 canvas >/dev/null
+[[ "$(cat "$data/dev2_data/.secrets/canvas-settings-key")" != "$canvas_leak" ]]
+# A disabled canvas app keeps its directory and record.
+declare_persona dev files >/dev/null
+[[ -d "$data/dev_data/canvas" ]] && cmp -s -- "$key" "$scratch/canvas-key-before"
+declare_persona dev canvas,files --check >/dev/null
+# Unsafe canvas secret entries are refused in both modes.
+chmod 640 -- "$key"
+if declare_persona dev canvas,files --check > "$scratch/out" 2>&1; then
+  echo 'Unexpected success with a readable Canvas key record.' >&2
+  exit 1
+fi
+grep -Fq 'Unsafe persona secret file' "$scratch/out"
+if grep -Fq -- "$canvas_leak" "$scratch/out"; then exit 1; fi
+chmod 600 -- "$key"
+chmod 440 -- "$env_file"
+if declare_persona dev canvas,files --check > "$scratch/out" 2>&1; then
+  echo 'Unexpected success with a group-readable Canvas env file.' >&2
+  exit 1
+fi
+chmod 400 -- "$env_file"
+mv -T -- "$key" "$scratch/canvas-key-real"
+printf 'short\n' > "$key" && chmod 600 -- "$key"
+if declare_persona dev canvas,files > "$scratch/out" 2>&1; then
+  echo 'Unexpected success with a weak Canvas key record.' >&2
+  exit 1
+fi
+grep -Fq 'Invalid Canvas settings key record' "$scratch/out"
+mv -T -- "$scratch/canvas-key-real" "$key"
+[[ "$(declare_persona dev canvas,files --check | sed 's/ uid=[0-9]* gid=[0-9]*//')" == "persona=dev apps=canvas,files data_dir=$data" ]]
+# The reserved persona name stays refused whatever the app list.
+if printf 'PERSONA_ID=canvas\nPERSONA_APPS=canvas\n' | provision --declaration; then
+  echo 'The persona name canvas must stay reserved.' >&2
+  exit 1
+fi
 # Unexpected names and foreign ownership in persona storage are still refused.
 mkdir -m 0700 "$data/beta_data/Unexpected"
 if declare_persona beta hermes --check; then

@@ -1,0 +1,83 @@
+# Haven persona app: Agent Canvas (#564). Paths are relative to persona-apps/.
+# Sign-in at the edge is the Haven login (the reviewed route). Canvas keeps its
+# own Agent Server key, which it generates and the owner enters once in the UI;
+# Haven never holds it. See ADR-0008. The settings-encryption key is the only
+# Haven-provisioned secret: the launcher mounts its derived, persona-owned file
+# read-only, and the entrypoint below reads it into the environment.
+services:
+  canvas:
+    image: ghcr.io/openhands/agent-canvas@sha256:c349868d301e879a50da45f7f51e3c1f5f2814c8265b4a8ef8979d115956f59c
+    platform: linux/arm64
+    user: "${PERSONA_UID:?Verify the persona identity first}:${PERSONA_GID:?Verify the persona identity first}"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    restart: "no"
+    init: true
+    # #398: bound container logs (kept on flash, outside the encrypted persona dir)
+    # and never write a core dump of persona memory into the writable layer.
+    logging: {driver: local, options: {max-size: 10m, max-file: "3"}}
+    ulimits: {core: 0}
+    mem_limit: 2g
+    cpus: "2"
+    pids_limit: 512
+    dns:
+      - 1.1.1.1
+      - 1.0.0.1
+    networks:
+      persona:
+        # The reserved address behind its reviewed browser route (./route).
+        ipv4_address: ${PERSONA_CANVAS_IP:?Reserve the browser route first}
+    # Only the UI port. The Agent Server (18000) is never routed or published.
+    expose:
+      - "8000"
+    # Read the settings-encryption key from the root-provisioned file, then run
+    # the image's own entrypoint unchanged.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - set -eu; . /run/haven-canvas/env; export OH_SECRET_KEY; exec /opt/agent-canvas/entrypoint.sh
+    environment:
+      HOME: /persona
+      XDG_CONFIG_HOME: /persona/.config
+      OH_PERSISTENCE_DIR: /persona/.openhands
+      AGENT_CANVAS_DISABLE_TELEMETRY: "1"
+      AGENT_SERVER_PORT: "18000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/canvas/').then(r => { if (!r.ok) process.exitCode = 1 }).catch(() => { process.exitCode = 1 })"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    volumes:
+      # Private state. The bundled browser sends absolute default workspace paths
+      # under /home/openhands/.openhands, so the same directory is mounted there
+      # too; otherwise new workspaces land in an unencrypted anonymous volume.
+      - type: bind
+        source: ${PERSONA_DATA_DIR:?Verify the persona storage first}/canvas
+        target: /persona
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PERSONA_DATA_DIR:?Verify the persona storage first}/canvas
+        target: /home/openhands/.openhands
+        bind:
+          create_host_path: false
+      # Checkouts live in the shared projects folder.
+      - type: bind
+        source: ${PERSONA_DATA_DIR:?Verify the persona storage first}/projects
+        target: /projects
+        bind:
+          create_host_path: false
+      - type: bind
+        # Rendered at provisioning from the root-only settings-key record.
+        source: ${PERSONA_CANVAS_ENV:?Provision the persona with the canvas app first}
+        target: /run/haven-canvas/env
+        read_only: true
+        bind:
+          create_host_path: false
+
+networks:
+  persona:
+    external: true
+    name: ${PERSONA_NETWORK:?Prepare the persona firewall first}

@@ -1354,8 +1354,8 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('name="apps" value="hermes" checked', form)
         self.assertIn('name="internet" value="on" checked', form)
         self.assertNotIn('name="internet" value="off" checked', form)
-        self.assertIn(f'data-hermes-warning>{self.WARNING}</p>', form)
-        self.assertNotIn("<p hidden", form)
+        self.assertIn(f'data-model-warning>{self.WARNING}</p>', form)
+        self.assertNotIn(" hidden data-model-warning", form)
         self.assertEqual(self.writes(), [])
 
     def test_other_creates_keep_internet_off(self):
@@ -1366,7 +1366,7 @@ class ConsoleTests(unittest.TestCase):
             self.assertIn('name="internet" value="off" checked', form, path)
             self.assertNotIn('name="internet" value="on" checked', form, path)
             self.assertNotIn('value="hermes" checked', form, path)
-            self.assertIn("<p hidden", form, path)  # warning present for JavaScript, but hidden
+            self.assertIn(" hidden data-model-warning", form, path)  # warning present for JavaScript, but hidden
             self.assertNotIn("<script>alert", body)
         _, _, body = self.get("/create?with=files")
         self.assertIn('name="apps" value="files" checked', self.create_section(body))
@@ -1393,6 +1393,60 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn(self.WARNING, self.get(f"/job?id={JOB}")[2])
         self.agent.replies["status"] = {"ok": True, "result": persona("research", apps=("files",))}
         self.assertNotIn(self.WARNING, self.get(f"/job?id={JOB}")[2])
+
+    def test_canvas_is_a_normal_app_in_the_console(self):
+        """#564: Canvas is one more catalog entry, covered by the same internet warning, with a
+        developer starter; the app name does not collide with the reserved persona name."""
+        canvas = ("Canvas needs internet to reach any model provider. "
+                  "With internet off it can&#x27;t use cloud models or the host&#x27;s Ollama.")
+        both = ("Hermes and Canvas need internet to reach any model provider. "
+                "With internet off they can&#x27;t use cloud models or the host&#x27;s Ollama.")
+        self.agent.replies["catalog"] = {"ok": True, "result": {"apps": CATALOG["apps"] + [
+            {"app": "canvas", "browser_route": True}]}}
+        self.personas(persona("assistant"))
+        form = self.create_section(self.get("/create")[2])
+        self.assertIn('name="apps" value="canvas" data-model-app>', form)
+        self.assertIn('name="apps" value="hermes" data-model-app>', form)
+        self.assertIn('name="apps" value="files">', form)  # not a model app
+        self.assertIn('href="/create?with=developer"', form)
+        self.assertIn(f'role="note" hidden data-model-warning>{both}</p>', form)
+        self.assertIn(f"If you pick Hermes or Canvas: {both}", form)
+        # The developer starter picks Canvas and files, internet on, with Canvas's warning.
+        form = self.create_section(self.get("/create?with=developer")[2])
+        self.assertIn('name="apps" value="canvas" checked', form)
+        self.assertIn('name="apps" value="files" checked', form)
+        self.assertNotIn('name="apps" value="hermes" checked', form)
+        self.assertIn('name="internet" value="on" checked', form)
+        self.assertIn(f'role="note" data-model-warning>{canvas}</p>', form)
+        self.assertNotIn(" hidden data-model-warning", form)
+        # Canvas alone also turns internet on from its own link.
+        self.assertIn('name="internet" value="on" checked', self.create_section(self.get("/create?with=canvas")[2]))
+        # Without Canvas in the catalog the starter does not exist.
+        self.agent.replies["catalog"] = {"ok": True, "result": CATALOG}
+        _, _, body = self.get("/create?with=developer")
+        self.assertNotIn("with=developer", body)
+        self.assertNotIn('value="canvas"', body)
+        self.agent.replies["catalog"] = {"ok": True, "result": {"apps": CATALOG["apps"] + [
+            {"app": "canvas", "browser_route": True}]}}
+        # A persona with Canvas and internet off is warned beside the internet button, and on the result page.
+        self.personas(persona("developer", apps=("canvas", "files"), routes=("canvas", "files")))
+        _, _, body = self.get("/persona?name=developer")
+        self.assertIn(canvas, body.split('action="/internet"')[1].split("</form>")[0])
+        self.assertIn('href="https://developer-canvas.', body)
+        self.agent.replies["create_persona"] = {"ok": True, "result": {"job": JOB}}
+        self.job("succeeded", [("provision", "succeeded", []), ("reconcile", "succeeded", []),
+                               ("routes", "succeeded", [])], message="Completed.")
+        self.agent.replies["status"] = {"ok": True, "result": persona("developer", apps=("canvas", "files"),
+                                                                       routes=("canvas", "files"))}
+        self.assertIn(canvas, self.get(f"/job?id={JOB}")[2])
+        # Create `developer` with Canvas and files; the reserved persona name canvas stays refused.
+        status, _, _ = self.post("/create", [("persona", "developer"), ("apps", "canvas"), ("apps", "files"),
+                                             ("internet", "on")])
+        self.assertEqual(status, 303)
+        self.assertEqual(self.writes()[-1]["apps"], ["canvas", "files"])
+        before = len(self.writes())
+        status, _, _ = self.post("/create", [("persona", "canvas"), ("apps", "canvas"), ("internet", "off")])
+        self.assertEqual((status, len(self.writes())), (400, before))
 
     def test_persona_page_warns_beside_internet_button_only_with_hermes(self):
         self.personas(persona("assistant", internet=True))
@@ -3234,7 +3288,7 @@ class ConsoleTests(unittest.TestCase):
     def test_the_hermes_internet_warning_is_a_callout(self):
         self.personas(persona("lab", apps=("hermes",), internet=False))
         _, _, body = self.get("/persona?name=lab")
-        self.assertIn('<p class="callout warn" role="note" data-hermes-warning>', body)
+        self.assertIn('<p class="callout warn" role="note" data-model-warning>', body)
 
     def test_confirmation_pages_are_callouts_and_keep_their_forms(self):
         self.bulk_agent()

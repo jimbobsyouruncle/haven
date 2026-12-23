@@ -24,7 +24,7 @@ def route_ip(slot, uid=995):
     return ".".join(map(str, (10, 231, 64 + offset // 256, offset % 256)))
 
 
-FILES_IP, SAMPLE_IP, HERMES_IP = route_ip(2), route_ip(3), route_ip(4)
+FILES_IP, SAMPLE_IP, HERMES_IP, CANVAS_IP = route_ip(2), route_ip(3), route_ip(4), route_ip(5)
 # FileBrowser's address under the former /29 layout, and another UID's address.
 LEGACY_IP = ".".join(map(str, (10, 231, (995 * 8 + 2) // 256, (995 * 8 + 2) % 256)))
 OTHER_IP = route_ip(2, uid=994)
@@ -85,7 +85,18 @@ def configs(root, data):
         command=["python", "-m", "http.server", "8000", "--directory", "/shared"],
         networks={"persona": {"ipv4_address": SAMPLE_IP}},
         volumes=[bind(data / "projects", "/shared", read_only=True)])
-    return {"hermes": hermes, "files": files, "notes": notes, "sample-web": sample}
+    # The committed Agent Canvas app, shaped as `docker compose config` emits it.
+    canvas = hardened(
+        image="ghcr.io/openhands/agent-canvas@sha256:" + "d" * 64, platform="linux/arm64", init=True,
+        mem_limit="2147483648", cpus=2.0, pids_limit=512, expose=["8000"],
+        entrypoint=["/bin/sh", "-c", "set -eu; . /run/haven-canvas/env; export OH_SECRET_KEY; "
+                    "exec /opt/agent-canvas/entrypoint.sh"],
+        environment={"HOME": "/persona", "OH_PERSISTENCE_DIR": "/persona/.openhands"},
+        networks={"persona": {"ipv4_address": CANVAS_IP}},
+        volumes=[bind(data / "canvas", "/persona"), bind(data / "canvas", "/home/openhands/.openhands"),
+                 bind(data / "projects", "/projects"),
+                 bind(data / ".secrets/canvas-env", "/run/haven-canvas/env", read_only=True)])
+    return {"hermes": hermes, "files": files, "notes": notes, "sample-web": sample, "canvas": canvas}
 
 
 def document(services):
@@ -173,6 +184,41 @@ def rendered_config_checks():
         expect("the rendered FileBrowser config is accepted read-only", True, attempt())
         expect("the rendered config must be read-only", False, attempt(read_only=False))
         expect("another app cannot mount the FileBrowser config", False, attempt(app="notes"))
+        # Canvas (#564): the same rule covers <app>-env, for that app only.
+        env_file = private_dir / "canvas-env"
+        env_file.write_text("synthetic\n")
+        env_file.chmod(0o400)
+        expect("the rendered Canvas env file is accepted read-only", True,
+               attempt(app="canvas", source=env_file))
+        expect("the rendered Canvas env file must be read-only", False,
+               attempt(app="canvas", read_only=False, source=env_file))
+        expect("another app cannot mount the Canvas env file", False, attempt(app="files", source=env_file))
+        expect("FileBrowser cannot mount its config under another kind of name", False,
+               attempt(app="files", source=private_dir / "files-other"))
+        # The whole committed Canvas definition, with the real secret-file rules.
+        env_file.chmod(0o400)
+        whole = configs(REPO, data)
+        def persona_owned(self, **_):
+            result = real(self)
+            owner = 0 if self == private_dir else int(UID)
+            return os.stat_result((result.st_mode, result.st_ino, result.st_dev, result.st_nlink,
+                                   owner, 0 if self == private_dir else int(GID), result.st_size,
+                                   result.st_atime, result.st_mtime, result.st_ctime))
+
+        for apps in ("canvas,files", "hermes,canvas"):
+            names = apps.split(",")
+            try:
+                with mock.patch.object(Path, "lstat", persona_owned):
+                    module.check(document({name: whole[name] for name in names}), names,
+                                 UID, GID, data, NETWORK)
+                got = None
+            except module.Rejected as error:
+                got = str(error)
+            expect(f"the committed Canvas app is accepted with {apps.replace('canvas,', '').replace(',canvas', '')}",
+                   True, got)
+        env_file.chmod(0o440)
+        expect("a group-readable Canvas env file is refused", False, attempt(app="canvas", source=env_file))
+        env_file.unlink()
         record = private_dir / "files-record"
         record.write_text("x\n")
         record.chmod(0o600)
@@ -241,6 +287,29 @@ def main():
         committed = {name: services[name] for name in ("hermes", "files", "sample-web")}
         expect("the committed sample-web app joins Hermes and FileBrowser", True,
                "hermes,files,sample-web", document(committed))
+        canvas_pair = {name: services[name] for name in ("canvas", "files")}
+        # sysctls stay refused for every app: persona networks have IPv6 off already
+        # (persona-firewall.py creates them with --ipv6=false and refuses EnableIPv6).
+        for label, change in (
+                ("Canvas cannot set sysctls", {"sysctls": {"net.ipv6.conf.all.disable_ipv6": "1"}}),
+                ("Canvas must use its reserved address", {"networks": {"persona": None}}),
+                ("Canvas cannot take the FileBrowser address", {"networks": {"persona": {"ipv4_address": FILES_IP}}}),
+                ("Canvas cannot expose the Agent Server port", {"expose": ["8000", "18000"]}),
+                ("Canvas cannot publish its UI port", {"ports": [{"target": 8000, "published": "8000"}]}),
+                ("Canvas cannot mount the Docker socket in place of its env file",
+                 {"volumes": canvas_pair["canvas"]["volumes"][:3]
+                  + [bind("/var/run/docker.sock", "/var/run/docker.sock")]}),
+                ("Canvas cannot mount another persona's canvas state",
+                 {"volumes": canvas_pair["canvas"]["volumes"][:3]
+                  + [bind("/srv/haven/beta_data/canvas", "/peer")]}),
+                ("Canvas cannot mount the root-only settings key record",
+                 {"volumes": canvas_pair["canvas"]["volumes"][:3]
+                  + [bind(data / ".secrets/canvas-settings-key", "/key", read_only=True)]}),
+                ("Canvas cannot run as root", {"user": "0:0"}),
+                ("Canvas cannot be added with capabilities", {"cap_add": ["NET_ADMIN"]})):
+            changed = copy.deepcopy(canvas_pair)
+            changed["canvas"].update(change)
+            expect(label, False, "canvas,files", document(changed))
         reserved = copy.deepcopy(committed)
         reserved["sample-web"]["networks"] = {"persona": {"ipv4_address": FILES_IP}}
         expect("sample-web cannot take the FileBrowser ingress address", False,
@@ -288,6 +357,10 @@ def main():
         expect_routes("routes are listed in slot order", "sample-web,hermes,files",
                       f"files files 2 {FILES_IP} 8080\nsample-web sample 3 {SAMPLE_IP} 8000\n"
                       f"hermes hermes 4 {HERMES_IP} 8501\n")
+        expect_routes("Canvas routes only its UI on slot 5", "canvas,files",
+                      f"files files 2 {FILES_IP} 8080\ncanvas canvas 5 {CANVAS_IP} 8000\n")
+        expect_routes("the Canvas address belongs to the persona's own /28", "canvas",
+                      f"canvas canvas 5 {route_ip(5, 994)} 8000\n", uid="994")
         expect_routes("each UID owns a distinct /28", "files", f"files files 2 {OTHER_IP} 8080\n",
                       uid="994")
         expect_routes("the highest UID stays inside the route range", "files",

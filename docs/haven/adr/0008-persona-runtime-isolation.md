@@ -179,6 +179,56 @@ not been moved (rootful Docker), the host UID/GID wording above still applies.
 - Route addresses derived from the persona UID (above) are expected to keep
   using the reserved ID, which ADR-0013 leaves unchanged; stage 2 audits this.
 
+## Agent Canvas as a persona app decision (2026-12-23, #564, epic #562)
+
+The owner asked that Agent Canvas become one more reviewed entry in
+`persona-apps/`, so any persona can enable it and `developer` is only the first.
+The owner decided:
+
+1. **Just another app.** `persona-apps/canvas/` follows the general app contract.
+   Where the contract had a gap it was extended for every app, with no
+   Canvas-only path in the launcher, console, firewall or backup. The route is
+   `https://<persona>-canvas.<TLS_DOMAIN>`. The app name `canvas` is separate from
+   the reserved persona name `canvas`, which still names the standalone service
+   (`haven-canvas`, `canvas_data`), and that service is unchanged.
+2. **Sign-in is the Haven login at the edge, and Canvas keeps its own one-time
+   key prompt.** Without the Haven login, Caddy refuses the page, API and
+   WebSocket. With it, Canvas shows only its own key prompt, once, on first use.
+   Haven neither generates, holds nor injects an Agent Server key. The earlier
+   wish that the browser never be asked for a key was dropped. The Canvas UI
+   prompts for the key unless it listens on loopback, and the key is sent from the
+   browser in the first WebSocket frame, so a proxy cannot supply it. The
+   alternatives were refused: a keyless server relies on an upstream bug (a dummy
+   `LOCAL_BACKEND_API_KEY` skips key export, and upstream is fixing it), and a
+   front proxy would rewrite WebSocket frames and hold the key. The owner accepts
+   the prompt. The key stays in the persona's own `canvas/` directory, inside the
+   encrypted persona storage and the generic persona backup.
+3. **Network follows the persona setting exactly.** Canvas has no firewall rules of
+   its own and no assumption that a model provider is on the public internet.
+   Internet on allows any public IPv4 port, where the standalone Canvas allowed
+   only HTTPS and DNS. Internet off blocks it.
+
+Consequences:
+
+- **Settings-encryption key.** Provisioning generates one per persona when
+  `canvas/` is new and empty, as a root-only record in `.secrets/`, with a derived
+  persona-owned read-only file the container reads at start (the FileBrowser #428
+  pattern). A reconcile never regenerates it, nothing prints it, and losing it
+  makes stored provider credentials unreadable. The generic persona backup
+  captures `.secrets` and `canvas/`.
+- **Same trust domain.** Other apps of the same persona (for example Hermes) share
+  Canvas's network, identity and `projects` folder, and can reach its ports. They
+  are in the same trust domain. Another persona cannot reach this Canvas: the
+  persona firewall admits only Haven's proxy, and only to the route port.
+- **IPv6.** The standalone service sets IPv6 sysctls. A persona app does not need
+  them: persona networks are created with `--ipv6=false` and the firewall refuses a
+  network that has IPv6 (`scripts/persona-firewall.py`).
+- **Mounts.** One private directory is mounted at both `/persona` and
+  `/home/openhands/.openhands`, because the bundled client requests default
+  workspaces under the second path. Checkouts live in the shared `projects` folder.
+- **Review.** This is an ADR and authentication change, so the owner merges it.
+  Canvas stays optional per persona, and the standalone service remains until #566.
+
 ## Implementation status (2026-12-22, #556)
 
 Facts only; no decision above changes. Evidence links are the issues and merged

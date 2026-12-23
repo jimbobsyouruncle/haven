@@ -77,24 +77,31 @@ while read -r app host slot address port; do
 done <<< "$route_list"
 (( ${#route_args[@]} == 0 )) || route_args=("$uid" "${route_args[@]}")
 
-# A persona provisioned with a FileBrowser admin password (#428) mounts its
-# rendered config. Others keep the reviewed file. A link or other non-regular
-# entry stops the launch instead of falling back.
-files_config=()
-secret_config="$data_dir/.secrets/files-config.yaml"
-if [[ -e "$secret_config" || -L "$secret_config" ]]; then
-  [[ -f "$secret_config" && ! -L "$secret_config" ]] || {
-    printf 'The persona FileBrowser config is not a regular file.\n' >&2
-    exit 1
-  }
-  files_config=(PERSONA_FILES_CONFIG="$secret_config")
-fi
+# An app provisioned with a rendered secret file (#428, #564) mounts it. The
+# launcher passes .secrets/<app>-config.yaml as PERSONA_<APP>_CONFIG and
+# .secrets/<app>-env as PERSONA_<APP>_ENV; an app without one keeps its reviewed
+# default. A link or other non-regular entry stops the launch instead of
+# falling back. Only paths are passed, never contents.
+secret_env=()
+for app in "${services[@]}"; do
+  app_var="${app^^}"
+  for kind in config.yaml:CONFIG env:ENV; do
+    secret_file="$data_dir/.secrets/$app-${kind%%:*}"
+    if [[ -e "$secret_file" || -L "$secret_file" ]]; then
+      [[ -f "$secret_file" && ! -L "$secret_file" ]] || {
+        printf 'The %s secret file is not a regular file.\n' "$app" >&2
+        exit 1
+      }
+      secret_env+=("PERSONA_${app_var//-/_}_${kind##*:}=$secret_file")
+    fi
+  done
+done
 
 exec {lock}>/run/haven-persona-network.lock
 flock -x "$lock"
 compose=(
   PERSONA_UID="$uid" PERSONA_GID="$gid" PERSONA_DATA_DIR="$data_dir" PERSONA_NETWORK="$network"
-  "${route_env[@]}" "${files_config[@]}"
+  "${route_env[@]}" "${secret_env[@]}"
   # Interpolate only verified persona values. The legacy stack env holds credentials.
   COMPOSE_DISABLE_ENV_FILE=1
   "${docker_cli[@]}" compose

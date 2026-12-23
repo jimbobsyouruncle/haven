@@ -172,6 +172,7 @@ jobs:
       contents: read
     outputs:
       hermes_image: ${{ steps.detect.outputs.hermes_image }}
+      canvas_app: ${{ steps.detect.outputs.canvas_app }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -188,7 +189,17 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_NAME" != pull_request ]; then
             echo "hermes_image=true" >> "$GITHUB_OUTPUT"
+            echo "canvas_app=true" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          # The Agent Canvas persona-app smoke (#564) runs when its definition,
+          # the persona contract it is checked against, its test or this
+          # workflow change. Git errors fail the step before any output.
+          git diff --name-only -z "$BASE_SHA" HEAD > /tmp/changed-paths
+          if tr '\0' '\n' < /tmp/changed-paths | grep -Eq '^(persona-apps/canvas/|scripts/(persona-app-check\.py|persona-firewall\.py|persona-hermes\.sh|test-canvas-persona-smoke\.sh)$|\.github/workflows/sast-checks\.yml$)'; then
+            echo "canvas_app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "canvas_app=false" >> "$GITHUB_OUTPUT"
           fi
           # The same conservative mapping used by source validation includes
           # full-suite fallback and exercises the smoke for CI/shared paths.
@@ -460,6 +471,26 @@ jobs:
         if: always()
         run: docker rm -f hermes-nonroot-smoke || true
 
+  # #564: Agent Canvas as a persona app. Starts the pinned image under the reviewed
+  # persona-apps/canvas definition (checked by the real app contract, firewall and
+  # unprivileged identity), passes its health check, and keeps its generated
+  # server key and a conversation across recreation. File names and fixed words
+  # only reach the log, never a key. ARM64, like the supported Raspberry Pi.
+  canvas-persona-smoke:
+    name: Canvas persona app smoke
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.canvas_app == 'true' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the pinned Canvas image under the persona contract
+        run: sudo --preserve-env=GITHUB_ACTIONS bash scripts/test-canvas-persona-smoke.sh
+
   # The single required check. It always runs and fails closed: a failure or a
   # cancellation anywhere ends non-zero, and every job listed in `needs` must
   # report `success`. There is exactly one exception -- the Hermes non-root
@@ -470,7 +501,7 @@ jobs:
   gate:
     name: Security & SAST gate
     if: ${{ always() }}
-    needs: [changes, shellcheck, semgrep, validate, codeql, hermes-nonroot-smoke]
+    needs: [changes, shellcheck, semgrep, validate, codeql, hermes-nonroot-smoke, canvas-persona-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -482,6 +513,7 @@ jobs:
           echo "Validate sources : ${{ needs.validate.result }}"
           echo "CodeQL           : ${{ needs.codeql.result }}"
           echo "Hermes non-root  : ${{ needs.hermes-nonroot-smoke.result }}"
+          echo "Canvas persona   : ${{ needs.canvas-persona-smoke.result }}"
           failed=0
           # Every job here must report `success`. `changes` must succeed even
           # when the smoke ran, so a broken detector can never skip the smoke
@@ -506,6 +538,17 @@ jobs:
             [ "$smoke" = success ] || failed=1
           elif [ "$expected" = false ]; then
             [ "$smoke" = skipped ] || failed=1
+          else
+            failed=1
+          fi
+          # The Canvas persona smoke follows the same rule: `skipped` only when
+          # `changes` proved no path it covers changed.
+          canvas="${{ needs.canvas-persona-smoke.result }}"
+          canvas_expected="${{ needs.changes.outputs.canvas_app }}"
+          if [ "$canvas_expected" = true ]; then
+            [ "$canvas" = success ] || failed=1
+          elif [ "$canvas_expected" = false ]; then
+            [ "$canvas" = skipped ] || failed=1
           else
             failed=1
           fi

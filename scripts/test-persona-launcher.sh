@@ -92,6 +92,13 @@ for path in files:
                              volumes=[bind(data + "/files", "/d"),
                                       bind(os.environ.get("PERSONA_FILES_CONFIG", apps_dir + "/files/filebrowser.yaml"),
                                            "/c", read_only=True)])
+    elif app == "canvas":
+        services[app] = dict(base, image="x@sha256:" + "d" * 64,
+                             networks={"persona": {"ipv4_address": os.environ["PERSONA_CANVAS_IP"]}},
+                             expose=["8000"],
+                             volumes=[bind(data + "/canvas", "/persona"), bind(data + "/canvas", "/home/openhands/.openhands"),
+                                      bind(data + "/projects", "/projects"),
+                                      bind(os.environ["PERSONA_CANVAS_ENV"], "/run/haven-canvas/env", read_only=True)])
     else:
         text = open(path).read()
         image = re.search(r"image: (\S+)", text).group(1)
@@ -200,6 +207,35 @@ check "a symlinked config touches no container" test "$(calls 'docker')" = 0
 rm "$STUB_DATA/alpha_data/.secrets/files-config.yaml"
 unset STUB_DATA
 check "FileBrowser launches again once the rendered config is gone" launch reconcile "$files"
+# Agent Canvas (#564): the generic secret-file convention passes .secrets/<app>-env
+# as PERSONA_<APP>_ENV for any enabled app, with no Canvas-only launcher path.
+export STUB_DATA="$scratch/data"
+mkdir -p "$STUB_DATA/alpha_data/.secrets"
+canvas='PERSONA_ID=alpha\nPERSONA_APPS=canvas,files\n'
+printf "OH_SECRET_KEY='synthetic-canvas-secret'\n" > "$STUB_DATA/alpha_data/.secrets/canvas-env"
+chmod 400 "$STUB_DATA/alpha_data/.secrets/canvas-env"
+if launch reconcile "$canvas"; then check "a Canvas env file with the wrong owner is refused" false; fi
+check "the Canvas env file reaches the app check (generic secret rule)" \
+  grep -q 'app canvas secret config has unsafe ownership or mode' "$scratch/out"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+check "the Canvas refusal prints no secret value or path" \
+  bash -c '! grep -Eq "synthetic|\.secrets|OH_SECRET" "$1"' _ "$scratch/out"
+check "a refused Canvas env file starts nothing" test "$(calls ' up ')" = 0
+check "a refused Canvas env file never reaches the firewall" test "$(calls '^firewall ')" = 0
+mv "$STUB_DATA/alpha_data/.secrets/canvas-env" "$scratch/real-canvas-env"
+ln -s "$scratch/real-canvas-env" "$STUB_DATA/alpha_data/.secrets/canvas-env"
+if launch reconcile "$canvas"; then check "a symlinked Canvas env file is refused" false; fi
+check "a symlinked Canvas env file is refused" grep -q 'canvas secret file is not a regular file' "$scratch/out"
+check "a symlinked Canvas env file touches no container" test "$(calls 'docker')" = 0
+rm "$STUB_DATA/alpha_data/.secrets/canvas-env"
+# A disabled app's leftover env file is not passed to other apps' launches.
+check "an unselected Canvas env file does not matter" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=files\n'
+unset STUB_DATA
+canvas_ip() { printf '10.231.%s.%s' "$(( 64 + (995 * 16 + 5) / 256 ))" "$(( (995 * 16 + 5) % 256 ))"; }
+check "other apps launch once the Canvas env file is gone" \
+  launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=files,hermes\n'
+check "Canvas has slot 5 on the same /28 derivation as every app" \
+  test "$(python3 -IB "$root/scripts/persona-app-check.py" --routes canvas 995)" = "canvas canvas 5 $(canvas_ip) 8000"
 # UID 995 owns the /28 at offset 995*16 in the persona route range.
 route_ip() { printf '10.231.%s.%s' "$(( 64 + (995 * 16 + $1) / 256 ))" "$(( (995 * 16 + $1) % 256 ))"; }
 files_ip="$(route_ip 2)" sample_ip="$(route_ip 3)" hermes_ip="$(route_ip 4)"

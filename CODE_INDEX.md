@@ -39,6 +39,7 @@
 - codeql
 - changes
 - hermes-nonroot-smoke
+- canvas-persona-smoke
 - gate
 
 ## .github/workflows/status-arm64.yml
@@ -138,6 +139,8 @@
 - status
 
 ## admin/web/haven_admin_web.py
+- def internet_text(apps)
+- def internet_note(apps, hidden)
 - class AgentError(Exception)
   - def __init__(message, status)
 - class FormError(Exception)
@@ -672,6 +675,9 @@
 ## openwebui/test_refactor.py
 - class FakeStream()
 - class FakeClient()
+
+## persona-apps/canvas/compose.yml
+- canvas
 
 ## persona-apps/files/compose.yml
 - files
@@ -1518,6 +1524,8 @@
 
 ## scripts/test-canvas-firewall.py
 - class CanvasFirewallTests(TestCase)
+
+## scripts/test-canvas-persona-smoke.sh
 
 ## scripts/test-canvas-recovery.sh
 

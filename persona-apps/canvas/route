@@ -1,0 +1,4 @@
+# Reviewed browser route: https://<persona>-canvas.<TLS_DOMAIN> after Haven login.
+# host: hostname label; slot: reserved address in the persona /28; port: WebUI.
+# Only the UI (8000) is routed. The Agent Server (18000) stays on the persona network.
+host=canvas slot=5 port=8000

@@ -228,6 +228,10 @@ if exists "$state"; then
           # The root-only record, and the config FileBrowser reads as the persona.
           files-admin-password) want=0:0:600:1 ;;
           files-config.yaml) want="$child_owner:400:1" ;;
+          # Canvas (#564): the root-only settings-encryption key and the derived
+          # file the container reads.
+          canvas-settings-key) want=0:0:600:1 ;;
+          canvas-env) want="$child_owner:400:1" ;;
           *) die "Unexpected entry in persona secrets directory." ;;
         esac
         [[ -f "$secret" && ! -L "$secret" && "$(stat -c '%u:%g:%a:%h' -- "$secret")" == "$want" ]] ||
@@ -365,6 +369,49 @@ else
         rm -f -- "$secret_tmp"
       else
         mv -T -- "$secret_tmp" "$secrets_dir/files-config.yaml"
+      fi
+      secret_tmp=""
+    fi
+  fi
+  # Canvas settings-encryption key (#564). Only a canvas app that has never run
+  # (empty directory) and has no record gets a new key, so existing state is
+  # never paired with a different key; losing the key makes stored provider
+  # credentials unreadable. Once a record exists only the derived file is
+  # refreshed. The key is never printed, logged or passed as an argument. The
+  # Agent Server key stays Canvas's own, inside canvas/ (ADR-0008).
+  canvas_record="$secrets_dir/canvas-settings-key"
+  if [[ " ${app_dirs[*]} " == *' canvas '* ]]; then
+    generate=''
+    if ! exists "$canvas_record" && [[ -d "$state/canvas" && ! -L "$state/canvas" &&
+         -z "$(find "$state/canvas" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+      generate=1
+    fi
+    if [[ -n "$generate" ]] || exists "$canvas_record"; then
+      if ! exists "$secrets_dir"; then mkdir -m 0700 -- "$secrets_dir"; fi
+      [[ -d "$secrets_dir" && ! -L "$secrets_dir" && "$(metadata "$secrets_dir")" == 0:0:700 ]] ||
+        die "Unsafe persona secrets directory."
+      if [[ -n "$generate" ]]; then
+        secret_tmp="$(mktemp -- "$secrets_dir/.new.XXXXXXXX")"
+        python3 -IB -c 'import base64, secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())' > "$secret_tmp"
+        chmod -- 0600 "$secret_tmp"
+        mv -T -- "$secret_tmp" "$canvas_record"
+        secret_tmp=""
+      fi
+      [[ -f "$canvas_record" && ! -L "$canvas_record" &&
+         "$(stat -c '%u:%g:%a:%h' -- "$canvas_record")" == 0:0:600:1 ]] ||
+        die "Unsafe Canvas settings key record."
+      IFS= read -r canvas_secret < "$canvas_record" || true
+      [[ "$canvas_secret" =~ ^[A-Za-z0-9+/]{43}=$ ]] || die "Invalid Canvas settings key record."
+      secret_tmp="$(mktemp -- "$secrets_dir/.new.XXXXXXXX")"
+      printf "OH_SECRET_KEY='%s'\n" "$canvas_secret" > "$secret_tmp"
+      unset canvas_secret
+      chown -- "$child_owner" "$secret_tmp"
+      chmod -- 0400 "$secret_tmp"
+      if cmp -s -- "$secret_tmp" "$secrets_dir/canvas-env" 2>/dev/null &&
+         [[ "$(stat -c '%u:%g:%a:%h' -- "$secrets_dir/canvas-env")" == "$child_owner:400:1" ]]; then
+        rm -f -- "$secret_tmp"
+      else
+        mv -T -- "$secret_tmp" "$secrets_dir/canvas-env"
       fi
       secret_tmp=""
     fi
