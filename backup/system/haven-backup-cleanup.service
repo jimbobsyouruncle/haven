@@ -27,6 +27,12 @@
 #       CAP_DAC_READ_SEARCH  -- delete a tree owned by haven-backup (mode 0700)
 #   The RuntimeDirectory is not used: the record lives in /run/haven-backup-control.
 #
+#   RestrictSUIDSGID=yes below is a seccomp filter: any chmod that sets the setgid
+#   bit fails with EPERM, even for root and even to the mode already set. So
+#   destroy only CHECKS /run/haven-backup-control (root-owned, mode 0700 or 2750);
+#   the capture unit's unsandboxed "+" prepare step creates it and sets group and
+#   mode (#575). No CAP_FOWNER or CAP_CHOWN is needed.
+#
 #   NOT retried (no Restart=): a deferred or failed cleanup is retried by the
 #   next capture, which clears any leftover first, and doctor warns about one.
 #

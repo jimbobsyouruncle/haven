@@ -882,6 +882,12 @@ fscrypt directory under a new random key for each run:
    `CAP_SYS_ADMIN`, `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH`, no network and
    no credentials) removes the recorded key for all users, deletes the tree
    without following symlinks or crossing a mount, and confirms the key is gone.
+   It only checks `/run/haven-backup-control` (root-owned, mode `0700` or `2750`)
+   and never changes it: the unit's `RestrictSUIDSGID=yes` refuses any `chmod`
+   that sets the setgid bit, even for root (#575). `prepare` creates the
+   directory. Running it again after a failure removes the leftover record and
+   confirms the key is absent. `doctor.sh` warns when the unit is failed or a
+   record outlives its run.
    systemd starts it after the upload succeeds (an incomplete capture counts as
    success), after the upload unit's own retries are used up, and after a failed
    capture. It does nothing while a capture or upload is active or waiting to

@@ -69,17 +69,27 @@ die() { printf '[ X ] %s\n' "$*" >&2; exit 1; }
 keys() { python3 -IB "$KEYS_TOOL" "$@"; }
 
 # Same trust rule as backup-containers.sh: a root-owned directory, never a symlink.
-ensure_run_dir() {
-  if [[ ! -e "$CONTROL_RUN_DIR" && ! -L "$CONTROL_RUN_DIR" ]]; then
-    mkdir -m 0700 -- "$CONTROL_RUN_DIR"
-  fi
+# Validation only: it changes nothing, so the cleanup unit can run it.
+check_run_dir() {
   [[ ! -L "$CONTROL_RUN_DIR" && -d "$CONTROL_RUN_DIR" ]] || die "reason=unsafe_control_dir"
   case "$(stat -c '%u:%a' -- "$CONTROL_RUN_DIR")" in
     "$(id -u):700"|"$(id -u):2750") ;;
     *) die "reason=unsafe_control_dir" ;;
   esac
+}
+
+# Only prepare (the capture unit's "+" ExecStartPre, which runs without the
+# unit sandbox) creates the directory and sets its group and mode. The cleanup
+# unit must NOT: its RestrictSUIDSGID=yes seccomp filter refuses any chmod that
+# sets the setgid bit with EPERM, even to root and even when the mode is already
+# 2750 (#575). Re-applying the mode is also skipped when it already matches.
+ensure_run_dir() {
+  if [[ ! -e "$CONTROL_RUN_DIR" && ! -L "$CONTROL_RUN_DIR" ]]; then
+    mkdir -m 0700 -- "$CONTROL_RUN_DIR"
+  fi
+  check_run_dir
   chgrp --no-dereference -- "$CONTROL_GROUP" "$CONTROL_RUN_DIR" 2>/dev/null || true
-  chmod 2750 -- "$CONTROL_RUN_DIR"
+  [[ "$(stat -c '%a' -- "$CONTROL_RUN_DIR")" == 2750 ]] || chmod 2750 -- "$CONTROL_RUN_DIR"
 }
 
 # One decision at a time, so a prepare and a destroy never interleave.
@@ -118,12 +128,22 @@ cmd_prepare() {
 }
 
 cmd_destroy() {
-  ensure_run_dir
-  take_lock
+  # The cleanup unit cannot create /run/haven-backup-control (ProtectSystem=strict)
+  # and must not change it. With no directory there is no record and no lock to
+  # take; still make sure nothing is staged, unless a backup is active.
+  local locked=0
+  if [[ -e "$CONTROL_RUN_DIR" || -L "$CONTROL_RUN_DIR" ]]; then
+    check_run_dir
+    take_lock
+    locked=1
+  fi
   if unit_busy "$UPLOAD_UNIT" || unit_busy "$CAPTURE_UNIT"; then
     log "staging_cleanup_deferred reason=backup_active"
     return 0
   fi
+  # Safe to repeat: a second run after a failed one removes the leftover record
+  # and confirms the recorded key is absent.
+  (( locked )) || log "staging_cleanup_no_control_dir"
   keys staging-destroy "$STAGING_DIR" "$RECORD" >/dev/null ||
     die "staging_cleanup_failed reason=destroy_failed"
   log "staging_cleanup_done"

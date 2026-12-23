@@ -596,6 +596,7 @@ ST_BIN="$WORK/bin-staging"; mkdir -p "$ST_BIN"
 cat > "$ST_BIN/systemctl" <<'SYSCTL'
 #!/usr/bin/env bash
 case " $* " in
+  *" show "*haven-backup-cleanup.service*) [[ -z "${ST_CLEANUP_STATE:-}" ]] || { printf '%s\n' "$ST_CLEANUP_STATE"; exit 0; } ;;&
   *" show "*) [[ -n "${ST_STATE:-}" ]] || exit 1; printf '%s\n' "$ST_STATE"; exit 0 ;;
   *" is-active "*) exit 0 ;;
 esac
@@ -664,6 +665,52 @@ else
   fail "staging: unencrypted staging on a host without encryption was misreported"
 fi
 rm -rf "$UNIT_STATE/.backup-staging"
+
+# --- (13) #575: a failed cleanup unit, or a key record that outlives its run ------
+# The staging directory is gone in both cases (the upload unit removes it), so the
+# directory check above is silent. ST_CLEANUP_STATE sets only the cleanup unit.
+ST_CTRL="$WORK/control-575"; rm -rf "$ST_CTRL"; mkdir -p "$ST_CTRL"
+cleanup_doctor() { # <tag> <cleanup state> <other state>
+  rm -f "$ST_MARKER"; printf 'on\n' > "$ST_MARKER"
+  EXTRA_ENV=("${BOOT_ENV[@]}" "PATH=$ST_BIN:$BIN:$PATH" "ST_STATE=$3" "ST_CLEANUP_STATE=$2"
+             HAVEN_PERSONA_ENCRYPTION_TEST=1 "HAVEN_PERSONA_ENCRYPTION=$ST_MARKER"
+             "HAVEN_BACKUP_CONTROL_DIR=$ST_CTRL")
+  run_doctor "$1" "$LOG_CLEAN"; EXTRA_ENV=(HAVEN_FIXTURE=1)
+}
+cleanup_doctor cl-ok inactive inactive
+CL_BASE_WARNED=$WARNED; CL_BASE_FAILED=$FAILED
+if ! grep -q "haven-backup-cleanup.service failed\|key record outlives" "$OUT"; then
+  pass "cleanup: an idle cleanup unit and no record say nothing"
+else
+  fail "cleanup: a healthy cleanup unit was reported"
+fi
+cleanup_doctor cl-failed failed inactive
+if grep -q "haven-backup-cleanup.service failed" "$OUT" &&
+   [[ "$WARNED" == "$((CL_BASE_WARNED + 1))" && "$FAILED" == "$CL_BASE_FAILED" ]]; then
+  pass "cleanup: a failed cleanup unit is one warning (no staging directory needed)"
+else
+  fail "cleanup: a failed cleanup unit was not one warning (warned $WARNED, base $CL_BASE_WARNED)"
+fi
+printf 'haven-backup-staging v1 513ddecbf1dbef2298aef335fcea3267\n' > "$ST_CTRL/staging"
+cleanup_doctor cl-record inactive inactive
+if grep -q "key record outlives its run" "$OUT" && [[ "$WARNED" == "$((CL_BASE_WARNED + 1))" ]]; then
+  pass "cleanup: a record with no backup unit active is one warning"
+else
+  fail "cleanup: a leftover record was not one warning (warned $WARNED, base $CL_BASE_WARNED)"
+fi
+cleanup_doctor cl-both failed inactive
+if [[ "$WARNED" == "$((CL_BASE_WARNED + 1))" ]]; then
+  pass "cleanup: a failed unit with a record is still one warning"
+else
+  fail "cleanup: a failed unit with a record warned $((WARNED - CL_BASE_WARNED)) times"
+fi
+cleanup_doctor cl-busy inactive active
+if ! grep -q "key record outlives" "$OUT"; then
+  pass "cleanup: a record during an active backup is normal"
+else
+  fail "cleanup: a record during an active backup was reported"
+fi
+rm -rf "$ST_CTRL"
 
 echo "---"
 if (( FAILURES != 0 )); then
