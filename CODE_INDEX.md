@@ -386,6 +386,16 @@
 - read_request_file()
 - run_restic()
 
+## backup/backup-staging.sh
+- log()
+- die()
+- keys()
+- ensure_run_dir()
+- take_lock()
+- unit_busy()
+- cmd_prepare()
+- cmd_destroy()
+
 ## backup/backup.sh
 - path_within()
 - log()
@@ -409,6 +419,8 @@
 - readable_path()
 - write_status()
 - read_status()
+- staging_state()
+- prepare_staging_dir()
 - _cred_file_mode_ok()
 - _haven_cache_dir_writable()
 - _haven_cache_offender()
@@ -1061,13 +1073,14 @@
 - def mount_root(path)
 - def open_directory(path)
 - def get_policy(path)
+- def policy_of_fd(fd)
 - def policy_v2(identifier)
 - def key_specifier(identifier)
 - def filesystem_ioctl(path, request, buffer, action)
 - def add_key(mount, key)
 - def key_status(identifier, mount)
 - def key_present(identifier, mount)
-- def remove_key(identifier, mount)
+- def remove_key(identifier, mount, allow_busy)
 - def set_policy(path, identifier)
 - def require_root_directory(path, empty)
 - def create(persona, path)
@@ -1083,6 +1096,19 @@
 - def crypto_erase(label, persona, path, key_file)
 - def erase(persona, path)
 - def erase_archive(name, path)
+- def record_owner()
+- def check_staging_path(path)
+- def open_staging_parent(parent)
+- def open_staging(pfd, name)
+- def parse_staging_record(data)
+- def read_staging_record(record_path)
+- def publish_staging_record(record_path, identifier, gid)
+- def remove_staging_record(record_path)
+- def backup_account()
+- def staging_create(path, record_path)
+- def staging_state(path, record_path)
+- def staging_status(path, record_path)
+- def staging_destroy(path, record_path, sleep)
 - def main(argv)
 
 ## scripts/persona-reconcile.sh
@@ -1312,6 +1338,10 @@
 
 ## scripts/test-backup-mode-timers.sh
 
+## scripts/test-backup-staging-fscrypt.sh
+
+## scripts/test-backup-staging.sh
+
 ## scripts/test-backup-system-units.sh
 
 ## scripts/test-backup.sh
@@ -1418,6 +1448,8 @@
 - class Store(TestCase)
 - class UnprivilegedCaller(TestCase)
 - class CryptoErase(TestCase)
+- class FakeKernel()
+- class BackupStaging(TestCase)
 
 ## scripts/test-persona-launcher.sh
 

@@ -75,8 +75,9 @@ CHECKTIMER="${UNITS}/haven-backup-check.timer"
 FORGET="${UNITS}/haven-backup-forget.service"
 RT="${UNITS}/haven-backup-restore-test.service"
 RTTIMER="${UNITS}/haven-backup-restore-test.timer"
+CLEAN="${UNITS}/haven-backup-cleanup.service"
 
-for f in "$CAP" "$UP" "$CTIMER" "$CHECK" "$CHECKTIMER" "$FORGET" "$RT" "$RTTIMER"; do
+for f in "$CAP" "$UP" "$CTIMER" "$CHECK" "$CHECKTIMER" "$FORGET" "$RT" "$RTTIMER" "$CLEAN"; do
   [[ -f "$f" ]] || { bad "missing unit file ${f}"; }
 done
 if (( FAIL > 0 )); then
@@ -107,13 +108,21 @@ has_line "$CAP" 'Environment=HAVEN_ENV_FILE=/etc/haven/haven.env' "capture reads
 has_line "$CAP" 'Environment=HAVEN_BACKUP_MODE=system'    "capture selects system mode"
 has_line "$CAP" 'Environment=BACKUP_CONTAINER_CONTROL=external' "capture treats container control as external"
 has_line "$CAP" 'ExecStartPre=+/opt/haven/backup/backup-containers.sh host-info' "capture collects host info first"
-has_line "$CAP" 'ExecStartPre=+/opt/haven/backup/backup-containers.sh pause'     "capture pauses containers second"
+has_line "$CAP" 'ExecStartPre=+/opt/haven/backup/backup-staging.sh prepare'      "capture prepares encrypted staging second, before any pause (#561)"
+has_line "$CAP" 'ExecStartPre=+/opt/haven/backup/backup-containers.sh pause'     "capture pauses containers third"
 has_line "$CAP" 'ExecStart=/opt/haven/backup/backup.sh --stage-only'             "capture runs the stage-only phase"
 has_line "$CAP" 'ExecStopPost=+/opt/haven/backup/backup-containers.sh unpause'   "capture unpauses on exit"
 has_line "$CAP" 'InaccessiblePaths=-/etc/credstore/haven-backup' "capture cannot open backup credentials with its read capability"
 has_line "$CAP" 'InaccessiblePaths=-/run/credentials/haven-backup-upload.service' "capture cannot access upload credentials"
 has_line "$CAP" 'SuccessExitStatus=3'                "capture treats exit 3 as success"
 hasnt_regex "$CAP" '^Restart='                       "capture has NO Restart= (never loops)"
+# Pin the order: host-info, then staging prepare, then pause (a refusal must not pause anything).
+if [[ "$(grep -E '^ExecStartPre=' "$CAP" | sed 's/.*\///')" == $'backup-containers.sh host-info\nbackup-staging.sh prepare\nbackup-containers.sh pause' ]]; then
+  ok "capture ExecStartPre order is host-info, staging prepare, pause"
+else
+  bad "capture ExecStartPre order must be host-info, staging prepare, pause"
+fi
+has_line "$CAP" 'OnFailure=haven-backup-cleanup.service' "a failed capture is crypto-erased by the cleanup unit (#561)"
 # The upload unit is started by the capture's OnSuccess.
 if grep -Fxq -- 'OnSuccess=haven-backup-upload.service' "$CAP"; then
   ok "capture starts the upload unit on success"
@@ -147,6 +156,69 @@ has_line "$UP" 'RestartPreventExitStatus=3'          "upload never retries an in
 # Staging read-only except its own removal: strict filesystem plus ONE write path.
 has_line "$UP" 'ReadWritePaths=-/var/lib/haven-backup' "upload may only write the staging root (to remove it)"
 hasnt_regex "$UP" '^(AmbientCapabilities|CapabilityBoundingSet)=[^ ]' "upload grants no capability"
+
+# The upload unit hands the staged copy to the cleanup unit after success and after
+# a final failure only (OnFailure= does not fire between its own bounded retries).
+has_line "$UP" 'OnSuccess=haven-backup-cleanup.service' "upload hands the staged copy to the cleanup unit on success (#561)"
+has_line "$UP" 'OnFailure=haven-backup-cleanup.service' "upload hands the staged copy to the cleanup unit on final failure (#561)"
+has_line "$UP" 'Restart=on-failure'                     "upload still retries itself; cleanup waits for the final result"
+
+# ---------------------------------------------------------------------------
+# cleanup unit (#561, ADR-0011 amendment): the ONLY privileged backup unit. It
+# crypto-erases the staging directory. The privilege split of the capture and
+# upload units must be exactly what it was: no unit but this one gains a
+# capability, and none gains a credential.
+# ---------------------------------------------------------------------------
+echo "== cleanup unit =="
+has_line "$CLEAN" 'Type=oneshot'                      "cleanup is Type=oneshot"
+has_line "$CLEAN" 'User=root'                         "cleanup runs as root (key removal for all users)"
+has_line "$CLEAN" 'ExecStart=/opt/haven/backup/backup-staging.sh destroy' "cleanup runs the fixed destroy verb"
+has_line "$CLEAN" 'CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH' "cleanup holds exactly the three capabilities it needs"
+has_line "$CLEAN" 'AmbientCapabilities='              "cleanup has no ambient capability"
+has_line "$CLEAN" 'NoNewPrivileges=yes'               "cleanup sets NoNewPrivileges=yes"
+has_line "$CLEAN" 'PrivateNetwork=yes'                "cleanup has no network"
+has_line "$CLEAN" 'RestrictAddressFamilies=AF_UNIX'   "cleanup can use only local sockets"
+has_line "$CLEAN" 'ProtectSystem=strict'              "cleanup protects system"
+has_line "$CLEAN" 'ProtectHome=yes'                   "cleanup protects home"
+has_line "$CLEAN" 'PrivateTmp=yes'                    "cleanup has a private tmp"
+has_line "$CLEAN" 'ReadWritePaths=-/var/lib/haven-backup'        "cleanup may write the staging root"
+has_line "$CLEAN" 'ReadWritePaths=-/run/haven-backup-control'    "cleanup may write the control record"
+has_line "$CLEAN" 'InaccessiblePaths=-/etc/credstore/haven-backup' "cleanup cannot open backup credentials"
+has_line "$CLEAN" 'InaccessiblePaths=-/etc/haven/persona-keys'   "cleanup cannot open the persona key store"
+has_line "$CLEAN" 'InaccessiblePaths=-/run/docker.sock'          "cleanup cannot reach /run/docker.sock"
+hasnt_regex "$CLEAN" '^(LoadCredential|SetCredential|EnvironmentFile|Restart|OnFailure|OnSuccess)=' "cleanup has no credential, no retry and no chain"
+hasnt_regex "$CLEAN" '^CapabilityBoundingSet=.*CAP_(NET|SYS_(PTRACE|MODULE|RAWIO|BOOT)|SETUID|SETGID|CHOWN|FOWNER)' "cleanup holds no other capability"
+if [[ ! -e "${UNITS}/haven-backup-cleanup.timer" ]]; then ok "cleanup has no timer: only upload and capture results start it"; else bad "cleanup must have no timer"; fi
+# Unchanged privilege split: the capture and upload units gain no capability and
+# no credential from this change, and cannot reach the cleanup's key store.
+hasnt_regex "$CAP" '^(LoadCredential|SetCredential)='             "capture still holds no credential (#561)"
+hasnt_regex "$CAP" 'CAP_SYS_ADMIN|CAP_DAC_OVERRIDE'               "capture does not gain the cleanup capabilities (#561)"
+hasnt_regex "$UP"  'CAP_SYS_ADMIN|CAP_DAC_OVERRIDE|CAP_DAC_READ_SEARCH' "upload does not gain a capability (#561)"
+hasnt_regex "$UP"  '^AmbientCapabilities='                        "upload still has no ambient capability (#561)"
+hasnt_regex "$CLEAN" 'credstore/haven-backup/(r2.env|repo-password)' "cleanup never names the backup credentials"
+# install.sh and uninstall.sh list every system unit file in backup/system/.
+installed_units() { # file -> unit names in its SYSTEM_UNITS array
+  sed -n '/^SYSTEM_UNITS=(/,/^)/p' "$1" | grep -oE 'haven-backup[a-z-]*\.(service|timer)'
+}
+for list_file in "${REPO}/install.sh" "${REPO}/scripts/uninstall.sh"; do
+  missing_units=""
+  for unit_path in "${UNITS}"/*.service "${UNITS}"/*.timer; do
+    unit_name="$(basename -- "$unit_path")"
+    grep -qx -- "$unit_name" <<< "$(installed_units "$list_file")" || missing_units+=" ${unit_name}"
+  done
+  if [[ -z "$missing_units" ]]; then
+    ok "$(basename -- "$list_file") lists every backup system unit, including the cleanup unit"
+  else
+    bad "$(basename -- "$list_file") does not list:${missing_units}"
+  fi
+done
+# shellcheck disable=SC2016 # The patterns are literal install.sh source text.
+if grep -qE 'install -m 0644 "\$source_file"' "${REPO}/install.sh" &&
+   grep -qF 'source_file="${APP_DIR}/backup/system/${unit}"' "${REPO}/install.sh"; then
+  ok "install.sh installs each listed unit from backup/system/"
+else
+  bad "install.sh must install each listed unit from backup/system/"
+fi
 
 # ---------------------------------------------------------------------------
 # forget unit (#507): started on demand by the admin agent, which never reads the
@@ -755,7 +827,7 @@ else
   # 1. The real verify on a host with no /opt/haven must exit 0 (it skips).
   #    Run it over every unit, not just the capture unit.
   REAL_OK=1
-  for u in "$CAP" "$UP" "$CHECK"; do
+  for u in "$CAP" "$UP" "$CHECK" "$CLEAN"; do
     run_verify "$u" || REAL_OK=0
   done
   if (( REAL_OK )); then ok "real systemd-analyze verify passes on a host without /opt/haven"; else bad "real systemd-analyze verify did not pass"; fi

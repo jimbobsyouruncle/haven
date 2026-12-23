@@ -1,0 +1,80 @@
+# ---------------------------------------------------------------------------
+# FILE: backup/system/haven-backup-cleanup.service
+# PURPOSE (plain English):
+#   Crypto-erases the backup staging directory (#561, ADR-0011 amendment
+#   2026-12-22). The capture stages a plaintext copy of unlocked personas in an
+#   fscrypt directory under a throwaway key that exists only in kernel memory.
+#   This unit removes that key for all users, deletes the tree and confirms the
+#   key is gone, so no readable copy outlives the backup, even on flash.
+#
+#   It is started by systemd, never by a timer or an account:
+#     * after the upload unit succeeds (OnSuccess= there, including an
+#       incomplete capture, which is a success exit status);
+#     * after the upload unit finally fails (OnFailure= there, which fires only
+#       when the unit's own bounded retries are used up, not between them);
+#     * after a failed capture (OnFailure= on the capture unit).
+#   backup-staging.sh destroy does nothing while a capture or an upload is
+#   active or waiting to restart, so the staged data survives the upload unit's
+#   retries and a newer run is never touched. It destroys only the key recorded
+#   in the root-owned /run/haven-backup-control, never one read from the
+#   directory, which haven-backup can write.
+#
+#   THE ONLY PRIVILEGED UNIT OF THE BACKUP; THE CAPTURE AND UPLOAD UNITS GAIN
+#   NOTHING. It runs as root with just the capabilities it needs and no network
+#   and no credentials:
+#     * CAP_SYS_ADMIN        -- FS_IOC_REMOVE_ENCRYPTION_KEY_ALL_USERS
+#     * CAP_DAC_OVERRIDE and
+#       CAP_DAC_READ_SEARCH  -- delete a tree owned by haven-backup (mode 0700)
+#   The RuntimeDirectory is not used: the record lives in /run/haven-backup-control.
+#
+#   NOT retried (no Restart=): a deferred or failed cleanup is retried by the
+#   next capture, which clears any leftover first, and doctor warns about one.
+#
+# INSTALLED BY: install.sh in system mode (SYSTEM_UNITS), with the other system
+#   backup units. See backup/README.md, "Encrypted staging".
+# ---------------------------------------------------------------------------
+[Unit]
+Description=haven backup staging cleanup (crypto-erase the throwaway key and delete the staged copy)
+Documentation=file:///opt/haven/backup/README.md
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/opt/haven/backup/backup-staging.sh destroy
+Environment=HAVEN_ENV_FILE=/etc/haven/haven.env
+Environment=HAVEN_BACKUP_MODE=system
+Environment=HAVEN_WORK_DIR=/var/lib/haven-backup
+
+TimeoutStartSec=30min
+
+# --- Hardening: root, but only what the cleanup needs ------------------------
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+AmbientCapabilities=
+NoNewPrivileges=yes
+# No network and no credentials: nothing here can reach R2.
+PrivateNetwork=yes
+InaccessiblePaths=-/etc/credstore/haven-backup
+InaccessiblePaths=-/run/credentials
+InaccessiblePaths=-/run/docker.sock
+InaccessiblePaths=-/var/run/docker.sock
+# Strict filesystem, with the staging root and the control directory the only
+# writable places. The staged key is never stored, so nothing under /etc/haven
+# (above all /etc/haven/persona-keys) is needed or readable.
+ProtectSystem=strict
+ReadWritePaths=-/var/lib/haven-backup
+ReadWritePaths=-/run/haven-backup-control
+InaccessiblePaths=-/etc/haven/persona-keys
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+# systemctl show (the active-unit check) needs only the local Unix socket.
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

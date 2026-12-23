@@ -8,6 +8,7 @@ import importlib.util
 import io
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -282,13 +283,14 @@ class UnprivilegedCaller(unittest.TestCase):
         calls = [['create', 'alpha', self.data], ['unlock', self.tmp], ['device'],
                  ['discard', 'alpha', self.data], ['archive', 'alpha', 'alpha-20201220T101010Z'],
                  ['restore', 'alpha', 'alpha-20201220T101010Z'], ['erase', 'alpha', self.data],
-                 ['erase-archive', 'alpha-20201220T101010Z', self.data], [], ['bogus']]
+                 ['erase-archive', 'alpha-20201220T101010Z', self.data], [], ['bogus'],
+                 ['staging-create', self.data, self.tmp], ['staging-destroy', self.data, self.tmp]]
         for argv in calls:
             with self.subTest(argv=argv), \
                     mock.patch.object(keys.os, 'geteuid', return_value=1000), \
                     self.assertRaisesRegex(keys.KeyError_, 'Run as root'):
                 keys.main(argv)
-        self.assertEqual(keys.UNPRIVILEGED, {'status'})
+        self.assertEqual(keys.UNPRIVILEGED, {'status', 'staging-status'})
 
 
 class CryptoErase(unittest.TestCase):
@@ -510,6 +512,338 @@ class CryptoErase(unittest.TestCase):
         self.assertFalse(os.path.lexists(os.path.join(archive, 'alpha_data')))
         self.assertTrue(os.path.isdir(archive))
         self.assertEqual(state['removed'], 1)
+
+
+class FakeKernel:
+    """Stands in for the fscrypt ioctls so the staging logic runs without root."""
+
+    def __init__(self):
+        self.present = {}      # key identifier -> removal calls still reporting busy
+        self.policies = {}     # directory inode -> key identifier
+        self.removals = []
+        self.busy = 0          # removals that report FILES_BUSY before one succeeds
+        self.fail_at = None
+        self.key_object = None
+
+    def maybe_fail(self, step):
+        if self.fail_at == step:
+            raise keys.KeyError_(f'injected failure at {step}')
+
+    def add_key(self, target, key):
+        self.maybe_fail('add')
+        self.key_object = key
+        identifier = __import__('hashlib').sha256(bytes(key)).hexdigest()[:32]
+        self.present[identifier] = 'present'
+        return identifier
+
+    def set_policy(self, target, identifier):
+        self.maybe_fail('policy')
+        self.policies[os.fstat(target).st_ino] = identifier
+
+    def policy_of_fd(self, fd):
+        return self.policies.get(os.fstat(fd).st_ino)
+
+    def key_status(self, identifier, target):
+        return {'present': keys.KEY_STATUS_PRESENT, 'busy': 3}.get(
+            self.present.get(identifier), keys.KEY_STATUS_ABSENT)
+
+    def key_present(self, identifier, target):
+        self.maybe_fail('present')
+        return self.key_status(identifier, target) == keys.KEY_STATUS_PRESENT
+
+    def remove_key(self, identifier, target, allow_busy=False):
+        self.removals.append(identifier)
+        if self.busy > 0:
+            self.busy -= 1
+            self.present[identifier] = 'busy'
+            return True
+        self.present.pop(identifier, None)
+        return False
+
+
+class BackupStaging(unittest.TestCase):
+    """staging-create, -status and -destroy (#561) against a fake kernel."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.work = os.path.join(self.tmp, 'work')
+        self.control = os.path.join(self.tmp, 'control')
+        os.mkdir(self.work, 0o700)
+        os.mkdir(self.control, 0o750)
+        self.staging = os.path.join(self.work, '.backup-staging')
+        self.record = os.path.join(self.control, 'staging')
+        self.outside = os.path.join(self.tmp, 'outside')
+        os.mkdir(self.outside)
+        with open(os.path.join(self.outside, 'keep'), 'w') as handle:
+            handle.write('precious')
+        self.kernel = FakeKernel()
+        env = mock.patch.dict(os.environ, {keys.TEST_FLAG: '1'})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ('add_key', 'set_policy', 'policy_of_fd', 'key_status', 'key_present', 'remove_key'):
+            patch = mock.patch.object(keys, name, getattr(self.kernel, name))
+            patch.start()
+            self.addCleanup(patch.stop)
+        # A removed directory loses its policy; a new one may reuse its inode number.
+        real_remove_tree = keys.remove_tree
+
+        def remove_tree(*args):
+            try:
+                return real_remove_tree(*args)
+            finally:
+                self.kernel.policies.clear()
+
+        patch = mock.patch.object(keys, 'remove_tree', remove_tree)
+        patch.start()
+        self.addCleanup(patch.stop)
+        for patch in (mock.patch.object(keys, 'backup_account', lambda: (os.getuid(), os.getgid())),
+                      mock.patch.object(keys.os, 'fchown', lambda *a: None)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def create(self):
+        self.kernel.policies.clear()   # the directory is new, whatever inode it gets
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            keys.staging_create(self.staging, self.record)
+        return out.getvalue()
+
+    def recorded_text(self):
+        with open(self.record) as handle:
+            return handle.read()
+
+    def recorded_id(self):
+        return self.recorded_text().split()[2]
+
+    def destroy(self, *args, **kwargs):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return keys.staging_destroy(self.staging, self.record, *args, **kwargs)
+
+    def state(self):
+        return keys.staging_state(self.staging, self.record)
+
+    def tree(self, *names):
+        os.makedirs(os.path.join(self.staging, *names[:-1]), exist_ok=True)
+        with open(os.path.join(self.staging, *names), 'w') as handle:
+            handle.write('plaintext')
+
+    def assert_nothing_left(self):
+        self.assertFalse(os.path.lexists(self.staging))
+        self.assertFalse(os.path.lexists(self.record))
+        self.assertFalse(os.path.lexists(os.path.join(self.control, '.staging.new')))
+        self.assertEqual(self.kernel.present, {})
+
+    def test_create_makes_an_encrypted_directory_and_records_only_the_identifier(self):
+        out = self.create()
+        self.assertEqual(out, 'staging=encrypted\n')
+        info = os.lstat(self.staging)
+        self.assertEqual((stat.S_IMODE(info.st_mode), os.listdir(self.staging)), (0o700, []))
+        identifier = self.kernel.policies[info.st_ino]
+        self.assertEqual(self.recorded_text(), f'haven-backup-staging v1 {identifier}\n')
+        self.assertEqual(stat.S_IMODE(os.lstat(self.record).st_mode), 0o640)
+        self.assertEqual(self.state(), 'encrypted')
+        # The key bytes were wiped after use and appear nowhere on disk or in the output.
+        key_object = self.kernel.key_object
+        self.assertEqual(bytes(key_object), bytes(len(key_object)))
+        self.assertNotIn(identifier, out)
+
+    def test_each_run_gets_a_new_key(self):
+        self.create()
+        first = self.recorded_text()
+        self.destroy()
+        self.create()
+        self.assertNotEqual(self.recorded_text(), first)
+
+    def test_failed_create_undoes_every_step(self):
+        for step in ('add', 'policy', 'present'):
+            with self.subTest(step=step):
+                self.kernel.fail_at = step
+                with self.assertRaises(keys.KeyError_), contextlib.redirect_stdout(io.StringIO()):
+                    keys.staging_create(self.staging, self.record)
+                self.assert_nothing_left()
+        # A failed policy verification and a failed record write are undone too.
+        self.kernel.fail_at = None
+        with mock.patch.object(keys, 'policy_of_fd', lambda fd: None), \
+                self.assertRaises(keys.KeyError_):
+            keys.staging_create(self.staging, self.record)
+        self.assert_nothing_left()
+        with mock.patch.object(keys, 'publish_staging_record',
+                               side_effect=keys.KeyError_('record')), \
+                self.assertRaises(keys.KeyError_):
+            keys.staging_create(self.staging, self.record)
+        self.assert_nothing_left()
+        self.assertTrue(self.kernel.removals)
+
+    def test_a_symlink_already_at_the_staging_path_is_refused_and_not_followed(self):
+        os.symlink(self.outside, self.staging)
+        with self.assertRaises(keys.KeyError_):
+            keys.staging_create(self.staging, self.record)
+        self.assertEqual(os.readlink(self.staging), self.outside)
+        self.assertEqual(os.listdir(self.outside), ['keep'])
+        self.assertEqual(self.kernel.present, {})
+
+    def test_a_path_swapped_for_a_symlink_during_create_is_not_followed(self):
+        real_mkdir = os.mkdir
+
+        def swap(path, mode=0o777, *, dir_fd=None):
+            real_mkdir(path, mode, dir_fd=dir_fd)
+            os.rmdir(path, dir_fd=dir_fd)
+            os.symlink(self.outside, path, dir_fd=dir_fd)
+
+        with mock.patch.object(keys.os, 'mkdir', swap), self.assertRaises(keys.KeyError_):
+            keys.staging_create(self.staging, self.record)
+        self.assertEqual(os.listdir(self.outside), ['keep'])
+        self.assertEqual(self.kernel.present, {})
+        self.assertFalse(os.path.lexists(self.record))
+
+    def test_an_unsafe_path_is_refused(self):
+        os.symlink(self.work, os.path.join(self.tmp, 'link'))
+        for path in ('.backup-staging', os.path.join(self.work, 'other'),
+                     os.path.join(self.tmp, 'link', '.backup-staging'),
+                     os.path.join(self.work, '..', 'work', '.backup-staging')):
+            with self.subTest(path=path), self.assertRaises(keys.KeyError_):
+                keys.staging_create(path, self.record)
+        self.assertEqual(os.listdir(self.work), [])
+
+    def test_status_words(self):
+        self.assertEqual(self.state(), 'absent')
+        os.mkdir(self.staging, 0o700)
+        self.assertEqual(self.state(), 'unencrypted')
+        os.rmdir(self.staging)
+        self.create()
+        self.assertEqual(self.state(), 'encrypted')
+        identifier = self.recorded_id()
+        # The policy does not match the record: someone else's key, not ours.
+        with open(self.record, 'w') as handle:
+            handle.write(f'haven-backup-staging v1 {"f" * 32}\n')
+        self.assertEqual(self.state(), 'unverified')
+        os.unlink(self.record)
+        self.assertEqual(self.state(), 'unverified')
+        with open(self.record, 'w') as handle:
+            handle.write(f'haven-backup-staging v1 {identifier}\n')
+        os.chmod(self.record, 0o640)
+        self.assertEqual(self.state(), 'encrypted')
+        # Key gone (reboot, remount): locked, never "encrypted".
+        self.kernel.present.clear()
+        self.assertEqual(self.state(), 'locked')
+
+    def test_status_refuses_a_symlinked_or_foreign_path(self):
+        os.symlink(self.outside, self.staging)
+        self.assertEqual(self.state(), 'unverified')
+        os.unlink(self.staging)
+        os.mkdir(self.staging, 0o700)
+        with mock.patch.object(keys.os, 'geteuid', return_value=os.geteuid() + 1):
+            self.assertEqual(self.state(), 'unverified')
+
+    def test_status_command_exit_codes(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(keys.staging_status(self.staging, self.record), 0)
+            os.mkdir(self.staging, 0o700)
+            self.kernel.policies[os.lstat(self.staging).st_ino] = 'a' * 32
+            self.assertEqual(keys.staging_status(self.staging, self.record), 3)
+        self.assertEqual(out.getvalue(), 'absent\nlocked\n')
+
+    def test_destroy_removes_the_recorded_key_and_the_tree(self):
+        self.create()
+        identifier = self.recorded_id()
+        self.tree('files', 'personas', 'alpha', 'secret')
+        os.symlink(self.outside, os.path.join(self.staging, 'files', 'link'))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            keys.staging_destroy(self.staging, self.record)
+        self.assertEqual(out.getvalue(), 'staging=destroyed\n')
+        self.assertEqual(self.kernel.removals, [identifier])
+        self.assert_nothing_left()
+        self.assertEqual(os.listdir(self.outside), ['keep'])
+
+    def test_destroy_never_takes_a_key_from_the_directory(self):
+        self.create()
+        recorded = self.recorded_id()
+        other = 'e' * 32
+        self.kernel.present[other] = 'present'
+        # The directory now claims another key (swapped by the capture account).
+        self.kernel.policies[os.lstat(self.staging).st_ino] = other
+        self.destroy()
+        self.assertEqual(self.kernel.removals, [recorded])
+        self.assertEqual(self.kernel.present, {other: 'present'})
+
+    def test_destroy_without_a_record_deletes_the_tree_and_removes_no_key(self):
+        os.mkdir(self.staging, 0o700)
+        self.tree('leftover')
+        self.kernel.present['d' * 32] = 'present'
+        self.destroy()
+        self.assertFalse(os.path.lexists(self.staging))
+        self.assertEqual(self.kernel.removals, [])
+        self.assertEqual(list(self.kernel.present), ['d' * 32])
+
+    def test_destroy_is_repeatable_and_survives_a_missing_directory(self):
+        self.destroy()
+        self.create()
+        os.rmdir(self.staging)
+        self.destroy()
+        self.destroy()
+        self.assert_nothing_left()
+
+    def test_destroy_of_a_symlink_unlinks_it_and_leaves_the_target(self):
+        os.symlink(self.outside, self.staging)
+        self.destroy()
+        self.assertFalse(os.path.lexists(self.staging))
+        self.assertEqual(os.listdir(self.outside), ['keep'])
+
+    def test_busy_files_are_retried_after_the_delete(self):
+        self.create()
+        self.tree('busy')
+        self.kernel.busy = 2
+        sleeps = []
+        self.destroy(sleep=sleeps.append)
+        self.assert_nothing_left()
+        self.assertEqual(len(self.kernel.removals), 3)
+        self.assertEqual(sleeps, [1])
+
+    def test_a_key_that_stays_busy_fails_and_keeps_the_record_for_the_next_run(self):
+        self.create()
+        self.kernel.busy = 99
+        with self.assertRaisesRegex(keys.KeyError_, 'still in use'):
+            self.destroy(sleep=lambda seconds: None)
+        self.assertFalse(os.path.lexists(self.staging))
+        self.assertTrue(os.path.exists(self.record))
+        self.kernel.busy = 0
+        self.destroy()
+        self.assert_nothing_left()
+
+    def test_a_tree_that_cannot_be_removed_still_drops_the_key(self):
+        self.create()
+        with mock.patch.object(keys, 'remove_tree', side_effect=keys.KeyError_('crosses a mount point')), \
+                self.assertRaisesRegex(keys.KeyError_, 'not fully removed'):
+            self.destroy()
+        self.assertEqual(self.kernel.present, {})
+        self.assertTrue(os.path.isdir(self.staging))
+
+    def test_an_unsafe_or_malformed_record_touches_nothing(self):
+        os.mkdir(self.staging, 0o700)
+        self.tree('keepme')
+        for content in (b'', b'haven-backup-staging v1 zz\n', b'x' * 5000):
+            with self.subTest(content=content[:10]):
+                with open(self.record, 'wb') as handle:
+                    handle.write(content)
+                with self.assertRaises(keys.KeyError_):
+                    self.destroy()
+                self.assertTrue(os.path.exists(os.path.join(self.staging, 'keepme')))
+        os.unlink(self.record)
+        os.symlink(os.path.join(self.outside, 'keep'), self.record)
+        with self.assertRaises(keys.KeyError_):
+            self.destroy()
+        self.assertTrue(os.path.exists(os.path.join(self.staging, 'keepme')))
+
+    def test_a_record_only_root_may_own_is_required_without_the_test_flag(self):
+        self.create()
+        with mock.patch.dict(os.environ, {keys.TEST_FLAG: ''}):
+            if os.geteuid() != 0:
+                self.assertEqual(self.state(), 'unverified')
+                with self.assertRaisesRegex(keys.KeyError_, 'Unsafe'):
+                    keys.read_staging_record(self.record)
 
 
 if __name__ == '__main__':

@@ -274,4 +274,7 @@ keys erase-archive "$stamp" "$data/persona-archive/$stamp/epsilon_data" >/dev/nu
 [[ "$(raw_key_status "$id_epsilon" "$data")" == Absent ]]
 reject 'archive name' keys erase-archive epsilon "$data/epsilon_data"
 
+# Encrypted backup staging (#561): its own scratch images, same root requirement.
+bash "$scripts/test-backup-staging-fscrypt.sh"
+
 printf 'Persona encryption fixtures passed.\n'

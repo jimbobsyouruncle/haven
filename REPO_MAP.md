@@ -72,6 +72,7 @@
 - backup/README.md - backup/ — Encrypted Offsite Backups
 - backup/backup-containers.sh - FILE: backup/backup-containers.sh
 - backup/backup-forget-persona.sh - FILE: backup/backup-forget-persona.sh
+- backup/backup-staging.sh - FILE: backup/backup-staging.sh
 - backup/backup.sh - FILE: backup/backup.sh
 - backup/haven-backup.service
 - backup/haven-backup.timer
@@ -84,6 +85,7 @@
 - backup/system/haven-backup-capture.timer
 - backup/system/haven-backup-check.service
 - backup/system/haven-backup-check.timer
+- backup/system/haven-backup-cleanup.service
 - backup/system/haven-backup-forget.service
 - backup/system/haven-backup-restore-test.service
 - backup/system/haven-backup-restore-test.timer
@@ -277,6 +279,8 @@
 - scripts/test-b77-port80-dynamic.sh - B77 dynamic proof: with TLS on, port 80 is redirect-only.
 - scripts/test-backup-containers.sh - FILE: scripts/test-backup-containers.sh
 - scripts/test-backup-mode-timers.sh - FILE: scripts/test-backup-mode-timers.sh
+- scripts/test-backup-staging-fscrypt.sh - shellcheck disable=SC2016 # Single quotes keep arguments for the child shells.
+- scripts/test-backup-staging.sh - FILE: scripts/test-backup-staging.sh
 - scripts/test-backup-system-units.sh - FILE: scripts/test-backup-system-units.sh
 - scripts/test-backup.sh - shellcheck disable=SC2317,SC2329 # helpers and the EXIT trap are called indirectly
 - scripts/test-bootstrap.sh - FILE: scripts/test-bootstrap.sh

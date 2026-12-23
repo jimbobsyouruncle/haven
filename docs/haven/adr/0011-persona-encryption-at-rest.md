@@ -435,3 +435,65 @@ and [#504](https://github.com/jimbobsyouruncle/haven/issues/504).
 | Deployed | On Jarvis, with the owner host steps done on 2026-12-21: `tune2fs -O encrypt` online then reboot (route B), the Pi 5 OTP device key programmed (irreversible, done once), and the marker `/etc/haven/persona-encryption` created from the console. All existing personas were migrated to encrypted and their plaintext copies removed. |
 | Verified | The owner ran the real-kernel fscrypt fixtures on Jarvis's Pi 5 kernel on 2026-12-21 (16384-byte pages, 4096-byte blocks; provisioning, unlock and lock, ciphertext without the key, migration and resume, crypto-erase, busy refusal) and they passed. A new persona created with the marker present was encrypted and unlocked at boot after a reboot (2026-12-21). Backups are complete again: the 2026-12-21 13:25 UTC run logged `persona_capture status=complete skipped=none` and `backup_success`. Under `userns-remap` (cutover 2026-12-22, #534) `doctor.sh` reported 99 passed, 0 warnings, 0 failures with "Persona assistant is encrypted and its key is present" and "Swap is zram only", and the assistant persona's Hermes started after the reboot. #504 closed 2026-12-21 after the owner's check of persona creation. |
 | Unproven | The owner accepted CI evidence instead of hardware runs for: an encrypted persona captured by backup, a locked persona making the backup incomplete, and restoring a snapshot under a different OTP key (#389, 2026-12-21). A restore under a different device key has not been run on hardware. A full recovery of a host (new Pi, restored encrypted personas) has not been run. Plaintext written before a persona was migrated may survive in flash (wear levelling); only the key protects data written after. The read-only root and tmpfs for `files` and `hermes` is left to #450. |
+
+## Amendment 2026-12-22 — encrypted backup staging (#561)
+
+Owner request of 2026-12-22: "create a new encrypted location for the backup to
+write to which can be securely crypto deleted after the backup completes unless
+there is a better solution." The text above is kept as written. This amendment
+changes only where the backup capture puts the plaintext view of an unlocked
+persona. *Status: decided on the owner's request; implemented by #561 and not
+deployed or verified until the owner's check on Jarvis.*
+
+**Problem.** "restic backs up the unlocked plaintext view" above meant the
+nightly capture copied every unlocked persona as plaintext to
+`/var/lib/haven-backup/.backup-staging`, which was not encrypted, was removed
+with a plain delete, and was left on disk if the upload failed. On flash that
+plaintext can outlive the persona, which defeats the crypto-erase above.
+
+**Decision.**
+
+- **Staging is an fscrypt v2 directory with a new key for every run.** The
+  policy is the one used for personas. A root step creates the empty directory,
+  generates 64 random bytes, adds them to the kernel keyring, sets the policy,
+  verifies it, and hands the directory to `haven-backup` (mode 0700).
+- **The staging key is never stored.** It is not written to a file, wrapped,
+  logged, passed in an argument or the environment, or derived from the OTP key.
+  It exists only in the memory of the creating process, which zeroes its buffer,
+  and then in kernel memory. A reboot therefore makes any leftover staging
+  unreadable. Only the key's public identifier is recorded, in the root-owned
+  `/run/haven-backup-control` (tmpfs).
+- **Destruction removes only the recorded key.** A root unit removes that key for
+  all users, deletes the tree through directory file descriptors (no symlink
+  followed, no mount crossed, because `/var/lib/haven-backup` is writable by
+  `haven-backup`), repeats the removal if files were busy, and confirms the key is
+  absent. It never takes a key identifier from the directory.
+- **When it runs.** After the upload succeeds, after the upload finally fails (not
+  between the upload unit's own retries), and after a failed capture. It does
+  nothing while a capture or upload is active, so it never acts on a newer run. The
+  next capture also clears any leftover first, and refuses to start while an upload
+  is active.
+- **Fail closed.** The capture copies an encrypted persona only when staging
+  is encrypted with the recorded key present. Otherwise that persona is skipped
+  with a fixed reason code, the run is marked incomplete, and everything else is
+  still backed up. An upload refuses a staging directory whose key is absent.
+- **Restore.** A full restore no longer downloads persona trees into the
+  unencrypted restore scratch directory. Restoring one persona uses scratch space
+  inside that persona's own encrypted directory.
+- **Privilege.** One new root unit, `haven-backup-cleanup.service`, holds
+  `CAP_SYS_ADMIN` (key removal for all users), `CAP_DAC_OVERRIDE` and
+  `CAP_DAC_READ_SEARCH` (delete a tree owned by `haven-backup`), no network and no
+  credentials. The capture and upload units gain no capability or credential.
+
+**Alternatives rejected.** tmpfs (the staged copy can exceed the Pi's spare
+memory); streaming straight to restic (breaks the capture and upload privilege
+split and keeps apps paused for the whole upload); a dm-crypt loop file (fixed
+size and new tooling, where Haven already has the fscrypt code).
+
+**Still true.** While the key is present, root and `haven-backup` read the
+staged plaintext, as before. Staging must be on an ext4 filesystem with `encrypt`
+enabled, as `/var/lib/haven` is on Jarvis; without it persona capture is skipped.
+Metadata is not hidden (see above). **Plaintext from backups made before this
+change may survive in flash** (wear levelling) in the old unencrypted staging
+location, and only the key protects data written after it. R2 snapshots are
+unchanged and keep a deleted persona until backup removal or retention expiry.

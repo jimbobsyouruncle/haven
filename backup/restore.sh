@@ -334,8 +334,8 @@ check_persona_reservations() {
     warn "Snapshot has incomplete persona identity reservations. Use a verified record for identity recovery."
   fi
   if [[ -f "$root/MANIFEST.txt" && ! -L "$root/MANIFEST.txt" ]] &&
-     grep -Eq '^persona_skipped[[:space:]]*:[[:space:]]*[a-z][a-z0-9-]*:(locked|unverified)' "$root/MANIFEST.txt"; then
-    warn "Snapshot skipped locked or unverified encrypted personas; their data is not in it (see persona_skipped in MANIFEST.txt)."
+     grep -Eq '^persona_skipped[[:space:]]*:[[:space:]]*[a-z][a-z0-9-]*:(locked|unverified|unstaged)' "$root/MANIFEST.txt"; then
+    warn "Snapshot skipped locked, unverified or unstaged encrypted personas; their data is not in it (see persona_skipped in MANIFEST.txt)."
   fi
 }
 
@@ -527,7 +527,15 @@ fi
 # ---------------------------------------------------------------------------
 log "Downloading snapshot ${SNAPSHOT_ID}..."
 rm -rf "$RESTORE_WORK"; mkdir -p "$RESTORE_WORK"; chmod 700 "$RESTORE_WORK"
-restic restore "$SNAPSHOT_ID" --tag haven --tag hybrid-ai --target "$RESTORE_WORK" || die "Download failed."
+# files/personas is never downloaded: this scratch directory is unencrypted storage
+# and a full restore never uses persona trees (a persona is restored from its
+# snapshot with the steps in README.md, into its own encrypted directory). #561.
+restic restore "$SNAPSHOT_ID" --tag haven --tag hybrid-ai --target "$RESTORE_WORK" \
+  --exclude '/**/files/personas' || die "Download failed."
+if [[ -n "$(find "$RESTORE_WORK" -path '*/files/personas' -print -quit 2>/dev/null)" ]]; then
+  rm -rf -- "$RESTORE_WORK"
+  die "Persona data was downloaded into unencrypted scratch storage; it was removed and the restore stopped."
+fi
 
 # Restored files must belong to the ids this host's containers run as: base + id
 # under userns-remap (ADR-0013), plain ids otherwise.

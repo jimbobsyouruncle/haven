@@ -587,6 +587,84 @@ else
   fail "repository: unexpected restic arguments: $(cat "$RESTIC_ARGS")"
 fi
 
+# --- (12) #561: encrypted backup staging -----------------------------------------
+# A leftover staging directory with no backup unit active, and a plain one on a
+# host with persona encryption on, are warnings (never failures). systemctl and
+# lsattr are stubs: the unit states come from ST_STATE, the directory's flags
+# from ST_FLAGS ("E" = encrypted).
+ST_BIN="$WORK/bin-staging"; mkdir -p "$ST_BIN"
+cat > "$ST_BIN/systemctl" <<'SYSCTL'
+#!/usr/bin/env bash
+case " $* " in
+  *" show "*) [[ -n "${ST_STATE:-}" ]] || exit 1; printf '%s\n' "$ST_STATE"; exit 0 ;;
+  *" is-active "*) exit 0 ;;
+esac
+exit 1
+SYSCTL
+cat > "$ST_BIN/lsattr" <<'LSATTR'
+#!/usr/bin/env bash
+printf '%s %s\n' "${ST_FLAGS:--------------e-------}" "${*: -1}"
+LSATTR
+chmod +x "$ST_BIN/systemctl" "$ST_BIN/lsattr"
+ST_MARKER="$WORK/persona-encryption"
+staging_doctor() { # <tag> <unit state or empty> <flags> <marker yes|no>
+  rm -f "$ST_MARKER"; [[ "$4" == yes ]] && printf 'on\n' > "$ST_MARKER"
+  EXTRA_ENV=("${BOOT_ENV[@]}" "PATH=$ST_BIN:$BIN:$PATH" "ST_STATE=$2" "ST_FLAGS=$3"
+             HAVEN_PERSONA_ENCRYPTION_TEST=1 "HAVEN_PERSONA_ENCRYPTION=$ST_MARKER")
+  run_doctor "$1" "$LOG_CLEAN"; EXTRA_ENV=(HAVEN_FIXTURE=1)
+}
+ENC_FLAGS='--------------E-------'
+rm -rf "$UNIT_STATE/.backup-staging"
+staging_doctor st-none inactive "$ENC_FLAGS" yes
+ST_BASE_WARNED=$WARNED; ST_BASE_FAILED=$FAILED
+if ! grep -q "backup staging directory" "$OUT"; then
+  pass "staging: no staging directory, nothing said"
+else
+  fail "staging: a missing staging directory was reported"
+fi
+mkdir -p "$UNIT_STATE/.backup-staging"
+staging_doctor st-left inactive "$ENC_FLAGS" yes
+if grep -q "A backup staging directory is left over and no backup unit is active" "$OUT" &&
+   [[ "$WARNED" == "$((ST_BASE_WARNED + 1))" && "$FAILED" == "$ST_BASE_FAILED" ]]; then
+  pass "staging: an encrypted leftover with no unit active is one warning"
+else
+  fail "staging: leftover not reported as one warning (warned $WARNED, base $ST_BASE_WARNED)"
+fi
+staging_doctor st-failed failed "$ENC_FLAGS" yes
+if grep -q "left over and no backup unit is active" "$OUT"; then
+  pass "staging: failed units count as not active"
+else
+  fail "staging: failed units were treated as active"
+fi
+for busy in active activating deactivating; do
+  staging_doctor "st-$busy" "$busy" "$ENC_FLAGS" yes
+  if ! grep -q "backup staging directory" "$OUT" && [[ "$WARNED" == "$ST_BASE_WARNED" ]]; then
+    pass "staging: a $busy backup unit is not a leftover (an upload may be retrying)"
+  else
+    fail "staging: a $busy backup unit was reported as a leftover"
+  fi
+done
+staging_doctor st-unknown "" "$ENC_FLAGS" yes
+if ! grep -q "backup staging directory" "$OUT"; then
+  pass "staging: an unreadable unit state is not reported as a leftover"
+else
+  fail "staging: an unreadable unit state was reported as a leftover"
+fi
+staging_doctor st-plain active "" yes
+if grep -q "staging directory is not encrypted although persona encryption is on" "$OUT" &&
+   [[ "$FAILED" == "$ST_BASE_FAILED" ]]; then
+  pass "staging: an unencrypted directory on a host with encryption on is a warning, even mid-run"
+else
+  fail "staging: unencrypted staging on an encrypted host was not a warning"
+fi
+staging_doctor st-plain-off inactive "" no
+if ! grep -q "not encrypted although persona encryption is on" "$OUT" && grep -q "left over and no backup unit" "$OUT"; then
+  pass "staging: without the encryption marker only the leftover is reported"
+else
+  fail "staging: unencrypted staging on a host without encryption was misreported"
+fi
+rm -rf "$UNIT_STATE/.backup-staging"
+
 echo "---"
 if (( FAILURES != 0 )); then
   echo "FAILURES: ${FAILURES}" >&2

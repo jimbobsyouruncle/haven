@@ -512,7 +512,7 @@ cleanup() {
   local rc=$?
   unpause_webui || rc=1
   restart_stopped
-  rm -rf -- "${STAGING_DIR}.qcheck" 2>/dev/null || true
+  rm -rf -- "${STAGING_DIR}.qcheck" "${STAGING_DIR}/.qcheck" 2>/dev/null || true
   if [[ "$RUN_PHASE" == "both" ]] && [[ -d "$STAGING_DIR" ]]; then
     rm -rf "$STAGING_DIR" 2>/dev/null || true
   fi
@@ -621,6 +621,44 @@ read_status() {
   return 0
 }
 
+# --- Encrypted staging (#561, ADR-0011 amendment 2026-12-22) ----------------
+# In system mode the root helper (backup-staging.sh prepare) creates the staging
+# directory as an fscrypt directory under a throwaway key that exists only in
+# kernel memory, and records the key's public identifier in the root-owned
+# control directory. This unprivileged probe prints ONE fixed word:
+#   absent | unencrypted | encrypted | locked | unverified
+# "encrypted" means the policy matches the root record and the key is present.
+STAGING_RECORD="${CONTROL_RUN_DIR}/staging"
+STAGING_ENCRYPTED=0
+staging_state() {
+  local word=""
+  word="$(python3 -IB "$PERSONA_KEYS_TOOL" staging-status "$STAGING_DIR" "$STAGING_RECORD" 2>/dev/null)" || true
+  case "$word" in
+    absent|unencrypted|encrypted|locked|unverified) printf '%s' "$word" ;;
+    *) printf 'unverified' ;;
+  esac
+}
+
+# Reuse the directory the root helper prepared (keeping its policy), emptied.
+# Anything else is replaced by a plain directory, as before; an encrypted
+# persona is then NOT captured (see the persona loop), never written here.
+prepare_staging_dir() {
+  STAGING_ENCRYPTED=0
+  if [[ "$(staging_state)" == encrypted && -d "$STAGING_DIR" && ! -L "$STAGING_DIR" ]]; then
+    find "$STAGING_DIR" -mindepth 1 -delete 2>/dev/null || true
+    if [[ -z "$(find "$STAGING_DIR" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
+      STAGING_ENCRYPTED=1
+    fi
+  fi
+  if (( ! STAGING_ENCRYPTED )); then
+    rm -rf "$STAGING_DIR"
+    mkdir -p "$STAGING_DIR"
+  fi
+  mkdir -p "${STAGING_DIR}/databases" "${STAGING_DIR}/files" "${STAGING_DIR}/env" \
+           "${STAGING_DIR}/host" "${STAGING_DIR}/hermes"
+  chmod 700 "$STAGING_DIR"
+}
+
 # ---------------------------------------------------------------------------
 # STEP 1. Load credentials -- skipped entirely by --stage-only, which must hold
 # no credential and use no network.
@@ -688,6 +726,11 @@ BACKUP_HOST="${RESTIC_HOST:-$(hostname -s)}"
 # (only fixed reason codes, never a discovered name).
 if [[ "$RUN_PHASE" == "upload" ]]; then
   [[ -d "$STAGING_DIR" ]] || die "--upload-only: no staging directory at ${STAGING_DIR}; run --stage-only first."
+  # An encrypted staging directory without its key (a reboot, a remount) holds
+  # only ciphertext. Never upload that.
+  case "$(staging_state)" in
+    locked|unverified) die "--upload-only: the staged copy is encrypted and its key is not present or not verified (reason=staging_locked); nothing was uploaded." ;;
+  esac
   read_status || die "--upload-only: no STATUS file in ${STAGING_DIR}; run --stage-only first."
   if [[ "$STATUS_STATE" == "incomplete" ]]; then
     INCOMPLETE_COUNT=1
@@ -902,10 +945,7 @@ done
 unset _tree_var _tree _tree_label _owner _unreadable
 
 [[ "$MODE" == "dryrun" ]] || log "Capturing application state..."
-rm -rf "$STAGING_DIR"
-mkdir -p "${STAGING_DIR}/databases" "${STAGING_DIR}/files" "${STAGING_DIR}/env" \
-         "${STAGING_DIR}/host" "${STAGING_DIR}/hermes"
-chmod 700 "$STAGING_DIR"
+prepare_staging_dir
 
 # A dry run measures; it never stops the fleet. Guard the pause call site so no
 # docker pause/inspect happens there, and still record a sane CONSISTENCY. In
@@ -1479,7 +1519,7 @@ fi
 # record restores it. The root helper pauses running persona containers.
 local persona_capture=absent persona_list="" persona_consistency=online
 local persona_name persona_uid persona_gid persona_root persona_child persona_owner
-local persona_state persona_state_out persona_skipped=""
+local persona_state persona_state_out persona_skipped="" staging_word staging_gate_marked=0
 if [[ "$identity_capture" == incomplete ]]; then
   persona_capture=incomplete
 elif [[ "$identity_capture" == complete ]]; then
@@ -1509,6 +1549,18 @@ elif [[ "$identity_capture" == complete ]]; then
       case "$persona_state_out" in unencrypted|encrypted) persona_state="$persona_state_out" ;; esac
     elif [[ "$persona_state_out" == locked ]]; then
       persona_state=locked
+    fi
+    # An encrypted persona is copied only into encrypted staging whose key is
+    # present now. Never to plain staging (#561); the reason is a fixed word.
+    if [[ "$persona_state" == encrypted ]]; then
+      staging_word="$(staging_state)"
+      if [[ "$staging_word" != encrypted ]]; then
+        persona_state=unstaged
+        if (( ! staging_gate_marked )); then
+          staging_gate_marked=1
+          mark_incomplete "persona_staging_${staging_word}"
+        fi
+      fi
     fi
     if [[ "$persona_state" != unencrypted && "$persona_state" != encrypted ]]; then
       persona_capture=incomplete
@@ -1546,7 +1598,7 @@ fi
 # so the staged WAL is left as captured. A failure under a projects/ tree is an
 # event only: a user project may hold a deliberately broken fixture.
 check_staged_databases() {
-  local root f head16 rel sfx qdir="${STAGING_DIR}.qcheck" res
+  local root f head16 rel sfx qdir="${STAGING_DIR}/.qcheck" res
   local checked=0 bad=0 bad_projects=0 unverifiable=0
   [[ "$MODE" != dryrun ]] || return 0
   for root in "$STAGING_DIR/files/personas" "$STAGING_DIR/files/canvas_data"; do
@@ -1870,7 +1922,7 @@ stack_env          : ${stack_env_state}
 canvas_capture     : ${canvas_state}
 canvas_owner       : $( [[ "$canvas_state" == complete ]] && printf '%s' "$canvas_ids" || printf '%s' n/a )
 persona_capture    : ${persona_capture} (${persona_list:-none}; ${persona_consistency})
-persona_skipped    : ${persona_skipped:-none} (locked or unverified encrypted personas; not captured)
+persona_skipped    : ${persona_skipped:-none} (locked, unverified or unstaged encrypted personas; not captured)
 ollama_models      : ${OLLAMA_MODEL_COUNT:-0} (names only; weights not backed up)
 restic_version     : $(restic version 2>/dev/null | head -n1)
 layout             : repo-relative (v2)

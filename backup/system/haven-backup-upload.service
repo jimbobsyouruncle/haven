@@ -39,6 +39,15 @@ Wants=network-online.target
 StartLimitIntervalSec=1h
 StartLimitBurst=2
 
+# The staged copy is crypto-erased by the root cleanup unit once the upload
+# succeeds (an incomplete capture, exit 3, is a success) or finally fails.
+# OnFailure= fires only when the unit's own retries are used up, never between
+# them, and the cleanup also waits while this unit is active or awaiting a
+# restart, so the staged data survives every retry. Granting this does not
+# give this unit any capability or credential. #561.
+OnSuccess=haven-backup-cleanup.service
+OnFailure=haven-backup-cleanup.service
+
 [Service]
 Type=oneshot
 User=haven-backup
