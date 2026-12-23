@@ -138,6 +138,38 @@ check "reconcile replaces the network only after stopping the project" launch re
 check "network replacement stops, then reapplies the firewall" \
   test "$(calls '^firewall ')" = 2 -a "$(first_line ' down ')" -lt "$(first_line ' up ')"
 
+# ADR-0014 (#570): restart one app after its env file changed.
+restart_decl='PERSONA_ID=alpha\nPERSONA_APPS=hermes,notes\n'
+restart_app() { # <app> <declaration>
+  : > "$log"
+  printf '%b' "$2" | "$root/scripts/persona-hermes.sh" restart "$1" > "$scratch/out" 2>&1
+}
+check "restart restarts only the named app" restart_app hermes "$restart_decl"
+check "restart verifies the firewall before the app starts" \
+  test "$(first_line '^firewall haven-persona-alpha true 995 4:8501$')" -lt "$(first_line ' up ')"
+check "restart recreates one app without its neighbours" \
+  grep -q -- 'up --detach --no-deps --force-recreate hermes$' "$log"
+check "restart never stops the project" test "$(calls ' down')" = 0
+check "restart never rebuilds" test "$(calls ' --build')" = 0
+check "restart touches no other app" test "$(calls 'notes$')" = 0
+touch "$root/scripts/firewall-fail-once"
+if restart_app hermes "$restart_decl"; then check "a failed firewall check stops the restart" false; fi
+check "a failed firewall check starts nothing" test "$(calls ' up ')" = 0
+check "a failed firewall check stops nothing" test "$(calls ' down')" = 0
+if restart_app files "$restart_decl"; then check "an app the persona does not run is refused" false; fi
+check "an app the persona does not run starts nothing" test "$(calls 'docker')" = 0
+if restart_app 'x;y' "$restart_decl"; then check "an invalid app name is refused" false; fi
+check "an invalid app name touches nothing" test "$(calls 'docker')" = 0
+if printf '%b' "$restart_decl" | "$root/scripts/persona-hermes.sh" restart > /dev/null 2>&1; then
+  check "restart needs an app" false
+fi
+if printf '%b' "$restart_decl" | "$root/scripts/persona-hermes.sh" up hermes > /dev/null 2>&1; then
+  check "other verbs take no app" false
+fi
+if restart_app hermes 'PERSONA_ID=alpha\nPERSONA_APPS=\n'; then check "a disabled persona cannot be restarted" false; fi
+check "a disabled persona restart touches no container" test "$(calls ' up ')" = 0
+rm -f "$root/scripts/firewall-fail-once"
+
 check "disabling an app removes only its container" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes\n'
 check "the disabled app is removed as an orphan" grep -q -- 'up --build --detach --remove-orphans hermes$' "$log"
 

@@ -281,6 +281,9 @@ app's configuration does not affect another's.
   the persona's apps with
   `sudo sh -c './scripts/persona-hermes.sh up < /etc/haven/personas/research.env'`.
   Reconcile alone does not restart an unchanged app.
+  To restart only one app, for example Hermes after its key changed, use
+  `sudo sh -c './scripts/persona-hermes.sh restart hermes < /etc/haven/personas/research.env'`.
+  It checks the persona firewall first, as `up` does, and leaves the other apps running.
 - **Browser routes (Hermes, FileBrowser, `sample-web`):** after reconcile, write the
   persona's Caddy route file and reload Caddy with
   `sudo ./scripts/persona-routes.sh research`. Add `--dry-run` first to see the
