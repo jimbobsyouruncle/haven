@@ -341,16 +341,35 @@ def job_schedule(job):
     return str(spec or '?')
 
 
+DELIVERY_FIELDS = ('deliver', 'failure_deliver')
+INVALID_DELIVERY = '?'
+
+
+def delivery_platforms(job, field='deliver'):
+    """The platform types a job's delivery field targets, never the destination.
+
+    One resolution for every delivery field: `origin` becomes the platform of the
+    job's origin object (local when it has none), a missing or empty value is local,
+    and a value of an unexpected type yields INVALID_DELIVERY so it fails closed.
+    """
+    value = job.get(field)
+    if value is None:
+        return ['local']
+    if not isinstance(value, str):
+        return [INVALID_DELIVERY]
+    found = []
+    for target in value.split(','):
+        platform = target.split(':', 1)[0].strip().lower()
+        if platform == 'origin':
+            origin = job.get('origin')
+            platform = str(origin.get('platform') or '').strip().lower() if isinstance(origin, dict) else ''
+        found.append(platform or 'local')
+    return sorted(set(found))
+
+
 def delivery_platform(job):
-    """The platform type of a job's delivery target, never the destination."""
-    deliver = job.get('deliver')
-    if not isinstance(deliver, str):
-        return 'local'
-    platform = deliver.split(':', 1)[0].strip().lower()
-    if platform == 'origin':
-        origin = job.get('origin')
-        platform = str(origin.get('platform') or '').lower() if isinstance(origin, dict) else ''
-    return platform or 'local'
+    """The platform shown for a job's deliver field."""
+    return ','.join(delivery_platforms(job, 'deliver'))
 
 
 class JobsFile:
@@ -581,12 +600,13 @@ class Plan:
         self._resolve()
         self._references()
 
-    def _unresolved(self, kind, name):
+    def _unresolved(self, kind, name, via=''):
+        needed = f' (needed by {via})' if via else ''
         if name in self.allow:
-            self.credentials.append((kind, name, 'unresolved, accepted by the owner'))
+            self.credentials.append((kind, name, 'unresolved, accepted by the owner' + needed))
         else:
-            self.credentials.append((kind, name, 'UNRESOLVED'))
-            self.blockers.append(f'credential {name} ({kind}) cannot be resolved; stopping')
+            self.credentials.append((kind, name, 'UNRESOLVED' + needed))
+            self.blockers.append(f'credential {name} ({kind}) cannot be resolved{needed}; stopping')
 
     def _find_env(self, names):
         for name in names:
@@ -648,14 +668,22 @@ class Plan:
                 self.env_copy[name] = self.stack[name]
             else:
                 self._unresolved('config variable', name)
-        platforms = set()
+        platforms = {}               # platform -> [(job label, field)], names only
         for job in self.jobs:
-            if isinstance(job, dict):
-                platforms.add(delivery_platform(job))
-                failure = job.get('failure_deliver')
-                if isinstance(failure, str):
-                    platforms.add(failure.split(':', 1)[0].strip().lower())
-        for platform in sorted(platforms - NO_DELIVERY):
+            if not isinstance(job, dict):
+                continue
+            for field in DELIVERY_FIELDS:
+                for platform in delivery_platforms(job, field):
+                    platforms.setdefault(platform, []).append((job_label(job), field))
+        for platform in sorted(platforms):
+            if platform in NO_DELIVERY:
+                continue
+            users = platforms[platform]
+            if platform == INVALID_DELIVERY or not re.fullmatch(r'[a-z][a-z0-9_-]*', platform):
+                for label, field in users:
+                    self.blockers.append(f'job "{label}" field {field}: unrecognised delivery value; stopping')
+                self.credentials.append(('delivery', 'unrecognised value', 'UNRESOLVED'))
+                continue
             prefix = re.sub(r'[^A-Z0-9]', '_', platform.upper()) + '_'
             own = [n for n in self.profile_env if n.startswith(prefix)]
             if own:
@@ -667,7 +695,8 @@ class Plan:
                 for name in root:
                     self.env_copy[name] = self.root_env[name]
             else:
-                self._unresolved('delivery', f'{prefix}*')
+                via = ', '.join(f'job "{label}" field {field}' for label, field in users)
+                self._unresolved('delivery', f'{prefix}*', via)
         own_names = sorted(self.profile_env)
         self.credentials.append(('profile .env', f'{len(own_names)} names', ', '.join(own_names) or '-'))
 
