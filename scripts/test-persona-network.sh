@@ -72,9 +72,10 @@ deny "http://$gateway:$published_port"
 
 docker rm -f "$client" "$server" >/dev/null
 # Reviewed routes: FileBrowser's slot and port, a second WebUI port and the
-# Hermes WebUI slot (no backend runs there; its address must still derive).
-routes="$(python3 -B "$script_dir/persona-firewall.py" "$alpha" false 900 2:8080 3:8000 4:8501)"
-[[ "$routes" == "10.231.120.66 8080"$'\n'"10.231.120.67 8000"$'\n'"10.231.120.68 8501" ]]
+# Hermes WebUI slot and the Agent Canvas slot (no backend runs there; the
+# addresses must still derive).
+routes="$(python3 -B "$script_dir/persona-firewall.py" "$alpha" false 900 2:8080 3:8000 4:8501 5:8000)"
+[[ "$routes" == "10.231.120.66 8080"$'\n'"10.231.120.67 8000"$'\n'"10.231.120.68 8501"$'\n'"10.231.120.69 8000" ]]
 backend=10.231.120.66 webui_ip=10.231.120.67
 cat > "$scratch/backend.caddy" <<'EOF'
 :8080 {
@@ -166,6 +167,21 @@ curl "${web_args[@]}" --fail -H 'Authorization: Bearer fixture-not-a-secret' \
   --dump-header "$scratch/web-headers" --output "$scratch/web-body"
 [[ "$(cat "$scratch/web-body")" == 'webui cookies: first=kept authorization: ' ]]
 ! grep -i '^set-cookie:.*haven_auth' "$scratch/web-headers" || exit 1
+# #564: the API and the WebSocket upgrade of a routed app are refused without the
+# Haven login, as the page is, and pass with it. This is what Canvas relies on.
+web_code() { # <path> [curl args...] -> HTTP status
+  local path="$1"
+  shift
+  curl --silent --show-error --insecure --noproxy '*' --max-time 5 \
+    --resolve "test-web.fixture.test:$port:127.0.0.1" "$@" --output /dev/null \
+    --write-out '%{http_code}' "https://test-web.fixture.test:$port$path"
+}
+ws_args=(-H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13'
+  -H 'Sec-WebSocket-Key: c2FtcGxlLW5vbmNlLTE2Ynl0ZQ==')
+[[ "$(web_code /api/conversations)" == 302 ]]
+[[ "$(web_code /sockets/events/x "${ws_args[@]}")" == 302 ]]
+[[ "$(web_code /api/conversations --cookie "haven_auth=tampered$session")" == 302 ]]
+[[ "$(web_code /api/conversations --cookie "haven_auth=$session")" == 200 ]]
 # Caddy reaches only the declared port; the persona's other listener stays closed.
 docker exec "$proxy" wget -q -T 4 -O /dev/null "http://$webui_ip:8000"
 if docker exec "$proxy" wget -q -T 4 -O /dev/null "http://$webui_ip:9000"; then

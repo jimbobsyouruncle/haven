@@ -38,7 +38,7 @@ cat > "$root/scripts/provision-persona.sh" <<'EOF'
 input="$(cat)"
 id="$(sed -n '1s/^PERSONA_ID=//p' <<< "$input")"
 apps="$(sed -n '2s/^PERSONA_APPS=//p' <<< "$input")"
-case "$id" in alpha) uid=900 ;; beta) uid=901 ;; *) uid=902 ;; esac
+case "$id" in alpha) uid=900 ;; beta) uid=901 ;; delta) uid=903 ;; epsilon) uid=904 ;; *) uid=902 ;; esac
 if [[ -z "$apps" ]]; then printf 'persona=%s disabled\n' "$id"; exit; fi
 printf 'persona=%s uid=%s gid=%s apps=%s data_dir=/srv/haven\n' "$id" "$uid" "$uid" "$apps"
 EOF
@@ -217,6 +217,34 @@ if HAVEN_USERNS_BASE=165536 "${run[@]}" alpha > /dev/null 2>&1; then check "mapp
 rm "$scratch/route-owner"
 if HAVEN_USERNS_BASE=12 "${run[@]}" alpha > /dev/null 2>&1; then check "an invalid offset is refused" false; fi
 rm "$scratch/bin/chown" "$scratch/bin/stat" "$routes/alpha.caddy"
+
+# Agent Canvas (#564): two personas that both enable it get distinct addresses on
+# distinct hostnames, each behind the Haven login check, from the same generic route.
+printf 'PERSONA_ID=delta\nPERSONA_APPS=canvas,files\n' > "$scratch/personas/delta.env"
+printf 'PERSONA_ID=epsilon\nPERSONA_APPS=canvas\nPERSONA_INTERNET=false\n' > "$scratch/personas/epsilon.env"
+: > "$log"
+check "two personas with Canvas write their routes" "${run[@]}" delta > "$scratch/out"
+"${run[@]}" epsilon > "$scratch/out2"
+check "Canvas has its own hostname and address in the first persona" \
+  grep -qx 'import persona_app delta canvas 10.231.120.117 8000' "$routes/delta.caddy"
+check "the second persona's Canvas is a different address and hostname" \
+  test "$(cat "$routes/epsilon.caddy")" = 'import persona_app epsilon canvas 10.231.120.133 8000'
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+check "neither persona's route file names the other" \
+  bash -c '! grep -q epsilon "$1" && ! grep -q delta "$2"' _ "$routes/delta.caddy" "$routes/epsilon.caddy"
+check "the Canvas route is checked signed out for each persona" \
+  grep -qx 'https://delta-canvas.fixture.test/: redirects to Haven login when signed out' "$scratch/out"
+check "the second persona's Canvas route is also checked signed out" \
+  grep -qx 'https://epsilon-canvas.fixture.test/: redirects to Haven login when signed out' "$scratch/out2"
+touch "$scratch/route-open"
+if "${run[@]}" epsilon > "$scratch/out" 2>&1; then check "an open Canvas route fails the run" false; fi
+check "the open Canvas route is named" \
+  grep -q 'https://epsilon-canvas.fixture.test/: did not redirect to Haven login (got 200)' "$scratch/out"
+rm "$scratch/route-open"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+check "the route file holds no secret or key line" \
+  bash -c '! grep -Eqi "key|secret|authorization|OH_" "$1" "$2"' _ "$routes/delta.caddy" "$routes/epsilon.caddy"
+rm "$scratch/personas/delta.env" "$scratch/personas/epsilon.env" "$routes/delta.caddy" "$routes/epsilon.caddy"
 
 # An app route that fails the reviewed checker writes nothing for that persona.
 printf 'host=files-x slot=2 port=8080\n' > "$root/persona-apps/files/route"

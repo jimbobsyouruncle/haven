@@ -24,7 +24,8 @@ Relative paths resolve from `persona-apps/`, so FileBrowser uses
 | Network | Only the external `persona` network named `${PERSONA_NETWORK}`. No published ports and no host, container or other networks. Only an app with a [browser route](#browser-routes) sets an `ipv4_address`, its reserved one |
 | Persona storage | Bind `${PERSONA_DATA_DIR}/projects` (the shared folder) and the app's own private directory `${PERSONA_DATA_DIR}/<app>` with `create_host_path: false`. Hermes keeps its established `persona` directory |
 | App settings | Optional read-only bind of files inside the app's own `persona-apps/<app>/` directory |
-| Other | `environment`, `command`, `healthcheck`, resource limits, `tmpfs` and internal `expose` are allowed. Apps on the same persona bridge can reach each other's internal ports |
+| App secrets | Optional read-only bind of a file the provisioner rendered for the persona, `.secrets/<app>-config.yaml` or `.secrets/<app>-env`. The launcher passes its path as `PERSONA_<APP>_CONFIG` or `PERSONA_<APP>_ENV`. The file belongs to the persona UID, has mode 0400 and sits in the root-only `.secrets` directory. Another app's file, a root-only record and any link are refused |
+| Other | `environment`, `command`, `entrypoint`, `healthcheck`, resource limits, `tmpfs` and internal `expose` are allowed. `sysctls` are not: persona networks have IPv6 off already (`persona-firewall.py` creates them with `--ipv6=false` and refuses one that has it), so an app needs none. Apps on the same persona bridge can reach each other's internal ports |
 
 The launcher checks the effective `docker compose config` before it changes
 the firewall or any container. It rejects privileged mode, added capabilities,
@@ -62,8 +63,8 @@ The launcher prints `import persona_app PERSONA HOST ADDRESS PORT` for each
 route, and `scripts/persona-routes.sh` writes those lines to the persona's
 Caddy route file from the same derivation. Caddy imports it behind the Haven login, strips Haven's cookie and the
 `Authorization` header before the app, and drops any Haven cookie the app tries
-to set. FileBrowser uses `host=files slot=2 port=8080` and the Hermes WebUI
-`host=hermes slot=4 port=8501`; Hermes' gateway API port is never routed. The older
+to set. FileBrowser uses `host=files slot=2 port=8080`, the Hermes WebUI
+`host=hermes slot=4 port=8501` and Agent Canvas `host=canvas slot=5 port=8000`; Hermes' gateway API port and Canvas's Agent Server port (18000) are never routed. The older
 `persona_files` import keeps working for its hostname but needs the new address.
 
 Persona state survives when apps are stopped, updated or disabled. Disabling an
@@ -84,6 +85,7 @@ writes. Durable state belongs only in the mounted persona directories.
 | --- | --- | --- | --- | --- |
 | `sample-web` | read-only (`read_only: true`) | none; `projects` is mounted read-only | none (no bytecode: `PYTHONDONTWRITEBYTECODE`) | Done |
 | `files` (FileBrowser Quantum) | writable | `projects` at `/folder`, `files` at `/home/filebrowser/data` | the image's own paths (temp files, and its database if the config places it outside `/home/filebrowser/data`) | **Exception**: not made read-only. A read-only root plus `tmpfs` needs a run of the pinned image to find every path; this was not shown offline, so it is not guessed. |
+| `canvas` (Agent Canvas) | writable | `canvas` at `/persona` and at `/home/openhands/.openhands` (the same directory, because the bundled client sends absolute default workspace paths under the second one), `projects` at `/projects` | the image's own paths (caches, temp files) | **Exception**: not made read-only, as for the other bundled apps. The CI smoke (`scripts/test-canvas-persona-smoke.sh`) runs the pinned image as the persona UID with no capability. |
 | `hermes` | writable | `persona` at `/root/.hermes`, `projects` at `/root/workspace` | caches and temp files outside those mounts; see [the Hermes write inventory](../docs/haven/hermes-profile-write-inventory.md) for what it writes under its profile | **Exception**: same reason. The WebUI and terminal write in many places. |
 
 Every reviewed app also sets, in its `compose.yml`:

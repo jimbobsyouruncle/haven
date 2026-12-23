@@ -17,6 +17,8 @@ APPS_DIR = Path(__file__).resolve().parent.parent / "persona-apps"
 REPO = APPS_DIR.parent
 APP_NAME = re.compile(r"[a-z][a-z0-9-]{0,15}")
 RESERVED_DIRS = {"persona", "projects"}
+# Rendered, persona-owned secret files an app may mount: .secrets/<app>-<kind>.
+SECRET_KINDS = ("config.yaml", "env")
 DIGEST = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
 NO_NEW_PRIVILEGES = {"no-new-privileges:true", "no-new-privileges=true", "no-new-privileges"}
 # Keys Compose reads from other host files before this check sees the result.
@@ -127,11 +129,12 @@ def check_volume(app, volume, data, uid, gid):
     if (within(source, own) and source != own and volume.get("read_only") is True
             and not Path(raw).is_symlink() and Path(raw).is_file()):
         return
-    # A rendered, persona-owned config under the root-only secrets directory. The
-    # launcher passes it only when provisioning created it; refuse links and
-    # any other owner or mode.
-    secret = data / ".secrets" / f"{app}-config.yaml"
-    if source == secret and volume.get("read_only") is True:
+    # A rendered, persona-owned file under the root-only secrets directory,
+    # named <app>-config.yaml or <app>-env. The launcher passes it only when
+    # provisioning created it; refuse links and any other owner or mode.
+    secret = next((data / ".secrets" / f"{app}-{kind}" for kind in SECRET_KINDS
+                   if source == data / ".secrets" / f"{app}-{kind}"), None)
+    if secret and volume.get("read_only") is True:
         try:
             directory, config = (data / ".secrets").lstat(), secret.lstat()
         except OSError:

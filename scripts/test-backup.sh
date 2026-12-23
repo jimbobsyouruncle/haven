@@ -1356,7 +1356,7 @@ printf 'canvas:997:997\nretired:996:996\nalpha:995:995\n' > "$PERSONA_FIXTURE_RE
 # A declared persona with Hermes, the shared projects folder and one companion.
 export PERSONA_FIXTURE_ROOT="$REPO/alpha_data"
 mkdir -m 0700 "$PERSONA_FIXTURE_ROOT" "$PERSONA_FIXTURE_ROOT/persona" \
-  "$PERSONA_FIXTURE_ROOT/projects" "$PERSONA_FIXTURE_ROOT/notes"
+  "$PERSONA_FIXTURE_ROOT/projects" "$PERSONA_FIXTURE_ROOT/notes" "$PERSONA_FIXTURE_ROOT/canvas"
 mkwal "$PERSONA_FIXTURE_ROOT/persona/state.db" 3
 printf 'shared\n' > "$PERSONA_FIXTURE_ROOT/projects/shared.txt"
 printf 'companion\n' > "$PERSONA_FIXTURE_ROOT/notes/app.txt"
@@ -1367,6 +1367,16 @@ printf 'synthetic-secret-value\n' > "$PERSONA_FIXTURE_ROOT/.secrets/files-admin-
 chmod 600 "$PERSONA_FIXTURE_ROOT/.secrets/files-admin-password"
 printf 'synthetic: config\n' > "$PERSONA_FIXTURE_ROOT/.secrets/files-config.yaml"
 chmod 400 "$PERSONA_FIXTURE_ROOT/.secrets/files-config.yaml"
+# Agent Canvas (#564) is an ordinary persona app: its private directory (state and
+# its own generated Agent Server key) and its settings-encryption key are captured.
+canvas_settings_key="$(openssl rand -base64 32)"
+mkdir -p "$PERSONA_FIXTURE_ROOT/canvas/.openhands"
+mkwal "$PERSONA_FIXTURE_ROOT/canvas/.openhands/state.sqlite" 5
+printf 'synthetic-agent-key\n' > "$PERSONA_FIXTURE_ROOT/canvas/.openhands/agent-server-key"
+printf '%s\n' "$canvas_settings_key" > "$PERSONA_FIXTURE_ROOT/.secrets/canvas-settings-key"
+chmod 600 "$PERSONA_FIXTURE_ROOT/.secrets/canvas-settings-key"
+printf "OH_SECRET_KEY='%s'\n" "$canvas_settings_key" > "$PERSONA_FIXTURE_ROOT/.secrets/canvas-env"
+chmod 400 "$PERSONA_FIXTURE_ROOT/.secrets/canvas-env"
 touch "$CONTROL_DRY/persona-paused"
 chmod 600 "$PERSONA_FIXTURE_RECORD"
 # ADR-0011: a stub key tool answers by persona from a state file (fixed state
@@ -1397,7 +1407,7 @@ case "${*: -1}" in
   "$CANVAS_FIXTURE_ROOT/persona"|"$CANVAS_FIXTURE_ROOT/projects")
     [[ "$2" == '%u:%g:%a' ]] && { id=$(( 23456 + ${STUB_BASE:-0} )); echo "$id:$id:700"; exit; } ;;
   "$PERSONA_FIXTURE_ROOT"|"$PERSONA_FIXTURE_ROOT/.secrets") [[ "$2" == '%u:%g:%a' ]] && { echo 0:0:700; exit; } ;;
-  "$PERSONA_FIXTURE_ROOT/persona"|"$PERSONA_FIXTURE_ROOT/projects"|"$PERSONA_FIXTURE_ROOT/notes")
+  "$PERSONA_FIXTURE_ROOT/persona"|"$PERSONA_FIXTURE_ROOT/projects"|"$PERSONA_FIXTURE_ROOT/notes"|"$PERSONA_FIXTURE_ROOT/canvas")
     [[ "$2" == '%u:%g:%a' ]] && { id=$(( 995 + ${STUB_BASE:-0} )); echo "$id:$id:700"; exit; } ;;
 esac
 exec /usr/bin/stat "$@"
@@ -1440,6 +1450,15 @@ assert "Staged persona trees are private" test "$(stat -c %a "$STAGE/files/perso
 assert "Persona root-only secrets are staged" cmp -s \
   "$PERSONA_FIXTURE_ROOT/.secrets/files-admin-password" "$STAGE/files/personas/alpha/.secrets/files-admin-password"
 assert "Staged persona secrets are private" test "$(stat -c %a "$STAGE/files/personas/alpha/.secrets" "$STAGE/files/personas/alpha/.secrets/files-admin-password" | tr '\n' ' ')" = '700 600 '
+assert "Persona Canvas state is staged (SQLite WAL included)" test -f "$STAGE/files/personas/alpha/canvas/.openhands/state.sqlite-wal"
+assert "Persona Canvas keeps its own Agent Server key in the staged directory" cmp -s \
+  "$PERSONA_FIXTURE_ROOT/canvas/.openhands/agent-server-key" "$STAGE/files/personas/alpha/canvas/.openhands/agent-server-key"
+assert "The Canvas settings-encryption key record is staged" cmp -s \
+  "$PERSONA_FIXTURE_ROOT/.secrets/canvas-settings-key" "$STAGE/files/personas/alpha/.secrets/canvas-settings-key"
+assert "The staged Canvas key record and state are private" test \
+  "$(stat -c %a "$STAGE/files/personas/alpha/.secrets/canvas-settings-key" "$STAGE/files/personas/alpha/canvas/.openhands/agent-server-key" | tr '\n' ' ')" = '600 600 '
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "No Canvas key value appears in the run output" bash -c '! grep -Fq -e "$1" -e synthetic-agent-key "$2"' _ "$canvas_settings_key" "$TMPROOT/out"
 assert "Persona secrets capture does not mark the run incomplete" grep -Eq '^persona_capture +: complete' "$STAGE/MANIFEST.txt"
 # shellcheck disable=SC2016 # Arguments are passed to the child shell.
 assert "Persona secrets stay out of the run output" bash -c '! grep -Fq synthetic-secret-value "$1"' _ "$TMPROOT/out"
