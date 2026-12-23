@@ -73,7 +73,7 @@ compose_env=(PERSONA_UID="$uid" PERSONA_GID="$gid" PERSONA_DATA_DIR="$data" PERS
 
 # 1. The reviewed definition passes the persona contract for this fixture.
 compose config --format json |
-  env -i PATH="$PATH" python3 -IB "$script_dir/persona-app-check.py" canvas "$uid" "$gid" "$data" "$alpha"
+  env -i PATH="$PATH" python3 -IB "$script_dir/persona-app-check.py" canvas "$uid" "$gid" "$data" "$alpha" 0
 echo 'The Canvas definition passes the persona app contract.'
 
 wait_healthy() {

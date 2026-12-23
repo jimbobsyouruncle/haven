@@ -105,7 +105,7 @@ def within(path, root):
     return path == root or root in path.parents
 
 
-def check_volume(app, volume, data, uid, gid):
+def check_volume(app, volume, data, uid, gid, base=0):
     kind = volume.get("type")
     if kind == "tmpfs":
         if unexpected(volume, TMPFS_KEYS):
@@ -131,7 +131,9 @@ def check_volume(app, volume, data, uid, gid):
         return
     # A rendered, persona-owned file under the root-only secrets directory,
     # named <app>-config.yaml or <app>-env. The launcher passes it only when
-    # provisioning created it; refuse links and any other owner or mode.
+    # provisioning created it; refuse links and any other owner or mode. The
+    # provisioner chowns it to the mapped owner (uid + base, #532); base is 0
+    # on a rootful runtime. Exactly that owner, never the unmapped one (#587).
     secret = next((data / ".secrets" / f"{app}-{kind}" for kind in SECRET_KINDS
                    if source == data / ".secrets" / f"{app}-{kind}"), None)
     if secret and volume.get("read_only") is True:
@@ -141,7 +143,7 @@ def check_volume(app, volume, data, uid, gid):
             raise Rejected(f"app {app} secret config is unreadable")
         if (stat.S_ISDIR(directory.st_mode) and directory.st_uid == 0
                 and stat.S_IMODE(directory.st_mode) == 0o700 and stat.S_ISREG(config.st_mode)
-                and config.st_uid == int(uid) and config.st_gid == int(gid)
+                and config.st_uid == int(uid) + base and config.st_gid == int(gid) + base
                 and stat.S_IMODE(config.st_mode) == 0o400 and config.st_nlink == 1):
             return
         raise Rejected(f"app {app} secret config has unsafe ownership or mode")
@@ -159,7 +161,7 @@ def environment_names(environment):
     raise Rejected("app environment must be a map or a list")
 
 
-def check_service(app, service, uid, gid, data, route):
+def check_service(app, service, uid, gid, data, route, base=0):
     extra = unexpected(service, SERVICE_KEYS)
     if extra:
         raise Rejected(f"app {app} requests unsupported settings: {', '.join(extra)}")
@@ -197,10 +199,10 @@ def check_service(app, service, uid, gid, data, route):
     elif not DIGEST.fullmatch(service.get("image") or ""):
         raise Rejected(f"app {app} must pin its image by digest")
     for volume in service.get("volumes") or []:
-        check_volume(app, volume, data, uid, gid)
+        check_volume(app, volume, data, uid, gid, base)
 
 
-def check(config, apps, uid, gid, data, network):
+def check(config, apps, uid, gid, data, network, base=0):
     check_names(apps)
     reserved = routes(apps, uid)
     services = config.get("services") or {}
@@ -214,7 +216,7 @@ def check(config, apps, uid, gid, data, network):
             or persona.get("external") is not True or unexpected(persona, {"name", "external"})):
         raise Rejected("app definitions must use the external persona network")
     for app in apps:
-        check_service(app, services[app], uid, gid, data, reserved.get(app))
+        check_service(app, services[app], uid, gid, data, reserved.get(app), base)
 
 
 def main(argv):
@@ -230,13 +232,19 @@ def main(argv):
         for app, (host, slot, address, port) in sorted(found.items(), key=lambda item: item[1][1]):
             print(app, host, slot, address, port)
         return
-    if len(argv) != 6 or not all(uid.fullmatch(value) for value in argv[2:4]):
-        sys.exit("usage: persona-app-check.py APPS UID GID DATA_DIR NETWORK < config.json")
+    if len(argv) != 7 or not all(uid.fullmatch(value) for value in argv[2:4]):
+        sys.exit("usage: persona-app-check.py APPS UID GID DATA_DIR NETWORK BASE < config.json")
     try:
         apps = argv[1].split(",")
         if not argv[4].startswith("/"):
             raise Rejected("data directory must be absolute")
-        check(json.load(sys.stdin), apps, argv[2], argv[3], Path(argv[4]), argv[5])
+        # The mapped-ID offset the launcher validated with haven_userns_base
+        # (ADR-0013, #532): 0, or a decimal 65536..4294901759. Required, so an
+        # omitted value is an error and never read as 0.
+        if not re.fullmatch(r"0|[1-9][0-9]{0,9}", argv[6]) or 0 < int(argv[6]) < 65536 \
+                or int(argv[6]) > 4294901759:
+            raise Rejected("invalid mapped-ID offset")
+        check(json.load(sys.stdin), apps, argv[2], argv[3], Path(argv[4]), argv[5], int(argv[6]))
     except (Rejected, json.JSONDecodeError, AttributeError, TypeError, OSError) as error:
         reason = str(error) if isinstance(error, Rejected) else "unreadable configuration"
         sys.exit(f"Persona apps: {reason}")

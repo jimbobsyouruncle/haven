@@ -18,6 +18,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 root="$scratch/tree"
 mkdir -p "$root/scripts" "$root/hermes" "$scratch/bin"
 cp "$scripts/persona-hermes.sh" "$scripts/persona-reconcile.sh" "$scripts/persona-app-check.py" "$root/scripts/"
+cp -R "$scripts/lib" "$root/scripts/lib"
 cp -R "$scripts/../persona-apps" "$root/persona-apps"
 mkdir "$root/persona-apps/notes"
 # A synthetic owner-selected app: adding it needs no change outside persona-apps/.
@@ -230,6 +231,44 @@ check "a symlinked Canvas env file touches no container" test "$(calls 'docker')
 rm "$STUB_DATA/alpha_data/.secrets/canvas-env"
 # A disabled app's leftover env file is not passed to other apps' launches.
 check "an unselected Canvas env file does not matter" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=files\n'
+unset STUB_DATA
+# Mapped owner (#587): under userns-remap the provisioner chowns rendered files to
+# uid + base, so the launcher must hand the checker the one validated offset. A
+# namespace root cannot create a mapped-owner file, so a recording python3 shim
+# proves the offset reaches the real checker; the owner arithmetic itself is
+# tested in test-persona-app-check.py. The unmapped owner is refused when remapped.
+mkdir "$scratch/shim"
+real_python="$(command -v python3)"
+cat > "$scratch/shim/python3" <<SHIM
+#!/usr/bin/env bash
+if [[ "\$*" == *persona-app-check.py* && "\$#" == 8 ]]; then printf 'checker-base %s\n' "\${8}" >> "$log"; fi
+exec "$real_python" "\$@"
+SHIM
+chmod +x "$scratch/shim/python3"
+export STUB_DATA="$scratch/data"
+mkdir -p "$STUB_DATA/alpha_data/.secrets"
+both='PERSONA_ID=alpha\nPERSONA_APPS=canvas,files\n'
+printf 'synthetic: config\n' > "$STUB_DATA/alpha_data/.secrets/files-config.yaml"
+printf "OH_SECRET_KEY='synthetic-canvas-secret'\n" > "$STUB_DATA/alpha_data/.secrets/canvas-env"
+chmod 400 "$STUB_DATA/alpha_data/.secrets/files-config.yaml" "$STUB_DATA/alpha_data/.secrets/canvas-env"
+offset_launch() { # <offset> <declaration>
+  : > "$log"
+  printf '%b' "$2" | env PATH="$scratch/shim:$PATH" HAVEN_USERNS_BASE="$1" \
+    "$root/scripts/persona-hermes.sh" up > "$scratch/out" 2>&1
+}
+if offset_launch 196608 "$both"; then check "an unmapped owner is refused when remapped" false; fi
+check "the unmapped owner of files and canvas is refused when remapped" \
+  grep -q 'secret config has unsafe ownership or mode' "$scratch/out"
+check "the checker receives the validated offset" grep -qx 'checker-base 196608' "$log"
+check "a refused owner under remap starts nothing" test "$(calls ' up ')" = 0
+if offset_launch 0 "$both"; then check "an owner outside the offset is refused when rootful" false; fi
+check "the rootful offset reaches the checker as 0" grep -qx 'checker-base 0' "$log"
+for bad in 65535 abc 4294901760 -1; do
+  if offset_launch "$bad" "$both"; then check "an invalid offset $bad is refused" false; fi
+  check "an invalid offset $bad never reaches the checker" test "$(calls '^checker-base')" = 0
+  check "an invalid offset $bad names the offset" grep -q 'not a valid mapped-ID offset' "$scratch/out"
+done
+rm -f "$STUB_DATA/alpha_data/.secrets/files-config.yaml" "$STUB_DATA/alpha_data/.secrets/canvas-env"
 unset STUB_DATA
 canvas_ip() { printf '10.231.%s.%s' "$(( 64 + (995 * 16 + 5) / 256 ))" "$(( (995 * 16 + 5) % 256 ))"; }
 check "other apps launch once the Canvas env file is gone" \

@@ -1080,10 +1080,10 @@
 - def check_names(apps)
 - def routes(apps, uid)
 - def within(path, root)
-- def check_volume(app, volume, data, uid, gid)
+- def check_volume(app, volume, data, uid, gid, base)
 - def environment_names(environment)
-- def check_service(app, service, uid, gid, data, route)
-- def check(config, apps, uid, gid, data, network)
+- def check_service(app, service, uid, gid, data, route, base)
+- def check(config, apps, uid, gid, data, network, base)
 - def main(argv)
 
 ## scripts/persona-archive.sh
