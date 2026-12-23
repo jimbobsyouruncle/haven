@@ -19,6 +19,7 @@ the [app contract](README.md) and [restoring persona data](../backup/README.md#d
 | --- | --- | --- |
 | `hermes` | Hermes agent and WebUI with private state in `persona/` | `https://<persona>-hermes.<TLS_DOMAIN>` after Haven login (WebUI only; the gateway API stays unreachable) |
 | `files` | FileBrowser Quantum over the `projects` folder | `https://<persona>-files.<TLS_DOMAIN>` after Haven login |
+| `canvas` | Agent Canvas (UI and Agent Server) with private state in `canvas/` and checkouts in `projects/`; see [Agent Canvas first use](#agent-canvas-first-use) | `https://<persona>-canvas.<TLS_DOMAIN>` after Haven login (UI only; the Agent Server port is never routed) |
 | `sample-web` | Synthetic read-only listing of `projects` at `http://sample-web:8000/` on the persona network | `https://<persona>-sample.<TLS_DOMAIN>` after Haven login |
 
 `sample-web` exists to show that a second app and its browser route need only
@@ -284,7 +285,8 @@ app's configuration does not affect another's.
   To restart only one app, for example Hermes after its key changed, use
   `sudo sh -c './scripts/persona-hermes.sh restart hermes < /etc/haven/personas/research.env'`.
   It checks the persona firewall first, as `up` does, and leaves the other apps running.
-- **Browser routes (Hermes, FileBrowser, `sample-web`):** after reconcile, write the
+- **Agent Canvas:** see [Agent Canvas first use](#agent-canvas-first-use).
+- **Browser routes (Hermes, FileBrowser, Canvas, `sample-web`):** after reconcile, write the
   persona's Caddy route file and reload Caddy with
   `sudo ./scripts/persona-routes.sh research`. Add `--dry-run` first to see the
   change and the commands without making them. The script derives one
@@ -329,6 +331,62 @@ sudo python3 -IB ./scripts/haven-secrets.py disable research            # also: 
 A key in the env file that Haven did not write, or one changed since, stops
 `create` and `rotate` (exit 3); `--take-over` replaces it, and Haven never deletes a
 key it did not create. Values are never printed, logged or passed as arguments.
+
+### Agent Canvas first use
+
+Any persona can enable `canvas`; the `developer` persona is created with `canvas`
+and `files` (the console's "Start as a developer" link on the create page). The
+persona's internet setting governs Canvas like every app: with internet off it
+cannot reach a model provider or GitHub, and with it on it can reach any public
+IPv4 port. Canvas keeps its private state in `<persona>_data/canvas/` (mounted at
+both `/persona` and `/home/openhands/.openhands`, so default workspaces stay in
+the encrypted persona directory) and checkouts in the shared `projects` folder,
+which FileBrowser shows too. Other apps of the same persona, such as Hermes, can
+reach Canvas's ports on the persona network; another persona cannot.
+
+**Signing in.** Open `https://<persona>-canvas.<TLS_DOMAIN>` and sign in to Haven.
+Without the Haven login the page, API and WebSocket are all refused. Canvas then
+shows its own API-key screen **once**, because the pinned Canvas refuses to put its key into a page that
+is not bound to loopback (its start-up log says so). Haven does not hold or supply
+this key. Canvas generates it on first start and writes it, without a trailing
+newline, to
+`$HAVEN_DATA_DIR/<persona>_data/canvas/.openhands/agent-canvas/api-key.txt`
+(owned by the persona's UID, mode `0600`; the start-up log names this file and
+never prints the key). Read it as root and paste it into Canvas when it asks. If
+the screen asks for a server address, Canvas's upstream documentation says each
+backend entry holds a name, an address and the key; use this page's own address.
+
+```bash
+sudo cat "$HAVEN_DATA_DIR/developer_data/canvas/.openhands/agent-canvas/api-key.txt"; echo
+```
+
+**Setting your own key instead.** Write it into the same file and restart only
+Canvas. Use 32 or more letters, digits, hyphens or underscores. Keep the file's
+owner and mode, which `tee` does when the file exists:
+
+```bash
+read -rs -p 'New Canvas key: ' KEY; echo
+printf '%s' "$KEY" | sudo tee "$HAVEN_DATA_DIR/developer_data/canvas/.openhands/agent-canvas/api-key.txt" >/dev/null
+unset KEY
+sudo sh -c './scripts/persona-hermes.sh restart canvas < /etc/haven/personas/developer.env'
+```
+
+The CI smoke test starts the pinned image under this contract and shows that Canvas
+generates the file, accepts that key and refuses a missing or wrong one, keeps the
+key and a conversation across recreation, and uses a replaced key after a restart.
+
+**Provider key and GitHub token.** In Canvas settings enter this persona's own
+provider key, and a fine-grained GitHub token limited to the repositories you
+choose (no organisation-wide or `repo`-everything token). Canvas encrypts stored
+settings with the persona's settings-encryption key. Provisioning generates that
+key once, when `canvas/` is new and empty, in
+`.secrets/canvas-settings-key` (root-only, `0600`), and renders
+`.secrets/canvas-env` (persona-owned, `0400`) which the container reads at start.
+A reconcile never regenerates it and nothing prints it. Backups capture both
+`.secrets` and `canvas/`; if the record is lost, stored provider keys cannot be
+read and must be entered again. A persona whose `canvas/` already holds data
+without a key record gets no new key: restore the record first (see
+[declared persona app data](../backup/README.md#declared-persona-app-data)).
 
 ### FileBrowser admin password
 
