@@ -260,6 +260,8 @@
 - scripts/persona-encrypt.sh - Encrypt one existing persona in place as root (ADR-0011 migration, issue #417).
 - scripts/persona-firewall.py - Apply Haven's existing bridge-firewall model to a persona network.
 - scripts/persona-hermes.sh - Manage one provisioned persona Compose project from a trusted operator declaration.
+- scripts/persona-import-hermes-profile.py - Copy one named Hermes profile from the shared hermes_data into a persona (#563).
+- scripts/persona-import-hermes-profile.sh - Copy one named Hermes profile from the shared hermes_data into an existing,
 - scripts/persona-keys.py - Manage per-persona fscrypt keys as root (ADR-0011).
 - scripts/persona-reconcile.sh - Reconcile every operator-reviewed persona declaration during normal deployment.
 - scripts/persona-reown.py - Ledger-based re-ownership and restore mapping for Docker userns-remap
@@ -328,6 +330,8 @@
 - scripts/test-persona-encryption.sh - Real fscrypt fixture for ADR-0011 on a scratch ext4 image. Run as root in a
 - scripts/test-persona-firewall.py - Offline checks for persona route addressing and rules (scripts/persona-firewall.py).
 - scripts/test-persona-hermes.sh - Run on the disposable ARM runner beside the existing Hermes smoke container.
+- scripts/test-persona-import-hermes-image.sh - #563 acceptance: with the PINNED Hermes image, a copied job fires once from the
+- scripts/test-persona-import-hermes-profile.py - Offline tests for scripts/persona-import-hermes-profile.sh (#563, ADR-0003).
 - scripts/test-persona-keys.py - Offline unit tests for the persona key wrapping in persona-keys.py (ADR-0011).
 - scripts/test-persona-launcher.sh - Offline launcher and deployment-reconcile checks for declared persona apps.
 - scripts/test-persona-network.sh - Run only on a disposable CI Docker host. The firewall remains until teardown
