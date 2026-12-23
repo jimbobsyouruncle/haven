@@ -103,7 +103,7 @@ docker exec "$c" grep -q '^NoNewPrivs:[[:space:]]*1$' /proc/self/status
 docker exec "$c" grep -qE '^CapEff:[[:space:]]*0+$' /proc/self/status
 printf 'Image volumes: %s\nMounts (type destination): %s\n' "$(docker image inspect -f '{{json .Config.Volumes}}' "$image")" \
   "$(docker inspect -f '{{range .Mounts}}{{.Type}} {{.Destination}}; {{end}}' "$c")"
-mounts="$(docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$c" | tr ' ' '\n' | sort | tr '\n' ' ')"
+mounts="$(docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$c" | tr ' ' '\n' | sort | grep . | tr '\n' ' ')"
 [[ "$mounts" == '/home/openhands/.openhands /persona /projects /run/haven-canvas/env ' ]]
 # Persona networks have IPv6 off, so the sysctls the standalone service sets are not needed.
 [[ "$(docker network inspect -f '{{.EnableIPv6}}' "$alpha")" == false ]]
