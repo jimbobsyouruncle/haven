@@ -132,6 +132,65 @@ def committed_definitions():
     return failures
 
 
+def mapped_owner_checks(module, private_dir, config, env_file, expect):
+    """#587: under userns-remap the provisioner chowns the rendered files to
+    uid + base. Exactly that owner passes; the unmapped, another mapped or a
+    range-edge owner never does, for FileBrowser and Canvas alike, and the mode
+    and link rules still apply. base 0 is the rootful case."""
+    import os
+    from unittest import mock
+
+    real, base, bad = Path.lstat, 196608, []
+    owner = {}
+
+    def fake(self, **_):
+        result = real(self)
+        uid, gid = (0, 0) if self == private_dir else owner["ids"]
+        return os.stat_result((result.st_mode, result.st_ino, result.st_dev, result.st_nlink,
+                               uid, gid, result.st_size, result.st_atime,
+                               result.st_mtime, result.st_ctime))
+
+    def attempt(app, source, ids, offset):
+        owner["ids"] = ids
+        try:
+            with mock.patch.object(Path, "lstat", fake):
+                module.check_volume(app, bind(source, "/x", read_only=True),
+                                    private_dir.parent, UID, GID, offset)
+            return None
+        except module.Rejected as error:
+            return str(error)
+
+    u, g = int(UID), int(GID)
+    for app, source in (("files", config), ("canvas", env_file)):
+        cases = (
+            ("accepts the mapped owner", True, (u + base, g + base), base),
+            ("refuses the unmapped owner when remapped", False, (u, g), base),
+            ("refuses a different mapped uid", False, (u + base + 1, g + base), base),
+            ("refuses a different mapped gid", False, (u + base, g + base + 1), base),
+            ("refuses a mapped uid with an unmapped gid", False, (u + base, g), base),
+            ("refuses the mapped owner on a rootful runtime", False, (u + base, g + base), 0),
+            ("accepts the unmapped owner on a rootful runtime", True, (u, g), 0),
+        )
+        for label, ok, ids, offset in cases:
+            got = attempt(app, source, ids, offset)
+            expect(f"{app} secret {label}", ok, got)
+        source.chmod(0o440)
+        expect(f"{app} secret with a wrong mode is still refused when remapped", False,
+               attempt(app, source, (u + base, g + base), base))
+        source.chmod(0o400)
+    # The command line requires a valid offset and never reads a missing one as 0.
+    script = REPO / "scripts/persona-app-check.py"
+    for label, extra, ok in (("a valid offset", ["196608"], True), ("zero", ["0"], True),
+                             ("no offset", [], False), ("a below-range offset", ["65535"], False),
+                             ("an above-range offset", ["4294901760"], False),
+                             ("a non-decimal offset", ["0x30000"], False)):
+        result = subprocess.run([sys.executable, "-IB", str(script), "hermes", UID, GID,
+                                 "/srv/haven/alpha_data", NETWORK, *extra],
+                                input="{}", capture_output=True, text=True)
+        refused_offset = "offset" in result.stderr or "usage" in result.stderr
+        expect(f"the checker command line takes {label}", ok, "refused" if refused_offset else None)
+
+
 def rendered_config_checks():
     """The rendered FileBrowser config (#428) is mounted only when it is a
     read-only, regular, persona-owned 0400 file in a root-owned 0700 directory.
@@ -218,6 +277,8 @@ def rendered_config_checks():
                    True, got)
         env_file.chmod(0o440)
         expect("a group-readable Canvas env file is refused", False, attempt(app="canvas", source=env_file))
+        env_file.chmod(0o400)
+        mapped_owner_checks(module, private_dir, config, env_file, expect)
         env_file.unlink()
         record = private_dir / "files-record"
         record.write_text("x\n")
@@ -259,10 +320,10 @@ def main():
         data = Path("/srv/haven/alpha_data")
         services = configs(root, data)
 
-        def run(apps, config):
+        def run(apps, config, base="0"):
             return subprocess.run(
                 [sys.executable, "-IB", str(root / "scripts/persona-app-check.py"),
-                 apps, UID, GID, str(data), NETWORK],
+                 apps, UID, GID, str(data), NETWORK, base],
                 input=json.dumps(config), capture_output=True, text=True)
 
         def expect(label, ok, apps, config):

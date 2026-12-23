@@ -18,6 +18,14 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 apps_dir="$(cd -- "$script_dir/../persona-apps" && pwd)"
 identity="$("$script_dir/provision-persona.sh" --declaration --check)"
 docker_cli=(docker --host unix:///var/run/docker.sock)
+# The one validated mapped-ID offset (ADR-0013, #532). Rendered secret files are
+# owned by uid + base, so the app check needs it (#587).
+# shellcheck source=scripts/lib/userns-base.sh
+source "$script_dir/lib/userns-base.sh"
+userns_base="$(haven_userns_base)" || {
+  printf 'HAVEN_USERNS_BASE is not a valid mapped-ID offset.\n' >&2
+  exit 1
+}
 if [[ "$identity" =~ ^persona=([a-z][a-z0-9-]*)\ disabled$ ]]; then
   printf '%s\n' "$identity" >&2
   [[ "$1" == down || "$1" == reconcile ]] || exit 1
@@ -113,7 +121,7 @@ for app in "${services[@]}"; do compose+=(--file "$apps_dir/$app/compose.yml"); 
 # Check the effective definitions before touching containers or the firewall.
 "${local_env[@]}" "${compose[@]}" config --format json |
   "${local_env[@]}" python3 -IB "$script_dir/persona-app-check.py" \
-    "$apps" "$uid" "$gid" "$data_dir" "$network"
+    "$apps" "$uid" "$gid" "$data_dir" "$network" "$userns_base"
 
 prepare_network() {
   local backends
