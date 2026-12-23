@@ -60,6 +60,9 @@ if [[ "$mode" != apply && ${#allow[@]} -gt 0 ]]; then die "--allow-unresolved be
 test_mode=''
 if [[ "${HAVEN_PERSONA_IMPORT_TEST:-}" == 1 ]]; then test_mode=1; fi
 if [[ -z "$test_mode" ]]; then (( EUID == 0 )) || die "Run as root."; fi
+# How long a lock may be waited for (seconds) before the tool gives up. The fixtures shorten it.
+lock_wait=120
+if [[ -n "$test_mode" && "${HAVEN_IMPORT_LOCK_WAIT:-}" =~ ^[0-9]+$ ]]; then lock_wait="$HAVEN_IMPORT_LOCK_WAIT"; fi
 expect_owner=0
 if [[ -n "$test_mode" ]]; then expect_owner="$EUID"; fi
 
@@ -75,8 +78,13 @@ declarations="${HAVEN_PERSONA_DECLARATIONS:-/etc/haven/personas}"
 declaration="$declarations/$persona.env"
 [[ -f "$declaration" && ! -L "$declaration" && "$(stat -c '%u' -- "$declaration")" == "$expect_owner" ]] ||
   die "No root-controlled declaration for persona $persona. Create the persona first."
-identity="$("$script_dir/provision-persona.sh" --declaration --check < "$declaration")" ||
-  die "The persona declaration or identity did not verify."
+# The check takes the data directory lock shared, so it waits behind a provisioner
+# that holds it exclusively. Bound that wait too: never hang without a word.
+identity_rc=0
+identity="$(timeout "$lock_wait" "$script_dir/provision-persona.sh" --declaration --check < "$declaration")" || identity_rc=$?
+(( identity_rc != 124 )) ||
+  die "Gave up after ${lock_wait}s waiting for the persona identity check, which waits for the data directory lock (held by a persona provisioning, archive or restore). Nothing was changed. Run this again when it has finished."
+(( identity_rc == 0 )) || die "The persona declaration or identity did not verify."
 identity_pattern='^persona=([a-z][a-z0-9-]*) uid=([1-9][0-9][0-9]) gid=([1-9][0-9][0-9]) apps=([a-z][a-z0-9,-]*)( internet=(true|false))? data_dir=(/.+)$'
 [[ "$identity" =~ $identity_pattern && "${BASH_REMATCH[1]}" == "$persona" ]] ||
   die "Persona $persona is disabled or has no verified identity."
@@ -111,20 +119,39 @@ worker=(python3 -IB "$script_dir/persona-import-hermes-profile.py")
 common=(--hermes-data "$hermes_data" --persona-data "$persona_data" --persona "$persona" --profile "$profile"
         --uid "$mapped_uid" --gid "$mapped_gid" --stack-env "$stack_env" --claim-wait "$claim_wait")
 
+# take_lock FD MODE WHAT: never wait silently. Say what is awaited, then give up.
+take_lock() {
+  local fd="$1" kind="$2" what="$3"
+  if flock -n "$kind" "$fd"; then return 0; fi
+  printf 'persona-import: waiting up to %ss for %s\n' "$lock_wait" "$what" >&2
+  flock -w "$lock_wait" "$kind" "$fd" ||
+    die "Gave up after ${lock_wait}s waiting for $what. Nothing was changed. Run this again when it has finished."
+}
+data_lock_what="the data directory lock (held by a persona provisioning, archive or restore)"
+
 if [[ "$mode" == check ]]; then
   exec {lock}<"$data"
-  flock -s "$lock"
+  take_lock "$lock" -s "$data_lock_what"
   exec "${worker[@]}" check "${common[@]}"
 fi
 
 # Writers: no deployment, console change or provisioning may start or reshape
-# the persona while the copy is in progress.
+# the persona while the copy is in progress. Two locks, both held from before the
+# stop until this tool exits, with no window between the stop and the copy:
+#  - the apply lock, exclusive: deployment (persona-reconcile.sh waits for it) and
+#    every console change (the admin agent refuses while it is held);
+#  - the data directory lock, SHARED: provisioning, archive, restore and encrypt
+#    take it exclusive and so wait. It is shared, not exclusive, because the
+#    launcher calls below (persona-hermes.sh -> provision-persona.sh --check) take
+#    the same lock shared in a child process: an exclusive hold here made the
+#    first launcher call wait for this tool forever (#583). Read-only checks may
+#    still run beside it. Nothing here releases or converts a lock.
 apply_lock_path=/run/haven-persona-apply.lock
 if [[ -n "$test_mode" && -n "${HAVEN_PERSONA_APPLY_LOCK:-}" ]]; then apply_lock_path="$HAVEN_PERSONA_APPLY_LOCK"; fi
 exec {apply_lock}>"$apply_lock_path"
-flock -n "$apply_lock" || die "A persona change is already running. Wait for it and run this again."
+take_lock "$apply_lock" -x "the persona apply lock (held by a deployment, a console change or another import)"
 exec {lock}<"$data"
-flock -x "$lock"
+take_lock "$lock" -s "$data_lock_what"
 
 persona_hermes() { "$script_dir/persona-hermes.sh" "$1" < "$declaration"; }
 

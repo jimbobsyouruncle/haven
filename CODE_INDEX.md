@@ -1214,6 +1214,7 @@
 
 ## scripts/persona-import-hermes-profile.sh
 - die()
+- take_lock()
 - persona_hermes()
 
 ## scripts/persona-keys.py
@@ -1626,6 +1627,9 @@
 ## scripts/test-persona-import-hermes-profile.py
 - class Fixture()
 - class ImportTests(TestCase)
+- class RealLauncherLockTests(TestCase)
+
+## scripts/test-persona-import-locks.sh
 
 ## scripts/test-persona-keys.py
 - class DeviceKey(TestCase)
