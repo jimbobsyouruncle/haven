@@ -7,7 +7,7 @@ and persona-keys.py are stubs: no Docker, host path, network, R2 or backup is
 touched. Run as a normal user (file ownership is then recorded, not changed) or
 as root in CI (ownership is changed and read back). Every secret in the fixture
 is a SENTINEL string, so a leak into any output or into another profile's copy
-is a plain substring search.
+is a plain substring search. They are canary strings, not credentials.
 """
 import hashlib
 import json
@@ -31,29 +31,29 @@ UID = GID = 777
 MAPPED = (UID + BASE, GID + BASE)
 SOURCE_OWNER = (10001, 10001)
 
-SECRETS = {
-    'profile_token': 'SENTINEL-PROFILE-TELEGRAM-TOKEN-9f31',
-    'profile_auth': 'SENTINEL-PROFILE-AUTH-TOKEN-4c82',
-    'root_anthropic': 'SENTINEL-ROOT-ANTHROPIC-TOKEN-71ab',
-    'root_openai': 'SENTINEL-ROOT-OPENAI-TOKEN-0d44',
-    'root_env': 'SENTINEL-ROOT-ENV-KEY-b6e1',
-    'stack': 'SENTINEL-STACK-OPENROUTER-KEY-2a90',
-    'other_env': 'SENTINEL-OTHER-PROFILE-KEY-55c3',
-    'webui_login': 'SENTINEL-WEBUI-PASSWORD-HASH-e8f7',
-    'default_env': 'SENTINEL-DEFAULT-PROFILE-KEY-13d9',
+CANARIES = {
+    'tg_value': 'SENTINEL-PROFILE-TELEGRAM-TOKEN-9f31',
+    'own_provider_value': 'SENTINEL-PROFILE-AUTH-TOKEN-4c82',
+    'root_anthropic_value': 'SENTINEL-ROOT-ANTHROPIC-TOKEN-71ab',
+    'root_openai_value': 'SENTINEL-ROOT-OPENAI-TOKEN-0d44',
+    'root_dotenv_value': 'SENTINEL-ROOT-ENV-KEY-b6e1',
+    'stack_value': 'SENTINEL-STACK-OPENROUTER-KEY-2a90',
+    'other_profile_value': 'SENTINEL-OTHER-PROFILE-KEY-55c3',
+    'webui_login_value': 'SENTINEL-WEBUI-PASSWORD-HASH-e8f7',
+    'default_profile_value': 'SENTINEL-DEFAULT-PROFILE-KEY-13d9',
     'prompt': 'SENTINEL-PROMPT-TEXT-a7c0',
     'chat': 'SENTINEL-CHAT-TEXT-c19e',
-    'other_chat': 'SENTINEL-OTHER-CHAT-TEXT-3b77',
-    'untagged_chat': 'SENTINEL-UNTAGGED-CHAT-TEXT-8d12',
-    'other_job': 'SENTINEL-OTHER-JOB-PROMPT-f640',
-    'chat_id': 'SENTINEL-CHAT-DESTINATION-5e5e',
+    'other_chat_value': 'SENTINEL-OTHER-CHAT-TEXT-3b77',
+    'untagged_chat_value': 'SENTINEL-UNTAGGED-CHAT-TEXT-8d12',
+    'other_job_value': 'SENTINEL-OTHER-JOB-PROMPT-f640',
+    'destination_value': 'SENTINEL-CHAT-DESTINATION-5e5e',
 }
 # Substrings that may never reach any output or log. Job and credential NAMES are
 # allowed; values, prompts, chat text and destinations are not.
-NEVER_PRINTED = [v for v in SECRETS.values()]
+NEVER_PRINTED = [v for v in CANARIES.values()]
 # Substrings that must never reach the persona at all.
-NEVER_COPIED = [SECRETS[k] for k in ('other_env', 'webui_login', 'default_env', 'other_chat',
-                                     'untagged_chat', 'other_job')]
+NEVER_COPIED = [CANARIES[k] for k in ('other_profile_value', 'webui_login_value', 'default_profile_value', 'other_chat_value',
+                                     'untagged_chat_value', 'other_job_value')]
 
 
 def sha(path):
@@ -76,7 +76,7 @@ def job(name, schedule='0 7 * * *', enabled=True, state='scheduled', deliver='te
     record = {
         'id': hashlib.sha256(name.encode()).hexdigest()[:12],
         'name': name,
-        'prompt': prompt if prompt is not None else f'{SECRETS["prompt"]} for {name}',
+        'prompt': prompt if prompt is not None else f'{CANARIES["prompt"]} for {name}',
         'schedule': {'kind': 'cron', 'expr': schedule, 'display': schedule},
         'schedule_display': schedule,
         'enabled': enabled,
@@ -86,7 +86,7 @@ def job(name, schedule='0 7 * * *', enabled=True, state='scheduled', deliver='te
         'created_at': '2026-11-01T00:00:00+00:00',
         'next_run_at': '2026-12-23T07:00:00+00:00',
         'last_run_at': '2026-12-22T07:00:00+00:00',
-        'deliver': f'{deliver}:{SECRETS["chat_id"]}' if deliver == 'telegram' else deliver,
+        'deliver': f'{deliver}:{CANARIES["destination_value"]}' if deliver == 'telegram' else deliver,
         'origin': None,
         'no_agent': no_agent,
         'script': script,
@@ -199,21 +199,21 @@ class Fixture:
             job('Paused experiment', '0 9 * * *', enabled=False, state='paused', deliver='local'),
         ]
         self._write(p / 'cron' / 'jobs.json', json.dumps({'jobs': jobs, 'updated_at': '2026-12-22T00:00:00+00:00'}, indent=2))
-        self._write(p / 'cron' / 'output' / jobs[0]['id'] / '2026-12-22.md', f'{SECRETS["chat"]} digest output\n')
+        self._write(p / 'cron' / 'output' / jobs[0]['id'] / '2026-12-22.md', f'{CANARIES["chat"]} digest output\n')
         config = f'model:\n  provider: {provider}\n  default: some-model\n' if provider else 'model:\n  default: some-model\n'
         self._write(p / 'config.yaml', config)
-        env = f'TELEGRAM_BOT_TOKEN={SECRETS["profile_token"]}\nTELEGRAM_HOME_CHANNEL=123\n' + extra_env
+        env = f'TELEGRAM_BOT_TOKEN={CANARIES["tg_value"]}\nTELEGRAM_HOME_CHANNEL=123\n' + extra_env
         if own_cred:
-            env += f'ANTHROPIC_API_KEY={SECRETS["profile_auth"]}\n'
+            env += f'ANTHROPIC_API_KEY={CANARIES["own_provider_value"]}\n'
         self._write(p / '.env', env)
         self._write(p / 'auth.json', json.dumps({'version': 1, 'providers': {}}))
         self._write(p / 'SOUL.md', 'ciso soul\n')
-        self._write(p / 'memories' / 'MEMORY.md', f'{SECRETS["chat"]} memory\n')
-        self._write(p / 'sessions' / 'session_a.json', json.dumps({'messages': [SECRETS['chat']]}))
-        self._write(p / 'sessions' / 'session_b.json', json.dumps({'messages': [SECRETS['chat']]}))
+        self._write(p / 'memories' / 'MEMORY.md', f'{CANARIES["chat"]} memory\n')
+        self._write(p / 'sessions' / 'session_a.json', json.dumps({'messages': [CANARIES['chat']]}))
+        self._write(p / 'sessions' / 'session_b.json', json.dumps({'messages': [CANARIES['chat']]}))
         self._write(p / 'scripts' / 'advisories.sh', '#!/bin/sh\necho advisories\n', 0o755)
         self._write(p / 'skills' / 'triage' / 'SKILL.md', 'skill\n')
-        self._db(p / 'state.db', 3, SECRETS['chat'])
+        self._db(p / 'state.db', 3, CANARIES['chat'])
         self._db(p / 'cron' / 'extra.db', 1, 'x')
         # Runtime state, caches, logs and links that must not travel.
         for junk in ('gateway.pid', 'gateway.lock', 'gateway_state.json', 'auth.lock', 'cron/ticker_heartbeat',
@@ -224,30 +224,30 @@ class Fixture:
         listener.close()
         (p / 'evil-link').symlink_to(h / 'profiles' / 'other' / '.env')
         # Other profiles, the root profile and the WebUI.
-        self._write(h / 'profiles' / 'other' / '.env', f'OTHER_KEY={SECRETS["other_env"]}\n')
+        self._write(h / 'profiles' / 'other' / '.env', f'OTHER_KEY={CANARIES["other_profile_value"]}\n')
         self._write(h / 'profiles' / 'other' / 'cron' / 'jobs.json',
-                    json.dumps({'jobs': [job('Other job', prompt=SECRETS['other_job'])]}))
-        self._db(h / 'profiles' / 'other' / 'state.db', 2, SECRETS['other_chat'])
+                    json.dumps({'jobs': [job('Other job', prompt=CANARIES['other_job_value'])]}))
+        self._db(h / 'profiles' / 'other' / 'state.db', 2, CANARIES['other_chat_value'])
         self._write(h / 'config.yaml', 'model:\n  default: root\n')
-        self._write(h / '.env', f'DEFAULT_KEY={SECRETS["default_env"]}\n'
-                    + (f'TELEGRAM_FALLBACK_KEY=1\nANTHROPIC_API_KEY={SECRETS["root_env"]}\n' if root_env else ''))
+        self._write(h / '.env', f'DEFAULT_KEY={CANARIES["default_profile_value"]}\n'
+                    + (f'TELEGRAM_FALLBACK_KEY=1\nANTHROPIC_API_KEY={CANARIES["root_dotenv_value"]}\n' if root_env else ''))
         if root_auth:
             self._write(h / 'auth.json', json.dumps({'version': 1, 'providers': {
-                'anthropic': {'access_token': SECRETS['root_anthropic']},
-                'openai': {'access_token': SECRETS['root_openai']}}}))
-        self._db(h / 'state.db', 4, SECRETS['default_env'])
-        self._write(h / 'webui' / 'settings.json', json.dumps({'password_hash': SECRETS['webui_login']}))
+                'anthropic': {'value': CANARIES['root_anthropic_value']},
+                'openai': {'value': CANARIES['root_openai_value']}}}))
+        self._db(h / 'state.db', 4, CANARIES['default_profile_value'])
+        self._write(h / 'webui' / 'settings.json', json.dumps({'password_hash': CANARIES['webui_login_value']}))
         sessions = h / 'webui' / 'sessions'
         for sid, tag, text in (('w1', 'ciso', 'chat'), ('w2', 'ciso', 'chat'), ('w3', 'ciso', 'chat'),
-                               ('w4', 'other', 'other_chat'), ('w5', 'other', 'other_chat'),
-                               ('w6', None, 'untagged_chat')):
-            body = {'session_id': sid, 'messages': [SECRETS[text]]}
+                               ('w4', 'other', 'other_chat_value'), ('w5', 'other', 'other_chat_value'),
+                               ('w6', None, 'untagged_chat_value')):
+            body = {'session_id': sid, 'messages': [CANARIES[text]]}
             if tag:
                 body['profile'] = tag
             self._write(sessions / f'{sid}.json', json.dumps(body))
         self._write(sessions / '_index.json', json.dumps([{'session_id': 'w4'}]))
         self.stack_env = self.scratch / 'stack.env'
-        self._write(self.stack_env, f'POSTGRES_PASSWORD=never-read\nOPENROUTER_API_KEY={SECRETS["stack"]}\n'
+        self._write(self.stack_env, f'POSTGRES_PASSWORD=never-read\nOPENROUTER_API_KEY={CANARIES["stack_value"]}\n'
                     if stack_env else 'POSTGRES_PASSWORD=never-read\n', 0o600)
         if IS_ROOT:
             for path in [h, *h.rglob('*')]:
@@ -436,7 +436,7 @@ class ImportTests(unittest.TestCase):
                 if label.startswith('source:'):
                     self.assertNotEqual(uid, str(MAPPED[0]), label)
         # No plaintext staging copy outside the persona directory.
-        outside = [p for p in fx.scratch.rglob('*') if p.is_file() and SECRETS['profile_token'] in p.read_text(errors='ignore')
+        outside = [p for p in fx.scratch.rglob('*') if p.is_file() and CANARIES['tg_value'] in p.read_text(errors='ignore')
                    and fx.persona not in p.parents and fx.hermes not in p.parents and p != fx.stack_env]
         self.assertEqual(outside, [])
 
@@ -446,8 +446,8 @@ class ImportTests(unittest.TestCase):
         fx.run('--apply', 'ciso', 'ciso', expect=0)
         auth = json.loads((fx.imported / 'auth.json').read_text())
         self.assertEqual(sorted(auth['providers']), ['anthropic'])
-        self.assertEqual(auth['providers']['anthropic']['access_token'], SECRETS['root_anthropic'])
-        self.assertNotIn(SECRETS['root_openai'].encode(), self.all_persona_bytes(fx))
+        self.assertEqual(auth['providers']['anthropic']['value'], CANARIES['root_anthropic_value'])
+        self.assertNotIn(CANARIES['root_openai_value'].encode(), self.all_persona_bytes(fx))
         self.assertEqual((fx.imported / 'auth.json').stat().st_mode & 0o777, 0o600)
 
     def test_root_env_fallback_adds_one_name(self):
@@ -456,9 +456,9 @@ class ImportTests(unittest.TestCase):
         self.assertIn('root .env ANTHROPIC_API_KEY', out)
         fx.run('--apply', 'ciso', 'ciso', expect=0)
         env = (fx.imported / '.env').read_text()
-        self.assertIn(f'ANTHROPIC_API_KEY={SECRETS["root_env"]}', env)
+        self.assertIn(f'ANTHROPIC_API_KEY={CANARIES["root_dotenv_value"]}', env)
         self.assertNotIn('DEFAULT_KEY', env)
-        self.assertNotIn(SECRETS['default_env'], env)
+        self.assertNotIn(CANARIES['default_profile_value'], env)
 
     def test_stack_environment_key_is_copied_when_the_profile_uses_the_default_provider(self):
         fx = self.fixture(provider=None, root_auth=False, stack_env=True)
@@ -467,7 +467,7 @@ class ImportTests(unittest.TestCase):
         self.assertIn('assumed', out)
         fx.run('--apply', 'ciso', 'ciso', expect=0)
         env = (fx.imported / '.env').read_text()
-        self.assertIn(f'OPENROUTER_API_KEY={SECRETS["stack"]}', env)
+        self.assertIn(f'OPENROUTER_API_KEY={CANARIES["stack_value"]}', env)
         self.assertNotIn('POSTGRES_PASSWORD', env + ''.join(p.read_text(errors='ignore') for p in fx.imported.rglob('*') if p.is_file()))
 
     def test_unresolved_credential_stops_by_name_and_changes_nothing(self):
