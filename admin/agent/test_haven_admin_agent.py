@@ -200,7 +200,7 @@ class AgentTests(unittest.TestCase):
             path.write_text(FAKE_RESTORE if name == "persona-restore.sh" else FAKE_SCRIPT)
             path.chmod(0o755)
         (self.scripts / "persona-app-check.py").write_text(FAKE_APP_CHECK)
-        for app, routed in (("hermes", True), ("files", True), ("sample-web", False)):
+        for app, routed in (("hermes", True), ("files", True), ("sample-web", False), ("canvas", True)):
             base = root / "app/persona-apps" / app
             base.mkdir(parents=True)
             (base / "compose.yml").write_text("services: {}\n")
@@ -370,7 +370,7 @@ class AgentTests(unittest.TestCase):
     def test_catalog_lists_only_reviewed_apps(self):
         response = self.call(op="catalog")
         apps = {item["app"]: item["browser_route"] for item in response["result"]["apps"]}
-        self.assertEqual(apps, {"files": True, "hermes": True, "sample-web": False})
+        self.assertEqual(apps, {"canvas": True, "files": True, "hermes": True, "sample-web": False})
 
     def test_list_and_status_existing_persona(self):
         self.declare("assistant", "PERSONA_ID=assistant\nPERSONA_APPS=hermes,files\nPERSONA_INTERNET=true\n")
@@ -453,6 +453,27 @@ class AgentTests(unittest.TestCase):
         self.assertEqual((last["id"], last["op"], last["state"]), (job["id"], "create_persona", "succeeded"))
         self.assertNotIn("steps", last)
         self.assertEqual(self.call(op="status", persona="research")["result"]["last_apply"]["id"], job["id"])
+
+    def test_canvas_is_an_ordinary_app_and_not_a_persona_name(self):
+        """#564: the app name canvas is a normal catalog entry (developer gets canvas and files);
+        the reserved persona name canvas, which names the standalone service, stays refused."""
+        response = self.call(op="create_persona", persona="developer", apps=["canvas", "files"], internet=True)
+        self.assertTrue(response["ok"], response)
+        job = self.wait_job(response["result"]["job"])
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual((self.decl / "developer.env").read_text(),
+                         "PERSONA_ID=developer\nPERSONA_APPS=canvas,files\nPERSONA_INTERNET=true\n")
+        listed = {p["persona"]: p for p in self.call(op="list")["result"]["personas"]}
+        self.assertEqual(listed["developer"]["apps"], ["canvas", "files"])
+        before = self.calls()
+        for request in ({"op": "create_persona", "persona": "canvas", "apps": ["canvas"], "internet": False},
+                        {"op": "set_apps", "persona": "canvas", "apps": ["canvas"]},
+                        {"op": "create_persona", "persona": "developer2", "apps": ["canvas", "canvas"],
+                         "internet": False}):
+            with self.subTest(request=request):
+                response = self.call(**request)
+                self.assertFalse(response["ok"], response)
+        self.assertEqual(self.calls(), before)
 
     def test_failed_script_leaves_declaration_unchanged(self):
         original = "PERSONA_ID=assistant\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n"

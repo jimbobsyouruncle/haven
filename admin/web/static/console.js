@@ -30,19 +30,22 @@ document.querySelectorAll("form[data-create]").forEach(function (form) {
   check();
 });
 
-// Hermes needs internet to reach a model provider. Ticking it turns internet
-// on and shows the warning, unless the owner already chose internet.
+// Hermes and Canvas need internet to reach a model provider. Ticking one turns
+// internet on and shows the warning, unless the owner already chose internet.
 document.querySelectorAll("form[data-create]").forEach(function (form) {
-  var hermes = form.querySelector("input[name=apps][value=hermes]");
-  var warning = form.querySelector("[data-hermes-warning]");
-  if (!hermes || !warning) { return; }
+  var apps = form.querySelectorAll("input[name=apps][data-model-app]");
+  var warning = form.querySelector("[data-model-warning]");
+  if (!apps.length || !warning) { return; }
   var chosen = false;
   form.querySelectorAll("input[name=internet]").forEach(function (r) {
     r.addEventListener("change", function () { chosen = true; });
   });
-  hermes.addEventListener("change", function () {
-    warning.hidden = !hermes.checked;
-    if (hermes.checked && !chosen) { form.querySelector("input[name=internet][value=on]").checked = true; }
+  apps.forEach(function (box) {
+    box.addEventListener("change", function () {
+      var any = Array.prototype.some.call(apps, function (b) { return b.checked; });
+      warning.hidden = !any;
+      if (any && !chosen) { form.querySelector("input[name=internet][value=on]").checked = true; }
+    });
   });
 });
 

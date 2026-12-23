@@ -187,11 +187,30 @@ STEP_LABELS = {
     "remove_plaintext": "Check the persona, then delete its plaintext copy",
 }
 # The owner-only restore and backup removal steps.
-# Shown wherever Hermes meets internet off (#386). Hermes cannot reach a cloud
-# provider or the host's Ollama through the persona firewall's default drop.
-HERMES_NEEDS_INTERNET = ("Hermes needs internet to reach any model provider. "
-                         "With internet off it can't use cloud models or the host's Ollama.")
-HERMES_NOTE = f'<p class="callout warn" role="note" data-hermes-warning>{html.escape(HERMES_NEEDS_INTERNET)}</p>'
+# Shown wherever an app that needs a model provider meets internet off (#386, #564).
+# Hermes and Canvas cannot reach a cloud provider or the host's Ollama through the
+# persona firewall's default drop. Names come from this fixed table only.
+MODEL_APPS = {"hermes": "Hermes", "canvas": "Canvas"}
+# One-click starting points for the create page: /create?with=<name>. An app name
+# preselects that app; a starter below preselects its apps (all must be in the catalog).
+STARTERS = {"developer": ("canvas", "files")}
+
+
+def internet_text(apps):
+    """The model-provider warning for the model apps among APPS, in table order."""
+    names = [label for app, label in MODEL_APPS.items() if app in apps]
+    one = len(names) == 1
+    return (f"{' and '.join(names)} {'needs' if one else 'need'} internet to reach any model provider. "
+            f"With internet off {'it' if one else 'they'} can't use cloud models or the host's Ollama.")
+
+
+def internet_note(apps, hidden=False):
+    """The warning callout, or an empty string when no listed app needs a model provider."""
+    if not any(app in MODEL_APPS for app in apps):
+        return ""
+    return (f'<p class="callout warn" role="note"{" hidden" if hidden else ""} data-model-warning>'
+            f'{html.escape(internet_text(apps))}</p>')
+
 
 # Shared Haven services, each on its existing route.
 SHARED = (
@@ -617,7 +636,8 @@ def app_choices(catalog, checked):
     for app in sorted(catalog):
         mark = " checked" if app in checked else ""
         note = "browser route" if catalog[app] else "no browser route"
-        items.append(f'<label class="check"><input type="checkbox" name="apps" value="{e(app)}"{mark}> '
+        model = " data-model-app" if app in MODEL_APPS else ""
+        items.append(f'<label class="check"><input type="checkbox" name="apps" value="{e(app)}"{mark}{model}> '
                      f'{e(app)} <span class="meta">{e(note)}</span></label>')
     return "".join(items)
 
@@ -750,7 +770,7 @@ def edit_forms(entry, catalog, csrf):
     apps = [app for app in entry.get("apps") or [] if isinstance(app, str)]
     unknown = [app for app in apps if app not in catalog]
     internet = bool(entry.get("internet"))
-    warn = HERMES_NOTE if "hermes" in apps else ""
+    warn = internet_note(apps)
     dropped = (f'<p class="hint">Not in the reviewed catalog, removed on apply: {e(", ".join(unknown))}.</p>'
                if unknown else "")
     return (f'<div class="card"><h3>Change {e(name)}</h3>'
@@ -858,13 +878,23 @@ def create_form(personas, catalog, csrf, preselect=None):
         return '<p class="empty">The reviewed app catalog is not available, so a persona cannot be created now.</p>'
     taken = " ".join(p["persona"] for p in personas
                      if isinstance(p.get("persona"), str) and PERSONA_NAME.fullmatch(p["persona"]))
-    # With Hermes preselected the server picks internet on and shows the warning,
-    # so this works without JavaScript. console.js does the same when the box is ticked.
-    chosen = (preselect,) if preselect in catalog else ()
-    hermes = "hermes" in chosen
-    start = ("" if "hermes" not in catalog else
-             '<p class="hint"><a href="/create?with=hermes">Start with Hermes</a> '
-             '(internet defaults to on).</p>')
+    # With a model app preselected the server picks internet on and shows the warning,
+    # so this works without JavaScript. console.js does the same when a box is ticked.
+    if preselect in catalog:
+        chosen = (preselect,)
+    elif preselect in STARTERS and all(app in catalog for app in STARTERS[preselect]):
+        chosen = STARTERS[preselect]
+    else:
+        chosen = ()
+    model_on = any(app in MODEL_APPS for app in chosen)
+    model_apps = [app for app in MODEL_APPS if app in catalog]
+    start = ""
+    if "hermes" in catalog:
+        start += ('<p class="hint"><a href="/create?with=hermes">Start with Hermes</a> '
+                  '(internet defaults to on).</p>')
+    if all(app in catalog for app in STARTERS["developer"]):
+        start += ('<p class="hint"><a href="/create?with=developer">Start as a developer</a> '
+                  '(Canvas and files; internet defaults to on).</p>')
     rule = "1 to 26 lowercase letters, digits or hyphens, starting with a letter."
     return (f'<form method="post" action="/create" class="card" data-create data-need-app '
             f'data-reserved="{e(" ".join(RESERVED_PERSONAS))}" data-taken="{e(taken)}">{hidden("csrf", csrf)}'
@@ -874,11 +904,12 @@ def create_form(personas, catalog, csrf, preselect=None):
             f'<p id="new-persona-hint" class="hint" aria-live="polite" data-rule="{e(rule)}">{e(rule)}</p>'
             f'<fieldset><legend>Apps</legend>{app_choices(catalog, chosen)}</fieldset>{start}'
             '<fieldset><legend>Internet</legend>'
-            f'<label class="check"><input type="radio" name="internet" value="off"{"" if hermes else " checked"}> Off</label>'
-            f'<label class="check"><input type="radio" name="internet" value="on"{" checked" if hermes else ""}> On</label>'
-            + (HERMES_NOTE if hermes else HERMES_NOTE.replace("<p ", "<p hidden ", 1))
-            + f'<noscript><p class="hint warn">If you pick Hermes: {html.escape(HERMES_NEEDS_INTERNET)}</p></noscript>'
-            '</fieldset>'
+            f'<label class="check"><input type="radio" name="internet" value="off"{"" if model_on else " checked"}> Off</label>'
+            f'<label class="check"><input type="radio" name="internet" value="on"{" checked" if model_on else ""}> On</label>'
+            + (internet_note(chosen) if model_on else internet_note(model_apps, hidden=True))
+            + (f'<noscript><p class="hint warn">If you pick {html.escape(" or ".join(MODEL_APPS[a] for a in model_apps))}: '
+               f'{html.escape(internet_text(model_apps))}</p></noscript>' if model_apps else "")
+            + '</fieldset>'
             '<button type="submit">Create persona</button></form>')
 
 
@@ -1587,8 +1618,8 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         parts.append(f'<p>{e(persona)} is disabled. Its data is kept. Re-enable it from the console.</p>')
     elif state == "succeeded" and isinstance(entry, dict) and job.get("op") not in NO_APP_LINK_OPS and not bulk:
         tiles, _ = app_tiles(entry, domain)
-        if "hermes" in (entry.get("apps") or []) and not entry.get("internet"):
-            parts.append(HERMES_NOTE)
+        if not entry.get("internet") and internet_note(entry.get("apps") or []):
+            parts.append(internet_note(entry.get("apps") or []))
         if "files" in (entry.get("apps") or []) and job.get("op") in APPLY_OPS and persona:
             parts.append('<p><strong>FileBrowser:</strong> choose its admin password now. '
                          f'{password_link(persona)}</p>')
