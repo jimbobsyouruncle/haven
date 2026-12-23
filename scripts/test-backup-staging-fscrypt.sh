@@ -91,6 +91,10 @@ reject() {
   fi
   grep -Fq -- "$expected" "$scratch/error" || { cat "$scratch/error" >&2; exit 1; }
 }
+# Compare, and say what was seen when it differs.
+eq() {
+  [[ "$1" == "$2" ]] || { printf 'expected [%s] but got [%s] (line %s)\n' "$2" "$1" "${BASH_LINENO[0]}" >&2; exit 1; }
+}
 recorded_id() { cut -d' ' -f3 "$record"; }
 nothing_left() {
   [[ ! -e "$staging" && ! -L "$staging" && ! -e "$record" ]]
@@ -105,28 +109,28 @@ marker_text="haven-staging-content-$RANDOM$RANDOM"
 control_text="haven-staging-control-$RANDOM$RANDOM"
 
 # --- Create, use as the capture account, destroy ---------------------------------
-[[ "$(keys staging-create "$staging" "$record")" == staging=encrypted ]]
+eq "$(keys staging-create "$staging" "$record")" staging=encrypted
 id1="$(recorded_id)"
 [[ "$id1" =~ ^[0-9a-f]{32}$ ]]
-[[ "$(raw_policy "$staging")" == "$(expected_policy "$id1")" ]]
-[[ "$(raw_key_status "$id1" "$mnt")" == Present ]]
-[[ "$(stat -c '%u:%g:%a' "$staging")" == "$account_uid:$account_gid:700" ]]
-[[ "$(stat -c '%u:%a' "$record")" == 0:640 ]]
-[[ "$(account_status)" == encrypted ]]
+eq "$(raw_policy "$staging")" "$(expected_policy "$id1")"
+eq "$(raw_key_status "$id1" "$mnt")" Present
+eq "$(stat -c '%u:%g:%a' "$staging")" "$account_uid:$account_gid:700"
+eq "$(stat -c '%u:%a' "$record")" 0:640
+eq "$(account_status)" encrypted
 # The record holds the public identifier and nothing else.
 [[ "$(wc -l < "$record")" == 1 && "$(cat "$record")" == "haven-backup-staging v1 $id1" ]]
 # Files staged by the capture account are readable while the key is present.
 as_account mkdir "$staging/files"
 as_account sh -c 'printf "%s\n" "$1" > "$2"' _ "$marker_text" "$staging/files/$marker_name"
-[[ "$(as_account cat "$staging/files/$marker_name")" == "$marker_text" ]]
-[[ "$(cat "$staging/files/$marker_name")" == "$marker_text" ]]
+eq "$(as_account cat "$staging/files/$marker_name")" "$marker_text"
+eq "$(cat "$staging/files/$marker_name")" "$marker_text"
 printf '%s\n' "$control_text" > "$work/control-plain"
 destroy_out="$(keys staging-destroy "$staging" "$record" 2>&1)"
 [[ "$destroy_out" == staging=destroyed ]]
 [[ "$destroy_out" != *"$id1"* ]]
 nothing_left
-[[ "$(raw_key_status "$id1" "$mnt")" == Absent ]]
-[[ "$(keys staging-destroy "$staging" "$record")" == staging=destroyed ]]   # repeatable
+eq "$(raw_key_status "$id1" "$mnt")" Absent
+eq "$(keys staging-destroy "$staging" "$record")" staging=destroyed   # repeatable
 remount
 # The unmount flushed everything: the image holds the plaintext control, but not the
 # destroyed staging data or its name.
@@ -169,10 +173,10 @@ as_account mv "$staging" "$work/swapped-away"
 as_account ln -s "$outside" "$staging"
 [[ "$(account_status || true)" == unverified ]]
 keys staging-destroy "$staging" "$record" >/dev/null
-[[ "$(raw_key_status "$id3" "$mnt")" == Absent ]]
+eq "$(raw_key_status "$id3" "$mnt")" Absent
 [[ "$(cat "$outside/keep")" == precious && ! -L "$staging" ]]
 rm -rf -- "${work:?}/swapped-away"
-[[ "$(ls "$outside")" == keep ]]
+eq "$(ls "$outside")" keep
 # Destroy takes the key from the record only. A second staging directory made
 # under another key must keep its key when the first is destroyed.
 keys staging-create "$staging" "$record" >/dev/null
@@ -181,8 +185,8 @@ mkdir "$work/second"
 keys staging-create "$work/second/.backup-staging" "$scratch/second-record" >/dev/null
 id_second="$(cut -d' ' -f3 "$scratch/second-record")"
 keys staging-destroy "$staging" "$record" >/dev/null
-[[ "$(raw_key_status "$id4" "$mnt")" == Absent ]]
-[[ "$(raw_key_status "$id_second" "$mnt")" == Present ]]
+eq "$(raw_key_status "$id4" "$mnt")" Absent
+eq "$(raw_key_status "$id_second" "$mnt")" Present
 keys staging-destroy "$work/second/.backup-staging" "$scratch/second-record" >/dev/null
 rmdir "$work/second"
 
@@ -203,7 +207,7 @@ else
   cat "$scratch/error" >&2; exit 1
 fi
 # The key was removed anyway (the data is unreadable); the next run finishes the job.
-[[ "$(raw_key_status "$id5" "$mnt")" == Absent ]]
+eq "$(raw_key_status "$id5" "$mnt")" Absent
 [[ -d "$staging" ]]
 keys staging-destroy "$staging" "$record" >/dev/null
 nothing_left
@@ -217,7 +221,7 @@ holder=$!
 keys staging-destroy "$staging" "$record" >/dev/null
 wait "$holder"
 nothing_left
-[[ "$(raw_key_status "$id6" "$mnt")" == Absent ]]
+eq "$(raw_key_status "$id6" "$mnt")" Absent
 # A file held open for longer than the retries fails the unit, keeps the record
 # and leaves the key to the next run.
 keys staging-create "$staging" "$record" >/dev/null
@@ -227,11 +231,11 @@ bash -c "sleep 9" < "$staging/busy" &
 holder=$!
 reject 'still in use' keys staging-destroy "$staging" "$record"
 [[ -e "$record" && ! -e "$staging" ]]
-[[ "$(raw_key_status "$id7" "$mnt")" == "Incompletely removed" ]]
+eq "$(raw_key_status "$id7" "$mnt")" "Incompletely removed"
 wait "$holder"
 keys staging-destroy "$staging" "$record" >/dev/null
 nothing_left
-[[ "$(raw_key_status "$id7" "$mnt")" == Absent ]]
+eq "$(raw_key_status "$id7" "$mnt")" Absent
 
 # --- Remount without the key: unreadable, and the next run clears it ----------------------
 keys staging-create "$staging" "$record" >/dev/null
@@ -244,7 +248,7 @@ for text in "$marker_text" "$marker_name"; do
     echo 'Staged data is readable on disk without its key.' >&2; exit 1
   fi
 done
-[[ "$(raw_key_status "$id8" "$mnt")" == Absent ]]
+eq "$(raw_key_status "$id8" "$mnt")" Absent
 [[ "$(account_status || true)" == locked ]]
 [[ ! -e "$staging/files" ]]
 if as_account cat "$staging/files/$marker_name" 2>/dev/null; then
@@ -252,11 +256,11 @@ if as_account cat "$staging/files/$marker_name" 2>/dev/null; then
 fi
 rm -f -- "$record"   # /run is gone after a real reboot
 # The leftover is deleted without a key, and a new run starts clean.
-[[ "$(keys staging-destroy "$staging" "$record")" == staging=destroyed ]]
+eq "$(keys staging-destroy "$staging" "$record")" staging=destroyed
 nothing_left
 keys staging-create "$staging" "$record" >/dev/null
 [[ -z "$(ls -A "$staging")" ]]
-[[ "$(account_status)" == encrypted ]]
+eq "$(account_status)" encrypted
 keys staging-destroy "$staging" "$record" >/dev/null
 nothing_left
 
