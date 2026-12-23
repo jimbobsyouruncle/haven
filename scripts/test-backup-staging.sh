@@ -72,6 +72,26 @@ elif verb == 'staging-create':
 else:
     sys.exit(2)
 STUB
+# Stubs for the cleanup unit's sandbox (#575). With $STATE/sandbox present they
+# behave as the unit does: RestrictSUIDSGID=yes makes a chmod that sets the setuid
+# or setgid bit fail with EPERM (even for root, even to the mode already set), and
+# the capability set has no CAP_CHOWN (chgrp to a group root is not in is EPERM)
+# and no CAP_FOWNER (chmod of a directory root does not own is EPERM). Without
+# the file they pass through, like the capture unit's unsandboxed "+" step.
+for tool in chmod chgrp; do
+  cat > "$BIN/$tool" <<STUB
+#!/usr/bin/env bash
+if [[ -f "\$STATE/sandbox" ]]; then
+  if [[ "$tool" == chgrp || "\$1" =~ ^[0-7]*[2-7][0-7]{3}\$ ]]; then
+    echo "$tool: changing permissions of '\${*: -1}': Operation not permitted" >&2
+    [[ "$tool" == chmod ]] && printf 'chmod %s\\n' "\$*" >> "\$CALLS"
+    exit 1
+  fi
+fi
+exec /usr/bin/$tool "\$@"
+STUB
+  chmod +x "$BIN/$tool"
+done
 chmod +x "$BIN/systemctl"
 printf 'key\n' > "$MARKER"
 
@@ -86,6 +106,10 @@ run() { # run <verb...>  -> HELPER_RC, HELPER_OUT
 calls() { tr '\n' ' ' < "$CALLS"; }
 leftover() { rm -rf "$STAGING"; mkdir -p "$STAGING/files"; printf 'plaintext\n' > "$STAGING/files/secret"; }
 reset() { rm -rf "$STAGING" "${STATE:?}"/* "$CONTROL"; set_units inactive inactive; }
+sandbox() { : > "$STATE/sandbox"; }
+# A control directory as the real unit sees it: root-owned (the test user here),
+# group haven-backup, mode 2750, with the record and lock a capture left behind.
+control_dir() { rm -rf "$CONTROL"; mkdir -m 0700 "$CONTROL"; chmod 2750 "$CONTROL"; printf 'haven-backup-staging v1 513ddecbf1dbef2298aef335fcea3267\n' > "$CONTROL/staging"; : > "$CONTROL/staging.lock"; }
 
 # --- usage and gates --------------------------------------------------------
 reset
@@ -174,6 +198,54 @@ reset; leftover; : > "$STATE/fail-destroy"
 run destroy
 assert "a failed destroy fails the cleanup unit" test "$HELPER_RC" -eq 1
 assert "a failed destroy gives a fixed reason" grep -q 'staging_cleanup_failed reason=destroy_failed' <<< "$HELPER_OUT"
+
+# --- #575: destroy under the cleanup unit's sandbox ---------------------------
+# The failing step was ensure_run_dir's `chmod 2750` (RestrictSUIDSGID=yes).
+reset; leftover; control_dir; sandbox
+run destroy
+assert "destroy succeeds when chmod/chgrp are refused as in the cleanup unit" test "$HELPER_RC" -eq 0
+assert "destroy reports staging_cleanup_done" grep -q staging_cleanup_done <<< "$HELPER_OUT"
+assert "destroy never calls chmod or chgrp" test "$(calls)" = "staging-destroy "
+assert "destroy leaves the control directory mode alone" test "$(stat -c %a "$CONTROL")" = 2750
+
+# Idempotent: a failed run leaves the record; the next run clears it.
+reset; leftover; control_dir; sandbox; : > "$STATE/fail-destroy"
+run destroy
+assert "a failed destroy is reported" test "$HELPER_RC" -eq 1
+rm -f "$STATE/fail-destroy"; rm -rf "$STAGING"   # the upload unit removed the directory
+run destroy
+assert "a second destroy after a failed one succeeds with the directory already gone" test "$HELPER_RC" -eq 0
+
+# No control directory (reboot): the unit cannot create one, and must not need to.
+reset; leftover; sandbox
+run destroy
+assert "destroy with no control directory succeeds and removes the staged data" test "$HELPER_RC" -eq 0 -a ! -e "$STAGING" -a ! -e "$CONTROL"
+reset; leftover; sandbox; set_units active inactive
+run destroy
+assert "destroy with no control directory is still deferred while an upload is active" test "$HELPER_RC" -eq 0 -a -e "$STAGING/files/secret" -a -z "$(calls)"
+
+# Destroy refuses an untrusted control directory without touching it.
+reset; leftover; control_dir; sandbox; chmod 0770 "$CONTROL"
+run destroy
+assert "destroy refuses a group-writable control directory" test "$HELPER_RC" -eq 1 -a -z "$(calls)" -a -e "$STAGING/files/secret"
+if [[ "$(id -u)" == 0 ]]; then
+  reset; leftover; control_dir; chown 65534:65534 "$CONTROL"
+  run destroy
+  assert "destroy refuses a control directory owned by another user" test "$HELPER_RC" -eq 1 -a -z "$(calls)"
+else
+  echo "skip a control directory owned by another user (needs root; the CI fixture covers it)"
+fi
+
+# prepare must not fail on the record a failed cleanup left, and still sets the mode.
+reset; control_dir; chmod 00700 "$CONTROL"
+run prepare
+assert "prepare sets the control directory to 2750 when it is not" test "$HELPER_RC" -eq 0 -a "$(stat -c %a "$CONTROL")" = 2750
+reset; leftover; control_dir
+run prepare
+assert "prepare succeeds over a leftover record and directory" test "$HELPER_RC" -eq 0 -a "$(calls)" = "staging-destroy staging-create "
+reset; control_dir; sandbox
+run prepare
+assert "prepare does not re-chmod a directory already at 2750" test "$HELPER_RC" -eq 0
 
 # Both verbs never name a unit, path or key from outside: the same fixed calls every time.
 reset; leftover

@@ -188,6 +188,20 @@ has_line "$CLEAN" 'InaccessiblePaths=-/etc/haven/persona-keys'   "cleanup cannot
 has_line "$CLEAN" 'InaccessiblePaths=-/run/docker.sock'          "cleanup cannot reach /run/docker.sock"
 hasnt_regex "$CLEAN" '^(LoadCredential|SetCredential|EnvironmentFile|Restart|OnFailure|OnSuccess)=' "cleanup has no credential, no retry and no chain"
 hasnt_regex "$CLEAN" '^CapabilityBoundingSet=.*CAP_(NET|SYS_(PTRACE|MODULE|RAWIO|BOOT)|SETUID|SETGID|CHOWN|FOWNER)' "cleanup holds no other capability"
+# #575: RestrictSUIDSGID=yes (a seccomp filter) refuses every chmod that sets the
+# setgid bit with EPERM, even for root and even to the mode already set. So the
+# one ExecStart verb, destroy, must not chmod, chgrp, chown or mkdir anything.
+has_line "$CLEAN" 'RestrictSUIDSGID=yes' "cleanup keeps RestrictSUIDSGID=yes (so destroy must not set setgid bits)"
+STAGING_SH="${UNITS}/../backup-staging.sh"
+DESTROY_BODY="$(awk '/^cmd_destroy\(\) \{/,/^\}/' "$STAGING_SH")"
+DESTROY_CHECK="$(awk '/^check_run_dir\(\) \{/,/^\}/' "$STAGING_SH")"
+if [[ -n "$DESTROY_BODY" && -n "$DESTROY_CHECK" ]] &&
+   ! grep -Eq '(^|[^_[:alnum:]])(chmod|chgrp|chown|mkdir|ensure_run_dir)([^_[:alnum:]]|$)' <<< "$DESTROY_BODY
+$DESTROY_CHECK"; then
+  ok "destroy (and the directory check it runs) never chmods, chowns or creates the control directory (#575)"
+else
+  bad "destroy must not chmod, chgrp, chown, mkdir or call ensure_run_dir (#575)"
+fi
 if [[ ! -e "${UNITS}/haven-backup-cleanup.timer" ]]; then ok "cleanup has no timer: only upload and capture results start it"; else bad "cleanup must have no timer"; fi
 # Unchanged privilege split: the capture and upload units gain no capability and
 # no credential from this change, and cannot reach the cleanup's key store.

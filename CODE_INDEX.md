@@ -390,6 +390,7 @@
 - log()
 - die()
 - keys()
+- check_run_dir()
 - ensure_run_dir()
 - take_lock()
 - unit_busy()

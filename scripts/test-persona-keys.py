@@ -786,6 +786,31 @@ class BackupStaging(unittest.TestCase):
         self.destroy()
         self.assert_nothing_left()
 
+    def test_destroy_after_a_failed_cleanup_removes_the_key_and_the_leftover_record(self):
+        # #575: the cleanup unit failed before it ran, the upload unit had already
+        # removed the directory, and the record and the loaded key were left.
+        self.create()
+        identifier = self.recorded_id()
+        self.tree('files', 'secret')
+        os.unlink(os.path.join(self.staging, 'files', 'secret'))
+        os.rmdir(os.path.join(self.staging, 'files'))
+        os.rmdir(self.staging)
+        self.assertEqual(list(self.kernel.present), [identifier])
+        self.assertTrue(os.path.exists(self.record))
+        self.destroy()
+        self.assertEqual(self.kernel.removals, [identifier])
+        self.assert_nothing_left()
+        self.destroy()   # and once more: nothing to do, nothing fails
+        self.assert_nothing_left()
+
+    def test_destroy_removes_a_stale_record_whose_key_is_already_gone(self):
+        self.create()
+        self.kernel.present.clear()
+        os.rmdir(self.staging)
+        self.destroy()
+        self.assertEqual(self.kernel.removals, [])
+        self.assert_nothing_left()
+
     def test_destroy_of_a_symlink_unlinks_it_and_leaves_the_target(self):
         os.symlink(self.outside, self.staging)
         self.destroy()

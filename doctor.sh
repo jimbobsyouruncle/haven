@@ -1759,6 +1759,34 @@ if [[ -f "${BACKUP_CONF}/r2.env" && -f "${BACKUP_CONF}/repo-password" ]]; then
     fi
   fi
 
+  # The cleanup unit's own result and the key record it should have removed (#575).
+  # A failed cleanup leaves the throwaway key loaded and its record behind even when
+  # the staging directory is already gone, so the directory check above says nothing.
+  # The record directory is root:haven-backup 2750: without root the record is
+  # simply not visible, and then only the unit state is reported.
+  if [[ "$BACKUP_MODE" == "system" ]]; then
+    CL_UNIT=haven-backup-cleanup.service
+    CL_RECORD=/run/haven-backup-control/staging
+    if [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 && -n "${HAVEN_BACKUP_CONTROL_DIR:-}" ]]; then
+      CL_RECORD="${HAVEN_BACKUP_CONTROL_DIR}/staging"
+    fi
+    CL_STATE="$(systemctl "${HAVEN_BACKUP_SYSTEMCTL_SCOPE:---system}" show -p ActiveState --value "$CL_UNIT" 2>/dev/null || true)"
+    CL_IDLE=1
+    for CL_U in haven-backup-capture.service haven-backup-upload.service "$CL_UNIT"; do
+      case "$(systemctl "${HAVEN_BACKUP_SYSTEMCTL_SCOPE:---system}" show -p ActiveState --value "$CL_U" 2>/dev/null)" in
+        inactive|failed) ;;
+        *) CL_IDLE=0 ;;
+      esac
+    done
+    if [[ "$CL_STATE" == failed ]]; then
+      warn "haven-backup-cleanup.service failed: the staging key may still be loaded" \
+           "Read: sudo journalctl -u haven-backup-cleanup.service -n 30. Retry: sudo systemctl reset-failed haven-backup-cleanup.service && sudo systemctl start haven-backup-cleanup.service (the next capture also clears it)."
+    elif (( CL_IDLE )) && [[ -e "$CL_RECORD" || -L "$CL_RECORD" ]]; then
+      warn "A backup staging key record outlives its run and no backup unit is active" \
+           "The key may still be loaded. Clear it: sudo systemctl start haven-backup-cleanup.service (the next capture also clears it)."
+    fi
+  fi
+
   if (( ! NO_CLOUD )); then
     # RESTIC_PASSWORD_FILE is resolved here with backup.sh's precedence (a
     # CREDENTIALS_DIRECTORY from systemd wins, else ${BACKUP_CONF}) so all three
