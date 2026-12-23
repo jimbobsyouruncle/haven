@@ -1,0 +1,1111 @@
+#!/usr/bin/env python3
+"""Root-only secret store and OpenRouter key rotation for personas (ADR-0014, #570).
+
+Commands (run as root; every mutating one takes the persona apply lock):
+  set-management openrouter
+                  Store the OpenRouter management key after the provider accepts it.
+                  The value is read from a hidden prompt on the terminal, from
+                  --fd N, or from standard input when that is not a terminal.
+                  Never from an argument.
+  create PERSONA [--limit USD] [--take-over]
+                  Create the persona's own OpenRouter key with a monthly limit and
+                  install it as OPENROUTER_API_KEY in the persona's Hermes env file.
+                  Refuses an env file that already holds a key unless --take-over.
+  rotate PERSONA [--take-over]
+                  The six ADR-0014 steps: create, test, write, restart, check,
+                  delete the old key. A value changed outside Haven stops the
+                  rotation (exit 3) unless --take-over.
+  disable PERSONA | enable PERSONA | delete PERSONA
+                  Persona lifecycle for the key. enable makes a new key when the
+                  provider no longer has it. delete is retried until it succeeds.
+  recover [PERSONA]
+                  Finish or undo an interrupted rotation from its pending record.
+                  Every mutating command does this first for its persona.
+  list            Names, states and dates only. Never a value.
+
+Exit codes: 0 done, 1 refused, 2 a provider or host step failed (state restored),
+3 stopped because the value changed outside Haven, 4 a step is left to retry,
+75 the persona apply lock is held (try again later).
+
+Store: /etc/haven/secrets/, root:root 0700, one 0600 file per secret holding one
+AES-256-GCM record under a key derived with HKDF-SHA256 from the Pi OTP device key
+(read through persona-keys.py) and its own info string. The associated data binds
+the format version, the record kind and the secret name. The device key, the
+derived key and every value stay in memory: they are never written unencrypted,
+never put in an argument, the environment of a child process, output or a log.
+All output passes through a scrubber that hides every value this process holds.
+"""
+import contextlib
+import datetime
+import errno
+import fcntl
+import getpass
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import ssl
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Test fixtures may relocate host paths only with the test-only flag set.
+# Production callers cannot redirect the store or lock through the environment.
+TEST_FLAG = 'HAVEN_PERSONA_ENCRYPTION_TEST'
+
+
+def host_path(variable, default, environ=os.environ):
+    if environ.get(TEST_FLAG) == '1' and environ.get(variable):
+        return environ[variable]
+    return default
+
+
+TEST_MODE = os.environ.get(TEST_FLAG) == '1'
+STORE = host_path('HAVEN_SECRETS_DIR', '/etc/haven/secrets')
+APPLY_LOCK = host_path('HAVEN_PERSONA_APPLY_LOCK', '/run/haven-persona-apply.lock')
+DECLARATIONS = host_path('HAVEN_PERSONA_DECLARATIONS', '/etc/haven/personas')
+# Only the offline fixtures may run without being root; ownership is then the caller's.
+ROOT_UID = os.geteuid() if TEST_MODE else 0
+
+FORMAT = 'haven-secret v1'
+STORE_INFO = b'haven secret store v1'     # HKDF info, distinct from ADR-0011's wrap info
+NONCE_BYTES = 12
+MAX_RECORD = 64 * 1024
+MAX_ENV = 1024 * 1024
+
+# --- Fixed tables -----------------------------------------------------------
+# A request can never supply a path, a variable name or an app. Part 1 has one
+# managed secret kind. Later parts add rows here, in review, not by request.
+MANAGEMENT = {'openrouter': 'openrouter-management'}
+DESTINATIONS = {
+    'openrouter-persona': {
+        'file': ('persona', '.env'),       # below <data_dir>/<persona>_data
+        'variable': 'OPENROUTER_API_KEY',
+        'app': 'hermes',
+    },
+}
+SECRET_NAME = re.compile(r'openrouter-(management|persona-[a-z][a-z0-9-]{0,25})')
+PERSONA_NAME = re.compile(r'[a-z][a-z0-9-]{0,25}')
+RESERVED = {'backup', 'deploy', 'hermes', 'ollama', 'webui'}
+KEY_VALUE = re.compile(r'sk-or-[A-Za-z0-9_-]{16,200}')
+IDENT = re.compile(r'[A-Za-z0-9]{8,128}')
+
+DEFAULT_LIMIT = 10          # USD a month, for a persona's key
+MIN_LIMIT, MAX_LIMIT = 1, 500
+INTERVAL_DAYS = 90          # ADR-0014 default rotation interval
+EXPIRY_MARGIN_DAYS = 30     # expiry is the next planned rotation plus this
+
+OK, REFUSED, FAILED, EXTERNAL, RETRY, BUSY = 0, 1, 2, 3, 4, 75
+
+# `list` prints only these fixed words and whole numbers, never a stored string.
+STATE_TEXT = {'active': 'active', 'disabled': 'disabled', 'deleting': 'deleting'}
+RESULT_TEXT = {text: text for text in (
+    'ok', 'enabled', 'disabled', 'delete pending', 'failed: the app did not come back',
+    'stopped: value changed outside Haven')}
+
+
+def count(value):
+    """A whole number as text, or '-'."""
+    return '%d' % value if isinstance(value, int) and not isinstance(value, bool) else '-'
+
+
+class Refusal(Exception):
+    """An expected refusal. The message never carries a value."""
+
+
+class Failed(Exception):
+    """A provider or host step failed. The message never carries a value.
+
+    retry=True means a later step is left to finish and the same command (or
+    recover) runs it.
+    """
+
+    def __init__(self, message, retry=False):
+        super().__init__(message)
+        self.retry = retry
+
+
+class ExternalChange(Exception):
+    """The managed value was changed outside Haven."""
+
+
+class Killed(BaseException):
+    """Raised by test checkpoints to stand for a killed process. Never caught here."""
+
+
+# --- Output ------------------------------------------------------------------
+
+class Scrubber:
+    """Hides every secret value this process has seen, wherever it would be printed.
+
+    It remembers only SHA-256 digests of value-like tokens (8 or more of
+    A-Z a-z 0-9 _ -), so the scrubber itself never holds a value, and it hides a
+    token wherever the digest matches. Anything shaped like an OpenRouter key is
+    hidden too, even one this process never saw.
+    """
+
+    TOKEN = re.compile(r'[A-Za-z0-9_-]{8,}')
+
+    def __init__(self):
+        self.digests = set()
+
+    @staticmethod
+    def digest(token):
+        return hashlib.sha256(token.encode('utf-8')).hexdigest()
+
+    def add(self, value):
+        for token in self.TOKEN.findall(value or ''):
+            self.digests.add(self.digest(token))
+
+    def clean(self, text):
+        text = self.TOKEN.sub(lambda m: '[hidden]' if self.digest(m.group()) in self.digests else m.group(), text)
+        return KEY_VALUE.sub('[hidden]', text)
+
+
+SCRUB = Scrubber()
+
+
+def say(message, stream=None):
+    (stream or sys.stdout).write(SCRUB.clean(str(message)) + '\n')
+    (stream or sys.stdout).flush()
+
+
+# --- Device key and store ------------------------------------------------------
+
+def load_persona_keys():
+    spec = importlib.util.spec_from_file_location('persona_keys', os.path.join(HERE, 'persona-keys.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def read_device_key():
+    """The Pi OTP key through the existing persona-keys.py reader. Never printed."""
+    keys = load_persona_keys()
+    try:
+        return keys.read_device_key()
+    except keys.KeyError_ as exc:
+        raise Refusal(str(exc)) from None
+
+
+def derive_store_key(device_key):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=STORE_INFO).derive(device_key)
+
+
+def associated_data(kind, name):
+    return f'{FORMAT}\0{kind}\0{name}'.encode('ascii')
+
+
+def seal(key, kind, name, data):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    nonce = os.urandom(NONCE_BYTES)
+    plain = json.dumps(data, sort_keys=True).encode('utf-8')
+    sealed = AESGCM(key).encrypt(nonce, plain, associated_data(kind, name))
+    return f'{FORMAT} {nonce.hex()} {sealed.hex()}\n'.encode('ascii')
+
+
+def unseal(key, kind, name, record):
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    try:
+        match = re.fullmatch(re.escape(FORMAT) + r' ([0-9a-f]{24}) ([0-9a-f]{32,})\n', record.decode('ascii'))
+    except UnicodeDecodeError:
+        match = None
+    if not match:
+        raise Refusal('Invalid secret record.')
+    try:
+        plain = AESGCM(key).decrypt(bytes.fromhex(match.group(1)), bytes.fromhex(match.group(2)),
+                                    associated_data(kind, name))
+    except InvalidTag:
+        raise Refusal('A secret record could not be opened with this device key.') from None
+    return json.loads(plain)
+
+
+O_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+class Store:
+    """Encrypted records in a root-only directory, opened without following links."""
+
+    def __init__(self, path=None, device_key_reader=None, owner_uid=None):
+        self.path = path or STORE
+        self.read_device_key = device_key_reader or read_device_key
+        self.owner = ROOT_UID if owner_uid is None else owner_uid
+        self._key = None
+
+    def key(self):
+        if self._key is None:
+            self._key = derive_store_key(self.read_device_key())
+        return self._key
+
+    @contextlib.contextmanager
+    def directory(self, create=False):
+        try:
+            fd = os.open(self.path, O_DIR)
+        except FileNotFoundError:
+            if not create:
+                yield None
+                return
+            parent = os.path.dirname(self.path)
+            info = os.lstat(parent)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != self.owner or info.st_mode & 0o022:
+                raise Refusal('The secret store parent must be controlled by root.') from None
+            old = os.umask(0o077)
+            try:
+                os.mkdir(self.path, 0o700)
+            finally:
+                os.umask(old)
+            os.chown(self.path, self.owner, os.getegid() if TEST_MODE else 0)
+            fd = os.open(self.path, O_DIR)
+        except OSError:
+            raise Refusal('The secret store is not a plain directory.') from None
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != self.owner or stat.S_IMODE(info.st_mode) != 0o700:
+                raise Refusal('The secret store must be root:root 0700.')
+            yield fd
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def check(kind, name):
+        if kind not in ('secret', 'pending') or not SECRET_NAME.fullmatch(name):
+            raise Refusal('Unknown secret.')
+        return f'{name}.{kind}'
+
+    def get(self, kind, name):
+        file = self.check(kind, name)
+        with self.directory() as dfd:
+            if dfd is None:
+                return None
+            try:
+                fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dfd)
+            except FileNotFoundError:
+                return None
+            except OSError:
+                raise Refusal('A secret file is not a plain file.') from None
+            with os.fdopen(fd, 'rb') as handle:
+                info = os.fstat(handle.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != self.owner
+                        or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > MAX_RECORD):
+                    raise Refusal('A secret file is linked, wrongly owned or not 0600.')
+                record = handle.read(MAX_RECORD + 1)
+        data = unseal(self.key(), kind, name, record)
+        SCRUB.add(data.get('value'))
+        for sub in ('new', 'old'):
+            if isinstance(data.get(sub), dict):
+                SCRUB.add(data[sub].get('value'))
+        return data
+
+    def put(self, kind, name, data):
+        file = self.check(kind, name)
+        record = seal(self.key(), kind, name, data)
+        tmp = f'.tmp-{os.getpid()}-{os.urandom(4).hex()}'
+        with self.directory(create=True) as dfd:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+            try:
+                with os.fdopen(fd, 'wb') as handle:
+                    handle.write(record)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.rename(tmp, file, src_dir_fd=dfd, dst_dir_fd=dfd)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp, dir_fd=dfd)
+                raise
+            os.fsync(dfd)
+
+    def delete(self, kind, name):
+        file = self.check(kind, name)
+        with self.directory() as dfd:
+            if dfd is None:
+                return
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(file, dir_fd=dfd)
+            os.fsync(dfd)
+
+    def names(self, kind):
+        with self.directory() as dfd:
+            if dfd is None:
+                return []
+            found = []
+            for entry in os.listdir(dfd):
+                if entry.endswith('.' + kind) and SECRET_NAME.fullmatch(entry[:-len(kind) - 1]):
+                    found.append(entry[:-len(kind) - 1])
+            return sorted(found)
+
+
+# --- Env file writer -------------------------------------------------------------
+
+class Identity:
+    """A persona's mapped owner on the host and its data directory."""
+
+    def __init__(self, uid, gid, data_dir):
+        self.uid, self.gid, self.data_dir = uid, gid, data_dir
+
+
+class EnvFile:
+    """One persona env file: a fixed destination, opened without following links."""
+
+    def __init__(self, persona, identity, destination='openrouter-persona'):
+        if destination not in DESTINATIONS:
+            raise Refusal('Unknown destination.')
+        table = DESTINATIONS[destination]
+        self.variable = table['variable']
+        self.parts = table['file']
+        self.persona = persona
+        self.identity = identity
+        self.line = re.compile(rb'(?:export[ \t]+)?' + re.escape(self.variable.encode()) + rb'[ \t]*=')
+
+    def _open_dir(self):
+        """Walk to the file's directory one component at a time, never through a link."""
+        fd = os.open('/', O_DIR)
+        try:
+            names = [p for p in self.identity.data_dir.split('/') if p] + [f'{self.persona}_data', self.parts[0]]
+            for index, part in enumerate(names):
+                try:
+                    nxt = os.open(part, O_DIR, dir_fd=fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise Refusal('A persona env path component is a link or not a directory.') from None
+                    if exc.errno == errno.ENOENT:
+                        raise Refusal('The persona env directory does not exist.') from None
+                    raise
+                os.close(fd)
+                fd = nxt
+                info = os.fstat(fd)
+                if index == len(names) - 2 and (info.st_uid != ROOT_UID or info.st_mode & 0o022):
+                    raise Refusal('The persona data directory is not controlled by root.')
+                if index == len(names) - 1 and info.st_uid not in (self.identity.uid, ROOT_UID):
+                    raise Refusal('The persona env directory has the wrong owner.')
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _read(self, dfd):
+        """Return the file bytes, or None if absent. Refuse links, hard links, wrong owner."""
+        name = self.parts[1]
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dfd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENXIO, errno.EISDIR):
+                raise Refusal('The persona env file is a symlink or not a regular file.') from None
+            raise
+        with os.fdopen(fd, 'rb') as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise Refusal('The persona env file is not a regular file.')
+            if info.st_nlink != 1:
+                raise Refusal('The persona env file is hard-linked.')
+            if info.st_uid != self.identity.uid:
+                raise Refusal('The persona env file has the wrong owner.')
+            if info.st_size > MAX_ENV:
+                raise Refusal('The persona env file is too large.')
+            return handle.read(MAX_ENV + 1)
+
+    def _find(self, data):
+        """Return (index, value) of the managed line in split lines, or (None, None)."""
+        lines = data.split(b'\n')
+        hits = [i for i, line in enumerate(lines) if self.line.match(line.lstrip(b' \t'))]
+        if not hits:
+            return lines, None, None
+        if len(hits) > 1:
+            raise Refusal(f'{self.variable} appears more than once in the persona env file.')
+        line = lines[hits[0]]
+        simple = re.fullmatch(re.escape(self.variable.encode()) + rb'=(.*)', line.rstrip(b'\r'))
+        if not simple:
+            raise Refusal(f'{self.variable} is written in a form Haven will not edit.')
+        value = simple.group(1)
+        if len(value) >= 2 and value[:1] == value[-1:] and value[:1] in (b'"', b"'"):
+            value = value[1:-1]
+        try:
+            return lines, hits[0], value.decode('ascii')
+        except UnicodeDecodeError:
+            raise Refusal(f'{self.variable} holds a value Haven cannot read.') from None
+
+    def read_value(self):
+        dfd = self._open_dir()
+        try:
+            data = self._read(dfd)
+        finally:
+            os.close(dfd)
+        if data is None:
+            return None
+        value = self._find(data)[2]
+        SCRUB.add(value)
+        return value or None
+
+    def replace(self, value, expect):
+        """Set the variable to value (None removes it) if it still holds expect.
+
+        Every other line is kept byte for byte. The file is replaced atomically with
+        the persona's owner and mode 0600.
+        """
+        if value is not None and not KEY_VALUE.fullmatch(value):
+            raise Refusal('The new key is not in the expected form.')
+        dfd = self._open_dir()
+        try:
+            data = self._read(dfd)
+            lines, index, current = self._find(data) if data is not None else ([b''], None, None)
+            if (current or None) != expect:
+                raise ExternalChange()
+            if value is None:
+                if index is not None:
+                    del lines[index]
+            else:
+                new = self.variable.encode() + b'=' + value.encode('ascii')
+                if index is not None:
+                    lines[index] = new + (b'\r' if lines[index].endswith(b'\r') else b'')
+                else:
+                    if lines and lines[-1] == b'':
+                        lines[-1:] = [new, b'']
+                    else:
+                        lines.append(new)
+                        lines.append(b'')
+            out = b'\n'.join(lines)
+            tmp = f'.haven-{os.getpid()}-{os.urandom(4).hex()}.tmp'
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+            try:
+                with os.fdopen(fd, 'wb') as handle:
+                    os.fchown(handle.fileno(), self.identity.uid, self.identity.gid)
+                    os.fchmod(handle.fileno(), 0o600)
+                    handle.write(out)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.rename(tmp, self.parts[1], src_dir_fd=dfd, dst_dir_fd=dfd)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp, dir_fd=dfd)
+                raise
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+
+
+# --- Host (launcher, firewall identity) -----------------------------------------------
+
+LAUNCHER = os.path.join(HERE, 'persona-hermes.sh')
+PROVISION = os.path.join(HERE, 'provision-persona.sh')
+USERNS_LIB = os.path.join(HERE, 'lib', 'userns-base.sh')
+DOCKER = ['docker', '--host', 'unix:///var/run/docker.sock']
+IDENTITY = re.compile(r'persona=([a-z][a-z0-9-]*) uid=([1-9][0-9][0-9]) gid=([1-9][0-9][0-9])'
+                      r'(?: apps=[a-z][a-z0-9,-]*)?(?: internet=(?:true|false))? data_dir=(/.+)')
+
+
+def clean_env():
+    """The only environment any child process gets. No secret is ever in it."""
+    return {'PATH': os.environ.get('PATH', '/usr/sbin:/usr/bin:/sbin:/bin'), 'LC_ALL': 'C'}
+
+
+class Host:
+    """The persona launcher, provisioner and Docker, as the tool uses them."""
+
+    def __init__(self, settle=5, wait=60):
+        self.settle, self.wait = settle, wait
+
+    def run(self, argv, stdin=None, timeout=300):
+        try:
+            result = subprocess.run(argv, stdin=stdin if stdin is not None else subprocess.DEVNULL,
+                                    capture_output=True, env=clean_env(), timeout=timeout, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            raise Failed('A host command could not run.') from None
+        return result
+
+    def identity(self, persona):
+        result = self.run(['bash', PROVISION, persona, '--check'])
+        match = IDENTITY.fullmatch(result.stdout.decode('utf-8', 'replace').strip())
+        if result.returncode != 0 or not match or match.group(1) != persona:
+            raise Refusal('The persona is not provisioned.')
+        base = self.run(['bash', '-c', 'source "$1" && haven_userns_base', '_', USERNS_LIB])
+        offset = base.stdout.decode('ascii', 'replace').strip()
+        if base.returncode != 0 or not offset.isdigit():
+            raise Refusal('The mapped-ID offset is invalid.')
+        return Identity(int(match.group(2)) + int(offset), int(match.group(3)) + int(offset), match.group(4))
+
+    def restart(self, persona, app):
+        directory = DECLARATIONS
+        info = os.lstat(directory)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != ROOT_UID or info.st_mode & 0o022:
+            raise Refusal('The persona declarations are not a root-controlled directory.')
+        dfd = os.open(directory, O_DIR)
+        try:
+            try:
+                fd = os.open(f'{persona}.env', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+            except OSError:
+                raise Refusal('The persona has no declaration.') from None
+        finally:
+            os.close(dfd)
+        with os.fdopen(fd, 'rb') as declaration:
+            info = os.fstat(declaration.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != ROOT_UID or info.st_mode & 0o022
+                    or info.st_nlink != 1):
+                raise Refusal('The persona declaration is not a root-controlled regular file.')
+            if declaration.readline().rstrip(b'\n') != f'PERSONA_ID={persona}'.encode():
+                raise Refusal('The persona declaration does not match its name.')
+            declaration.seek(0)
+            result = self.run(['bash', LAUNCHER, 'restart', app], stdin=declaration)
+        if result.returncode != 0:
+            tail = result.stderr.decode('utf-8', 'replace').strip().splitlines()[-3:]
+            raise Failed(f'The persona launcher could not restart {app} (exit {result.returncode}). '
+                         + ' | '.join(tail)[:400])
+
+    def running(self, persona, app):
+        """True if the app's container is up and stays up for a short settle time."""
+        project = f'haven-persona-{persona}'
+        deadline = time.monotonic() + self.wait
+        while True:
+            ids = self.run(DOCKER + ['ps', '--quiet', '--filter', f'label=com.docker.compose.project={project}',
+                                     '--filter', f'label=com.docker.compose.service={app}',
+                                     '--filter', 'status=running'], timeout=60).stdout.split()
+            if ids:
+                time.sleep(self.settle)
+                state = self.run(DOCKER + ['inspect', '--format', '{{.State.Running}} {{.State.Restarting}}',
+                                           ids[0].decode('ascii', 'replace')], timeout=60)
+                if state.stdout.decode().split() == ['true', 'false']:
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(2)
+
+
+# --- OpenRouter ----------------------------------------------------------------------------
+
+class ProviderError(Exception):
+    """A provider call failed. The message never carries a value, URL or response body."""
+
+    def __init__(self, message, missing=False):
+        super().__init__(message)
+        self.missing = missing
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class OpenRouter:
+    """Key management against the one fixed host, over verified HTTPS only."""
+
+    BASE = 'https://openrouter.ai/api/v1'
+
+    def __init__(self):
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect(),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+
+    def _call(self, method, path, bearer, body=None):
+        data = None if body is None else json.dumps(body).encode('utf-8')
+        request = urllib.request.Request(
+            self.BASE + path, data=data, method=method,
+            headers={'Authorization': 'Bearer ' + bearer, 'Accept': 'application/json',
+                     'Content-Type': 'application/json', 'User-Agent': 'haven-secrets'})
+        try:
+            with self.opener.open(request, timeout=20) as response:
+                raw = response.read(1024 * 1024)
+        except urllib.error.HTTPError as exc:
+            raise ProviderError(f'OpenRouter answered HTTP {exc.code}.', missing=exc.code == 404) from None
+        except (urllib.error.URLError, OSError, ValueError):
+            raise ProviderError('OpenRouter could not be reached.') from None
+        try:
+            return json.loads(raw) if raw else {}
+        except ValueError:
+            raise ProviderError('OpenRouter sent an unreadable answer.') from None
+
+    @staticmethod
+    def _ident(value):
+        if not isinstance(value, str) or not IDENT.fullmatch(value):
+            raise ProviderError('OpenRouter sent an unexpected key identifier.')
+        return value
+
+    def verify_management(self, management):
+        """A key that can list keys is a management key."""
+        self._call('GET', '/keys', management)
+
+    def create_key(self, management, label, limit, expires_at):
+        answer = self._call('POST', '/keys', management, {
+            'name': label, 'limit': limit, 'limit_reset': 'monthly', 'expires_at': expires_at})
+        value = answer.get('key') if isinstance(answer, dict) else None
+        data = answer.get('data') if isinstance(answer, dict) else None
+        if not isinstance(value, str) or not KEY_VALUE.fullmatch(value) or not isinstance(data, dict):
+            raise ProviderError('OpenRouter sent an unexpected answer.')
+        SCRUB.add(value)
+        return value, self._ident(data.get('hash'))
+
+    def test_key(self, value):
+        answer = self._call('GET', '/key', value)
+        data = answer.get('data') if isinstance(answer, dict) else None
+        if not isinstance(data, dict) or data.get('is_provisioning_key') is True:
+            raise ProviderError('OpenRouter did not accept the new key.')
+
+    def set_disabled(self, management, ident, disabled):
+        self._call('PATCH', f'/keys/{self._ident(ident)}', management, {'disabled': bool(disabled)})
+
+    def delete_key(self, management, ident):
+        try:
+            self._call('DELETE', f'/keys/{self._ident(ident)}', management)
+        except ProviderError as exc:
+            if not exc.missing:
+                raise
+
+    def find_by_label(self, management, label):
+        found, offset = [], 0
+        for _ in range(20):
+            answer = self._call('GET', f'/keys?offset={offset}', management)
+            rows = answer.get('data') if isinstance(answer, dict) else None
+            if not isinstance(rows, list) or not rows:
+                break
+            found += [self._ident(r.get('hash')) for r in rows if isinstance(r, dict) and r.get('name') == label]
+            offset += len(rows)
+        return found
+
+
+PROVIDERS = {'openrouter': OpenRouter}
+
+
+# --- Rotation --------------------------------------------------------------------------------
+
+def persona_secret(persona):
+    return f'openrouter-persona-{persona}'
+
+
+def now_iso(epoch):
+    return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+class Manager:
+    """Create, rotate, disable, enable and delete a persona's key, restart-safe.
+
+    A pending record in the store holds the new and old values before any env file
+    is written. recover() reads the env file to decide whether to finish or undo, so
+    a kill at any point leaves exactly one working key.
+    """
+
+    def __init__(self, store, provider, host, clock=time.time, checkpoint=None):
+        self.store, self.provider, self.host, self.clock = store, provider, host, clock
+        self.checkpoint = checkpoint or (lambda step: None)
+
+    # -- helpers
+    def management(self):
+        data = self.store.get('secret', MANAGEMENT['openrouter'])
+        if not data:
+            raise Refusal('No OpenRouter management key is stored. Run set-management first.')
+        return data['value']
+
+    @staticmethod
+    def check_persona(persona):
+        if not PERSONA_NAME.fullmatch(persona or '') or persona in RESERVED:
+            raise Refusal('Use a non-reserved lowercase persona name.')
+
+    def env(self, persona):
+        return EnvFile(persona, self.host.identity(persona))
+
+    def record_result(self, persona, text):
+        entry = self.store.get('secret', persona_secret(persona))
+        if entry:
+            entry['result'] = text
+            entry['result_at'] = int(self.clock())
+            self.store.put('secret', persona_secret(persona), entry)
+
+    def app_ok(self, persona):
+        return self.host.running(persona, DESTINATIONS['openrouter-persona']['app'])
+
+    def restart(self, persona):
+        self.host.restart(persona, DESTINATIONS['openrouter-persona']['app'])
+
+    def try_delete(self, management, ident):
+        if ident:
+            self.provider.delete_key(management, ident)
+
+    # -- recovery
+    def recover(self, persona):
+        """Finish or undo an interrupted rotation. Returns a text, or None if none was pending."""
+        self.check_persona(persona)
+        secret = persona_secret(persona)
+        pending = self.store.get('pending', secret)
+        if not pending:
+            return None
+        management = self.management()
+        step, new, old = pending['step'], pending.get('new'), pending.get('old')
+        if step == 'creating':
+            # The key may exist at the provider without its value being recorded.
+            for ident in self.provider.find_by_label(management, pending['label']):
+                self.provider.delete_key(management, ident)
+            self.store.delete('pending', secret)
+            return 'undone: an unfinished new key was removed'
+        if step == 'committed':
+            self.try_delete(management, old.get('ident'))
+            self.store.delete('pending', secret)
+            return 'finished: the old key was removed'
+        current = self.env(persona).read_value()
+        if current == new['value']:
+            ok = False
+            try:
+                self.restart(persona)
+                ok = self.app_ok(persona)
+            except (Failed, ProviderError):
+                ok = False
+            if ok:
+                self.commit(persona, pending)
+                return 'finished: the new key is in use'
+            self.undo(persona, pending, restore=True)
+            return 'undone: the app did not come back with the new key'
+        if current == (old.get('value') or None):
+            self.undo(persona, pending, restore=False)
+            return 'undone: the old key stays in use'
+        # Something else is in the file: the new key was never used. Remove it, leave the rest.
+        self.try_delete(management, new['ident'])
+        self.store.delete('pending', secret)
+        self.record_result(persona, 'stopped: value changed outside Haven')
+        return 'stopped: the value was changed outside Haven'
+
+    def undo(self, persona, pending, restore):
+        """Put the old value back (if it was replaced), then delete the new key."""
+        management = self.management()
+        secret = persona_secret(persona)
+        old, new = pending.get('old') or {}, pending['new']
+        if restore:
+            self.env(persona).replace(old.get('value') or None, expect=new['value'])
+            self.checkpoint('restored')
+            with contextlib.suppress(Failed, ProviderError):
+                self.restart(persona)
+        pending['step'] = 'undoing'
+        self.store.put('pending', secret, pending)
+        self.provider.delete_key(management, new['ident'])
+        self.checkpoint('new-deleted')
+        self.store.delete('pending', secret)
+
+    def commit(self, persona, pending):
+        """Step 6: record the new key as current, delete the old key, clear the pending record."""
+        management = self.management()
+        secret = persona_secret(persona)
+        new, old = pending['new'], pending.get('old') or {}
+        entry = self.store.get('secret', secret) or {}
+        entry.update({'value': new['value'], 'ident': new['ident'], 'limit': pending['limit'],
+                      'state': 'active', 'rotated': int(self.clock()), 'result': 'ok',
+                      'result_at': int(self.clock()), 'created': entry.get('created', int(self.clock()))})
+        self.store.put('secret', secret, entry)
+        self.checkpoint('stored')
+        pending['step'] = 'committed'
+        self.store.put('pending', secret, pending)
+        self.checkpoint('committed')
+        self.try_delete(management, old.get('ident'))
+        self.checkpoint('deleted-old')
+        self.store.delete('pending', secret)
+
+    # -- the six steps
+    def rotate(self, persona, take_over=False, create=False):
+        self.check_persona(persona)
+        secret = persona_secret(persona)
+        self.recover(persona)
+        management = self.management()
+        entry = self.store.get('secret', secret)
+        if create and entry:
+            raise Refusal('This persona already has a managed key. Use rotate.')
+        if not create and not entry:
+            raise Refusal('This persona has no managed key. Use create.')
+        if entry and entry.get('state') != 'active':
+            raise Refusal('The key is not active. Enable it first.')
+        env = self.env(persona)
+        current = env.read_value()
+        if entry and current != entry['value']:
+            self.record_result(persona, 'stopped: value changed outside Haven')
+            if not take_over:
+                raise ExternalChange()
+        if not entry and current and not take_over:
+            raise Refusal('The persona env file already holds a key. Use --take-over to replace it.')
+        limit = entry['limit'] if entry else self.limit
+        old = {'value': current, 'ident': entry['ident'] if entry else None}
+        label = f'haven-{persona}-{now_iso(self.clock())[:10].replace("-", "")}-{os.urandom(3).hex()}'
+        interval = (INTERVAL_DAYS + EXPIRY_MARGIN_DAYS) * 86400
+        expires = now_iso(self.clock() + interval)
+        pending = {'step': 'creating', 'label': label, 'limit': limit, 'old': old, 'new': None}
+        self.checkpoint('lock')
+        # Step 2: record the intent, create the key, record it as pending. No env file yet.
+        self.store.put('pending', secret, pending)
+        self.checkpoint('intent')
+        try:
+            value, ident = self.provider.create_key(management, label, limit, expires)
+        except ProviderError as exc:
+            self.recover(persona)                      # remove a key that may exist unrecorded
+            raise Failed(f'Step 2: the provider did not create the key. {exc}') from None
+        self.checkpoint('created')
+        SCRUB.add(value)
+        pending.update({'step': 'created', 'new': {'value': value, 'ident': ident}})
+        self.store.put('pending', secret, pending)
+        self.checkpoint('recorded')
+        # Step 3: test the new key. On failure delete it and change nothing.
+        try:
+            self.provider.test_key(value)
+        except ProviderError as exc:
+            self.undo(persona, pending, restore=False)
+            raise Failed(f'Step 3: the new key was refused by the provider. {exc}') from None
+        self.checkpoint('tested')
+        # Step 4: write the env file and restart only the app that uses it.
+        try:
+            env.replace(value, expect=current)
+        except ExternalChange:
+            self.undo(persona, pending, restore=False)
+            self.record_result(persona, 'stopped: value changed outside Haven')
+            raise
+        except (OSError, Refusal) as exc:
+            landed = False
+            with contextlib.suppress(Exception):
+                landed = env.read_value() == value      # the rename may have landed before a late error
+            self.undo(persona, pending, restore=landed)
+            raise Failed(f'Step 4: the env file was not written. {exc}') from None
+        self.checkpoint('written')
+        # Steps 4 and 5: restart, then check that the app is running. Otherwise put the old value back.
+        ok, reason = False, ''
+        try:
+            self.restart(persona)
+            self.checkpoint('restarted')
+            ok = self.app_ok(persona)
+            reason = '' if ok else 'the app is not running'
+        except (Failed, ProviderError) as exc:
+            reason = str(exc)
+        if not ok:
+            self.undo(persona, pending, restore=True)
+            self.record_result(persona, 'failed: the app did not come back')
+            raise Failed(f'Step 5: {reason or "the app did not come back"}. The old key was put back.')
+        self.checkpoint('checked')
+        # Step 6.
+        try:
+            self.commit(persona, pending)
+        except ProviderError as exc:
+            raise Failed(f'Step 6: the old key was not deleted yet; recover finishes it. {exc}', retry=True) from None
+        return 'rotated' if not create else 'created'
+
+    limit = DEFAULT_LIMIT
+
+    def disable(self, persona, enable=False):
+        self.check_persona(persona)
+        secret = persona_secret(persona)
+        self.recover(persona)
+        entry = self.store.get('secret', secret)
+        if not entry:
+            raise Refusal('This persona has no managed key.')
+        if entry.get('state') not in ('active', 'disabled'):
+            raise Refusal('The key is being deleted.')
+        management = self.management()
+        try:
+            self.provider.set_disabled(management, entry['ident'], not enable)
+        except ProviderError as exc:
+            if enable and exc.missing:
+                # The provider no longer has it: make a new key in its place.
+                entry['state'] = 'active'
+                self.store.put('secret', secret, entry)
+                return self.rotate(persona, take_over=False)
+            raise Failed(f'The provider did not change the key. {exc}') from None
+        entry['state'] = 'active' if enable else 'disabled'
+        entry['result'] = 'enabled' if enable else 'disabled'
+        entry['result_at'] = int(self.clock())
+        self.store.put('secret', secret, entry)
+        return 'enabled' if enable else 'disabled'
+
+    def delete(self, persona):
+        self.check_persona(persona)
+        secret = persona_secret(persona)
+        self.recover(persona)
+        entry = self.store.get('secret', secret)
+        if not entry:
+            return 'nothing to delete'
+        management = self.management()
+        try:
+            self.provider.delete_key(management, entry['ident'])
+        except ProviderError as exc:
+            entry['state'] = 'deleting'
+            entry['result'] = 'delete pending'
+            entry['result_at'] = int(self.clock())
+            self.store.put('secret', secret, entry)
+            raise Failed(f'The provider did not delete the key; delete it again. {exc}', retry=True) from None
+        self.store.delete('secret', secret)
+        return 'deleted'
+
+
+# --- Input, locks, commands ----------------------------------------------------------------------
+
+def read_value(fd=None, stdin=None):
+    """Read a value from fd N, standard input (if not a terminal) or a hidden prompt."""
+    if fd is not None:
+        chunks = []
+        with os.fdopen(os.dup(fd), 'rb') as handle:
+            chunks.append(handle.read(4097))
+        raw = b''.join(chunks)
+    else:
+        stream = stdin or sys.stdin
+        if stream.isatty():
+            raw = getpass.getpass('OpenRouter management key (hidden): ').encode('utf-8', 'replace')
+        else:
+            raw = stream.buffer.read(4097)
+    if len(raw) > 4096:
+        raise Refusal('The value is too long.')
+    text = raw.decode('ascii', 'replace').rstrip('\r\n')
+    SCRUB.add(text)
+    if not KEY_VALUE.fullmatch(text):
+        raise Refusal('The value is not an OpenRouter key.')
+    return text
+
+
+@contextlib.contextmanager
+def apply_lock(environ=os.environ):
+    """The persona apply lock: reuse the admin agent's descriptor, or take it without waiting."""
+    given = environ.get('HAVEN_APPLY_LOCK_FD')
+    if given:
+        if not re.fullmatch(r'[3-9]|[1-9][0-9]{1,3}', given) or not os.path.samefile(f'/proc/self/fd/{given}', APPLY_LOCK):
+            raise Refusal('HAVEN_APPLY_LOCK_FD is not the persona apply lock.')
+        fd, own = int(given), False
+    else:
+        fd, own = os.open(APPLY_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600), True
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Busy() from None
+        yield
+    finally:
+        if own:
+            os.close(fd)
+
+
+class Busy(Exception):
+    pass
+
+
+def parse(argv):
+    """Strict hand parsing. Nothing from argv is echoed back."""
+    if not argv:
+        raise Refusal('Usage: haven-secrets.py COMMAND ... (see the module help).')
+    command, rest = argv[0], argv[1:]
+    options = {'fd': None, 'limit': DEFAULT_LIMIT, 'take_over': False}
+    positional = []
+    i = 0
+    while i < len(rest):
+        arg = rest[i]
+        if arg == '--take-over':
+            options['take_over'] = True
+        elif arg in ('--fd', '--limit'):
+            i += 1
+            if i >= len(rest):
+                raise Refusal('A flag is missing its value.')
+            if arg == '--fd':
+                if not re.fullmatch(r'[3-9]|[1-9][0-9]{1,3}', rest[i]):
+                    raise Refusal('--fd needs a descriptor number.')
+                options['fd'] = int(rest[i])
+            else:
+                if not re.fullmatch(r'[0-9]{1,4}', rest[i]) or not MIN_LIMIT <= int(rest[i]) <= MAX_LIMIT:
+                    raise Refusal(f'--limit must be a whole number of USD from {MIN_LIMIT} to {MAX_LIMIT}.')
+                options['limit'] = int(rest[i])
+        elif arg.startswith('-'):
+            raise Refusal('Unknown option.')
+        else:
+            positional.append(arg)
+        i += 1
+    shapes = {'set-management': 1, 'create': 1, 'rotate': 1, 'disable': 1, 'enable': 1, 'delete': 1,
+              'recover': (0, 1), 'list': 0}
+    if command not in shapes:
+        raise Refusal('Unknown command.')
+    allowed = shapes[command] if isinstance(shapes[command], tuple) else (shapes[command],)
+    if len(positional) not in allowed:
+        raise Refusal('Wrong number of arguments.')
+    if options['fd'] is not None and command != 'set-management':
+        raise Refusal('--fd applies to set-management only.')
+    if options['limit'] != DEFAULT_LIMIT and command != 'create':
+        raise Refusal('--limit applies to create only.')
+    if options['take_over'] and command not in ('create', 'rotate'):
+        raise Refusal('--take-over applies to create and rotate only.')
+    return command, positional, options
+
+
+def make_manager(provider=None, host=None, store=None, checkpoint=None):
+    provider = provider or PROVIDERS['openrouter']()
+    return Manager(store or Store(), provider, host or Host(), checkpoint=checkpoint)
+
+
+def run_command(argv, manager_factory=make_manager, stdin=None):
+    command, positional, options = parse(argv)
+    if os.geteuid() != 0 and not TEST_MODE:
+        raise Refusal('Run as root.')
+    if command == 'list':
+        manager = manager_factory()
+        for name in manager.store.names('secret'):
+            data = manager.store.get('secret', name)
+            pending = ' pending' if name in manager.store.names('pending') else ''
+            say(f'{name} state={STATE_TEXT.get(data.get("state"), "stored")} limit={count(data.get("limit"))} '
+                f'rotated={count(data.get("rotated"))} result={RESULT_TEXT.get(data.get("result"), "-")}{pending}')
+        return OK
+    if command == 'set-management':
+        if positional[0] not in MANAGEMENT:
+            raise Refusal('Unknown provider.')
+        value = read_value(options['fd'], stdin)
+        manager = manager_factory()
+        try:
+            manager.provider.verify_management(value)
+        except ProviderError as exc:
+            raise Failed(f'The provider did not accept the management key. {exc}') from None
+        manager.store.put('secret', MANAGEMENT[positional[0]], {'value': value, 'stored': int(time.time())})
+        say('The OpenRouter management key was tested and stored.')
+        return OK
+    with apply_lock():
+        manager = manager_factory()
+        manager.limit = options['limit']
+        if command == 'recover':
+            names = positional or [n[len('openrouter-persona-'):] for n in manager.store.names('pending')
+                                   if n.startswith('openrouter-persona-')]
+            for persona in names:
+                say(f'{persona}: {manager.recover(persona) or "nothing pending"}')
+            return OK
+        persona = positional[0]
+        if command == 'create':
+            result = manager.rotate(persona, take_over=options['take_over'], create=True)
+        elif command == 'rotate':
+            result = manager.rotate(persona, take_over=options['take_over'])
+        elif command == 'disable':
+            result = manager.disable(persona)
+        elif command == 'enable':
+            result = manager.disable(persona, enable=True)
+        else:
+            result = manager.delete(persona)
+        say(f'{persona}: key {result}.')
+        return OK
+
+
+def main(argv=None, manager_factory=make_manager, stdin=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        return run_command(argv, manager_factory, stdin)
+    except Busy:
+        say('A persona change is running. Try again at the next run.', sys.stderr)
+        return BUSY
+    except ExternalChange:
+        say('The key was changed outside Haven. The rotation stopped and nothing was replaced. '
+            'Run it again with --take-over to replace the outside value.', sys.stderr)
+        return EXTERNAL
+    except Refusal as exc:
+        say(f'haven-secrets: {exc}', sys.stderr)
+        return REFUSED
+    except (Failed, ProviderError) as exc:
+        say(f'haven-secrets: {exc}', sys.stderr)
+        return RETRY if getattr(exc, 'retry', False) else FAILED
+    except KeyboardInterrupt:
+        say('haven-secrets: interrupted; a pending record is finished or undone on the next run.', sys.stderr)
+        return FAILED
+    except Exception as exc:  # noqa: BLE001 - never a traceback, which could show values
+        say(f'haven-secrets: unexpected {type(exc).__name__}; nothing more is shown to avoid leaking a value.',
+            sys.stderr)
+        return FAILED
+
+
+if __name__ == '__main__':
+    sys.excepthook = lambda *_: None
+    sys.exit(main())

@@ -1,11 +1,16 @@
 # ADR-0014 — Secret manager in the admin console
 
-**Status:** Proposed, 2026-12-22. The direction is the owner's decision of 2026-12-22: rotate
-credentials in the existing env files, restart the affected container when needed, and build the
-secret manager into the admin console instead of adding a vault product or a key broker. The same day
-the owner chose OpenRouter **and** Cloudflare as the providers Haven manages, with their management
-keys on the Pi, and asked for a Status page section on manual keys nearing expiry. The rest is a
-proposal until the owner merges it. Nothing is implemented, deployed or verified.
+**Status:** Approved by the owner's merge of the pull request that carries part 1 of the
+[delivery](#delivery) ([#570](https://github.com/jimbobsyouruncle/haven/issues/570)); it was proposed on
+2026-12-22. The direction is the owner's decision of 2026-12-22: rotate credentials in the existing env
+files, restart the affected container when needed, and build the secret manager into the admin console
+instead of adding a vault product or a key broker. The same day the owner chose OpenRouter **and**
+Cloudflare as the providers Haven manages, with their management keys on the Pi, and asked for a Status
+page section on manual keys nearing expiry. **Implementation:** part 1 (store, tool, OpenRouter provider,
+launcher restart and rotation with rollback) is source in that pull request. It is not deployed or
+verified until the owner check on Jarvis. Parts 2 to 4 (agent operations, console, timer, doctor,
+pasted keys, Cloudflare) are not implemented. *History: until the owner's merge this line read
+"Proposed, 2026-12-22 ... Nothing is implemented, deployed or verified."*
 **Amends:** [ADR-0002](0002-persona-credentials.md), which left automatic rotation and credential
 migration unapproved, and [ADR-0009](0009-web-admin-console.md), whose operation allowlist grows.
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md), [ADR-0011](0011-persona-encryption-at-rest.md),

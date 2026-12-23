@@ -3,8 +3,14 @@
 set -euo pipefail
 export LC_ALL=C
 
-if [[ $# != 1 || ! "$1" =~ ^(up|down|reconcile|internet-on|internet-off)$ ]]; then
-  printf 'Usage: persona-hermes.sh {up|down|reconcile|internet-on|internet-off} < persona.env\n' >&2
+# restart takes one more argument, the app to restart (ADR-0014, #570).
+if [[ "${1:-}" == restart ]]; then
+  if [[ $# != 2 || ! "$2" =~ ^[a-z][a-z0-9-]*$ ]]; then
+    printf 'Usage: persona-hermes.sh restart APP < persona.env\n' >&2
+    exit 1
+  fi
+elif [[ $# != 1 || ! "$1" =~ ^(up|down|reconcile|internet-on|internet-off)$ ]]; then
+  printf 'Usage: persona-hermes.sh {up|down|reconcile|internet-on|internet-off|restart APP} < persona.env\n' >&2
   exit 1
 fi
 
@@ -41,6 +47,14 @@ internet="${BASH_REMATCH[6]:-true}"
 data_dir="${BASH_REMATCH[7]}/${persona}_data"
 network="haven-persona-$persona"
 IFS=, read -r -a services <<< "$apps"
+restart_app=''
+if [[ "$1" == restart ]]; then
+  restart_app="$2"
+  [[ ",$apps," == *",$restart_app,"* ]] || {
+    printf 'App %s is not enabled for this persona.\n' "$restart_app" >&2
+    exit 1
+  }
+fi
 
 case "$1" in
   internet-on) printf 'PERSONA_ID=%s\nPERSONA_APPS=%s\nPERSONA_INTERNET=true\n' "$persona" "$apps"; exit ;;
@@ -111,6 +125,14 @@ case "$1" in
   up)
     "${local_env[@]}" "${compose[@]}" down --remove-orphans
     prepare_network
+    ;;
+  restart)
+    # ADR-0014: restart one app so it reads a changed env file. Verify the
+    # firewall in place first, as up does before an app starts. Never stop the
+    # other apps or replace the network: if the check fails, nothing starts.
+    prepare_network
+    "${local_env[@]}" "${compose[@]}" up --detach --no-deps --force-recreate "$restart_app"
+    exit
     ;;
   reconcile)
     # Verify the firewall in place so running, unchanged services keep running.
