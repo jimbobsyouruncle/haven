@@ -487,6 +487,70 @@ class ImportTests(unittest.TestCase):
         out = fx.run('--check', 'ciso', 'ciso', expect=0).stdout
         self.assertIn('profile .env ANTHROPIC_API_KEY', out)
 
+    # --- delivery resolution ---------------------------------------------------------------
+    def set_delivery(self, fx, **fields):
+        """Give every source job local delivery, then set fields on the first job."""
+        path = fx.profile / 'cron' / 'jobs.json'
+        doc = json.loads(path.read_text())
+        for record in doc['jobs']:
+            record['deliver'] = 'local'
+        doc['jobs'][0].update(fields)
+        path.write_text(json.dumps(doc))
+
+    def test_failure_deliver_origin_without_an_origin_object_needs_no_credential(self):
+        fx = self.fixture()
+        self.set_delivery(fx, failure_deliver='origin', origin=None)
+        out = fx.run('--check', 'ciso', 'ciso', expect=0).stdout
+        self.assertNotIn('ORIGIN_', out)
+        self.assertIn('result: READY', out)
+        for value in ('local', 'none', ''):  # a resolved local/none value needs no credential either
+            self.set_delivery(fx, failure_deliver=value, origin={'platform': 'matrix'})
+            self.assertNotIn('MATRIX_', fx.run('--check', 'ciso', 'ciso', expect=0).stdout)
+        self.set_delivery(fx, failure_deliver='origin', origin=None)
+        fx.run('--apply', 'ciso', 'ciso', expect=0)
+
+    def test_failure_deliver_origin_resolves_to_the_origin_platform_and_copies_credentials(self):
+        fx = self.fixture()
+        with open(fx.hermes / '.env', 'a') as handle:
+            handle.write(f'MATRIX_ACCESS_TOKEN={CANARIES["root_dotenv_value"]}\n')
+        self.set_delivery(fx, failure_deliver='origin', origin={'platform': 'matrix', 'chat_id': 'room-1'})
+        out = fx.run('--check', 'ciso', 'ciso', expect=0).stdout
+        self.assertNotIn('ORIGIN_', out)
+        self.assertIn('matrix', out)
+        self.assertIn('root .env (fallback, will copy 1 names)', out)
+        fx.run('--apply', 'ciso', 'ciso', expect=0)
+        self.assertIn('MATRIX_ACCESS_TOKEN=', (fx.imported / '.env').read_text())
+
+    def test_failure_deliver_origin_without_credentials_blocks_on_the_real_platform(self):
+        fx = self.fixture()
+        self.set_delivery(fx, failure_deliver='origin', origin={'platform': 'matrix', 'chat_id': 'room-1'})
+        out = fx.run('--check', 'ciso', 'ciso', expect=2).stdout
+        self.assertIn('MATRIX_*', out)
+        self.assertNotIn('ORIGIN_', out)
+        self.assertIn('job "Daily security digest" field failure_deliver', out)
+        self.assertNotIn('room-1', out)
+        self.assertEqual(fx.calls(), [])
+
+    def test_unknown_or_malformed_delivery_stays_blocked_and_names_job_and_field(self):
+        for fields, expected in (
+                ({'failure_deliver': 'carrierpigeon:coop-7'}, 'CARRIERPIGEON_*'),
+                ({'deliver': 'carrierpigeon:coop-7'}, 'CARRIERPIGEON_*'),
+                ({'deliver': 'local,carrierpigeon'}, 'CARRIERPIGEON_*'),
+                ({'failure_deliver': ['telegram']}, 'unrecognised delivery value'),
+                ({'deliver': {'platform': 'telegram'}}, 'unrecognised delivery value'),
+                ({'failure_deliver': '../etc'}, 'unrecognised delivery value')):
+            with self.subTest(fields=fields):
+                fx = self.fixture()
+                self.set_delivery(fx, **fields)
+                out = fx.run('--check', 'ciso', 'ciso', expect=2).stdout
+                self.assertIn(expected, out)
+                field = next(iter(fields))
+                self.assertIn(f'job "Daily security digest" field {field}', out)
+                self.assertNotIn('coop-7', out)
+                self.assertIn('BLOCKED', out)
+                self.fx.cleanup()
+                self.fx = None
+
     # --- refusals ---------------------------------------------------------------------------
     def test_refuses_a_non_empty_persona(self):
         for label, prepare in (

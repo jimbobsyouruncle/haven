@@ -544,6 +544,9 @@ created normally (console, app `hermes`, internet on), with no chats or jobs yet
    credentials and where each comes from, the chat counts, and anything the
    persona cannot satisfy. It never prints a key value, a prompt or chat text.
    Read the list against what you expect. `BLOCKED` lines must be fixed first.
+   A delivery credential gap names the platform and the job and field
+   (`deliver` or `failure_deliver`) that needs it, never the destination. `origin`
+   resolves to the platform of the job's origin, or to local when it has none.
    `WARNING` lines (a job that uses `/agent-repos`, the shared stack network or a
    tailnet address, which a persona does not have) need you to decide.
 2. **Import.** The persona's apps are stopped for the copy and started again
