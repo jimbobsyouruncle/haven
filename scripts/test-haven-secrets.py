@@ -1,0 +1,1295 @@
+#!/usr/bin/env python3
+"""Offline tests for scripts/haven-secrets.py (ADR-0014, #570).
+
+Needs python3-cryptography. Runs without root, Docker, a network, the OTP key or
+any provider: the provider, the launcher and the device key are fakes, and every
+path is relocated with the test-only flag. Values are canaries that must never
+appear in output, argument lists, child environments or any file except the
+persona env file (the destination) and the encrypted store.
+"""
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import pty
+import select
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRATCH = tempfile.mkdtemp(prefix='haven-secrets-test-')
+os.environ['HAVEN_PERSONA_ENCRYPTION_TEST'] = '1'
+os.environ['HAVEN_SECRETS_DIR'] = os.path.join(SCRATCH, 'unused-store')
+os.environ['HAVEN_PERSONA_APPLY_LOCK'] = os.path.join(SCRATCH, 'apply.lock')
+os.environ['HAVEN_PERSONA_DECLARATIONS'] = os.path.join(SCRATCH, 'declarations')
+for variable in ('HAVEN_APPLY_LOCK_FD',):
+    os.environ.pop(variable, None)
+
+spec = importlib.util.spec_from_file_location('haven_secrets', os.path.join(HERE, 'haven-secrets.py'))
+hs = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hs)
+
+DEVICE = bytes(range(1, 33))
+OTHER_DEVICE = bytes(range(2, 34))
+MANAGEMENT = 'sk-or-v1-MGMTCANARY0123456789abcdef'
+HAND = 'sk-or-v1-HANDCANARY0123456789abcdef'
+OUTSIDE = 'sk-or-v1-OUTSIDECANARY0123456789ab'
+UID, GID = os.geteuid(), os.getegid()
+STEPS = ['lock', 'intent', 'created', 'recorded', 'tested', 'written', 'restarted', 'checked',
+         'stored', 'committed', 'deleted-old']
+
+
+# --- Fakes ---------------------------------------------------------------------
+
+class FakeProvider:
+    """OpenRouter stand-in. With a path its state survives a killed process."""
+
+    def __init__(self, path=None):
+        self.path = path
+        self.keys, self.counter = {}, 0
+        self.fail = {}
+        self.fail_delete = set()
+        self.load()
+
+    def load(self):
+        if self.path and os.path.exists(self.path):
+            data = json.load(open(self.path))
+            self.keys, self.counter = data['keys'], data['counter']
+
+    def save(self):
+        if self.path:
+            with open(self.path, 'w') as handle:
+                json.dump({'keys': self.keys, 'counter': self.counter}, handle)
+
+    def _maybe(self, op):
+        if self.fail.get(op):
+            raise hs.ProviderError(f'The fake {op} failed.')
+
+    def seed(self, value, label='hand-made'):
+        self.counter += 1
+        ident = f'ident{self.counter:08d}'
+        self.keys[ident] = {'value': value, 'label': label, 'disabled': False}
+        self.save()
+        return ident
+
+    def verify_management(self, management):
+        self._maybe('verify')
+        if management != MANAGEMENT:
+            raise hs.ProviderError('OpenRouter answered HTTP 401.')
+
+    def create_key(self, management, label, limit, expires_at):
+        self.load()
+        self._maybe('create')
+        self.counter += 1
+        value = f'sk-or-v1-NEWCANARY{self.counter:04d}0123456789abcdef'
+        ident = f'ident{self.counter:08d}'
+        self.keys[ident] = {'value': value, 'label': label, 'disabled': False, 'limit': limit, 'expires': expires_at}
+        self.save()
+        if self.fail.get('create-lost'):      # created, but the answer never arrived
+            raise hs.ProviderError('The fake answer was lost.')
+        return value, ident
+
+    def test_key(self, value):
+        self.load()
+        self._maybe('test')
+        if not self.accepts(value):
+            raise hs.ProviderError('OpenRouter answered HTTP 401.')
+
+    def set_disabled(self, management, ident, disabled):
+        self.load()
+        self._maybe('disable')
+        if ident not in self.keys:
+            raise hs.ProviderError('OpenRouter answered HTTP 404.', missing=True)
+        self.keys[ident]['disabled'] = bool(disabled)
+        self.save()
+
+    def delete_key(self, management, ident):
+        self.load()
+        self._maybe('delete')
+        if ident in self.fail_delete:
+            raise hs.ProviderError('The fake delete failed.')
+        self.keys.pop(ident, None)
+        self.save()
+
+    def find_by_label(self, management, label):
+        self.load()
+        return [i for i, k in self.keys.items() if k['label'] == label]
+
+    def accepts(self, value):
+        self.load()
+        return any(k['value'] == value and not k['disabled'] for k in self.keys.values())
+
+    def managed_active(self, persona):
+        self.load()
+        return {i: k for i, k in self.keys.items()
+                if k['label'].startswith(f'haven-{persona}-') and not k['disabled']}
+
+
+def env_value(path, variable='OPENROUTER_API_KEY'):
+    if not os.path.exists(path):
+        return None
+    for line in open(path, 'rb').read().decode().split('\n'):
+        if line.startswith(variable + '='):
+            return line.split('=', 1)[1].strip('\r') or None
+    return None
+
+
+class FakeHost:
+    """Launcher and Docker stand-in. The app reads its key when it starts."""
+
+    def __init__(self, tree, provider):
+        self.tree, self.provider = tree, provider
+        self.restarts, self.snapshot = [], {}
+        self.fail_restart = False
+        self.hook = None
+
+    def identity(self, persona):
+        return hs.Identity(UID, GID, self.tree.data)
+
+    def restart(self, persona, app):
+        if self.fail_restart:
+            raise hs.Failed('The persona launcher could not restart hermes (exit 1).')
+        self.restarts.append((persona, app))
+        self.snapshot[persona] = env_value(self.tree.env(persona))
+        if self.hook:
+            self.hook()
+
+    def running(self, persona, app):
+        return self.provider.accepts(self.snapshot.get(persona))
+
+
+class Tree:
+    """A scratch persona data directory and key store."""
+
+    def __init__(self, personas=('alpha', 'beta')):
+        self.base = tempfile.mkdtemp(dir=SCRATCH)
+        os.chmod(self.base, 0o700)
+        self.data = os.path.join(self.base, 'data')
+        self.store_path = os.path.join(self.base, 'secrets')
+        os.mkdir(self.data, 0o700)
+        os.mkdir(self.store_path, 0o700)
+        for persona in personas:
+            os.mkdir(os.path.join(self.data, f'{persona}_data'), 0o700)
+            os.mkdir(os.path.join(self.data, f'{persona}_data', 'persona'), 0o700)
+            with open(self.env(persona), 'w') as handle:
+                handle.write('# Hermes settings\nHERMES_MODEL=x/y\nOTHER_KEY=keep-me\n')
+            os.chmod(self.env(persona), 0o600)
+        self.provider = FakeProvider()
+        self.host = FakeHost(self, self.provider)
+
+    def env(self, persona):
+        return os.path.join(self.data, f'{persona}_data', 'persona', '.env')
+
+    def store(self, device=DEVICE):
+        return hs.Store(self.store_path, device_key_reader=lambda: device, owner_uid=UID)
+
+    def manager(self, checkpoint=None, provider=None, host=None):
+        manager = hs.Manager(self.store(), provider or self.provider, host or self.host, checkpoint=checkpoint)
+        return manager
+
+    def with_management(self):
+        self.store().put('secret', 'openrouter-management', {'value': MANAGEMENT})
+        return self
+
+    def tree_text(self):
+        """Every byte under the scratch tree except the persona env files."""
+        found = b''
+        for root, _, files in os.walk(self.base):
+            for name in files:
+                path = os.path.join(root, name)
+                if name != '.env' and not os.path.islink(path):
+                    found += open(path, 'rb').read()
+        return found
+
+
+def killer(step):
+    def checkpoint(name):
+        if name == step:
+            raise hs.Killed()
+    return checkpoint
+
+
+@contextlib.contextmanager
+def captured():
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        yield out, err
+
+
+# --- Store -----------------------------------------------------------------------------
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tree = Tree()
+
+    def test_store(self):
+        """Each case runs on fresh fixtures; a failure names its case."""
+        def round_trip_is_encrypted_and_root_only():
+            store = self.tree.store()
+            store.put('secret', 'openrouter-management', {'value': MANAGEMENT})
+            self.assertEqual(store.get('secret', 'openrouter-management')['value'], MANAGEMENT)
+            path = os.path.join(self.tree.store_path, 'openrouter-management.secret')
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(self.tree.store_path).st_mode), 0o700)
+            data = self.tree.tree_text()
+            for needle in (MANAGEMENT.encode(), DEVICE, DEVICE.hex().encode(), hs.derive_store_key(DEVICE),
+                           hs.derive_store_key(DEVICE).hex().encode()):
+                self.assertNotIn(needle, data)
+            self.assertEqual(os.listdir(self.tree.store_path), ['openrouter-management.secret'])
+
+        def key_uses_its_own_info_string():
+            keys = hs.load_persona_keys()
+            self.assertNotEqual(hs.STORE_INFO, keys.WRAP_INFO)
+            self.assertNotEqual(hs.derive_store_key(DEVICE), keys.wrapping_key(DEVICE))
+            self.assertNotEqual(hs.derive_store_key(DEVICE), hs.derive_store_key(OTHER_DEVICE))
+
+        def other_device_key_cannot_open_the_store():
+            self.tree.store().put('secret', 'openrouter-management', {'value': MANAGEMENT})
+            with self.assertRaises(hs.Refusal):
+                self.tree.store(OTHER_DEVICE).get('secret', 'openrouter-management')
+
+        def record_is_bound_to_its_name_and_kind():
+            store = self.tree.store()
+            store.put('secret', 'openrouter-persona-alpha', {'value': HAND})
+            base = self.tree.store_path
+            os.link(os.path.join(base, 'openrouter-persona-alpha.secret'), os.path.join(base, 'x'))
+            os.unlink(os.path.join(base, 'x'))
+            data = open(os.path.join(base, 'openrouter-persona-alpha.secret'), 'rb').read()
+            for target in ('openrouter-persona-beta.secret', 'openrouter-persona-alpha.pending'):
+                with open(os.path.join(base, target), 'wb') as handle:
+                    handle.write(data)
+                os.chmod(os.path.join(base, target), 0o600)
+            with self.assertRaises(hs.Refusal):
+                store.get('secret', 'openrouter-persona-beta')
+            with self.assertRaises(hs.Refusal):
+                store.get('pending', 'openrouter-persona-alpha')
+
+        def tampering_is_detected():
+            store = self.tree.store()
+            store.put('secret', 'openrouter-management', {'value': MANAGEMENT})
+            path = os.path.join(self.tree.store_path, 'openrouter-management.secret')
+            record = open(path, 'rb').read()
+            flipped = record[:-2] + (b'0' if record[-2:-1] != b'0' else b'1') + b'\n'
+            open(path, 'wb').write(flipped)
+            with self.assertRaises(hs.Refusal):
+                store.get('secret', 'openrouter-management')
+
+        def unsafe_store_files_and_directory_are_refused():
+            store = self.tree.store()
+            store.put('secret', 'openrouter-management', {'value': MANAGEMENT})
+            path = os.path.join(self.tree.store_path, 'openrouter-management.secret')
+            os.chmod(path, 0o640)
+            with self.assertRaises(hs.Refusal):
+                store.get('secret', 'openrouter-management')
+            os.chmod(path, 0o600)
+            os.link(path, path + '.link')
+            with self.assertRaises(hs.Refusal):
+                store.get('secret', 'openrouter-management')
+            os.unlink(path + '.link')
+            os.rename(path, path + '.real')
+            os.symlink(path + '.real', path)
+            with self.assertRaises(hs.Refusal):
+                store.get('secret', 'openrouter-management')
+            os.unlink(path)
+            os.rename(path + '.real', path)
+            os.chmod(self.tree.store_path, 0o755)
+            with self.assertRaises(hs.Refusal):
+                store.get('secret', 'openrouter-management')
+            os.chmod(self.tree.store_path, 0o700)
+            alias = self.tree.store_path + '-link'
+            os.symlink(self.tree.store_path, alias)
+            with self.assertRaises(hs.Refusal):
+                hs.Store(alias, device_key_reader=lambda: DEVICE, owner_uid=UID).get('secret', 'openrouter-management')
+
+        def unknown_secrets_are_refused():
+            store = self.tree.store()
+            for name in ('../x', 'openrouter-management/../x', 'cloudflare-dns', 'openrouter-persona-Hermes!',
+                         'openrouter-persona-', 'github-token'):
+                with self.subTest(name=name), self.assertRaises(hs.Refusal):
+                    store.put('secret', name, {'value': HAND})
+            with self.assertRaises(hs.Refusal):
+                store.put('other', 'openrouter-management', {'value': HAND})
+            self.assertEqual(os.listdir(self.tree.store_path), [])
+
+        def missing_store_is_created_root_only():
+            gone = os.path.join(self.tree.base, 'new-secrets')
+            store = hs.Store(gone, device_key_reader=lambda: DEVICE, owner_uid=UID)
+            self.assertIsNone(store.get('secret', 'openrouter-management'))
+            store.put('secret', 'openrouter-management', {'value': MANAGEMENT})
+            self.assertEqual(stat.S_IMODE(os.stat(gone).st_mode), 0o700)
+
+        cases = (round_trip_is_encrypted_and_root_only, key_uses_its_own_info_string, other_device_key_cannot_open_the_store, record_is_bound_to_its_name_and_kind, tampering_is_detected, unsafe_store_files_and_directory_are_refused, unknown_secrets_are_refused, missing_store_is_created_root_only,)
+        for case in cases:
+            with self.subTest(case=case.__name__):
+                self.setUp()
+                case()
+
+
+# --- Env file writer ----------------------------------------------------------------------
+
+class EnvTests(unittest.TestCase):
+    def setUp(self):
+        self.tree = Tree()
+        self.path = self.tree.env('alpha')
+        self.env = hs.EnvFile('alpha', hs.Identity(UID, GID, self.tree.data))
+        self.value = 'sk-or-v1-FRESHCANARY0123456789abcd'
+
+    def write(self, data):
+        with open(self.path, 'wb') as handle:
+            handle.write(data)
+
+    def test_env_file(self):
+        """Each case runs on fresh fixtures; a failure names its case."""
+        def only_the_managed_line_changes():
+            original = b'# top\r\nA=1\nOPENROUTER_API_KEY="' + HAND.encode() + b'"\n\n  indented = yes\nZ=last'
+            self.write(original)
+            self.assertEqual(self.env.read_value(), HAND)
+            self.env.replace(self.value, expect=HAND)
+            expected = original.replace(b'OPENROUTER_API_KEY="' + HAND.encode() + b'"',
+                                        b'OPENROUTER_API_KEY=' + self.value.encode())
+            self.assertEqual(open(self.path, 'rb').read(), expected)
+            self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+            self.assertEqual(os.stat(self.path).st_uid, UID)
+
+        def a_missing_line_or_file_is_added_and_removed_cleanly():
+            before = open(self.path, 'rb').read()
+            self.env.replace(self.value, expect=None)
+            self.assertEqual(open(self.path, 'rb').read(), before + b'OPENROUTER_API_KEY=' + self.value.encode() + b'\n')
+            self.env.replace(None, expect=self.value)
+            self.assertEqual(open(self.path, 'rb').read(), before)
+            os.unlink(self.path)
+            self.env.replace(self.value, expect=None)
+            self.assertEqual(open(self.path, 'rb').read(), b'OPENROUTER_API_KEY=' + self.value.encode() + b'\n')
+            self.write(b'NO_NEWLINE=1')
+            self.env.replace(self.value, expect=None)
+            self.assertEqual(open(self.path, 'rb').read(), b'NO_NEWLINE=1\nOPENROUTER_API_KEY=' + self.value.encode() + b'\n')
+
+        def a_changed_value_is_not_overwritten():
+            self.write(b'OPENROUTER_API_KEY=' + OUTSIDE.encode() + b'\nA=1\n')
+            before = open(self.path, 'rb').read()
+            with self.assertRaises(hs.ExternalChange):
+                self.env.replace(self.value, expect=HAND)
+            self.assertEqual(open(self.path, 'rb').read(), before)
+            self.assertEqual(os.listdir(os.path.dirname(self.path)), ['.env'])
+
+        def a_symlinked_env_file_is_refused():
+            os.rename(self.path, self.path + '.real')
+            os.symlink(self.path + '.real', self.path)
+            real = open(self.path + '.real', 'rb').read()
+            for action in (self.env.read_value, lambda: self.env.replace(self.value, expect=None)):
+                with self.assertRaises(hs.Refusal):
+                    action()
+            self.assertEqual(open(self.path + '.real', 'rb').read(), real)
+            self.assertTrue(os.path.islink(self.path))
+
+        def a_hard_linked_env_file_is_refused():
+            other = os.path.join(self.tree.base, 'elsewhere')
+            os.link(self.path, other)
+            before = open(other, 'rb').read()
+            for action in (self.env.read_value, lambda: self.env.replace(self.value, expect=None)):
+                with self.assertRaises(hs.Refusal):
+                    action()
+            self.assertEqual(open(other, 'rb').read(), before)
+
+        def a_wrongly_owned_env_file_is_refused():
+            wrong = hs.EnvFile('alpha', hs.Identity(UID + 1, GID, self.tree.data))
+            before = open(self.path, 'rb').read()
+            for action in (wrong.read_value, lambda: wrong.replace(self.value, expect=None)):
+                with self.assertRaises(hs.Refusal):
+                    action()
+            self.assertEqual(open(self.path, 'rb').read(), before)
+
+        def a_fifo_is_refused_without_blocking():
+            os.unlink(self.path)
+            os.mkfifo(self.path)
+            with self.assertRaises(hs.Refusal):
+                self.env.read_value()
+
+        def a_linked_path_component_is_refused():
+            real = os.path.join(self.tree.data, 'alpha_data', 'persona')
+            os.rename(real, real + '.real')
+            os.symlink(real + '.real', real)
+            with self.assertRaises(hs.Refusal):
+                self.env.read_value()
+            os.unlink(real)
+            os.rename(real + '.real', real)
+            os.rename(os.path.join(self.tree.data, 'alpha_data'), os.path.join(self.tree.data, 'real'))
+            os.symlink(os.path.join(self.tree.data, 'real'), os.path.join(self.tree.data, 'alpha_data'))
+            with self.assertRaises(hs.Refusal):
+                self.env.read_value()
+
+        def unsafe_data_directories_are_refused():
+            data = os.path.join(self.tree.data, 'alpha_data')
+            os.chmod(data, 0o770)
+            with self.assertRaises(hs.Refusal):
+                self.env.read_value()
+            os.chmod(data, 0o700)
+            # The persona directory must belong to the persona (or root).
+            with mock.patch.object(hs, 'ROOT_UID', UID + 1), self.assertRaises(hs.Refusal):
+                hs.EnvFile('alpha', hs.Identity(UID + 2, GID, self.tree.data)).read_value()
+
+        def ambiguous_lines_are_refused_and_unchanged():
+            for body in (b'OPENROUTER_API_KEY=a\nOPENROUTER_API_KEY=b\n', b'OPENROUTER_API_KEY = spaced\n',
+                         b'export OPENROUTER_API_KEY=x\n', b'  OPENROUTER_API_KEY=x\n'):
+                with self.subTest(body=body):
+                    self.write(body)
+                    with self.assertRaises(hs.Refusal):
+                        self.env.replace(self.value, expect=None)
+                    self.assertEqual(open(self.path, 'rb').read(), body)
+
+        def a_commented_line_is_not_the_variable():
+            self.write(b'# OPENROUTER_API_KEY=old\nA=1\n')
+            self.assertIsNone(self.env.read_value())
+            self.env.replace(self.value, expect=None)
+            self.assertEqual(open(self.path, 'rb').read(),
+                             b'# OPENROUTER_API_KEY=old\nA=1\nOPENROUTER_API_KEY=' + self.value.encode() + b'\n')
+
+        def a_value_that_could_inject_a_line_is_refused():
+            before = open(self.path, 'rb').read()
+            for value in ('sk-or-v1-abcdefghijklmnop\nEVIL=1', 'plain', 'sk-or-v1-short', '', 'sk-or-v1-abcdefghijklmnop ;x'):
+                with self.subTest(value=value), self.assertRaises(hs.Refusal):
+                    self.env.replace(value, expect=None)
+            self.assertEqual(open(self.path, 'rb').read(), before)
+
+        def unknown_destination_is_refused():
+            with self.assertRaises(hs.Refusal):
+                hs.EnvFile('alpha', hs.Identity(UID, GID, self.tree.data), destination='stack-env')
+            self.assertEqual(list(hs.DESTINATIONS), ['openrouter-persona'])
+            self.assertEqual(hs.DESTINATIONS['openrouter-persona']['variable'], 'OPENROUTER_API_KEY')
+
+        cases = (only_the_managed_line_changes, a_missing_line_or_file_is_added_and_removed_cleanly, a_changed_value_is_not_overwritten, a_symlinked_env_file_is_refused, a_hard_linked_env_file_is_refused, a_wrongly_owned_env_file_is_refused, a_fifo_is_refused_without_blocking, a_linked_path_component_is_refused, unsafe_data_directories_are_refused, ambiguous_lines_are_refused_and_unchanged, a_commented_line_is_not_the_variable, a_value_that_could_inject_a_line_is_refused, unknown_destination_is_refused,)
+        for case in cases:
+            with self.subTest(case=case.__name__):
+                self.setUp()
+                case()
+
+
+# --- Rotation -------------------------------------------------------------------------------
+
+class RotationBase(unittest.TestCase):
+    def setUp(self):
+        self.tree = Tree().with_management()
+        self.provider, self.host = self.tree.provider, self.tree.host
+
+    def create(self, **kwargs):
+        return self.tree.manager().rotate('alpha', create=True, **kwargs)
+
+    def assert_one_working_key(self, persona='alpha'):
+        """The env value works at the provider, and Haven holds exactly that one managed key."""
+        value = env_value(self.tree.env(persona))
+        self.assertIsNotNone(value)
+        self.assertTrue(self.provider.accepts(value), 'the key in the env file is refused')
+        active = self.provider.managed_active(persona)
+        managed = [i for i, k in active.items() if k['value'] == value]
+        store = self.tree.store()
+        self.assertIsNone(store.get('pending', f'openrouter-persona-{persona}'), 'a pending record is left')
+        if managed:
+            self.assertEqual(list(active), managed, 'a second managed key is still active')
+            self.assertEqual(store.get('secret', f'openrouter-persona-{persona}')['value'], value)
+        else:
+            self.assertEqual(active, {}, 'a managed key is active but unused')
+
+    def assert_other_untouched(self):
+        self.assertEqual(env_value(self.tree.env('beta')), None)
+        self.assertTrue(all(p == 'alpha' for p, _ in self.host.restarts))
+        self.assertIn('OTHER_KEY=keep-me', open(self.tree.env('alpha')).read())
+
+
+class RotationSteps(RotationBase):
+
+    def test_rotation_steps(self):
+        """Each case runs on fresh fixtures; a failure names its case."""
+        def create_then_rotate_runs_all_six_steps():
+            seen = []
+            self.assertEqual(self.tree.manager(checkpoint=seen.append).rotate('alpha', create=True), 'created')
+            self.assertEqual(seen, STEPS)
+            first = env_value(self.tree.env('alpha'))
+            self.assert_one_working_key()
+            key = next(iter(self.provider.managed_active('alpha').values()))
+            self.assertEqual(key['limit'], hs.DEFAULT_LIMIT)
+            self.assertRegex(key['expires'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
+            self.assertEqual(self.tree.manager().rotate('alpha'), 'rotated')
+            second = env_value(self.tree.env('alpha'))
+            self.assertNotEqual(first, second)
+            self.assertFalse(self.provider.accepts(first), 'the old key still works')
+            self.assert_one_working_key()
+            self.assertEqual(self.host.restarts, [('alpha', 'hermes')] * 2)
+            self.assert_other_untouched()
+            text = open(self.tree.env('alpha')).read()
+            self.assertEqual(text.count('OPENROUTER_API_KEY='), 1)
+            self.assertTrue(text.startswith('# Hermes settings\nHERMES_MODEL=x/y\nOTHER_KEY=keep-me\n'))
+
+        def the_old_key_works_until_the_last_step_and_the_pending_record_is_written_first():
+            self.create()
+            old = env_value(self.tree.env('alpha'))
+            store = self.tree.store()
+            states = {}
+
+            def look(step):
+                pending = store.get('pending', 'openrouter-persona-alpha')
+                states[step] = (self.provider.accepts(old), env_value(self.tree.env('alpha')) == old,
+                                bool(pending and pending['new']))
+            self.tree.manager(checkpoint=look).rotate('alpha')
+            self.assertEqual(states['created'], (True, True, False))
+            self.assertEqual(states['recorded'], (True, True, True), 'pending is recorded before any env write')
+            self.assertEqual(states['written'], (True, False, True))
+            self.assertEqual(states['committed'], (True, False, True))
+            self.assertEqual(states['deleted-old'], (False, False, True))
+
+        def limit_is_the_requested_monthly_limit():
+            manager = self.tree.manager()
+            manager.limit = 25
+            manager.rotate('alpha', create=True)
+            self.assertEqual(next(iter(self.provider.managed_active('alpha').values()))['limit'], 25)
+            self.assertEqual(self.tree.store().get('secret', 'openrouter-persona-alpha')['limit'], 25)
+
+        def create_refuses_a_persona_that_has_a_key_and_rotate_one_that_has_none():
+            with self.assertRaises(hs.Refusal):
+                self.tree.manager().rotate('alpha')
+            self.create()
+            with self.assertRaises(hs.Refusal):
+                self.create()
+
+        def bad_persona_names_are_refused():
+            for name in ('', '../x', 'Alpha', 'hermes', 'a/b', 'x' * 40, '-a'):
+                with self.subTest(name=name), self.assertRaises(hs.Refusal):
+                    self.tree.manager().rotate(name, create=True)
+            self.assertEqual(self.provider.keys, {})
+
+        def no_management_key_means_nothing_happens():
+            tree = Tree()
+            with self.assertRaises(hs.Refusal):
+                tree.manager().rotate('alpha', create=True)
+            self.assertEqual((tree.provider.keys, tree.host.restarts), ({}, []))
+
+        def a_hand_entered_key_needs_take_over_and_is_never_deleted():
+            hand = self.provider.seed(HAND)
+            with open(self.tree.env('alpha'), 'a') as handle:
+                handle.write(f'OPENROUTER_API_KEY={HAND}\n')
+            with self.assertRaises(hs.Refusal):
+                self.create()
+            self.assertEqual(env_value(self.tree.env('alpha')), HAND)
+            self.create(take_over=True)
+            self.assertNotEqual(env_value(self.tree.env('alpha')), HAND)
+            self.assertIn(hand, self.provider.keys, 'Haven must not delete a key it never made')
+            self.assert_one_working_key()
+
+        cases = (create_then_rotate_runs_all_six_steps, the_old_key_works_until_the_last_step_and_the_pending_record_is_written_first, limit_is_the_requested_monthly_limit, create_refuses_a_persona_that_has_a_key_and_rotate_one_that_has_none, bad_persona_names_are_refused, no_management_key_means_nothing_happens, a_hand_entered_key_needs_take_over_and_is_never_deleted,)
+        for case in cases:
+            with self.subTest(case=case.__name__):
+                self.setUp()
+                case()
+
+
+class RotationFailures(RotationBase):
+    def seeded(self):
+        self.create()
+        return env_value(self.tree.env('alpha'))
+
+    def test_rotation_failures(self):
+        """Each case runs on fresh fixtures; a failure names its case."""
+        def every_provider_and_host_failure_leaves_one_working_key():
+            cases = [('create', {}), ('create-lost', {}), ('test', {}), ('restart', {}), ('not-running', {})]
+            for flow in ('create', 'rotate'):
+                for name, _ in cases:
+                    with self.subTest(flow=flow, failure=name):
+                        self.setUp()
+                        old = self.seeded() if flow == 'rotate' else None
+                        manager = self.tree.manager()
+                        if name in ('create', 'create-lost', 'test'):
+                            self.provider.fail[name] = True
+                        elif name == 'restart':
+                            self.host.fail_restart = True
+                        else:
+                            self.host.running = lambda persona, app: False
+                        with self.assertRaises(hs.Failed):
+                            manager.rotate('alpha', create=flow == 'create')
+                        self.provider.fail.clear()
+                        self.host.fail_restart = False
+                        self.assertEqual(env_value(self.tree.env('alpha')), old, 'the old value must be back')
+                        if flow == 'rotate':
+                            self.assertTrue(self.provider.accepts(old))
+                        # Only the old key may remain at the provider; no new key is left behind.
+                        expected = {i for i, k in self.provider.keys.items() if k['value'] == old} if old else set()
+                        self.assertEqual(set(self.provider.keys), expected, 'a new key was left at the provider')
+                        self.assertIsNone(self.tree.store().get('pending', 'openrouter-persona-alpha'))
+
+        def a_failed_env_write_leaves_the_old_key():
+            old = self.seeded()
+            with mock.patch.object(hs.EnvFile, 'replace', side_effect=OSError('disk full')):
+                with self.assertRaises(hs.Failed):
+                    self.tree.manager().rotate('alpha')
+            self.assertEqual(env_value(self.tree.env('alpha')), old)
+            self.assert_one_working_key()
+
+        def a_failed_restart_puts_the_old_value_back_and_restarts_again():
+            old = self.seeded()
+            self.host.restarts.clear()
+            self.host.running = lambda persona, app: self.provider.accepts(self.host.snapshot.get(persona)) and len(self.host.restarts) > 1
+            with self.assertRaises(hs.Failed):
+                self.tree.manager().rotate('alpha')
+            self.assertEqual(env_value(self.tree.env('alpha')), old)
+            self.assertEqual(len(self.host.restarts), 2, 'one restart for the new key, one back to the old')
+            self.assert_one_working_key()
+
+        def a_delete_failure_in_the_last_step_is_finished_by_recover():
+            old = self.seeded()
+            old_ident = next(iter(self.provider.managed_active('alpha')))
+            self.provider.fail_delete.add(old_ident)
+            with self.assertRaises(hs.Failed) as caught:
+                self.tree.manager().rotate('alpha')
+            self.assertTrue(caught.exception.retry)
+            self.assertEqual(len(self.provider.managed_active('alpha')), 2)
+            self.assertNotEqual(env_value(self.tree.env('alpha')), old)
+            restarts = len(self.host.restarts)
+            self.provider.fail_delete.clear()
+            self.assertIn('old key was removed', self.tree.manager().recover('alpha'))
+            self.assertEqual(len(self.host.restarts), restarts, 'finishing must not restart the app again')
+            self.assertFalse(self.provider.accepts(old))
+            self.assert_one_working_key()
+
+        def a_failed_cleanup_after_a_failed_step_is_retried():
+            old = self.seeded()
+            self.provider.fail['test'] = True
+            self.provider.fail['delete'] = True
+            with self.assertRaises((hs.Failed, hs.ProviderError)):
+                self.tree.manager().rotate('alpha')
+            self.assertEqual(env_value(self.tree.env('alpha')), old)
+            self.provider.fail.clear()
+            self.tree.manager().recover('alpha')
+            self.assertEqual(env_value(self.tree.env('alpha')), old)
+            self.assert_one_working_key()
+
+        cases = (every_provider_and_host_failure_leaves_one_working_key, a_failed_env_write_leaves_the_old_key, a_failed_restart_puts_the_old_value_back_and_restarts_again, a_delete_failure_in_the_last_step_is_finished_by_recover, a_failed_cleanup_after_a_failed_step_is_retried,)
+        for case in cases:
+            with self.subTest(case=case.__name__):
+                self.setUp()
+                case()
+
+
+class Interruptions(RotationBase):
+    def run_killed(self, flow, step):
+        manager = self.tree.manager(checkpoint=killer(step))
+        try:
+            manager.rotate('alpha', create=flow == 'create')
+        except hs.Killed:
+            pass
+        else:
+            self.fail(f'{step} was never reached')
+
+    def test_interruptions(self):
+        """Each case runs on fresh fixtures; a failure names its case."""
+        def a_kill_at_every_step_leaves_one_working_key():
+            for flow in ('create', 'rotate'):
+                for step in STEPS:
+                    with self.subTest(flow=flow, step=step):
+                        self.setUp()
+                        if flow == 'rotate':
+                            self.create()
+                        self.run_killed(flow, step)
+                        # The next run, whichever command, finishes or undoes it first.
+                        self.tree.manager().recover('alpha')
+                        if flow == 'create' and step in ('lock', 'intent', 'created', 'recorded', 'tested'):
+                            self.assertIsNone(env_value(self.tree.env('alpha')))
+                            self.assertEqual(self.provider.keys, {})
+                        else:
+                            self.assert_one_working_key()
+                        self.assertEqual(self.provider.managed_active('beta'), {})
+                        # And a normal run afterwards works.
+                        if self.tree.store().get('secret', 'openrouter-persona-alpha'):
+                            self.tree.manager().rotate('alpha')
+                        else:
+                            self.create()
+                        self.assert_one_working_key()
+
+        def the_next_command_recovers_without_being_asked():
+            for step in STEPS:
+                with self.subTest(step=step):
+                    self.setUp()
+                    self.create()
+                    self.run_killed('rotate', step)
+                    self.tree.manager().rotate('alpha')
+                    self.assert_one_working_key()
+                    self.assertEqual(len(self.provider.keys), 1)
+
+        def a_kill_while_undoing_a_failed_check_is_recovered():
+            for step in ('restored', 'new-deleted'):
+                with self.subTest(step=step):
+                    self.setUp()
+                    old = (self.create(), env_value(self.tree.env('alpha')))[1]
+                    self.host.running = lambda persona, app: False
+                    with self.assertRaises(hs.Killed):
+                        self.tree.manager(checkpoint=killer(step)).rotate('alpha')
+                    del self.host.running
+                    self.tree.manager().recover('alpha')
+                    self.assertEqual(env_value(self.tree.env('alpha')), old)
+                    self.assert_one_working_key()
+
+        def a_second_kill_during_recovery_is_still_recoverable():
+            self.create()
+            self.run_killed('rotate', 'written')
+            with self.assertRaises(hs.Killed):
+                self.tree.manager(checkpoint=killer('stored')).recover('alpha')
+            self.tree.manager().recover('alpha')
+            self.assert_one_working_key()
+
+        def a_kill_after_creating_but_before_recording_leaves_no_orphan_key():
+            self.run_killed('create', 'created')
+            self.assertEqual(len(self.provider.keys), 1, 'the key exists at the provider only')
+            self.tree.manager().recover('alpha')
+            self.assertEqual(self.provider.keys, {})
+
+        def a_kill_with_a_hand_key_in_place_keeps_it_working():
+            self.provider.seed(HAND)
+            with open(self.tree.env('alpha'), 'a') as handle:
+                handle.write(f'OPENROUTER_API_KEY={HAND}\n')
+            for step in STEPS:
+                with self.subTest(step=step):
+                    manager = self.tree.manager(checkpoint=killer(step))
+                    with self.assertRaises(hs.Killed):
+                        manager.rotate('alpha', create=True, take_over=True)
+                    self.tree.manager().recover('alpha')
+                    value = env_value(self.tree.env('alpha'))
+                    self.assertTrue(self.provider.accepts(value))
+                    self.assertLessEqual(len(self.provider.managed_active('alpha')), 1)
+                    self.assertIsNone(self.tree.store().get('pending', 'openrouter-persona-alpha'))
+                    # Reset for the next step: back to the hand key only.
+                    self.provider.keys = {i: k for i, k in self.provider.keys.items() if k['label'] == 'hand-made'}
+                    self.tree.store().delete('secret', 'openrouter-persona-alpha')
+                    self.host.snapshot.clear()
+                    text = ''.join(l for l in open(self.tree.env('alpha')).read().splitlines(True)
+                                   if not l.startswith('OPENROUTER_API_KEY='))
+                    open(self.tree.env('alpha'), 'w').write(text + f'OPENROUTER_API_KEY={HAND}\n')
+
+        cases = (a_kill_at_every_step_leaves_one_working_key, the_next_command_recovers_without_being_asked, a_kill_while_undoing_a_failed_check_is_recovered, a_second_kill_during_recovery_is_still_recoverable, a_kill_after_creating_but_before_recording_leaves_no_orphan_key, a_kill_with_a_hand_key_in_place_keeps_it_working,)
+        for case in cases:
+            with self.subTest(case=case.__name__):
+                self.setUp()
+                case()
+
+
+class ExternalChanges(RotationBase):
+
+    def test_external_changes(self):
+        """Each case runs on fresh fixtures; a failure names its case."""
+        def a_value_changed_outside_haven_stops_the_rotation():
+            self.create()
+            mine = env_value(self.tree.env('alpha'))
+            outside = self.provider.seed(OUTSIDE)
+            text = open(self.tree.env('alpha')).read().replace(mine, OUTSIDE)
+            open(self.tree.env('alpha'), 'w').write(text)
+            keys, restarts = dict(self.provider.keys), list(self.host.restarts)
+            with self.assertRaises(hs.ExternalChange):
+                self.tree.manager().rotate('alpha')
+            self.assertEqual(env_value(self.tree.env('alpha')), OUTSIDE)
+            self.assertEqual((self.provider.keys, self.host.restarts), (keys, restarts))
+            entry = self.tree.store().get('secret', 'openrouter-persona-alpha')
+            self.assertIn('outside', entry['result'])
+            self.assertEqual(entry['value'], mine, 'Haven keeps the record until the owner decides')
+            self.assertIn(outside, self.provider.keys)
+            # Taking over replaces the outside value and removes Haven's unused key.
+            self.tree.manager().rotate('alpha', take_over=True)
+            self.assertNotEqual(env_value(self.tree.env('alpha')), OUTSIDE)
+            self.assertIn(outside, self.provider.keys, 'the outside key is the owner to delete')
+            self.assert_one_working_key()
+
+        def a_removed_value_also_counts_as_changed():
+            self.create()
+            open(self.tree.env('alpha'), 'w').write('A=1\n')
+            with self.assertRaises(hs.ExternalChange):
+                self.tree.manager().rotate('alpha')
+
+        def a_change_while_the_rotation_runs_is_never_overwritten():
+            self.create()
+            mine = env_value(self.tree.env('alpha'))
+
+            def edit(step):
+                if step == 'tested':
+                    text = open(self.tree.env('alpha')).read().replace(mine, OUTSIDE)
+                    open(self.tree.env('alpha'), 'w').write(text)
+            before = len(self.provider.keys)
+            with self.assertRaises(hs.ExternalChange):
+                self.tree.manager(checkpoint=edit).rotate('alpha')
+            self.assertEqual(env_value(self.tree.env('alpha')), OUTSIDE)
+            self.assertEqual(len(self.provider.keys), before, 'the new key must be deleted')
+            self.assertIsNone(self.tree.store().get('pending', 'openrouter-persona-alpha'))
+
+        def a_change_after_an_interruption_stops_recovery_and_removes_the_unused_key():
+            self.create()
+            mine = env_value(self.tree.env('alpha'))
+            manager = self.tree.manager(checkpoint=killer('recorded'))
+            with self.assertRaises(hs.Killed):
+                manager.rotate('alpha')
+            text = open(self.tree.env('alpha')).read().replace(mine, OUTSIDE)
+            open(self.tree.env('alpha'), 'w').write(text)
+            self.assertIn('outside Haven', self.tree.manager().recover('alpha'))
+            self.assertEqual(env_value(self.tree.env('alpha')), OUTSIDE)
+            self.assertEqual(len(self.provider.keys), 1)
+            self.assertIsNone(self.tree.store().get('pending', 'openrouter-persona-alpha'))
+
+        cases = (a_value_changed_outside_haven_stops_the_rotation, a_removed_value_also_counts_as_changed, a_change_while_the_rotation_runs_is_never_overwritten, a_change_after_an_interruption_stops_recovery_and_removes_the_unused_key,)
+        for case in cases:
+            with self.subTest(case=case.__name__):
+                self.setUp()
+                case()
+
+
+class Lifecycle(RotationBase):
+
+    def test_lifecycle(self):
+        """Each case runs on fresh fixtures; a failure names its case."""
+        def disable_enable_delete():
+            self.create()
+            ident = next(iter(self.provider.managed_active('alpha')))
+            value = env_value(self.tree.env('alpha'))
+            self.assertEqual(self.tree.manager().disable('alpha'), 'disabled')
+            self.assertTrue(self.provider.keys[ident]['disabled'])
+            self.assertFalse(self.provider.accepts(value))
+            with self.assertRaises(hs.Refusal):
+                self.tree.manager().rotate('alpha')
+            self.assertEqual(self.tree.manager().disable('alpha', enable=True), 'enabled')
+            self.assertTrue(self.provider.accepts(value))
+            restarts = len(self.host.restarts)
+            self.assertEqual(self.tree.manager().delete('alpha'), 'deleted')
+            self.assertEqual(self.provider.keys, {})
+            self.assertIsNone(self.tree.store().get('secret', 'openrouter-persona-alpha'))
+            self.assertEqual(len(self.host.restarts), restarts, 'none of these restart the app')
+            self.assertEqual(self.tree.manager().delete('alpha'), 'nothing to delete')
+
+        def enable_makes_a_new_key_when_the_provider_lost_it():
+            self.create()
+            lost = next(iter(self.provider.keys))
+            self.tree.manager().disable('alpha')
+            del self.provider.keys[lost]
+            self.assertEqual(self.tree.manager().disable('alpha', enable=True), 'rotated')
+            self.assert_one_working_key()
+
+        def a_delete_failure_is_reported_and_retried():
+            self.create()
+            self.provider.fail['delete'] = True
+            with self.assertRaises(hs.Failed) as caught:
+                self.tree.manager().delete('alpha')
+            self.assertTrue(caught.exception.retry)
+            self.assertEqual(self.tree.store().get('secret', 'openrouter-persona-alpha')['state'], 'deleting')
+            with self.assertRaises(hs.Refusal):
+                self.tree.manager().disable('alpha')
+            self.provider.fail.clear()
+            self.assertEqual(self.tree.manager().delete('alpha'), 'deleted')
+            self.assertEqual(self.provider.keys, {})
+
+        def a_provider_failure_never_changes_the_recorded_state_of_disable():
+            self.create()
+            self.provider.fail['disable'] = True
+            with self.assertRaises(hs.Failed):
+                self.tree.manager().disable('alpha')
+            self.assertEqual(self.tree.store().get('secret', 'openrouter-persona-alpha')['state'], 'active')
+
+        def disable_without_a_key_is_refused():
+            with self.assertRaises(hs.Refusal):
+                self.tree.manager().disable('alpha')
+
+        cases = (disable_enable_delete, enable_makes_a_new_key_when_the_provider_lost_it, a_delete_failure_is_reported_and_retried, a_provider_failure_never_changes_the_recorded_state_of_disable, disable_without_a_key_is_refused,)
+        for case in cases:
+            with self.subTest(case=case.__name__):
+                self.setUp()
+                case()
+
+
+# --- No value anywhere it must not be ------------------------------------------------------------
+
+class NoLeaks(RotationBase):
+    def command(self, *argv, stdin=b'', manager=None):
+        factory = (lambda: manager) if manager else (lambda: self.tree.manager())
+        with captured() as (out, err), mock.patch.object(hs, 'apply_lock', contextlib.nullcontext):
+            code = hs.main(list(argv), factory,
+                           stdin=io.TextIOWrapper(io.BytesIO(stdin)))
+        return code, out.getvalue() + err.getvalue()
+
+    def all_canaries(self):
+        found = {MANAGEMENT, HAND, OUTSIDE}
+        for key in self.provider.keys.values():
+            found.add(key['value'])
+        return {c for c in found if c}
+
+    def test_no_leaks(self):
+        """Each case runs on fresh fixtures; a failure names its case."""
+        def flows_print_no_value():
+            outputs = []
+            code, text = self.command('set-management', 'openrouter', stdin=(MANAGEMENT + '\n').encode(),
+                                      manager=self.tree.manager(provider=self.provider))
+            self.assertEqual(code, 0)
+            outputs.append(text)
+            for argv in (('create', 'alpha'), ('rotate', 'alpha'), ('disable', 'alpha'), ('enable', 'alpha'),
+                         ('list',), ('recover',), ('delete', 'alpha'), ('rotate', 'ghost-one'), ('bogus',),
+                         ('rotate', 'alpha', '--limit', '5'), ('rotate', MANAGEMENT)):
+                code, text = self.command(*argv)
+                outputs.append(text)
+                if argv[0] == 'create':
+                    self.assertEqual(code, 0, text)
+            joined = '\n'.join(outputs)
+            self.assertTrue(joined.strip())
+            for canary in self.all_canaries() | {'CANARY'}:
+                self.assertNotIn(canary, joined)
+            self.assertNotIn('Traceback', joined)
+
+        def failures_print_no_value_even_if_a_message_carries_one():
+            self.create()
+            value = env_value(self.tree.env('alpha'))
+            self.provider.test_key = mock.Mock(side_effect=hs.ProviderError(f'refused {MANAGEMENT} and {value}'))
+            code, text = self.command('rotate', 'alpha')
+            self.assertEqual(code, 2)
+            self.assertNotIn(MANAGEMENT, text)
+            self.assertNotIn(value, text)
+            self.assertIn('[hidden]', text)
+            self.host.fail_restart = False
+            self.host.restart = mock.Mock(side_effect=hs.Failed(f'launcher said {value}'))
+            self.provider.test_key = lambda v: None
+            code, text = self.command('rotate', 'alpha')
+            self.assertNotIn(value, text)
+
+        def an_unexpected_exception_shows_its_type_only():
+            self.create()
+            self.provider.create_key = mock.Mock(side_effect=RuntimeError(f'boom {MANAGEMENT}'))
+            code, text = self.command('rotate', 'alpha')
+            self.assertEqual(code, 2)
+            self.assertIn('RuntimeError', text)
+            self.assertNotIn(MANAGEMENT, text)
+            self.assertNotIn('Traceback', text)
+
+        def files_hold_no_plaintext_value_outside_the_env_file():
+            self.create()
+            self.tree.manager().rotate('alpha')
+            data = self.tree.tree_text()
+            for canary in self.all_canaries() | {b'CANARY'.decode()}:
+                self.assertNotIn(canary.encode(), data)
+            self.assertNotIn(DEVICE, data)
+            self.assertNotIn(hs.derive_store_key(DEVICE), data)
+            self.assertEqual(sorted(os.listdir(self.tree.store_path)),
+                             ['openrouter-management.secret', 'openrouter-persona-alpha.secret'])
+            # Neither the stored values nor the pending record are readable without the key.
+            for name in os.listdir(self.tree.store_path):
+                self.assertTrue(open(os.path.join(self.tree.store_path, name), 'rb').read().startswith(b'haven-secret v1 '))
+
+        def the_launcher_gets_no_value_in_arguments_or_environment():
+            os.makedirs(os.environ['HAVEN_PERSONA_DECLARATIONS'], mode=0o700, exist_ok=True)
+            declaration = os.path.join(os.environ['HAVEN_PERSONA_DECLARATIONS'], 'alpha.env')
+            with open(declaration, 'w') as handle:
+                handle.write('PERSONA_ID=alpha\nPERSONA_APPS=hermes\n')
+            os.chmod(declaration, 0o600)
+            calls = []
+
+            def fake_run(argv, **kwargs):
+                calls.append((argv, kwargs))
+                return subprocess.CompletedProcess(argv, 0, b'', b'')
+            with mock.patch.dict(os.environ, {'LEAK': MANAGEMENT, 'HAVEN_SECRET_VALUE': HAND}), \
+                    mock.patch.object(hs.subprocess, 'run', fake_run), \
+                    mock.patch.object(hs, 'DECLARATIONS', os.environ['HAVEN_PERSONA_DECLARATIONS']):
+                hs.Host().restart('alpha', 'hermes')
+            (argv, kwargs), = calls
+            self.assertEqual(argv, ['bash', hs.LAUNCHER, 'restart', 'hermes'])
+            self.assertEqual(set(kwargs['env']), {'PATH', 'LC_ALL'})
+            blob = json.dumps([argv, kwargs['env']])
+            for canary in (MANAGEMENT, HAND, 'CANARY'):
+                self.assertNotIn(canary, blob)
+
+        def declaration_checks():
+            directory = os.environ['HAVEN_PERSONA_DECLARATIONS']
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            path = os.path.join(directory, 'alpha.env')
+            with mock.patch.object(hs, 'DECLARATIONS', directory), \
+                    mock.patch.object(hs.subprocess, 'run', lambda argv, **kw: subprocess.CompletedProcess(argv, 0, b'', b'')):
+                open(path, 'w').write('PERSONA_ID=other\n')
+                os.chmod(path, 0o600)
+                with self.assertRaises(hs.Refusal):
+                    hs.Host().restart('alpha', 'hermes')
+                open(path, 'w').write('PERSONA_ID=alpha\n')
+                os.chmod(path, 0o664)
+                with self.assertRaises(hs.Refusal):
+                    hs.Host().restart('alpha', 'hermes')
+                os.chmod(path, 0o600)
+                os.link(path, path + '.2')
+                with self.assertRaises(hs.Refusal):
+                    hs.Host().restart('alpha', 'hermes')
+                os.unlink(path + '.2')
+                os.unlink(path)
+                os.symlink('/etc/passwd', path)
+                with self.assertRaises(hs.Refusal):
+                    hs.Host().restart('alpha', 'hermes')
+                os.unlink(path)
+
+        def source_never_prints_or_logs_directly():
+            source = open(os.path.join(HERE, 'haven-secrets.py')).read()
+            for forbidden in ('print(', 'import logging', 'import traceback', 'traceback.', 'argparse',
+                              'os.putenv', 'shell=True'):
+                self.assertNotIn(forbidden, source, forbidden)
+
+        cases = (flows_print_no_value, failures_print_no_value_even_if_a_message_carries_one, an_unexpected_exception_shows_its_type_only, files_hold_no_plaintext_value_outside_the_env_file, the_launcher_gets_no_value_in_arguments_or_environment, declaration_checks, source_never_prints_or_logs_directly,)
+        for case in cases:
+            with self.subTest(case=case.__name__):
+                self.setUp()
+                case()
+
+
+class ProviderRequests(unittest.TestCase):
+    """The real OpenRouter class against a fake opener: fixed host, no redirects, no body leaks."""
+
+    def setUp(self):
+        self.provider = hs.OpenRouter()
+        self.requests = []
+
+    def answer(self, status=200, body=b'{}'):
+        def open_(request, timeout=None):
+            self.requests.append(request)
+            if status != 200:
+                import urllib.error
+                raise urllib.error.HTTPError(request.full_url, status, 'x', {}, io.BytesIO(body))
+            return _Response(body)
+        self.provider.opener = mock.Mock(open=open_)
+
+    def test_openrouter_requests(self):
+        """Each case runs on fresh fixtures; a failure names its case."""
+        def create_sends_only_a_key_management_request_to_the_fixed_host():
+            value = 'sk-or-v1-PROVIDERCANARY0123456789abcd'
+            self.answer(body=json.dumps({'key': value, 'data': {'hash': 'abcdef012345'}}).encode())
+            got = self.provider.create_key(MANAGEMENT, 'haven-alpha-1', 10, '2027-04-23T00:00:00Z')
+            self.assertEqual(got, (value, 'abcdef012345'))
+            request, = self.requests
+            self.assertEqual(request.full_url, 'https://openrouter.ai/api/v1/keys')
+            self.assertEqual(request.get_method(), 'POST')
+            self.assertEqual(request.get_header('Authorization'), 'Bearer ' + MANAGEMENT)
+            body = json.loads(request.data)
+            self.assertEqual(sorted(body), ['expires_at', 'limit', 'limit_reset', 'name'])
+            self.assertEqual(body['limit_reset'], 'monthly')
+            self.assertNotIn(MANAGEMENT, request.full_url + request.data.decode())
+
+        def errors_carry_the_status_and_never_the_body():
+            self.answer(status=401, body=f'denied {MANAGEMENT}'.encode())
+            with self.assertRaises(hs.ProviderError) as caught:
+                self.provider.verify_management(MANAGEMENT)
+            self.assertNotIn(MANAGEMENT, str(caught.exception))
+            self.assertIn('401', str(caught.exception))
+            self.answer(status=404)
+            with self.assertRaises(hs.ProviderError) as caught:
+                self.provider.set_disabled(MANAGEMENT, 'abcdef012345', True)
+            self.assertTrue(caught.exception.missing)
+            self.provider.delete_key(MANAGEMENT, 'abcdef012345')   # a missing key is already deleted
+
+        def unexpected_answers_and_identifiers_are_refused():
+            self.answer(body=b'{"key": "not-a-key", "data": {"hash": "abcdef012345"}}')
+            with self.assertRaises(hs.ProviderError):
+                self.provider.create_key(MANAGEMENT, 'l', 10, 'x')
+            self.answer(body=b'<html>')
+            with self.assertRaises(hs.ProviderError):
+                self.provider.verify_management(MANAGEMENT)
+            self.answer()
+            self.requests.clear()
+            for ident in ('../x', 'a/b', 'a?b', '', 'short'):
+                with self.subTest(ident=ident), self.assertRaises(hs.ProviderError):
+                    self.provider.delete_key(MANAGEMENT, ident)
+            self.assertEqual(self.requests, [], 'a bad identifier must not reach the network')
+
+        def a_redirect_is_never_followed():
+            import urllib.request
+            handler = hs._NoRedirect()
+            self.assertIsNone(handler.redirect_request(mock.Mock(), None, 302, 'x', {}, 'https://evil.example/'))
+            self.assertTrue(any(isinstance(h, hs._NoRedirect) for h in self.provider.opener.handlers))
+            self.assertTrue(self.provider.BASE.startswith('https://openrouter.ai/'))
+            self.assertTrue(any(isinstance(h, urllib.request.HTTPSHandler) for h in self.provider.opener.handlers))
+
+        def find_by_label_pages():
+            pages = [json.dumps({'data': [{'name': 'a', 'hash': 'aaaaaaaa11'}, {'name': 'b', 'hash': 'bbbbbbbb22'}]}),
+                     json.dumps({'data': [{'name': 'b', 'hash': 'cccccccc33'}]}), json.dumps({'data': []})]
+            self.provider._call = lambda method, path, bearer, body=None: json.loads(pages.pop(0))
+            self.assertEqual(self.provider.find_by_label(MANAGEMENT, 'b'), ['bbbbbbbb22', 'cccccccc33'])
+
+        cases = (create_sends_only_a_key_management_request_to_the_fixed_host, errors_carry_the_status_and_never_the_body, unexpected_answers_and_identifiers_are_refused, a_redirect_is_never_followed, find_by_label_pages,)
+        for case in cases:
+            with self.subTest(case=case.__name__):
+                self.setUp()
+                case()
+
+
+class _Response(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+# --- Command line (separate processes) -------------------------------------------------------------
+
+def driver():
+    """Run main() in a fresh process with fakes. Used by the kill and prompt tests."""
+    config = json.loads(os.environ['HAVEN_SECRETS_TEST_DRIVER'])
+    tree = Tree.__new__(Tree)
+    tree.base, tree.data, tree.store_path = config['base'], config['data'], config['store']
+    provider = FakeProvider(config['provider'])
+    host = FakeHost(tree, provider)
+    host.snapshot = {}
+    snapshot_file = os.path.join(config['base'], 'snapshot.json')
+    if os.path.exists(snapshot_file):
+        host.snapshot = json.load(open(snapshot_file))
+    original_restart = host.restart
+
+    def restart(persona, app):
+        original_restart(persona, app)
+        json.dump(host.snapshot, open(snapshot_file, 'w'))
+    host.restart = restart
+
+    def checkpoint(name):
+        if name == config.get('kill_at'):
+            os.kill(os.getpid(), signal.SIGKILL)
+    hs.PROVIDERS['openrouter'] = lambda: provider
+    manager_store = hs.Store(config['store'], device_key_reader=lambda: DEVICE, owner_uid=UID)
+    sys.exit(hs.main(sys.argv[1:], lambda: hs.Manager(manager_store, provider, host, checkpoint=checkpoint)))
+
+
+class Processes(unittest.TestCase):
+    def setUp(self):
+        self.tree = Tree().with_management()
+        self.provider_path = os.path.join(self.tree.base, 'provider.json')
+        self.tree.provider.path = self.provider_path
+        self.tree.provider.save()
+
+    def run_driver(self, *argv, stdin=b'', kill_at=None, pass_fds=(), tty=False):
+        config = {'base': self.tree.base, 'data': self.tree.data, 'store': self.tree.store_path,
+                  'provider': self.provider_path, 'kill_at': kill_at}
+        env = dict(os.environ, HAVEN_SECRETS_TEST_DRIVER=json.dumps(config))
+        return subprocess.run([sys.executable, '-IB', os.path.abspath(__file__), *argv], input=stdin,
+                              capture_output=True, env=env, pass_fds=pass_fds, timeout=60)
+
+    def test_processes(self):
+        """Each case runs on fresh fixtures; a failure names its case."""
+        def a_real_kill_at_each_step_is_recovered_by_the_next_process():
+            self.assertEqual(self.run_driver('create', 'alpha').returncode, 0)
+            for step in STEPS[1:]:
+                with self.subTest(step=step):
+                    result = self.run_driver('rotate', 'alpha', kill_at=step)
+                    self.assertEqual(result.returncode, -signal.SIGKILL)
+                    self.assertEqual(self.run_driver('recover').returncode, 0)
+                    provider = FakeProvider(self.provider_path)
+                    value = env_value(self.tree.env('alpha'))
+                    self.assertTrue(provider.accepts(value))
+                    self.assertEqual(len(provider.managed_active('alpha')), 1)
+                    self.assertEqual(len(provider.keys), 1)
+
+        def set_management_from_standard_input_and_a_descriptor():
+            os.unlink(os.path.join(self.tree.store_path, 'openrouter-management.secret'))
+            result = self.run_driver('set-management', 'openrouter', stdin=(MANAGEMENT + '\n').encode())
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn(MANAGEMENT.encode(), result.stdout + result.stderr)
+            self.assertEqual(self.tree.store().get('secret', 'openrouter-management')['value'], MANAGEMENT)
+            os.unlink(os.path.join(self.tree.store_path, 'openrouter-management.secret'))
+            read, write = os.pipe()
+            os.write(write, MANAGEMENT.encode())
+            os.close(write)
+            result = self.run_driver('set-management', 'openrouter', '--fd', str(read), pass_fds=(read,))
+            os.close(read)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn(MANAGEMENT.encode(), result.stdout + result.stderr)
+            self.assertEqual(self.tree.store().get('secret', 'openrouter-management')['value'], MANAGEMENT)
+
+        def a_wrong_management_key_is_refused_and_not_stored():
+            os.unlink(os.path.join(self.tree.store_path, 'openrouter-management.secret'))
+            wrong = 'sk-or-v1-WRONGCANARY0123456789abcdef'
+            result = self.run_driver('set-management', 'openrouter', stdin=wrong.encode())
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn(wrong.encode(), result.stdout + result.stderr)
+            self.assertEqual(os.listdir(self.tree.store_path), [])
+            result = self.run_driver('set-management', 'openrouter', stdin=b'not a key')
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn(b'not a key', result.stdout + result.stderr)
+
+        def the_hidden_prompt_does_not_echo():
+            os.unlink(os.path.join(self.tree.store_path, 'openrouter-management.secret'))
+            config = {'base': self.tree.base, 'data': self.tree.data, 'store': self.tree.store_path,
+                      'provider': self.provider_path, 'kill_at': None}
+            env = dict(os.environ, HAVEN_SECRETS_TEST_DRIVER=json.dumps(config))
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.execve(sys.executable, [sys.executable, '-IB', os.path.abspath(__file__), 'set-management', 'openrouter'], env)
+            seen = b''
+            sent = False
+            deadline = __import__('time').monotonic() + 30
+            while __import__('time').monotonic() < deadline:
+                ready, _, _ = select.select([fd], [], [], 1)
+                if ready:
+                    try:
+                        chunk = os.read(fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    seen += chunk
+                    if b'hidden' in seen and not sent:
+                        os.write(fd, MANAGEMENT.encode() + b'\n')
+                        sent = True
+            _, status = os.waitpid(pid, 0)
+            self.assertTrue(sent, seen)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0, seen)
+            self.assertNotIn(MANAGEMENT.encode(), seen, 'the prompt echoed the value')
+            self.assertEqual(self.tree.store().get('secret', 'openrouter-management')['value'], MANAGEMENT)
+
+        def nothing_from_the_command_line_is_echoed_or_accepted_as_a_value():
+            for argv in (('rotate', MANAGEMENT), ('create', 'alpha', MANAGEMENT), ('set-management', MANAGEMENT),
+                         ('set-management', 'cloudflare'), ('set-management', 'openrouter', MANAGEMENT),
+                         ('rotate', 'alpha', f'--limit={MANAGEMENT}'), ('--' + MANAGEMENT,), (MANAGEMENT,),
+                         ('set-management', 'openrouter', '--fd', MANAGEMENT), ('create', 'alpha', '--limit', '0'),
+                         ('create', 'alpha', '--limit', '501'), ('create', 'alpha', '--limit', '1e3'),
+                         ('rotate', 'alpha', '--fd', '5'), ('delete', 'alpha', '--take-over'), (),
+                         ('rotate', 'alpha', '--wat-CANARY1'), ('wat-CANARY2',), ('set-management', 'wat-CANARY3'),
+                         ('create', 'wat-CANARY4')):
+                with self.subTest(argv=argv):
+                    result = self.run_driver(*argv, stdin=b'')
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertNotIn(b'CANARY', result.stdout + result.stderr)
+                    self.assertNotIn(b'Traceback', result.stderr)
+            self.assertEqual(os.listdir(self.tree.store_path), ['openrouter-management.secret'])
+
+        def it_refuses_to_run_without_root():
+            if os.geteuid() == 0:
+                return   # needs a non-root run
+            env = {k: v for k, v in os.environ.items() if not k.startswith('HAVEN_')}
+            result = subprocess.run([sys.executable, '-IB', os.path.join(HERE, 'haven-secrets.py'), 'list'],
+                                    capture_output=True, env=env, timeout=60)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b'Run as root', result.stderr)
+            self.assertNotIn(b'Traceback', result.stderr)
+
+        def a_held_apply_lock_is_not_waited_for():
+            import fcntl
+            fd = os.open(os.environ['HAVEN_PERSONA_APPLY_LOCK'], os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                result = self.run_driver('rotate', 'alpha')
+            finally:
+                os.close(fd)
+            self.assertEqual(result.returncode, 1, 'the driver bypasses the lock only through its manager')
+            # Through the real lock helper: busy, not waiting.
+            fd = os.open(os.environ['HAVEN_PERSONA_APPLY_LOCK'], os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                with self.assertRaises(hs.Busy), hs.apply_lock():
+                    pass
+            finally:
+                os.close(fd)
+
+        cases = (a_real_kill_at_each_step_is_recovered_by_the_next_process, set_management_from_standard_input_and_a_descriptor, a_wrong_management_key_is_refused_and_not_stored, the_hidden_prompt_does_not_echo, nothing_from_the_command_line_is_echoed_or_accepted_as_a_value, it_refuses_to_run_without_root, a_held_apply_lock_is_not_waited_for,)
+        for case in cases:
+            with self.subTest(case=case.__name__):
+                self.setUp()
+                case()
+
+
+if __name__ == '__main__':
+    if os.environ.get('HAVEN_SECRETS_TEST_DRIVER'):
+        driver()
+    unittest.main()

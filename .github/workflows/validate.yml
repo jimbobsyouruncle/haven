@@ -142,13 +142,15 @@ jobs:
         if: steps.components.outputs.full == 'true'
         # ADR-0011. Real fscrypt v2 on a scratch ext4 image with a fixture
         # device key: ciphertext on disk, locked starts refused, boot unlock,
-        # wrong device key refused and crypto-erase on discard. The boot unit
-        # checks are static; the boot unlock fixture runs the unit's script
+        # wrong device key refused and crypto-erase on discard. The secret store
+        # tests (ADR-0014, #570) run offline with a fake provider and device key.
+        # The boot unit checks are static; the boot unlock fixture runs the unit's script
         # after a simulated reboot with good, broken, unsafe and wrong keys.
         run: |
           sudo -n apt-get update -q
           sudo -n apt-get install -y python3-cryptography
           /usr/bin/python3 scripts/test-persona-keys.py
+          /usr/bin/python3 scripts/test-haven-secrets.py
           sudo -n bash scripts/test-persona-encryption.sh
           sudo -n bash scripts/test-persona-encrypt.sh
           bash scripts/test-persona-boot-units.sh

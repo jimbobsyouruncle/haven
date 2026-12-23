@@ -253,6 +253,7 @@
 - scripts/deploy-remote.sh - Called by deploy-host.py while it holds the deployment locks.
 - scripts/deploy-trigger.sh
 - scripts/generate-agent-context.py - Generate Haven's architectural maps with the pinned shared generator.
+- scripts/haven-secrets.py - Root-only secret store and OpenRouter key rotation for personas (ADR-0014, #570).
 - scripts/no-masked-literals-baseline.txt
 - scripts/persona-app-check.py - Check enabled persona app definitions against Haven's persona boundary.
 - scripts/persona-archive.sh - Archive a disabled persona as root (ADR-0009 archive_persona, issue #402).
@@ -317,6 +318,7 @@
 - scripts/test-env-pin-migration.sh - FILE: scripts/test-env-pin-migration.sh
 - scripts/test-git-reason.sh - FILE: scripts/test-git-reason.sh
 - scripts/test-haven-env.sh - FILE: scripts/test-haven-env.sh
+- scripts/test-haven-secrets.py - Offline tests for scripts/haven-secrets.py (ADR-0014, #570).
 - scripts/test-hermes-nonroot-preflight.sh - FILE: scripts/test-hermes-nonroot-preflight.sh
 - scripts/test-install-auth-env-leak.sh - FILE: scripts/test-install-auth-env-leak.sh
 - scripts/test-install-health.sh - FILE: scripts/test-install-health.sh

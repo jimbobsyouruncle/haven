@@ -310,6 +310,26 @@ app's configuration does not affect another's.
 - **Shared files:** Hermes sees `projects` as `/root/workspace` and FileBrowser
   as `/folder`. Files saved there survive container updates and recreation.
 
+### Managed OpenRouter keys (ADR-0014)
+
+`scripts/haven-secrets.py` keeps one OpenRouter management key and each
+persona's own key in `/etc/haven/secrets/` (root only, encrypted under a key
+derived from the Pi device key). It writes `OPENROUTER_API_KEY` in
+`research_data/persona/.env` and restarts only that persona's Hermes. Run it as
+root; it takes the persona apply lock without waiting (exit 75 if held).
+
+```bash
+sudo python3 -IB ./scripts/haven-secrets.py set-management openrouter   # hidden prompt
+sudo python3 -IB ./scripts/haven-secrets.py create research             # monthly limit 10 USD, or --limit N
+sudo python3 -IB ./scripts/haven-secrets.py rotate research
+sudo python3 -IB ./scripts/haven-secrets.py recover                     # finish or undo an interrupted run
+sudo python3 -IB ./scripts/haven-secrets.py disable research            # also: enable, delete, list
+```
+
+A key in the env file that Haven did not write, or one changed since, stops
+`create` and `rotate` (exit 3); `--take-over` replaces it, and Haven never deletes a
+key it did not create. Values are never printed, logged or passed as arguments.
+
 ### FileBrowser admin password
 
 Pinned FileBrowser Quantum 2.1.0 creates `admin` with a random password that it
