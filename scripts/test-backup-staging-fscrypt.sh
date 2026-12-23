@@ -65,7 +65,8 @@ keys() {
 # The capture account, as the capture and upload units run it: no capability.
 as_account() { setpriv --reuid="$account_uid" --regid="$account_gid" --clear-groups --inh-caps=-all "$@"; }
 # Status as the capture account, with no test flag, exactly as backup.sh runs it.
-account_status() { as_account python3 -IB "$tool" staging-status "$staging" "$record"; }
+# test-persona-encryption.sh exports the test flag; the real account runs without it.
+account_status() { as_account env -u HAVEN_PERSONA_ENCRYPTION_TEST python3 -IB "$tool" staging-status "$staging" "$record"; }
 # Independent kernel views, written from <linux/fscrypt.h>, not through persona-keys.py.
 raw_policy() {
   python3 -IB -c '
