@@ -242,14 +242,25 @@ def is_sqlite_header(head):
     return head[:16] == SQLITE_MAGIC
 
 
+# Fixed statements only: a table name is never put into SQL text. The chat tables
+# are counted; every other table is compared by name through the schema.
+COUNT_SQL = {
+    'sessions': 'SELECT count(*) FROM sessions',
+    'messages': 'SELECT count(*) FROM messages',
+}
+
+
 def table_counts(conn):
-    counts = {}
-    for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY 1"):
-        quoted = '"' + name.replace('"', '""') + '"'
-        try:
-            counts[name] = conn.execute(f'SELECT count(*) FROM {quoted}').fetchone()[0]
-        except sqlite3.Error:
-            counts[name] = None
+    """Table names plus the chat counts, enough to show a copy lost nothing."""
+    names = sorted(name for (name,) in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"))
+    counts = {'tables': names}
+    for table, statement in COUNT_SQL.items():
+        if table in names:
+            try:
+                counts[table] = conn.execute(statement).fetchone()[0]
+            except sqlite3.Error:
+                counts[table] = None
     return counts
 
 

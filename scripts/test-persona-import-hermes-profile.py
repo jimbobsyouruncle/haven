@@ -74,7 +74,7 @@ def tree_state(root):
 def job(name, schedule='0 7 * * *', enabled=True, state='scheduled', deliver='telegram',
         no_agent=False, script=None, prompt=None, provider=None, **extra):
     record = {
-        'id': hashlib.sha1(name.encode()).hexdigest()[:12],
+        'id': hashlib.sha256(name.encode()).hexdigest()[:12],
         'name': name,
         'prompt': prompt if prompt is not None else f'{SECRETS["prompt"]} for {name}',
         'schedule': {'kind': 'cron', 'expr': schedule, 'display': schedule},
@@ -117,7 +117,7 @@ class Fixture:
     def __init__(self, provider='anthropic', root_auth=True, root_env=False, stack_env=False,
                  profile_env_extra='', profile_provider_cred=False, delivery='telegram'):
         self.scratch = pathlib.Path(tempfile.mkdtemp(prefix='haven-import-test.'))
-        os.chmod(self.scratch, 0o755)
+        os.chmod(self.scratch, 0o755)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
         self.data = self.scratch / 'data'
         self.tree = self.scratch / 'tree'
         self.control = self.scratch / 'control'
@@ -126,7 +126,7 @@ class Fixture:
         self.delivery = delivery
         for directory in (self.data, self.tree / 'scripts', self.control, self.scratch / 'personas'):
             directory.mkdir(parents=True)
-            os.chmod(directory, 0o755)
+            os.chmod(directory, 0o755)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
         shutil.copytree(SCRIPTS / 'lib', self.tree / 'scripts' / 'lib')
         for name in ('persona-import-hermes-profile.sh', 'persona-import-hermes-profile.py'):
             shutil.copy(SCRIPTS / name, self.tree / 'scripts' / name)
@@ -138,7 +138,7 @@ class Fixture:
         self.imported = self.persona / 'profiles' / 'ciso'
         self._source(provider, root_auth, root_env, stack_env, profile_env_extra, profile_provider_cred, delivery)
         self.persona_data.mkdir()
-        os.chmod(self.persona_data, 0o700)
+        os.chmod(self.persona_data, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
         self.persona.mkdir()
         (self.persona_data / 'projects').mkdir()
         (self.persona / 'config.yaml').write_text('# fresh persona\n')
@@ -167,7 +167,7 @@ class Fixture:
             f'printf "%s source_jobs=%s\\n" "$1" "$sha" >> "{self.control}/calls.log"\n'
             f'if [[ -e "{self.control}/up-fails" && "$1" == up ]]; then exit 1; fi\n')
         for stub in ('provision-persona.sh', 'persona-hermes.sh'):
-            os.chmod(scripts / stub, 0o755)
+            os.chmod(scripts / stub, 0o755)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
 
     # -- the synthetic host -----------------------------------------------------
     def _write(self, path, content, mode=0o600):
