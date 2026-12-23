@@ -547,6 +547,11 @@ created normally (console, app `hermes`, internet on), with no chats or jobs yet
    A delivery credential gap names the platform and the job and field
    (`deliver` or `failure_deliver`) that needs it, never the destination. `origin`
    resolves to the platform of the job's origin, or to local when it has none.
+   `webui` (a job made in a WebUI chat) needs no credential, but the pinned Hermes
+   has no `webui` delivery, so the check lists it as `no credential needed` and adds
+   a `WARNING` naming the job and field: that delivery fails on every run and the
+   output stays in the job's saved output. Any other unknown platform stays
+   `BLOCKED`.
    `WARNING` lines (a job that uses `/agent-repos`, the shared stack network or a
    tailnet address, which a persona does not have) need you to decide.
 2. **Import.** The persona's apps are stopped for the copy and started again
