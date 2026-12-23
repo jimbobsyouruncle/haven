@@ -153,7 +153,7 @@ echo 'The settings-encryption key reaches the Canvas processes through the entry
 # api <key|-> <method> <path> [json body]: prints the HTTP status. Keys travel in the
 # environment of the helper container, never in its arguments or the output.
 api() {
-  KEY="$1" docker run --rm --network "$alpha" -e KEY --entrypoint node "$image" -e '
+  KEY="$1" docker run --rm --network "$alpha" -e KEY -e WANT_ID --entrypoint node "$image" -e '
     const [method, path, body] = process.argv.slice(1);
     const headers = { accept: "application/json" };
     if (process.env.KEY !== "-") headers["X-Session-API-Key"] = process.env.KEY;
