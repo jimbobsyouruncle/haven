@@ -570,7 +570,8 @@ class Host:
                 raise Refusal('The persona declaration is not a root-controlled regular file.')
             if declaration.readline().rstrip(b'\n') != f'PERSONA_ID={persona}'.encode():
                 raise Refusal('The persona declaration does not match its name.')
-            declaration.seek(0)
+            # The buffered seek may not move the shared descriptor offset the child inherits.
+            os.lseek(declaration.fileno(), 0, os.SEEK_SET)
             result = self.run(['bash', LAUNCHER, 'restart', app], stdin=declaration)
         if result.returncode != 0:
             tail = result.stderr.decode('utf-8', 'replace').strip().splitlines()[-3:]
