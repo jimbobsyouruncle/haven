@@ -2111,7 +2111,9 @@ def render_secrets(domain, result, csrf, error=None, notice=None, nav=()):
              '<input id="mk2" name="again" type="password" required maxlength="220" autocomplete="new-password" '
              'autocapitalize="none" spellcheck="false">'
              '<p class="hint">It is tested at OpenRouter, then stored encrypted on the Pi. This console cannot show it again: '
-             'there is no reveal. Keep a copy in your password manager. Pasting a new one replaces the old.</p>'
+             'there is no reveal. This page holds the key in memory while it forwards it, so a compromised console could capture it '
+             'as you paste; the command line prompt (<code>haven-secrets.py set-management openrouter</code>) avoids that. '
+             'Keep a copy in your password manager. Pasting a new one replaces the old.</p>'
              '<button type="submit">Test and store</button></form>')
     table = ("".join(secret_row(i, csrf) for i in managed))
     keys = (('<table class="personas"><thead><tr><th scope="col">Name</th><th scope="col">Provider</th>'

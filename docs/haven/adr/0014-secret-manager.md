@@ -202,7 +202,9 @@ provider hosts over verified HTTPS and never sends anything but key-management r
 - **A persona's agent can read its own GitHub token** and use it on every repository the token covers until
   it expires or is revoked. Select only the repositories that persona needs. Branch protection still
   applies.
-- **Control of the console** can replace, rotate or stop rotating keys, but not read them.
+- **Control of the console** can replace, rotate or stop rotating keys. It cannot read a stored key back, but a
+  pasted key is held in the console's memory while it is forwarded to the agent, so a compromised console could
+  capture it at paste time. The owner accepted this on 2026-12-23 (#571). Pasting at the CLI hidden prompt avoids it.
 - **Env files stay in backups**, inside restic's encryption. Rotated keys in old snapshots are dead.
 - **A new Pi cannot open the store.** The owner pastes the management keys again, so they must also
   be kept in the owner's password manager.

@@ -870,7 +870,9 @@ Five operations from [ADR-0014](0014-secret-manager.md) ([#571](https://github.c
 They use the admin session and the console's exact `Origin` and CSRF checks, and need no re-entry window.
 A pasted secret value is the one input that must reach the root-only tool: it travels in the form body to
 the console, in the agent request, and on a pipe to `scripts/haven-secrets.py`. It is never in a URL, a
-job, an argument, the environment, an audit line, a log or a response, and the console cannot read a stored
+job, an argument, the environment, an audit line, a log or a response. The console process holds a pasted value in
+memory while it forwards it, so a compromised console could capture a key at paste time (accepted by the owner, #571;
+the CLI hidden prompt avoids it). The console cannot read a stored
 value back.
 
 | Operation | Kind | Fields | What it does |
