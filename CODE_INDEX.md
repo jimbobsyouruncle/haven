@@ -139,6 +139,7 @@
 - status
 
 ## admin/web/haven_admin_web.py
+- def network_of(entry)
 - def internet_text(apps)
 - def internet_note(apps, hidden)
 - class AgentError(Exception)
@@ -185,6 +186,7 @@
 - def render_credential_set(domain, persona, csrf, nav)
 - def credential_forms(name, csrf)
 - def render_credential(domain, persona, password, reset, config_ok, nav)
+- def net_radios(current)
 - def edit_forms(entry, catalog, csrf)
 - def render_confirm(domain, path, persona, app, csrf, nav, enabled)
 - def render_delete_confirm(domain, persona, enabled, csrf, nav, state)
@@ -1126,8 +1128,9 @@
 - cleanup()
 
 ## scripts/persona-firewall.py
+- def egress(mode)
 - def network(name, bridge)
-- def policy(bridge, uplink, blocked, backends)
+- def policy(bridge, uplink, blocked, backends, allowed)
 - def verify(listing, bridge, hooks, chains)
 - def apply(family, table, bridge, hooks, chains)
 - def proxy_policy(bridge, backends)

@@ -9,8 +9,8 @@ if [[ "${1:-}" == restart ]]; then
     printf 'Usage: persona-hermes.sh restart APP < persona.env\n' >&2
     exit 1
   fi
-elif [[ $# != 1 || ! "$1" =~ ^(up|down|reconcile|internet-on|internet-off)$ ]]; then
-  printf 'Usage: persona-hermes.sh {up|down|reconcile|internet-on|internet-off|restart APP} < persona.env\n' >&2
+elif [[ $# != 1 || ! "$1" =~ ^(up|down|reconcile|internet-on|internet-off|lan-only|tailscale-only)$ ]]; then
+  printf 'Usage: persona-hermes.sh {up|down|reconcile|internet-on|internet-off|lan-only|tailscale-only|restart APP} < persona.env\n' >&2
   exit 1
 fi
 
@@ -41,7 +41,7 @@ if [[ "$identity" =~ ^persona=([a-z][a-z0-9-]*)\ disabled$ ]]; then
   exit 0
 fi
 
-identity_pattern='^persona=([a-z][a-z0-9-]*) uid=([1-9][0-9][0-9]) gid=([1-9][0-9][0-9]) apps=([a-z][a-z0-9,-]*)( internet=(true|false))? data_dir=(/.+)$'
+identity_pattern='^persona=([a-z][a-z0-9-]*) uid=([1-9][0-9][0-9]) gid=([1-9][0-9][0-9]) apps=([a-z][a-z0-9,-]*)( internet=(true|false|lan|tailscale))? data_dir=(/.+)$'
 if [[ ! "$identity" =~ $identity_pattern ]]; then
   printf 'Could not read the verified persona identity.\n' >&2
   exit 1
@@ -67,6 +67,8 @@ fi
 case "$1" in
   internet-on) printf 'PERSONA_ID=%s\nPERSONA_APPS=%s\nPERSONA_INTERNET=true\n' "$persona" "$apps"; exit ;;
   internet-off) printf 'PERSONA_ID=%s\nPERSONA_APPS=%s\nPERSONA_INTERNET=false\n' "$persona" "$apps"; exit ;;
+  lan-only) printf 'PERSONA_ID=%s\nPERSONA_APPS=%s\nPERSONA_INTERNET=lan\n' "$persona" "$apps"; exit ;;
+  tailscale-only) printf 'PERSONA_ID=%s\nPERSONA_APPS=%s\nPERSONA_INTERNET=tailscale\n' "$persona" "$apps"; exit ;;
 esac
 
 local_env=(env -i PATH="$PATH")

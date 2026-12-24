@@ -78,7 +78,7 @@ else
   files=("$declarations"/*.env)
 fi
 
-identity_pattern='^persona=([a-z][a-z0-9-]*) uid=([1-9][0-9][0-9]) gid=[1-9][0-9][0-9] apps=([a-z][a-z0-9,-]*)( internet=(true|false))? data_dir=/.+$'
+identity_pattern='^persona=([a-z][a-z0-9-]*) uid=([1-9][0-9][0-9]) gid=[1-9][0-9][0-9] apps=([a-z][a-z0-9,-]*)( internet=(true|false|lan|tailscale))? data_dir=/.+$'
 # Print one `import persona_app` line per reviewed route of an enabled app.
 derive() {
   local file="$1" name="$2" identity apps uid app host address port

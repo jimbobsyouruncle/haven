@@ -1917,10 +1917,10 @@ if (( ${#PERSONA_FILES[@]} )); then
   # Read-only: reuses persona-firewall.py's own verification (its policy and
   # verify()) against the live rules. Nothing is created, changed or removed.
   persona_firewall_check() {
-    local pn="$1" pf="$2" papps="$3" ident uid internet routes slot port fw_out fw_rc
+    local pn="$1" pf="$2" papps="$3" ident uid internet routes slot port fw_out fw_rc setting
     local -a rargs=()
     if ! ident="$("$SCRIPT_DIR/scripts/provision-persona.sh" --declaration --check < "$pf" 2>/dev/null)" ||
-       [[ ! "$ident" =~ ^persona=[a-z][a-z0-9-]*\ uid=([1-9][0-9][0-9])\ gid=[1-9][0-9][0-9]\ apps=[a-z][a-z0-9,-]*(\ internet=(true|false))?\ data_dir=/.+$ ]]; then
+       [[ ! "$ident" =~ ^persona=[a-z][a-z0-9-]*\ uid=([1-9][0-9][0-9])\ gid=[1-9][0-9][0-9]\ apps=[a-z][a-z0-9,-]*(\ internet=(true|false|lan|tailscale))?\ data_dir=/.+$ ]]; then
       info "Persona ${pn}: firewall not checked (identity could not be verified)."
       return 0
     fi
@@ -1937,7 +1937,11 @@ if (( ${#PERSONA_FILES[@]} )); then
     fw_out="$(env -i PATH="$PATH" python3 -B "$SCRIPT_DIR/scripts/persona-firewall.py" --check \
       "haven-persona-${pn}" "$internet" ${rargs[@]+"${rargs[@]}"} 2>/dev/null)" || fw_rc=$?
     if (( fw_rc == 0 )) && [[ "$fw_out" == verified ]]; then
-      pass "Persona ${pn} network and firewall rules verified"
+      case "$internet" in
+        lan) setting="LAN only" ;; tailscale) setting="Tailscale only" ;;
+        false) setting="Off" ;; *) setting="Internet" ;;
+      esac
+      pass "Persona ${pn} network and firewall rules verified (network setting: ${setting})"
     elif (( fw_rc == 1 )) && [[ "$fw_out" =~ ^mismatch:\ ([a-z0-9,-]+)$ ]]; then
       warn "Persona ${pn} firewall differs from its policy: ${BASH_REMATCH[1]}" \
            "Re-apply it: sudo ${SCRIPT_DIR}/scripts/persona-hermes.sh reconcile < ${pf}"

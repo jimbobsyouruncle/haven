@@ -24,13 +24,13 @@ if [[ "$persona" == --declaration ]]; then
   declaration="$(awk -F= '
     NR == 1 && /^PERSONA_ID=[a-z][a-z0-9-]*$/ { id = $2; next }
     NR == 2 && /^PERSONA_APPS=([a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*)?$/ { apps = $2; next }
-    NR == 3 && /^PERSONA_INTERNET=(true|false)$/ { internet = $2; next }
+    NR == 3 && /^PERSONA_INTERNET=(true|false|lan|tailscale)$/ { internet = $2; next }
     { exit 1 }
     END {
       if (NR < 2 || id == "") exit 1
       printf "%s:%s:%s\n", id, apps, internet
     }
-  ')" || die "Expected PERSONA_ID and PERSONA_APPS, with optional PERSONA_INTERNET=true or false."
+  ')" || die "Expected PERSONA_ID and PERSONA_APPS, with optional PERSONA_INTERNET=true, false, lan or tailscale."
   IFS=: read -r persona apps internet <<< "$declaration"
   printf -v declaration_input 'PERSONA_ID=%s\nPERSONA_APPS=%s' "$persona" "$apps"
   if [[ -n "$internet" ]]; then declaration_input+=$'\n'"PERSONA_INTERNET=$internet"; fi

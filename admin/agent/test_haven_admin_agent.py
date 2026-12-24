@@ -392,6 +392,27 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.call(op="status", persona="missing")["error"], "not_found")
         self.assertEqual(self.audit_lines()[0]["client"], "192.0.2.10")
 
+        # #567: the network settings; an older declaration without one is Internet.
+        # #567: four settings; true and false keep their meaning, a bad value is refused.
+        live = self.decl / "assistant.env"
+        self.assertEqual(agent.read_declaration(self.cfg, "paused")[2]["network"], "internet")  # no setting declared
+        self.assertEqual((assistant["internet"], assistant["network"]), (True, "internet"))
+        for value, word, network in (("lan", "lan", "lan"), ("tailscale", "tailscale", "tailscale"),
+                                     (False, "false", "off"), (True, "true", "internet")):
+            job = self.wait_job(self.call(op="set_internet", persona="assistant", internet=value)["result"]["job"])
+            self.assertEqual(job["state"], "succeeded")
+            self.assertEqual(live.read_text(), f"PERSONA_ID=assistant\nPERSONA_APPS=hermes,files\nPERSONA_INTERNET={word}\n")
+            self.assertEqual(agent.read_declaration(self.cfg, "assistant")[2]["network"], network)
+        # Changing apps keeps LAN only and Tailscale only.
+        self.wait_job(self.call(op="set_internet", persona="assistant", internet="lan")["result"]["job"])
+        self.wait_job(self.call(op="set_apps", persona="assistant", apps=["files"])["result"]["job"])
+        self.assertIn("PERSONA_INTERNET=lan\n", live.read_text())
+        for bad in ("both", "LAN", "on", 1, None, "lan,tailscale"):
+            self.assertEqual(self.call(op="set_internet", persona="assistant", internet=bad)["error"], "invalid_field")
+        response = self.call(op="create_persona", persona="homeonly", apps=["files"], internet="tailscale")
+        self.assertEqual(self.wait_job(response["result"]["job"])["state"], "succeeded")
+        self.assertIn("PERSONA_INTERNET=tailscale\n", (self.decl / "homeonly.env").read_text())
+
     def test_untrusted_or_malformed_declaration_refused(self):
         self.declare("loose", "PERSONA_ID=loose\nPERSONA_APPS=hermes\n", mode=0o666)
         self.assertEqual(self.call(op="status", persona="loose")["error"], "unsafe")

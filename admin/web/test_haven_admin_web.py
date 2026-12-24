@@ -511,7 +511,9 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('name="apps" value="hermes" checked', body)
         self.assertIn('name="apps" value="sample-web">', body)
         self.assertIn('name="internet" value="on"', body)
-        self.assertIn("Turn internet on", body)
+        self.assertIn("Change network", body)
+        for word in ("on", "lan", "tailscale", "off"):
+            self.assertIn(f'name="internet" value="{word}"', body)
         # A valid token cookie is reused, not replaced.
         _, headers, body = self.get("/persona?name=assistant", headers={"Cookie": f"__Host-haven_admin_csrf={TOKEN}"})
         self.assertEqual([c for c in headers["cookies"] if "csrf" in c], [])
@@ -619,6 +621,27 @@ class ConsoleTests(unittest.TestCase):
             {"op": "set_apps", "persona": "assistant", "apps": ["files"], "client": "192.0.2.7"},
             {"op": "set_internet", "persona": "assistant", "internet": True, "client": "192.0.2.7"},
         ])
+        # #567: the network settings.
+        # #567: Internet, LAN only, Tailscale only and Off; nothing else is sent to the agent.
+        self.personas(persona("assistant"), persona("lanbox", network="lan"), persona("tsbox", network="tailscale"),
+                      persona("netbox", internet=True))
+        _, _, table = self.get("/personas")
+        for label in ("LAN only", "Tailscale only", "Internet", "Off"):
+            self.assertIn(f'<span class="badge', table)
+            self.assertIn(f">{label}</span>", table)
+        _, _, page = self.get("/persona?name=lanbox")
+        self.assertIn('name="internet" value="lan" checked', page)
+        self.assertNotIn('name="internet" value="off" checked', page)
+        for op in ("create_persona", "set_internet"):
+            self.agent.replies[op] = {"ok": True, "result": {"job": JOB}}
+        for word in ("lan", "tailscale"):
+            self.assertEqual(self.post("/internet", [("persona", "assistant"), ("internet", word)])[0], 303)
+            self.assertEqual(self.post("/create", [("persona", "x"), ("apps", "files"), ("internet", word)])[0], 303)
+        self.assertEqual([w["internet"] for w in self.writes()[3:]], ["lan", "lan", "tailscale", "tailscale"])
+        before = len(self.writes())
+        for bad in ("true", "both", "LAN", "lan,tailscale", "", "1"):
+            self.assertEqual(self.post("/internet", [("persona", "assistant"), ("internet", bad)])[0], 400, bad)
+        self.assertEqual(len(self.writes()), before)
 
     def test_agent_refusal_and_bad_reply_are_shown(self):
         self.personas(persona("assistant"))
@@ -1341,8 +1364,8 @@ class ConsoleTests(unittest.TestCase):
 
     # Hermes and internet (#386) -----------------------------------------------
 
-    WARNING = ("Hermes needs internet to reach any model provider. "
-               "With internet off it can&#x27;t use cloud models or the host&#x27;s Ollama.")
+    WARNING = ("Hermes needs a model provider it can reach. "
+               "Internet reaches cloud models. LAN only and Tailscale only work with a model server on that network. Off reaches no model provider.")
 
     def create_section(self, body):
         return body.split('action="/create"')[1].split("</form>")[0]
@@ -1397,10 +1420,10 @@ class ConsoleTests(unittest.TestCase):
     def test_canvas_is_a_normal_app_in_the_console(self):
         """#564: Canvas is one more catalog entry, covered by the same internet warning, with a
         developer starter; the app name does not collide with the reserved persona name."""
-        canvas = ("Canvas needs internet to reach any model provider. "
-                  "With internet off it can&#x27;t use cloud models or the host&#x27;s Ollama.")
-        both = ("Hermes and Canvas need internet to reach any model provider. "
-                "With internet off they can&#x27;t use cloud models or the host&#x27;s Ollama.")
+        canvas = ("Canvas needs a model provider it can reach. "
+                  "Internet reaches cloud models. LAN only and Tailscale only work with a model server on that network. Off reaches no model provider.")
+        both = ("Hermes and Canvas need a model provider they can reach. "
+                "Internet reaches cloud models. LAN only and Tailscale only work with a model server on that network. Off reaches no model provider.")
         self.agent.replies["catalog"] = {"ok": True, "result": {"apps": CATALOG["apps"] + [
             {"app": "canvas", "browser_route": True}]}}
         self.personas(persona("assistant"))
@@ -1453,8 +1476,8 @@ class ConsoleTests(unittest.TestCase):
         _, _, body = self.get("/persona?name=assistant")
         form = body.split('action="/internet"')[1].split("</form>")[0]
         self.assertIn(self.WARNING, form)
-        self.assertIn("Turn internet off", form)
-        self.assertIn('name="internet" value="off"', form)
+        self.assertIn("Change network", form)
+        self.assertIn('name="internet" value="on" checked', form)
         self.personas(persona("assistant", apps=("files",), internet=True))
         _, _, body = self.get("/persona?name=assistant")
         self.assertNotIn(self.WARNING, body.split('action="/internet"')[1].split("</form>")[0])

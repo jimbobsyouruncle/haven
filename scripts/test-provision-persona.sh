@@ -211,6 +211,15 @@ declare_internet() {
 }
 [[ "$(declare_internet false --check)" == "${alpha/ data_dir=/ internet=false data_dir=}" ]]
 [[ "$(declare_internet true)" == "${alpha/ data_dir=/ internet=true data_dir=}" ]]
+for word in lan tailscale; do
+  [[ "$(declare_internet "$word" --check)" == "${alpha/ data_dir=/ internet=$word data_dir=}" ]]
+done
+for bad in both LAN "lan,tailscale"; do
+  if declare_internet "$bad" --check; then
+    echo "Unexpected success for network setting $bad." >&2
+    exit 1
+  fi
+done
 if declare_internet invalid --check; then
   echo 'Unexpected success for invalid internet setting.' >&2
   exit 1

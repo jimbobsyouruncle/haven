@@ -60,7 +60,7 @@ or verified on a host yet.
     sibling subdomain from setting it;
   - fields valid under the agent's own rules: a non-reserved persona name
     (`persona_valid_name`), apps from the agent's reviewed `catalog`, each
-    once, and `internet` exactly `on` or `off`. Unknown or repeated fields
+    once, and `internet` exactly `on`, `off`, `lan` or `tailscale` (the network setting, #567). Unknown or repeated fields
     are refused. The agent validates everything again;
   - for `/disable`, `/app-disable`, `/archive` and `/restore`, `confirm=yes`, which only
     their confirmation page sends;
@@ -173,7 +173,7 @@ style attribute is used.
   its page. Entries with an error or an invalid name are skipped, not echoed. With no personas
   it links to Create persona. One `list` call a page.
 - **Create a persona.** `GET /create` shows only the create form: name, apps from the
-  reviewed catalog and internet on or off. The browser checks the name as you type (format,
+  reviewed catalog and one network setting (Internet, LAN only, Tailscale only or Off). The browser checks the name as you type (format,
   reserved and existing names). The server checks it again. A failed create shows this page
   again with the reason; a finished one links its job page to the new persona page.
   **Start with Hermes** (`/create?with=hermes`) preselects Hermes with internet on;
@@ -183,7 +183,7 @@ style attribute is used.
   provider or the host's Ollama (#386). `/?with=hermes` and `/personas?with=hermes`
   redirect (303) here.
 - **Change a persona.** On the persona page, for an enabled persona: tick its apps and
-  apply, or turn internet off or on.
+  apply, or change the network setting.
 - **Disable and re-enable (#350).** On the persona page, for an enabled persona, each
   app has **Disable** and each catalog app it lacks has **Enable**. These
   send `set_apps` with the persona's current list (read from the agent's

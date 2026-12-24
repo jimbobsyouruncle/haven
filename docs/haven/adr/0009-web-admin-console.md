@@ -89,7 +89,7 @@ scripts.
 | `list`, `status` | read | Declarations in `/etc/haven/personas`, `provision-persona.sh --declaration --check` and container state for each persona's Compose project |
 | `create_persona` | write | Writes a new declaration, then the apply sequence below |
 | `set_apps` (also enable and disable an app) | write | Changes `PERSONA_APPS`, then the apply sequence |
-| `set_internet` | write | Changes `PERSONA_INTERNET`, then the apply sequence |
+| `set_internet` | write | Changes `PERSONA_INTERNET` (`true`, `false`, `lan` or `tailscale`, #567), then the apply sequence |
 | `restart_app` | write | A narrow restart subcommand added to the persona launcher in its child issue |
 | `disable_persona` | write | Sets `PERSONA_APPS=` as the CLI guide does. Storage, identity and network stay. Takes one `persona`, or `personas`; see [Bulk disable and archive](#bulk-disable-and-archive) |
 | `enable_persona` | write | `set_apps` with an app list the owner confirms |

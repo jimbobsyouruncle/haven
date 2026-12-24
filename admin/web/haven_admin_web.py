@@ -196,12 +196,24 @@ MODEL_APPS = {"hermes": "Hermes", "canvas": "Canvas"}
 STARTERS = {"developer": ("canvas", "files")}
 
 
+# The four network settings (#567): form value -> (agent value, label). A persona has one.
+NETWORKS = {"on": (True, "Internet"), "lan": ("lan", "LAN only"),
+            "tailscale": ("tailscale", "Tailscale only"), "off": (False, "Off")}
+
+
+def network_of(entry):
+    """The form word for a persona entry: an older agent reply only has the internet flag."""
+    word = {"internet": "on", "lan": "lan", "tailscale": "tailscale", "off": "off"}.get(entry.get("network"))
+    return word or ("on" if entry.get("internet") else "off")
+
+
 def internet_text(apps):
     """The model-provider warning for the model apps among APPS, in table order."""
     names = [label for app, label in MODEL_APPS.items() if app in apps]
     one = len(names) == 1
-    return (f"{' and '.join(names)} {'needs' if one else 'need'} internet to reach any model provider. "
-            f"With internet off {'it' if one else 'they'} can't use cloud models or the host's Ollama.")
+    return (f"{' and '.join(names)} {'needs' if one else 'need'} a model provider {'it' if one else 'they'} can reach. "
+            "Internet reaches cloud models. LAN only and Tailscale only work with a model server on that network. "
+            "Off reaches no model provider.")
 
 
 def internet_note(apps, hidden=False):
@@ -320,9 +332,9 @@ def valid_apps(values, catalog):
 
 
 def valid_internet(value):
-    if value not in ("on", "off"):
-        raise FormError("Internet must be on or off.")
-    return value == "on"
+    if value not in NETWORKS:
+        raise FormError("Network must be Internet, LAN only, Tailscale only or Off.")
+    return NETWORKS[value][0]
 
 
 def changed_apps(path, app, catalog, current):
@@ -538,7 +550,7 @@ def dashboard_rows(personas):
                         f'<td colspan="6">{badge("error", "bad")} {e(entry["error"])}</td></tr>')
             continue
         apps = ", ".join(entry.get("apps") or []) or "none"
-        internet = "on" if entry.get("internet") else "off"
+        internet = network_of(entry)
         state, tone = state_summary(entry)
         apply_text, apply_tone, job_id = last_apply(entry)
         apply_cell = badge(apply_text, apply_tone)
@@ -553,7 +565,7 @@ def dashboard_rows(personas):
                    f'aria-label="{e(f"Select {name}")}">')
         rows.append(
             f'<tr><td class="select">{box}</td><th scope="row">{link}</th><td data-label="Apps">{e(apps)}</td>'
-            f'<td data-label="Internet">{badge(internet, "ok" if internet == "off" else "warn")}</td>'
+            f'<td data-label="Network">{badge(NETWORKS[internet][1], "ok" if internet == "off" else "warn")}</td>'
             f'<td data-label="State">{badge(state, tone)}</td>'
             f'<td data-label="Backup">{badge(entry.get("backup", "unknown"), "ok" if entry.get("backup") == "covered" else "warn")}</td>'
             f'<td data-label="Last apply">{apply_cell}</td></tr>')
@@ -562,7 +574,7 @@ def dashboard_rows(personas):
             '<span class="sr">Select</span></th>')
     table = (f'<table class="personas"><thead><tr>{head}'
              '<th scope="col">Persona</th><th scope="col">Apps</th>'
-             '<th scope="col">Internet</th><th scope="col">State</th><th scope="col">Backup</th>'
+             '<th scope="col">Network</th><th scope="col">State</th><th scope="col">Backup</th>'
              '<th scope="col">Last apply</th></tr></thead><tbody>' + "".join(rows) + "</tbody></table>")
     if not selectable:
         return table
@@ -758,6 +770,14 @@ def render_credential(domain, persona, password, reset, config_ok, nav=()):
         heading="FileBrowser password", active="persona", personas=nav, selected=persona)
 
 
+def net_radios(current):
+    """The four radio buttons, one checked. A persona has exactly one network setting."""
+    return "".join(
+        f'<label class="check"><input type="radio" name="internet" value="{word}"'
+        f'{" checked" if word == current else ""}> {label}</label>'
+        for word, (_, label) in NETWORKS.items())
+
+
 def edit_forms(entry, catalog, csrf):
     """Change one persona: its apps, internet setting, or enabled state."""
     name = entry.get("persona")
@@ -769,7 +789,7 @@ def edit_forms(entry, catalog, csrf):
         return enable_form(name, catalog, csrf)
     apps = [app for app in entry.get("apps") or [] if isinstance(app, str)]
     unknown = [app for app in apps if app not in catalog]
-    internet = bool(entry.get("internet"))
+    internet = network_of(entry)
     warn = internet_note(apps)
     dropped = (f'<p class="hint">Not in the reviewed catalog, removed on apply: {e(", ".join(unknown))}.</p>'
                if unknown else "")
@@ -779,9 +799,10 @@ def edit_forms(entry, catalog, csrf):
             f'{dropped}<p class="hint">Persona data is never deleted.</p>'
             '<button type="submit">Apply apps</button></form>'
             f'<form method="post" action="/internet" class="panel">{hidden("csrf", csrf)}{hidden("persona", name)}'
-            f'{hidden("internet", "off" if internet else "on")}'
-            f'<p>Internet is {badge("on" if internet else "off", "warn" if internet else "ok")}</p>{warn}'
-            f'<button type="submit">Turn internet {"off" if internet else "on"}</button></form>'
+            f'<fieldset><legend>Network</legend>{net_radios(internet)}</fieldset>'
+            f'<p>Network is {badge(NETWORKS[internet][1], "ok" if internet == "off" else "warn")}. '
+            f'Same-persona traffic and its browser routes work in every setting.</p>{warn}'
+            '<button type="submit">Change network</button></form>'
             + app_actions(name, apps, catalog, csrf)
             + (credential_forms(name, csrf) if "files" in apps else "")
             + '</div>'
@@ -903,9 +924,8 @@ def create_form(personas, catalog, csrf, preselect=None):
             'autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="new-persona-hint">'
             f'<p id="new-persona-hint" class="hint" aria-live="polite" data-rule="{e(rule)}">{e(rule)}</p>'
             f'<fieldset><legend>Apps</legend>{app_choices(catalog, chosen)}</fieldset>{start}'
-            '<fieldset><legend>Internet</legend>'
-            f'<label class="check"><input type="radio" name="internet" value="off"{"" if model_on else " checked"}> Off</label>'
-            f'<label class="check"><input type="radio" name="internet" value="on"{" checked" if model_on else ""}> On</label>'
+            '<fieldset><legend>Network</legend>'
+            + net_radios("on" if model_on else "off")
             + (internet_note(chosen) if model_on else internet_note(model_apps, hidden=True))
             + (f'<noscript><p class="hint warn">If you pick {html.escape(" or ".join(MODEL_APPS[a] for a in model_apps))}: '
                f'{html.escape(internet_text(model_apps))}</p></noscript>' if model_apps else "")

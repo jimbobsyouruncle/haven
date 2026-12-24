@@ -85,7 +85,7 @@ identity="$(timeout "$lock_wait" "$script_dir/provision-persona.sh" --declaratio
 (( identity_rc != 124 )) ||
   die "Gave up after ${lock_wait}s waiting for the persona identity check, which waits for the data directory lock (held by a persona provisioning, archive or restore). Nothing was changed. Run this again when it has finished."
 (( identity_rc == 0 )) || die "The persona declaration or identity did not verify."
-identity_pattern='^persona=([a-z][a-z0-9-]*) uid=([1-9][0-9][0-9]) gid=([1-9][0-9][0-9]) apps=([a-z][a-z0-9,-]*)( internet=(true|false))? data_dir=(/.+)$'
+identity_pattern='^persona=([a-z][a-z0-9-]*) uid=([1-9][0-9][0-9]) gid=([1-9][0-9][0-9]) apps=([a-z][a-z0-9,-]*)( internet=(true|false|lan|tailscale))? data_dir=(/.+)$'
 [[ "$identity" =~ $identity_pattern && "${BASH_REMATCH[1]}" == "$persona" ]] ||
   die "Persona $persona is disabled or has no verified identity."
 uid="${BASH_REMATCH[2]}" gid="${BASH_REMATCH[3]}" apps="${BASH_REMATCH[4]}"
