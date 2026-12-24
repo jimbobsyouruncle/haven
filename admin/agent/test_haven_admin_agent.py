@@ -187,7 +187,7 @@ esac
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
 # The secret tool (ADR-0014, #571): records its argv, stdin and lock descriptor; `list --json` prints list.json.
-FAKE_SECRETS = """import json, os, sys
+FAKE_TOOL = """import json, os, sys
 here = os.path.dirname(os.path.abspath(__file__))
 fd = os.environ.get("HAVEN_APPLY_LOCK_FD", "none")
 record = {"argv": sys.argv[1:], "stdin": sys.stdin.read(), "fd": fd, "env": sorted(os.environ),
@@ -2796,7 +2796,7 @@ class AgentTests(unittest.TestCase):
 
     def secret_tool(self, management=True, **listing):
         path = self.scripts / "haven-secrets.py"
-        path.write_text(FAKE_SECRETS)
+        path.write_text(FAKE_TOOL)
         self.cfg.secrets_dir.mkdir(exist_ok=True)
         if management:
             (self.cfg.secrets_dir / "openrouter-management.secret").write_text("x")
@@ -2896,9 +2896,9 @@ class AgentTests(unittest.TestCase):
 
         persona = {"kind": "persona", "persona": "alpha", "state": "active", "limit": 10, "rotated": now - day,
                    "next": now + 89 * day, "interval_days": 90, "hour": 3, "auto": True, "result": "ok",
-                   "pending": False, "value": self.CANARY, "ident": "SECRETIDENT0123456789"}
+                   "pending": False, "value": "LEAKME-extra-field", "ident": "LEAKME-ident"}
         listing = {
-            "secrets": [{"kind": "management", "persona": None, "state": "stored", "stored": now, "value": self.CANARY},
+            "secrets": [{"kind": "management", "persona": None, "state": "stored", "stored": now, "value": "LEAKME-extra-field"},
                         persona,
                         dict(persona, persona="beta", result="failed: the app did not come back"),
                         dict(persona, persona="gamma", next=now - day),
@@ -2931,8 +2931,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual([(r["name"], r["state"], r["days"]) for r in nodate], [("openrouter-management", "no_date", None)])
         self.assertEqual(agent.renew_state(today, now), ("renew_now", 0))
         # Only fixed fields come back: the tool's extra fields, and any value, are dropped.
-        self.assertNotIn("CANARY", json.dumps(result))
-        self.assertNotIn("SECRETIDENT", json.dumps(result))
+        self.assertNotIn("LEAKME", json.dumps(result))
         self.assertEqual(sorted(result["secrets"][1]), sorted(["name", "kind", "provider", "persona", "use", "state", "limit",
                                                                "rotated", "next", "interval_days", "hour", "auto", "result", "pending"]))
         # Over the socket: a Hermes persona with no managed key is offered "Manage this key".
