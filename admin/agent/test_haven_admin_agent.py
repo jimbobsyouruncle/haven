@@ -2926,7 +2926,8 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(order[:3], ["openrouter-persona-beta", "openrouter-persona-gamma", "expired-key"])
         self.assertEqual(order[3:6], ["seven-days", "thirty-days", "thirty-one"])
         # No date is shown as a warning state, never OK, and sorts last.
-        (self.scripts / "list.json").write_text(json.dumps({"secrets": listing["secrets"][:1], "reminders": []}))
+        (self.scripts / "list.json").write_text(
+            '{"secrets": [{"kind": "management", "persona": null, "state": "stored"}], "reminders": []}')
         nodate = agent.read_secrets(self.cfg, now=now)["keys_to_renew"]
         self.assertEqual([(r["name"], r["state"], r["days"]) for r in nodate], [("openrouter-management", "no_date", None)])
         self.assertEqual(agent.renew_state(today, now), ("renew_now", 0))
