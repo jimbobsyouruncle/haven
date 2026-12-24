@@ -1004,6 +1004,20 @@ class NoLeaks(RotationBase):
             for canary in (MANAGEMENT, HAND, 'CANARY'):
                 self.assertNotIn(canary, blob)
 
+        def the_launcher_reads_the_whole_declaration_on_stdin():
+            directory = os.environ['HAVEN_PERSONA_DECLARATIONS']
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            declaration = os.path.join(directory, 'alpha.env')
+            text = 'PERSONA_ID=alpha\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n'
+            with open(declaration, 'w') as handle:
+                handle.write(text)
+            os.chmod(declaration, 0o600)
+            launcher = os.path.join(SCRATCH, 'fake-launcher.sh')
+            with open(launcher, 'w') as handle:
+                handle.write('#!/bin/bash\ncmp -s - "$2" || { echo "stdin differs" >&2; exit 1; }\n')
+            with mock.patch.object(hs, 'DECLARATIONS', directory), mock.patch.object(hs, 'LAUNCHER', launcher):
+                hs.Host().restart('alpha', declaration)
+
         def declaration_checks():
             directory = os.environ['HAVEN_PERSONA_DECLARATIONS']
             os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -1042,7 +1056,7 @@ class NoLeaks(RotationBase):
             self.assertEqual(scrubber.clean('other-token-12345678 and ' + HAND), 'other-token-12345678 and [hidden]')
             self.assertFalse(any('plain-token' in digest for digest in scrubber.digests))
 
-        cases = (flows_print_no_value, failures_print_no_value_even_if_a_message_carries_one, an_unexpected_exception_shows_its_type_only, files_hold_no_plaintext_value_outside_the_env_file, the_launcher_gets_no_value_in_arguments_or_environment, declaration_checks, source_never_prints_or_logs_directly, scrubber_hides_what_it_has_seen_and_key_shapes,)
+        cases = (flows_print_no_value, failures_print_no_value_even_if_a_message_carries_one, an_unexpected_exception_shows_its_type_only, files_hold_no_plaintext_value_outside_the_env_file, the_launcher_gets_no_value_in_arguments_or_environment, the_launcher_reads_the_whole_declaration_on_stdin, declaration_checks, source_never_prints_or_logs_directly, scrubber_hides_what_it_has_seen_and_key_shapes,)
         for case in cases:
             with self.subTest(case=case.__name__):
                 self.setUp()
