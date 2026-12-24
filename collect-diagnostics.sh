@@ -82,16 +82,13 @@ else
   C_RST=""; C_OK=""; C_WRN=""; C_INF=""; C_ERR=""
 fi
 
-# Both compose files. Omitting the overlay makes `ps` and `logs` silently skip
-# Hermes -- and a diagnostic bundle that omits a running service is worse
-# than one that says nothing about it, because it looks complete. The legacy
-# OpenHands overlay is retired (ADR-0012); a leftover haven-openhands container
-# still shows in the container detail below.
+# The same compose file install.sh deploys. The legacy OpenHands overlay is
+# retired (ADR-0012); a leftover haven-openhands container still shows in the
+# container detail below.
 COMPOSE=(docker compose -p haven
          --env-file "$ENV_FILE"
          --project-directory "$APP_DIR"
-         -f "$APP_DIR/docker-compose.yml"
-         -f "$APP_DIR/hermes/docker-compose.hermes.yml")
+         -f "$APP_DIR/docker-compose.yml")
 
 # ---------------------------------------------------------------------------
 # THE REDACTION FILTER
@@ -367,7 +364,7 @@ sub "Legacy agent state directory (retained)"
   fi
 } 2>&1 | redact >> "$OUTFILE"
 
-run "docker-compose.yml images in use" bash -c "grep -E '^\s+image:' docker-compose.yml hermes/docker-compose.hermes.yml 2>/dev/null || echo 'not found'"
+run "docker-compose.yml images in use" bash -c "grep -E '^\s+image:' docker-compose.yml 2>/dev/null || echo 'not found'"
 run "Git state" bash -c "git rev-parse --short HEAD 2>/dev/null && git status --porcelain 2>/dev/null | head -20 || echo 'not a git checkout'"
 
 # ---------------------------------------------------------------------------

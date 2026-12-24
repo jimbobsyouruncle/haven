@@ -474,9 +474,8 @@ echo "== isolation guards =="
 APPD="${TMPROOT}/app"
 mkdir -p "${APPD}/scripts/lib" "${APPD}/backup" "${APPD}/openhands" "${APPD}/hermes"
 cp "$HELPER" "${APPD}/scripts/lib/"
-cp "${REPO}/scripts/lib/git-reason.sh" "${APPD}/scripts/lib/"   # sourced by the workspace and sync scripts
+cp "${REPO}/scripts/lib/git-reason.sh" "${APPD}/scripts/lib/"   # sourced by the workspace script
 cp "${REPO}/scripts/setup-agent-workspace.sh" "${APPD}/scripts/"
-cp "${REPO}/scripts/sync-agent-repos.sh" "${APPD}/scripts/"
 cp "${REPO}/doctor.sh" "${APPD}/"
 cp "${REPO}/backup/backup.sh" "${APPD}/backup/"
 cp "${REPO}/backup/restore.sh" "${APPD}/backup/"
@@ -508,14 +507,6 @@ for t in "$STACKD" "${STACKD}/child" "${TMPROOT}" ; do
     bad "setup-agent-workspace refused stack-dir workspace '${t}'"
   else
     ok "setup-agent-workspace refused stack-dir workspace '${t}'"
-  fi
-done
-for t in "$STACKD" "${STACKD}/repos" "${TMPROOT}"; do
-  if env "${GUARD_ENV_STACK[@]}" AGENT_REPOS_DIR="$t" \
-       bash "${APPD}/scripts/sync-agent-repos.sh" --dry-run >/dev/null 2>&1; then
-    bad "sync-agent-repos refused stack-dir AGENT_REPOS_DIR '${t}'"
-  else
-    ok "sync-agent-repos refused stack-dir AGENT_REPOS_DIR '${t}'"
   fi
 done
 # doctor.sh refuses a workspace that IS the stack file's directory. doctor.sh
@@ -617,17 +608,6 @@ fi
 check "owner mismatch invokes no workspace Git" "0" "$(wc -c < "$IDENTITY_CALLS" | tr -d ' ')"
 # Restore the original script for subsequent guards.
 cp "$REPO/scripts/setup-agent-workspace.sh" "$APPD/scripts/"
-
-# --- sync-agent-repos.sh refuses a tree in a protected target ----------------
-for t in "$APPD" "${APPD}/repos" "$DATAD" "$LOGD" "$WORKD" "${TMPROOT}/etc" \
-         "$CONFD_GOOD" "${TMPROOT}"; do
-  if env "${GUARD_ENV[@]}" AGENT_REPOS_DIR="$t" \
-       bash "${APPD}/scripts/sync-agent-repos.sh" --dry-run >/dev/null 2>&1; then
-    bad "sync-agent-repos refused AGENT_REPOS_DIR '${t}'"
-  else
-    ok "sync-agent-repos refused AGENT_REPOS_DIR '${t}'"
-  fi
-done
 
 # --- backup.sh / restore.sh refuse a BACKUP_CONF_DIR inside the trees --------
 for script in backup/backup.sh backup/restore.sh; do
@@ -813,9 +793,8 @@ class ConfigIdentityTests(unittest.TestCase):
             "auth/app.py",  # installed credential import
             "auth/test_auth.py",  # import and old-cookie refusal
             "scripts/bootstrap.sh",  # installed process import
-            "scripts/check-hermes-nonroot.sh",  # installed UID import
             "scripts/ci-parity.sh",  # existing generator override
-            "scripts/lib/build-gate.sh",  # heartbeat setting import
+            "scripts/lib/progress.sh",  # heartbeat setting import
             "scripts/lib/haven-env.sh",  # explicit key/process alias readers
             "scripts/lib/hybrid-ai-env.sh",  # legacy external entrypoint
             "scripts/lib/repository-identity.sh",  # installed selector import

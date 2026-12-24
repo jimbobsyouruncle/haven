@@ -533,14 +533,14 @@
 - warn()
 - fail()
 - env_get()
-- env_key_state()
-- hermes_data_ownership_counts()
 - doctor_secret_guard_integrity()
+- doctor_webui_agent_guard()
+- doctor_persona_hermes_runtime()
+- doctor_persona_hermes()
 - cleanup_runpod_tmp()
 - runpod_skip()
 - runpod_key_check()
 - install_hint()
-- doctor_webui_agent_guard()
 - proxy_https_code()
 - proxy_https_location()
 - proxy_https_login_gate()
@@ -565,9 +565,6 @@
 - def _inside(path, root)
 - def find_problem(install_dir)
 - def main(argv)
-
-## hermes/docker-compose.hermes.yml
-- hermes
 
 ## hermes/managed/config.yaml
 - hooks
@@ -615,7 +612,6 @@
 - install_deploy_polkit_rule()
 - install_prune_scheduler()
 - retire_conversation_prune()
-- verify_secret_guard_integrity()
 - install_admin_agent()
 - install_docker_proxy()
 - retire_legacy_openhands()
@@ -782,9 +778,6 @@
 - report()
 - note_unreadable()
 - scan_config()
-
-## scripts/check-hermes-nonroot.sh
-- err()
 
 ## scripts/check-no-ip-literals.sh
 - usage()
@@ -957,18 +950,6 @@
 - admin_network_reconcile()
 - admin_network_verify()
 
-## scripts/lib/build-gate.sh
-- build_gate_file_sha()
-- build_gate_stream_sha()
-- build_gate_arg_default()
-- build_gate_envfile_value()
-- build_gate_arg_value()
-- build_gate_base_digest()
-- build_gate_inputs_sha()
-- build_gate_decide()
-- haven_progress_start()
-- haven_progress_stop()
-
 ## scripts/lib/canvas.sh
 - canvas_check_identity()
 
@@ -989,9 +970,6 @@
 - haven_env_dirs()
 - haven_env_load()
 
-## scripts/lib/hermes-data-ownership.sh
-- hermes_data_ownership_counts()
-
 ## scripts/lib/hybrid-ai-env.sh
 - (no symbols)
 
@@ -1001,6 +979,10 @@
 ## scripts/lib/persona-reservations.sh
 - persona_valid_name()
 - persona_validate_reservations()
+
+## scripts/lib/progress.sh
+- haven_progress_start()
+- haven_progress_stop()
 
 ## scripts/lib/read-probe.sh
 - probe_can_read()
@@ -1474,19 +1456,8 @@
 - auth_length_program()
 - webui_admin_list_program()
 - webui_set_password_program()
-- hermes_probe_program()
-- hermes_hash_program()
-- hermes_verify_program()
-- hermes_roundtrip_program()
-- _hermes_textual_edit()
-- _hermes_auth_members()
-- _hermes_candidate_is_safe()
 - leg_auth()
 - leg_webui()
-- hermes_probe()
-- hermes_apply_config()
-- leg_hermes()
-- hermes_restart()
 - summary_line()
 - main()
 
@@ -1513,29 +1484,6 @@
 - bcrypt_valid()
 - canvas_password_hash()
 - lock_deployment()
-
-## scripts/sync-agent-repos.sh
-- log()
-- ok()
-- warn()
-- die()
-- usage()
-- env_value()
-- expand_tilde()
-- path_is_within()
-- iso_now()
-- sha_short()
-- tree_has_symlink()
-- trim()
-- relay_cred()
-- valid_name()
-- valid_branch()
-- run_check()
-- add_repo()
-- manifest_default_branch()
-- clone_url_for()
-- planned_action()
-- inv_add()
 
 ## scripts/test-auth-render.sh
 
@@ -1581,8 +1529,6 @@
 
 ## scripts/test-container-upgrade.sh
 
-## scripts/test-deploy-build-gate.sh
-
 ## scripts/test-deploy-forced-command.sh
 
 ## scripts/test-deploy-host.py
@@ -1595,8 +1541,6 @@
 ## scripts/test-deploy-wiring-install.sh
 
 ## scripts/test-doctor-agent-repos.sh
-
-## scripts/test-doctor-b87-tooling.sh
 
 ## scripts/test-doctor-backup-counts.sh
 
@@ -1639,8 +1583,6 @@
 - class ExpiryLookup(RotationBase)
 - class _Response(BytesIO)
 - class Processes(TestCase)
-
-## scripts/test-hermes-nonroot-preflight.sh
 
 ## scripts/test-install-auth-env-leak.sh
 
@@ -1725,8 +1667,6 @@
 ## scripts/test-status-backup-log-env.sh
 
 ## scripts/test-status-backup-probe.sh
-
-## scripts/test-sync-agent-repos.sh
 
 ## scripts/test-tls-caddy-validation.sh
 

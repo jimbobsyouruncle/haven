@@ -127,15 +127,9 @@ only for it are gone with it:
 
 - **The `172.17.0.1:${OPENHANDS_PORT:-3001}` bind.** Its sandboxes delivered webhooks to the
   app through the Docker bridge gateway. No service publishes on that address any more.
-- **The internal `coder-net` (`haven-coder`) network.** It existed only so Hermes could reach
-  the OpenHands API at `http://openhands:3000`. Hermes now joins the shared `haven` network
-  only, and `install.sh` removes the empty network from a host.
-- **The read-only OpenHands clone mounts in Hermes** (`/workspace` and `/agent-repo`). Hermes
-  reads code only from the reference tree at `/agent-repos`, which is mounted `:ro` and built
-  by `scripts/sync-agent-repos.sh`. That script refuses a tree that is, is inside, or contains
-  the deployment directory or another protected tree, so the mount cannot expose the env file,
-  the log files or the backup credentials. `doctor.sh` checks that `/agent-repos` is
-  read-only and warns if a Hermes container still carries a retired clone mount.
+- **The internal `coder-net` (`haven-coder`) network** and **the read-only OpenHands clone
+  mounts** (`/workspace` and `/agent-repo`). Both served the shared Hermes, which is now retired
+  too (#565). `install.sh` removes the empty network from a host.
 
 The app's host Docker socket mount went with the container. The workspace clone and
 `OPENHANDS_STATE_DIR` (which holds the LLM provider key entered in the old UI) stay on the
@@ -149,11 +143,7 @@ later phase.
 
 | Gap | Detail |
 |---|---|
-| Hermes ports bind all interfaces | **Fixed.** `HERMES_PORT` (default `8501`) is published on `127.0.0.1` only and the gateway API port `8642` is not published; the LAN and tailnet reach Hermes through Caddy. `scripts/test-compose-ports.py` fails if any service other than the proxy (80, 443) publishes on a non-loopback address. |
-| Hermes mounts the data directory read-write | `${HAVEN_DATA_DIR}/hermes_data` is writable at `/root/.hermes`. With the default layout that directory is inside the deployment directory. |
-| Hermes runs as root | **Fixed in the image**; active on a host once `HAVEN_UID` is set. `hermes/Dockerfile` now creates a dedicated `hermes` group/user and adds `USER ${HAVEN_UID}:${HAVEN_GID}` (default `10001`), and the compose overlay passes the ids through and pins `no-new-privileges`. A host keeps the legacy uid 0 until the account migration sets `HAVEN_UID` in `.env`. Verbatim proof: the `hermes-nonroot-smoke` CI job builds the image as `10001` and runs it there. That job runs on every pull request that can change the image (its `changes` job diffs the PR base for `hermes/` and the workflow), and unconditionally on the weekly schedule and manual dispatch. |
 | OpenHands sandbox ports publish on all interfaces | **Fixed** by `scripts/sandbox-firewall.sh`: a tagged rule set in `DOCKER-USER` closes ports on `docker0` to the LAN and keeps anything on it off the stack's Docker networks, with one named ACCEPT exception: a port-scoped sandbox-to-resolver ACCEPT on UDP/TCP 53 that sits above the CIDR DROPs. The app control-path ACCEPTs went with the retired runtime (ADR-0012). See [Sandbox port containment](#sandbox-port-containment) below. |
-| Hermes has no Docker socket | Good — listed for contrast: the read-only mount gives Hermes code visibility, not control. |
 
 ---
 

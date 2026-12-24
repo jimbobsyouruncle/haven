@@ -59,14 +59,13 @@ umask 027
 
 # The FIXED list of containers that write durable state. It is the same
 # APP_CONTAINERS set backup.sh uses; nothing here is ever taken from an argument.
-APP_CONTAINERS=(open-webui hermes-agent)
+APP_CONTAINERS=(open-webui)
 
 # Every compose file, so 'config --images' reports the full stack, matching the
 # way backup.sh and doctor.sh render it.
 COMPOSE=(docker compose -p haven --env-file "$HAVEN_STACK_ENV_FILE"
          --project-directory "$HAVEN_APP_DIR"
-         -f "$HAVEN_APP_DIR/docker-compose.yml"
-         -f "$HAVEN_APP_DIR/hermes/docker-compose.hermes.yml")
+         -f "$HAVEN_APP_DIR/docker-compose.yml")
 
 log() { printf '[ * ] %s\n' "$*"; }
 

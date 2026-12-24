@@ -5,7 +5,7 @@
 #   Tests the #412 same-origin guard in status/Caddyfile.tmpl (ADR-0008).
 #   haven_auth is shared across *.<TLS_DOMAIN>, so a page served by one
 #   persona's app is same-site with every other persona's apps and with the
-#   shared hermes.<TLS_DOMAIN>. The guard refuses (403) any request that is
+#   The guard refuses (403) any request that is
 #   not GET, HEAD or OPTIONS, and any request carrying an Upgrade header
 #   (WebSocket), unless Sec-Fetch-Site is exactly `same-origin` or, when that
 #   header is absent, Origin is exactly https://<Host>. It runs BEFORE the
@@ -87,7 +87,7 @@ ok_if() {  # DESC COMMAND...
   if "$@"; then pass "$desc"; else fail "$desc"; fi
 }
 ok_if "the guard snippet is defined once" test "$guard_def" = 1
-ok_if "the guard is defined with auth off (shared Hermes is guarded too)" \
+ok_if "the guard is defined with auth off (persona routes are guarded too)" \
   grep -q '^(same_origin_guard) {' "$WORK/noauth.Caddyfile"
 
 # Offline guard-before-auth ordering in each block that has both.
@@ -98,10 +98,9 @@ order_ok() {  # NAME TEXT
   if [[ -n "$g" && -n "$a" && "$g" -lt "$a" ]]; then pass "$1: guard runs before the login gate"
   else fail "$1: guard (${g:-none}) is not ahead of auth (${a:-none})"; fi
 }
-order_ok "shared Hermes site" "$(block "$WORK/auth.Caddyfile" '^https://hermes\.' '}')"
 order_ok "wildcard persona route" "$(block "$WORK/auth.Caddyfile" '^https://\*\.' '}')"
-noauth_hermes="$(block "$WORK/noauth.Caddyfile" '^https://hermes\.' '}')"
-ok_if "auth-off render guards shared Hermes" grep -q 'import same_origin_guard' <<<"$noauth_hermes"
+ok_if "the retired shared Hermes has no site" \
+  test "$(grep -c '^https://hermes\.' "$WORK/auth.Caddyfile" || true)" = 0
 auth_imports="$(grep -c 'import auth' "$WORK/noauth.Caddyfile" || true)"
 ok_if "auth-off render has no auth import" test "$auth_imports" = 0
 persona_app="$(block "$WORK/auth.Caddyfile" '^\(persona_app\) \{' '}')"
@@ -238,9 +237,9 @@ passes() {  # DESC HOST METHOD [headers...]
   else fail "$desc: want 200 reaching the app; got $CODE (auth=$AUTH_HITS app=$APP_HITS)"; fi
 }
 
-# Targets: two persona routes and the shared Hermes site.
+# Targets: two persona routes.
 PEER="https://beta-files.${TLS_DOMAIN}"
-for host in "alpha-hermes.${TLS_DOMAIN}" "beta-files.${TLS_DOMAIN}" "hermes.${TLS_DOMAIN}"; do
+for host in "alpha-hermes.${TLS_DOMAIN}" "beta-files.${TLS_DOMAIN}"; do
   own="https://${host}"
   [[ "$host" == beta-files.* ]] && other="https://alpha-hermes.${TLS_DOMAIN}" || other="$PEER"
   t="[$host]"
@@ -303,7 +302,7 @@ passes "apex POST is unaffected" "${TLS_DOMAIN}" POST
 # /status/full (and the console's /status/diagnostic) must never reach the
 # status service through Caddy, on any host, and /status, /hub and the status
 # host's / redirect to the console built from the configured domain only.
-hosts=("${TLS_DOMAIN}" "status.${TLS_DOMAIN}" "hermes.${TLS_DOMAIN}" "admin.${TLS_DOMAIN}"
+hosts=("${TLS_DOMAIN}" "status.${TLS_DOMAIN}" "admin.${TLS_DOMAIN}"
   "alpha-hermes.${TLS_DOMAIN}" "gamma-app.${TLS_DOMAIN}" "unknown.example" "127.0.0.1")
 tricks=(/status/full /status/full/ /status/FULL /STATUS/full //status/full /status//full
   /status/./full /status/api/../full /status%2Ffull /status%2ffull /status/%66ull

@@ -25,7 +25,7 @@ The `http://{$LOCAL_DOMAIN}` block:
 | `/chat*` | 302 to the site root (deep links preserved) | open |
 | anything else | Open WebUI, proxied straight through | open |
 
-Two more site blocks: `http://status.{$LOCAL_DOMAIN}` proxies only `/`, `/status` and the three health paths above to `status:8088` and answers 404 for everything else (with TLS on, `https://status.<TLS_DOMAIN>` redirects `/` and `/status` to the console and answers the same three paths); `http://hermes.{$LOCAL_DOMAIN}` proxies to `hermes:8501`. Both import the same allowlist and the same response-header snippet. The `/openwebui` and `/chat` aliases redirect to the site root; they carry no allowlist, because their only target is the open catch-all below, which has its own login.
+Two more site blocks: `http://status.{$LOCAL_DOMAIN}` proxies only `/`, `/status` and the three health paths above to `status:8088` and answers 404 for everything else (with TLS on, `https://status.<TLS_DOMAIN>` redirects `/` and `/status` to the console and answers the same three paths). It imports the same allowlist and the same response-header snippet. The `/openwebui` and `/chat` aliases redirect to the site root; they carry no allowlist, because their only target is the open catch-all below, which has its own login.
 
 ### Why Open WebUI is served at the root
 
@@ -49,7 +49,7 @@ The admin console reads the full data (`GET /status/full`) and builds the diagno
 
 The full data covers:
 
-- **Services** — Open WebUI, Ollama, Hermes Agent, and the GPU pod, with response times
+- **Services** — Open WebUI, Ollama, and the GPU pod, with response times
 - **Scheduled jobs** — the last outcome of every backup, integrity check, restore rehearsal, retention prune and install, with staleness detection
 - **System checks** — container states, disk, memory, installed models, backup freshness, database health
 - **Recent errors** — filtered from the last 120 log lines of each service
@@ -60,7 +60,7 @@ The full data covers:
 
 > **TLS on:** the `http://<your-pi>/…` URLs above answer `308` and point at
 > the certificate-bearing name (`https://<TLS_DOMAIN>/…`,
-> `https://status.<TLS_DOMAIN>/…`, `https://hermes.<TLS_DOMAIN>/…`). Port 80
+> `https://status.<TLS_DOMAIN>/…`). Port 80
 > is redirect-only in that mode. `http://` paths keep working unchanged with
 > TLS off.
 
@@ -72,7 +72,7 @@ The full data reveals service state and log excerpts, and the diagnostic is a do
 
 ### It holds no secrets
 
-The status container is **not given `.env`**, any API key, or any credential. It cannot leak what it was never given. Its whole configuration is `STATUS_PORT`, `LOCAL_DOMAIN`, `TLS_ENABLED`, `TLS_DOMAIN`, `OLLAMA_URL`, `WEBUI_URL`, `HERMES_URL`, `OPENHANDS_URL`, `WEBUI_DATA_PATH`, `BACKUP_LOG_PATH`, `INSTALL_LOG_PATH`, `RUNPOD_HOST`, `RUNPOD_KEY_PRESENT`, `PI_HOST`, `VLLM_PORT`, `PYTHONDONTWRITEBYTECODE` and `DO_NOT_TRACK` — service addresses, host names, port numbers, container-side file paths and three static flags. `TLS_ENABLED` (`no` by default, the same truthy values the installer accepts) and `TLS_DOMAIN` (the public certificate name) are public hostnames only: they decide whether the hub prints the `https://` names or today's `http://` ones, and they grant no access. They are deliberately not `TLS_HOSTS`, the certificate watchdog's probe list, and they carry no key, token or path. None of it is a secret; the one hostname that could be sensitive, `RUNPOD_HOST`, is masked in all output anyway. `RUNPOD_KEY_PRESENT` is a derived presence boolean — `1` when the host has `RUNPOD_API_KEY` set, empty otherwise — not a credential. Retrieving the key value itself from this container is impossible: compose passes only `${RUNPOD_API_KEY:+1}`, so the value never enters it. `RUNPOD_HOST` is a MagicDNS **name**, never a stored address: the container resolves it through the `dns:` resolver on the status service each time the GPU pod tile is probed, and only the resolved address is validated against `[IP_ADDRESS]/10`.
+The status container is **not given `.env`**, any API key, or any credential. It cannot leak what it was never given. Its whole configuration is `STATUS_PORT`, `LOCAL_DOMAIN`, `TLS_ENABLED`, `TLS_DOMAIN`, `OLLAMA_URL`, `WEBUI_URL`, `OPENHANDS_URL`, `WEBUI_DATA_PATH`, `BACKUP_LOG_PATH`, `INSTALL_LOG_PATH`, `RUNPOD_HOST`, `RUNPOD_KEY_PRESENT`, `PI_HOST`, `VLLM_PORT`, `PYTHONDONTWRITEBYTECODE` and `DO_NOT_TRACK` — service addresses, host names, port numbers, container-side file paths and three static flags. `TLS_ENABLED` (`no` by default, the same truthy values the installer accepts) and `TLS_DOMAIN` (the public certificate name) are public hostnames only: they decide whether the hub prints the `https://` names or today's `http://` ones, and they grant no access. They are deliberately not `TLS_HOSTS`, the certificate watchdog's probe list, and they carry no key, token or path. None of it is a secret; the one hostname that could be sensitive, `RUNPOD_HOST`, is masked in all output anyway. `RUNPOD_KEY_PRESENT` is a derived presence boolean — `1` when the host has `RUNPOD_API_KEY` set, empty otherwise — not a credential. Retrieving the key value itself from this container is impossible: compose passes only `${RUNPOD_API_KEY:+1}`, so the value never enters it. `RUNPOD_HOST` is a MagicDNS **name**, never a stored address: the container resolves it through the `dns:` resolver on the status service each time the GPU pod tile is probed, and only the resolved address is validated against `[IP_ADDRESS]/10`.
 
 This is why the web diagnostic is deliberately narrower than `./collect-diagnostics.sh`: the CLI tool can report which config keys are set and how long their values are, because it runs as you on the host. The web service cannot, because giving it that access would make it worth attacking.
 
@@ -171,7 +171,7 @@ Every route through the proxy answers with the same four response-header operati
 
 The snippet deliberately adds **no** `Content-Security-Policy` and **no** `Cache-Control`. `app.py` already sets a strict CSP and `Cache-Control: no-store` on every response it serves, and the bare `header` form replaces rather than appends, so the app's values pass through untouched.
 
-`secure_headers` is imported inside every handle and on every site, not once at site level. Caddy runs a matching `handle` before site-level directives, so a site-level import alone would leave the catch-all (Open WebUI), `/ollama/*`, the `hermes.` site, and the alias 302s unstamped. The two alias handles import it inside their `route { }` block so the header handler runs before the redirect and cannot be reordered out.
+`secure_headers` is imported inside every handle and on every site, not once at site level. Caddy runs a matching `handle` before site-level directives, so a site-level import alone would leave the catch-all (Open WebUI), `/ollama/*`, and the alias 302s unstamped. The two alias handles import it inside their `route { }` block so the header handler runs before the redirect and cannot be reordered out.
 
 ### The container is starved of privilege
 
@@ -189,11 +189,11 @@ The residual risk is the proxy's filter. A bug there is root-equivalent Docker A
 
 ### Adding a password
 
-Network restriction stops the internet. It does not stop a guest on your wifi or another device you own that gets compromised. The proxy can gate every `*.daemonhub.dev` HTTPS site (the apex, `hermes.`, `status.` and the wildcard catch-all) behind a login page. This is **additive** to the network allowlist: it never replaces it.
+Network restriction stops the internet. It does not stop a guest on your wifi or another device you own that gets compromised. The proxy can gate every `*.daemonhub.dev` HTTPS site (the apex, `status.` and the wildcard catch-all) behind a login page. This is **additive** to the network allowlist: it never replaces it.
 
 The gate is off by default. With it off, the rendered Caddyfile is byte-identical to the one without the gate, and the `http://*.jarvis.lan` names stay open during the transition.
 
-When the gate is on, Caddy's `(auth)` snippet does a `forward_auth` to a small `auth` service. Caddy asks the service to `/verify` on every request. A valid session cookie passes; anything else gets the login page, and the service sends the browser back to where it was headed after a successful login. The service issues a signed cookie (`haven_auth`) whose `Domain` is your `TLS_DOMAIN`, so one login covers the apex, `hermes.`, `status.` and the wildcard. The cookie lives for `HAVEN_AUTH_COOKIE_MAX_AGE` seconds (default 86400, one day).
+When the gate is on, Caddy's `(auth)` snippet does a `forward_auth` to a small `auth` service. Caddy asks the service to `/verify` on every request. A valid session cookie passes; anything else gets the login page, and the service sends the browser back to where it was headed after a successful login. The service issues a signed cookie (`haven_auth`) whose `Domain` is your `TLS_DOMAIN`, so one login covers the apex, `status.` and the wildcard. The cookie lives for `HAVEN_AUTH_COOKIE_MAX_AGE` seconds (default 86400, one day).
 
 1. Generate a bcrypt hash. The plaintext never enters the repository:
 
@@ -236,7 +236,7 @@ The install fail-closes before it renders anything: with TLS on and `AUTH_ENABLE
 
 The credentials reach only the `auth` service; they no longer go to the proxy container, and no credential literal is ever written into a tracked file.
 
-`/health` is deliberately exempt: it is the open endpoint the external uptime monitor polls, so it answers without a prompt. Every other route on the gated sites, and the `hermes.`, `status.` and wildcard site blocks, require a login.
+`/health` is deliberately exempt: it is the open endpoint the external uptime monitor polls, so it answers without a prompt. Every other route on the gated sites, and the `status.` and wildcard site blocks, require a login.
 
 **Sessions and rotation.** The login page's session expires after `HAVEN_AUTH_COOKIE_MAX_AGE` seconds. To log everyone out at once, replace `HAVEN_AUTH_COOKIE_SECRET` with a fresh `openssl rand -hex 32` and re-run `install.sh`: every cookie signed with the old key stops verifying. Changing the password or the user name does not drop existing sessions; rotate the secret when you need that.
 

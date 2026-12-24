@@ -1,10 +1,5 @@
 FROM python:3.11.18-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 
-# Recorded so a deploy can tell whether the build inputs changed since this
-# image was built (install.sh passes it; see scripts/lib/build-gate.sh). The
-# default keeps a hand-run `docker build` working.
-ARG BUILD_INPUTS_SHA=unknown
-LABEL org.haven.build-inputs-sha="$BUILD_INPUTS_SHA"
 
 # Install system dependencies
 # Add retry flags and quiet output to prevent mirror timeouts

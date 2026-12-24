@@ -174,9 +174,8 @@
 ## hermes
 
 - hermes/Dockerfile
-- hermes/README.md - hermes/ — Hermes Agent system orchestrator
+- hermes/README.md - hermes/ — the Hermes Agent image
 - hermes/dependency-guard.py - Flag (or refuse) a Hermes dependency selection that loads code from the data volume.
-- hermes/docker-compose.hermes.yml - Passed through from the env file so the image's hermes uid/gid match
 - hermes/test_dependency_guard.py - Offline regression fixtures for hermes/dependency-guard.py (issue #331).
 - hermes/test_verify_pinned_extras.py - Offline fixtures for hermes/verify-pinned-extras.py (issue #331).
 - hermes/test_webui_agent_guard.py - Offline fixtures for the Haven WebUI agent guard (issue #401).
@@ -244,7 +243,6 @@
 - scripts/canvas-runtime.sh - This is the sole normal start path for the Canvas Compose profile.
 - scripts/check-agent-context.sh - Check that the checked-in agent context maps are fresh.
 - scripts/check-git-remotes.sh - FILE: scripts/check-git-remotes.sh
-- scripts/check-hermes-nonroot.sh - FILE: scripts/check-hermes-nonroot.sh
 - scripts/check-no-ip-literals.sh - Report environment-specific IPv4 literals in tracked code (WARN MODE).
 - scripts/check-no-masked-literals.sh - Fail when a display-mask placeholder stands in for a real value.
 - scripts/check-repo-static.sh - Offline static repository checks shared by CI and the local pre-push runner.
@@ -281,7 +279,6 @@
 - scripts/sandbox-firewall.sh
 - scripts/setup-agent-workspace.sh - FILE: scripts/setup-agent-workspace.sh
 - scripts/setup-persona.sh - Prepare application configuration for a dedicated Haven persona.
-- scripts/sync-agent-repos.sh - FILE: scripts/sync-agent-repos.sh
 - scripts/test-auth-render.sh - FILE: scripts/test-auth-render.sh
 - scripts/test-b77-port80-dynamic.sh - B77 dynamic proof: with TLS on, port 80 is redirect-only.
 - scripts/test-backup-containers.sh - FILE: scripts/test-backup-containers.sh
@@ -303,14 +300,12 @@
 - scripts/test-ci-parity.sh - Offline fixture harness for scripts/ci-parity.sh.
 - scripts/test-compose-ports.py - Offline check: only the Caddy proxy may publish host ports off loopback.
 - scripts/test-container-upgrade.sh - CI smoke: a pinned image replacement preserves data, unrelated services and rollback.
-- scripts/test-deploy-build-gate.sh - FILE: scripts/test-deploy-build-gate.sh
 - scripts/test-deploy-forced-command.sh
 - scripts/test-deploy-host.py - Focused offline tests for the canonical deployment driver.
 - scripts/test-deploy-provenance.sh - Offline API/event fixtures for the existing deployment workflow.
 - scripts/test-deploy-trigger.sh
 - scripts/test-deploy-wiring-install.sh - FILE: scripts/test-deploy-wiring-install.sh
 - scripts/test-doctor-agent-repos.sh - FILE: scripts/test-doctor-agent-repos.sh
-- scripts/test-doctor-b87-tooling.sh - FILE: scripts/test-doctor-b87-tooling.sh
 - scripts/test-doctor-backup-counts.sh - FILE: scripts/test-doctor-backup-counts.sh
 - scripts/test-doctor-backup-probe.sh - Offline regression guard for doctor.sh's backup-repository probe.
 - scripts/test-doctor-lease-less.sh - FILE: scripts/test-doctor-lease-less.sh
@@ -324,7 +319,6 @@
 - scripts/test-git-reason.sh - FILE: scripts/test-git-reason.sh
 - scripts/test-haven-env.sh - FILE: scripts/test-haven-env.sh
 - scripts/test-haven-secrets.py - Offline tests for scripts/haven-secrets.py (ADR-0014, #570).
-- scripts/test-hermes-nonroot-preflight.sh - FILE: scripts/test-hermes-nonroot-preflight.sh
 - scripts/test-install-auth-env-leak.sh - FILE: scripts/test-install-auth-env-leak.sh
 - scripts/test-install-health.sh - FILE: scripts/test-install-health.sh
 - scripts/test-install-tailscale-migration.sh - FILE: scripts/test-install-tailscale-migration.sh
@@ -360,7 +354,6 @@
 - scripts/test-secret-guard.sh - FILE: scripts/test-secret-guard.sh
 - scripts/test-status-backup-log-env.sh - FILE: scripts/test-status-backup-log-env.sh
 - scripts/test-status-backup-probe.sh - FILE: scripts/test-status-backup-probe.sh
-- scripts/test-sync-agent-repos.sh - FILE: scripts/test-sync-agent-repos.sh
 - scripts/test-tls-caddy-validation.sh - FILE: scripts/test-tls-caddy-validation.sh
 - scripts/test-tls-check.sh - FILE: scripts/test-tls-check.sh
 - scripts/test-tls-dry-run-renewal.sh - FILE: scripts/test-tls-dry-run-renewal.sh
@@ -380,14 +373,13 @@
 ## scripts/lib
 
 - scripts/lib/admin-network.sh - FILE: scripts/lib/admin-network.sh
-- scripts/lib/build-gate.sh - FILE: scripts/lib/build-gate.sh
 - scripts/lib/canvas.sh - Shared by installer preflight and the boot supervisor.
 - scripts/lib/git-reason.sh - FILE: scripts/lib/git-reason.sh
 - scripts/lib/haven-env.sh - FILE: scripts/lib/haven-env.sh
-- scripts/lib/hermes-data-ownership.sh - FILE: scripts/lib/hermes-data-ownership.sh
 - scripts/lib/hybrid-ai-env.sh - Transitional import for installed legacy callers; no independent defaults.
 - scripts/lib/installer-env-render.sh - Render installer-owned settings to stdout. The installer owns the private
 - scripts/lib/persona-reservations.sh - Shared snapshot and provisioner validation. Records are name:uid:gid.
+- scripts/lib/progress.sh - FILE: scripts/lib/progress.sh
 - scripts/lib/read-probe.sh - FILE: scripts/lib/read-probe.sh
 - scripts/lib/rehearsal-firewall.py - Run the REAL scripts/persona-firewall.py policy against the rehearsal daemon.
 - scripts/lib/rehearsal-fscrypt.py - Synthetic fscrypt directory for the ADR-0013 rehearsal harness (root only).

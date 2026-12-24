@@ -298,47 +298,11 @@ Never "fix" this by disabling host-key checking. There is no
 
 ---
 
-## The build phase of a deploy: gate, timestamps, timeouts
+## The build phase of a deploy: timestamps, timeouts
 
 Every deploy runs `install.sh` on the Pi. Its log now answers three questions
 that used to need guesswork: did the build run, how long did each phase take,
 and which ceiling fires first.
-
-### Did the build run?
-
-The Hermes image carries a label, `org.hybrid-ai.build-inputs-sha`, holding the
-sha256 of the inputs it was built from: the Dockerfile, every file under
-`hermes/patches/`, the three pinned ARGs (`HERMES_COMMIT`,
-`HERMES_INSTALL_SHA256`, `HERMES_WEBUI_COMMIT`) and the base-image digest on the
-`FROM` line. `install.sh` recomputes that sha and compares it with the label on
-`hybrid-ai-hermes:latest`.
-
-The install log prints exactly one of:
-
-```
-[ * ] 2026-01-01T00:00:00Z build-gate: cache hit (<sha>)
-[ * ] 2026-01-01T00:00:00Z build-gate: rebuild (<reason>)
-```
-
-A `cache hit` skips `docker compose build` entirely; the stack is only started
-(`up -d --remove-orphans`). The reason on a rebuild is one of:
-
-| Reason | Meaning |
-| `inputs-changed` | The sha differs from the label: the Dockerfile, a patch, an ARG or the base digest moved |
-| `image-absent` | `docker image inspect` found no `hybrid-ai-hermes:latest` |
-| `label-missing` | The image has no label, or it is empty |
-| `label-unparsable` | The label is not a 64-character lowercase hex sha |
-| `inputs-unavailable` | The inputs could not be hashed (Dockerfile missing, `FROM` not pinned) |
-| `no-docker` | `docker` is not on `PATH` |
-
-Only `inputs-changed` means someone changed the build inputs. Everything else
-is the gate failing toward building, which is deliberate: a gate that cannot
-prove a match must build rather than serve a stale image.
-
-If the gate reports `rebuild (inputs-changed)` on a deploy that changed nothing,
-the build inputs really did move on disk. Diff the Dockerfile, the patches and
-the three ARGs against the commit the running image was built from. Do not edit
-the label by hand.
 
 ### Which phase took the time?
 
@@ -358,8 +322,7 @@ The end of the run prints a per-phase summary:
 ```
 
 The same numbers are appended to the install log as
-`EVENT ... event=phase_durations`. A build that takes minutes on a deploy whose
-gate said `cache hit` is a gate bug, not a slow build.
+`EVENT ... event=phase_durations`.
 
 ### The two ceilings no longer race
 
@@ -426,20 +389,9 @@ Note that the first run MOVED the legacy `.env` to the stack env file
 (`/etc/hybrid-ai/stack.env`). A re-run stops the stack with whichever env file is
 readable, so the missing legacy `.env` is not an error on the second run.
 
-### The Hermes health wait
-
-`install.sh` waits for `hermes-agent` to answer its health endpoint. That wait is
-now 300 s (raised from 120 s), because the first start on a Pi builds and imports
-the agent tree and can take several minutes on a cold cache. A failed wait sets
-`HEALTH_FAILED`, so `install.sh` exits non-zero, logs `install_failed
-reason=healthcheck`, and does NOT log `install_success`. The bootstrap then stops
-with exit `7` instead of cutting over an unhealthy Hermes. Agent Canvas and the
-status page still only warn. If the wait keeps failing, run `./doctor.sh`, then
-check the Hermes container logs.
-
 ### `OPENHANDS_WORKSPACE is ... a protected directory` after bootstrap
 
-`scripts/setup-agent-workspace.sh` and `scripts/sync-agent-repos.sh` refuse a
+`scripts/setup-agent-workspace.sh` refuses a
 workspace or repo tree that is inside `HAVEN_DATA_DIR`. The bootstrap now
 renders these two paths as SIBLINGS of the data dir, `/var/lib/hybrid-ai-agent`
 and `/var/lib/hybrid-ai-repos`, never as `/var/lib/hybrid-ai/agent-*`. A run
@@ -504,7 +456,7 @@ HAVEN_ENV_FILE=/etc/hybrid-ai/hybrid-ai.env ./doctor.sh --no-cloud
 Two files matter here. `HAVEN_ENV_FILE` is the LAYOUT file: it holds path
 and identity settings only, never a secret. `HAVEN_STACK_ENV_FILE` is the
 STACK file: the one handed to `docker compose --env-file`, alongside the two
-compose files (`docker-compose.yml` and `hermes/docker-compose.hermes.yml`); `install.sh` writes it, and it holds the
+compose file (`docker-compose.yml`); `install.sh` writes it, and it holds the
 secrets. On a bootstrapped host the layout file
 is `/etc/hybrid-ai/hybrid-ai.env` and the stack file is
 `/etc/hybrid-ai/stack.env`; they are separate files, and `install.sh` writes ONLY
@@ -522,9 +474,8 @@ empty id would make the whole stack run as uid 0 and the old paths would point
 the containers at trees the migration had already moved away.
 
 If the whole stack unexpectedly runs as root (`docker compose --env-file .env -f
-docker-compose.yml -f
-hermes/docker-compose.hermes.yml ps` shows `root` for the Hermes or status
-container), check `HAVEN_UID` in the layout
+docker-compose.yml ps`
+shows `root` for the status container), check `HAVEN_UID` in the layout
 file, then confirm the stack file's copy after the next `install.sh` run matches
 it.
 
@@ -564,20 +515,14 @@ not in the secrets file's permissions.
 
 If you prefer to check by hand, or `doctor.sh` itself will not run, these five commands isolate the failing layer. The first one that fails tells you which section to read.
 
-The stack is two compose files, always applied together and in this order:
-`docker-compose.yml` and `hermes/docker-compose.hermes.yml`. Every compose command must pass both,
-with `--env-file` naming the stack env file; the commands below run from the repo
-root. (The code passes `--project-directory` explicitly; compose otherwise uses
-the current directory.) A command that omits either overlay does not see those
-services, so an
-`up -d --remove-orphans` run DELETES the Agent Canvas and Hermes containers:
-compose treats them as orphans.
+The stack is one compose file, `docker-compose.yml`, run with `--env-file` naming the stack env
+file from the repo root. (The code passes `--project-directory` explicitly; compose otherwise
+uses the current directory.) Persona apps run in their own compose projects.
 
 ```bash
 # 1. Are the containers running?
 docker compose --env-file .env \
-  -f docker-compose.yml \
-  -f hermes/docker-compose.hermes.yml ps
+  -f docker-compose.yml ps
 
 # 2. Is the web UI responding?
 curl -fsS http://localhost:3000/health && echo " OK"
@@ -608,8 +553,7 @@ Step 5 failing with "connection refused" is **normal** when you have not used th
 
 ## Containers
 
-**Nothing listed by the two-file compose `ps`** (`docker-compose.yml` plus the
-`hermes/docker-compose.hermes.yml` overlay)
+**Nothing listed by compose `ps`**
 
 You are probably in the wrong directory, or `.env` does not exist.
 
@@ -641,11 +585,9 @@ docker unpause open-webui
 
 ```bash
 docker compose --env-file .env \
-  -f docker-compose.yml \
-  -f hermes/docker-compose.hermes.yml logs --tail 100 open-webui
+  -f docker-compose.yml logs --tail 100 open-webui
 docker compose --env-file .env \
-  -f docker-compose.yml \
-  -f hermes/docker-compose.hermes.yml logs --tail 100 ollama
+  -f docker-compose.yml logs --tail 100 ollama
 ```
 
 Most common causes: the disk is full, or `.env` is missing a required value.
@@ -665,8 +607,7 @@ before removing images from an active host.
 
 ```bash
 docker compose --env-file .env \
-  -f docker-compose.yml \
-  -f hermes/docker-compose.hermes.yml down      # NEVER add -v
+  -f docker-compose.yml down      # NEVER add -v
 ./install.sh
 ```
 
@@ -706,7 +647,6 @@ case "$owner" in
   ""|0|0:*|:*|*[!0-9:]*) echo "HAVEN_UID is unset, 0 or not numeric; nothing changed." >&2; exit 1 ;;
 esac
 [ -d "$d" ] || { echo "$d is not a directory; nothing changed." >&2; exit 1; }
-docker stop hermes-agent >/dev/null 2>&1 || true   # nothing may write during the change
 chown -R -P "$owner" "$d"
 for g in "$d"/profiles/*/agent-hooks; do
   [ -d "$g" ] && [ ! -L "$g" ] || continue
@@ -854,7 +794,7 @@ Ensure you selected the document (`#` in the message box) or attached the collec
 du -sh webui_data/vector_db
 ```
 
-If it is empty after uploading, embedding is failing. Check `docker compose --env-file .env -f docker-compose.yml -f hermes/docker-compose.hermes.yml logs open-webui` for errors — on a 4 GB Pi this is usually memory pressure.
+If it is empty after uploading, embedding is failing. Check `docker compose --env-file .env -f docker-compose.yml logs open-webui` for errors — on a 4 GB Pi this is usually memory pressure.
 
 **Embedding is extremely slow**
 
@@ -1126,103 +1066,15 @@ embedded value, then re-check.
 
 ---
 
-## Agent repo reference tree: inventory rows and skips
+## A persona's Hermes gateway is not running
 
-`scripts/sync-agent-repos.sh` keeps the read-only reference tree at
-`AGENT_REPOS_DIR` and writes `${AGENT_REPOS_DIR}/INVENTORY.md` after each run.
-`install.sh` runs it near the start of every deploy, before it loads `.env`, so
-the tree is current even if a later install step fails or stops. A sync failure
-is only a warning; `install.sh` carries on.
-Each row is one repository with its default branch, HEAD short SHA, status and
-last sync time (UTC). The status is exactly one of:
-
-| Status | Meaning |
-|---|---|
-| `cloned` | The repo was missing and is now cloned. |
-| `updated` | An existing clone fast-forwarded to a newer default-branch commit. |
-| `up-to-date` | An existing clone was already at the remote head; nothing changed. |
-| `skipped:<reason>` | Left untouched this run. The reason is `dirty`, `symlinks`, `credential-remote`, or `not-a-repo`. |
-| `error` | A clone or fetch failed, or a git config could not be read. |
-| `stale` | Present on disk but no longer in the inventory (for example a repo you excluded in the manifest). Left in place; never deleted. |
-
-A normal run exits `0` when all is well, `1` when anything was skipped, and `2`
-on any error. A `stale` row on its own does not change the exit code: the run
-warns and still exits `0`, because a stray clone is only informational there and
-is never deleted. Verify the tree without touching it or the network:
+The WebUI and the gateway run in the same container. The WebUI is PID 1; the gateway runs in the
+background and nothing supervises it, so it stays down until the container restarts.
+`./doctor.sh` warns for the persona by name. Recreate that persona's Hermes:
 
 ```bash
-./scripts/sync-agent-repos.sh --check
+sudo sh -c './scripts/persona-hermes.sh restart hermes < /etc/haven/personas/<persona>.env'
 ```
-
-`--check` reads `INVENTORY.md` and confirms each listed directory exists and its
-HEAD still matches. It exits `0` ok; `1` when the inventory is older than
-`AGENT_REPOS_MAX_AGE_HOURS` (default 48) or a skipped row is present; `2` when a
-directory is missing, a HEAD mismatches, or the inventory is missing or
-unreadable. `doctor.sh` runs this and warns (never fails) on anything but `0`.
-
-**`skipped:dirty`.** The clone has uncommitted changes. This script only
-fast-forwards and never discards work, so it leaves the tree alone. Commit or
-discard the changes, or delete the clone and let the next run re-clone it.
-
-**`skipped:symlinks`.** The clone's working tree contains a symlink. Clones are
-made with `core.symlinks=false` so a repository cannot plant a symlink that
-points outside the tree, but an older clone may already hold one. The script
-never deletes anything, so it skips the repo and records the reason. Re-clone
-that one repository by hand: delete the offending clone directory and run the
-sync again, or `git clone` it yourself. Do not delete the whole tree.
-
-**`skipped:credential-remote`.** A remote URL in the clone's git config embeds
-a credential. The script refuses to fetch from it. Rotate the token in GitHub
-(see the section above), then delete and re-clone that repository so the stored
-URL is replaced.
-
-**`stale`.** The directory is on disk but is no longer in the inventory, usually
-because it was excluded in `agent-repos.local`. It is left in place and never
-deleted; remove it by hand if you no longer want it there. A run that finds only
-stale directories prints the `stale:` warning, records the row and reports it in
-the totals, but still exits `0`. `--check` is what enforces staleness: it exits
-`1` while a `stale` row is present in a fresh inventory.
-
----
-
-## Kanban board not dispatching / gateway not running
-
-The Hermes WebUI and the Hermes gateway run in the same container. The WebUI is PID 1; the
-gateway runs in the background and drains the kanban queue. Nothing supervises the background
-job, so if the gateway exits the board stops dispatching while the WebUI keeps serving. The
-gateway is not restarted until the container restarts.
-
-`./doctor.sh` reports this as a warning against `hermes-agent`:
-
-```
-Hermes gateway process NOT running inside hermes-agent
-```
-
-Confirm it by hand with a read-only probe — look for a "gateway run" process:
-
-```bash
-docker top hermes-agent
-```
-
-**`Profile '<name>' does not get a gateway of its own`** in `docker logs hermes-agent`.
-A sticky named active profile (for example `ciso`) stored in the bind-mounted
-`hermes_data/active_profile` captures a bare `hermes gateway run` and is refused a
-gateway, because there is only one gateway per host and it is owned by the default
-profile. The fix is already pinned in the image `CMD` (the compose overlay sets no
-`command:`): `hermes -p default gateway run --replace`. Do not switch the active profile
-back to `default` by hand; the `-p default` pin makes the gateway start as the default
-profile after every container create/recreate regardless of the sticky active profile.
-
-**Fix: recreate the container.** Recreating restarts the gateway in the background and leaves the
-kanban data in `hermes_data/` untouched:
-
-```bash
-${COMPOSE_CMD} up -d --force-recreate hermes
-```
-
-`${COMPOSE_CMD}` is the full compose invocation `doctor.sh` uses (project `hybrid-ai`, both
-compose files). Recreate rather than `docker exec` into the container: the background gateway is
-what the image `CMD` starts, and an `exec`ed one is not tracked as that process.
 
 ---
 
@@ -1254,63 +1106,6 @@ configuration change.
 
 ---
 
-## Cards stay in Triage, gateway is running
-
-A running gateway is not enough. With `kanban.auto_decompose` enabled, the decomposer picks up
-each Triage card within about 60 seconds. If it cannot, cards stay in Triage and the board goes
-quiet — with no error anywhere, because the gateway itself keeps running.
-
-`./doctor.sh` reports the stall in the Containers section, naming the board and the affected task
-ids only:
-
-```
-Kanban Triage stalled on board <board>: 2 task(s) older than 15m (ids: 41 57); 2 have no event other than 'created'
-```
-
-A card whose only event is `created` is the failure signature: the decomposer never touched it.
-Tune the threshold with `DOCTOR_TRIAGE_STALL_MIN` (default 15 minutes, read from the environment,
-not from `.env`):
-
-```bash
-DOCTOR_TRIAGE_STALL_MIN=5 ./doctor.sh
-```
-
-**Cause.** The decomposer runs on the Hermes auxiliary provider. When no GPU pod is warm it falls
-back to OpenRouter, so a missing or blank `OPENROUTER_API_KEY` makes every decompose tick fail.
-This is exactly what happened on 2026-10-13: the key was commented out in `hermes_data/.env` and
-every 60s tick failed for about 35 minutes with no visible signal.
-
-**Check the auxiliary provider and credential.** `doctor.sh` also warns when the deployment `.env`
-or a board-running profile (`hermes_data/.env`, `hermes_data/profiles/builder/.env`,
-`hermes_data/profiles/reviewer/.env`) has no OpenRouter key:
-
-```
-OPENROUTER_API_KEY is missing or empty in hermes_data/.env
-```
-
-```bash
-hermes -p default config get auxiliary          # which provider the decomposer uses
-grep -c '^OPENROUTER_API_KEY=' hermes_data/.env # 1 means the line is uncommented
-```
-
-**A board database that cannot be read** is reported instead of being treated as healthy:
-
-```
-Kanban Triage not stalled: cannot query board <board>
-```
-
-That means the kanban DB is corrupt, locked, not a SQLite file, or unreadable. Inspect it
-read-only, for example: `sqlite3 "file:hermes_data/kanban/boards/<board>/kanban.db?mode=ro" 'PRAGMA quick_check;'`.
-
-**Fix.** Restore the key in the relevant `.env` (see `.env.example` for the format), then recreate
-the container so the gateway and decomposer pick it up:
-
-```bash
-${COMPOSE_CMD} up -d --force-recreate hermes
-```
-
----
-
 ## Kanban PR-acceptance gate: `infra` verdict, "GitHub acceptance evidence unavailable"
 
 When a card completes, the PR-acceptance gate
@@ -1321,20 +1116,20 @@ is a **fail-closed** behaviour and must not be relaxed. Two causes:
 
 | Cause | Detail | Remedy |
 |---|---|---|
-| `gh` is missing | The gate runs inside the Hermes container, which previously shipped no `gh`. | Fixed by the image: `hermes/Dockerfile` installs a pinned `gh 2.103.0` at `/usr/local/bin/gh`. Rebuild/redeploy the image so the layer is present. Confirm with `docker exec hermes-agent gh --version`. |
-| `gh` exits 4 | `gh` is present but unauthenticated: `GH_TOKEN` (or `GITHUB_TOKEN`) is absent from the **assignee profile's `.env`** (`hermes_data/profiles/<profile>/.env`). | Owner by-hand step: add the `GH_TOKEN` key to that profile `.env` through a masked prompt. Read-only scopes; no permission widening. Never place the value in a tracked file, image, branch, commit, or log. |
+| `gh` is missing | The gate runs inside the Hermes container, which previously shipped no `gh`. | Fixed by the image: `hermes/Dockerfile` installs a pinned `gh 2.103.0` at `/usr/local/bin/gh`. Rebuild/redeploy the image so the layer is present. Confirm with `gh --version` inside the persona's Hermes container. |
+| `gh` exits 4 | `gh` is present but unauthenticated: `GH_TOKEN` (or `GITHUB_TOKEN`) is absent from the **assignee profile's `.env`** (`<persona>_data/persona/profiles/<profile>/.env`). | Owner by-hand step: add the `GH_TOKEN` key to that profile `.env` through a masked prompt. Read-only scopes; no permission widening. Never place the value in a tracked file, image, branch, commit, or log. |
 
 Check which cause applies, read-only:
 
 ```bash
-docker exec hermes-agent gh --version          # exit 4 / "command not found" tells you which
-docker exec hermes-agent gh auth status        # unauthenticated -> the token key is absent
+docker exec <container> gh --version          # exit 4 / "command not found" tells you which
+docker exec <container> gh auth status        # unauthenticated -> the token key is absent
 ```
 
 Then recreate the container so the profile env is re-read:
 
 ```bash
-${COMPOSE_CMD} up -d --force-recreate hermes
+sudo sh -c './scripts/persona-hermes.sh restart hermes < /etc/haven/personas/<persona>.env'
 ```
 
 Do not work around this by disabling the gate, by widening any token scope, or by letting the gate
@@ -2076,7 +1871,7 @@ Both the installer and the pod emit structured, greppable records of what happen
 | Installer | `${HAVEN_LOG_DIR:?HAVEN_LOG_DIR must be set - run ./install.sh}/install.log` on the Pi (gitignored, mode 0600) | One entry per `install.sh` run |
 | Backup | the resolved `BACKUP_LOG`: `${HAVEN_LOG_DIR:?HAVEN_LOG_DIR must be set - run ./install.sh}/backup.log` in user mode, the units' `/var/log/hybrid-ai-backup/backup.log` in system mode | One entry per backup/restore run |
 | Pod | `/var/log/hybrid-ai-events.log` and the RunPod console | Pod lifecycle, watchdog, vLLM health |
-| Pipe | `docker compose --env-file .env -f docker-compose.yml -f hermes/docker-compose.hermes.yml logs open-webui` | Per-request outcomes |
+| Pipe | `docker compose --env-file .env -f docker-compose.yml logs open-webui` | Per-request outcomes |
 
 Each path is resolved by `scripts/lib/haven-env.sh`. With no settings the
 helper default is the deployment directory. The compose bind sources are
@@ -2113,8 +1908,7 @@ The two to alert on are `watchdog_disabled` and `podstop_exhausted`. Both mean t
 
 ```bash
 docker compose --env-file .env \
-  -f docker-compose.yml \
-  -f hermes/docker-compose.hermes.yml logs open-webui | grep runpod_pipe
+  -f docker-compose.yml logs open-webui | grep runpod_pipe
 ```
 
 Each request carries a `request_id`, so you can trace one conversation end to end:
@@ -2135,16 +1929,14 @@ Trace a single request:
 
 ```bash
 docker compose --env-file .env \
-  -f docker-compose.yml \
-  -f hermes/docker-compose.hermes.yml logs open-webui | grep 'request_id=a1b2c3d4'
+  -f docker-compose.yml logs open-webui | grep 'request_id=a1b2c3d4'
 ```
 
 Measure typical cold-start latency:
 
 ```bash
 docker compose --env-file .env \
-  -f docker-compose.yml \
-  -f hermes/docker-compose.hermes.yml logs open-webui \
+  -f docker-compose.yml logs open-webui \
   | grep -o 'wake_seconds=[0-9.]*' | cut -d= -f2 | sort -n | tail -5
 ```
 
@@ -2218,8 +2010,8 @@ managed layer (`/etc/hermes/config.yaml`), so every profile gets it with no
 per-profile install, declaration or consent step. Check what a profile sees:
 
 ```bash
-docker exec hermes-agent hermes -p <profile> hooks list
-docker exec hermes-agent hermes -p <profile> config get hooks.pre_tool_call --json
+docker exec <container> hermes -p <profile> hooks list
+docker exec <container> hermes -p <profile> config get hooks.pre_tool_call --json
 ```
 
 Expect one entry, `/usr/local/bin/python3 -I /opt/haven/agent-hooks/secret-guard.py`,
@@ -2235,8 +2027,8 @@ that state (#401).
 
 The guard, its declaration and its consent ship root-owned in the Hermes image
 (`/opt/haven/agent-hooks/`, `/etc/hermes/`; ADR-0010 option B, #365). `doctor.sh`
-and `install.sh` STEP 9a-4 check the running `hermes-agent` against the tracked
-files and every profile's effective config. Drift fails doctor and the deploy.
+checks each running persona Hermes against the tracked files and every profile's
+effective config. Drift fails doctor and the deploy.
 Nothing is repaired automatically.
 
 `Secret guard DRIFT: image layer: <reasons>` means the running image or
@@ -2244,7 +2036,7 @@ container is not the approved one (for example a hand edit or a wrong build);
 `<profile>: <reasons>` means that profile does not get the managed entry or
 consent. Treat either as a possible incident: investigate privately without
 pasting config values or logs into issues, then rebuild Hermes from the approved
-revision with `./install.sh`. Never edit the image or container by hand.
+revision with a persona reconcile. Never edit the image or container by hand.
 
 | Reason | Meaning |
 |---|---|
@@ -2252,7 +2044,7 @@ revision with `./install.sh`. Never edit the image or container by hand.
 | `dir_override` | The managed directory followed the process environment: the image lacks the managed-scope patch. |
 | `managed_entry_missing`, `consent_missing` | The profile's effective `hooks.pre_tool_call` or `hooks_auto_accept` is not the managed value. |
 
-A WARN means the check could not decide: `hermes-agent` is not running
+A WARN means the check could not decide: the container is not running
 (`no_transport`), the layer or a profile config could not be read, or a tracked
 file is missing. Legacy per-profile copies under `profiles/<p>/agent-hooks/` are
 inert and left in place, which keeps a rollback to the previous revision

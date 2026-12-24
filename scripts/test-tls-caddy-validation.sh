@@ -646,25 +646,23 @@ b77_block_ok() {  # EXPECTED_HOST TARGET-NAME LABEL
 }
 
 b77_block_ok "{$B77_LD}"        "{$B77_TD}"        "http://{$B77_LD}"
-b77_block_ok "hermes.{$B77_LD}" "hermes.{$B77_TD}" "http://hermes.{$B77_LD}"
 b77_block_ok "status.{$B77_LD}" "status.{$B77_TD}" "http://status.{$B77_LD}"
 
-# Exactly the three port-80 sites, no more.
+# Exactly the two port-80 sites, no more.
 b77_port80_sites=0
-for b77_host in "http://{$B77_LD}" "http://hermes.{$B77_LD}" "http://status.{$B77_LD}"; do
+for b77_host in "http://{$B77_LD}" "http://status.{$B77_LD}"; do
   b77_n="$(grep -Fxc -- "${b77_host} {" "$ON_FILE")"
   b77_port80_sites=$((b77_port80_sites + b77_n))
 done
-if [[ "$b77_port80_sites" == "3" ]]; then
-  pass "B77: exactly three LOCAL_DOMAIN port-80 sites remain in the TLS render"
+if [[ "$b77_port80_sites" == "2" ]]; then
+  pass "B77: exactly two LOCAL_DOMAIN port-80 sites remain in the TLS render"
 else
-  fail "B77: ${b77_port80_sites} LOCAL_DOMAIN port-80 sites in the TLS render, expected 3"
+  fail "B77: ${b77_port80_sites} LOCAL_DOMAIN port-80 sites in the TLS render, expected 2"
 fi
 
 # No port-80 site in the TLS render may carry content.
 if awk -v ld="$B77_LD" '
      $0 == "http://{" ld "} {"            { inside = 1; next }
-     $0 == "http://hermes.{" ld "} {"     { inside = 1; next }
      $0 == "http://status.{" ld "} {"     { inside = 1; next }
      inside && $0 == "}"                  { inside = 0 }
      inside

@@ -41,11 +41,11 @@ fail() { F=$((F + 1)); LAST="fail: $1"; }
 RUNNING=true; HAVE_SHA="$GOOD_SHA"; WIRED=0
 docker() {
   case "$*" in
-    "inspect -f {{.State.Running}} hermes-agent") echo "$RUNNING" ;;
-    "exec hermes-agent sha256sum /app/api/haven_agent_guard.py")
+    "inspect -f {{.State.Running}} persona-hermes") echo "$RUNNING" ;;
+    "exec persona-hermes sha256sum /app/api/haven_agent_guard.py")
       [[ -n "$HAVE_SHA" ]] || return 1
       echo "$HAVE_SHA  /app/api/haven_agent_guard.py" ;;
-    "exec hermes-agent grep -Fq _haven_install(AIAgent) /app/api/agent_runtime.py") return "$WIRED" ;;
+    "exec persona-hermes grep -Fq _haven_install(AIAgent) /app/api/agent_runtime.py") return "$WIRED" ;;
     *) echo "unexpected docker call: $*" >&2; return 99 ;;
   esac
 }
@@ -56,7 +56,7 @@ cp "$PATCH_SRC" "$APP_DIR/hermes/patches/webui/"
 
 check() {  # name expected-kind expected-substring
   P=0; W=0; F=0; LAST=""
-  doctor_webui_agent_guard
+  doctor_webui_agent_guard persona-hermes
   local total=$((P + W + F))
   if [[ "$total" == 1 && "$LAST" == "$2: "* && "$LAST" == *"$3"* ]]; then
     ok "$1"

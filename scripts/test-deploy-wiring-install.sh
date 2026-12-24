@@ -104,8 +104,8 @@ cp "$REPO/admin/web/haven_admin_web.py" "$APP/admin/web/"
 cp -R "$REPO/admin/web/static" "$APP/admin/web/"
 # The console hash: sha256 over the sha256sum lines of the source and both static files (#438).
 admin_code_sha() { (cd "$APP/admin/web" && sha256sum haven_admin_web.py static/console.css static/console.js | sha256sum | cut -d' ' -f1); }
-if [[ -f "$REPO/scripts/lib/build-gate.sh" ]]; then
-  cp "$REPO/scripts/lib/build-gate.sh" "$APP/scripts/lib/"
+if [[ -f "$REPO/scripts/lib/progress.sh" ]]; then
+  cp "$REPO/scripts/lib/progress.sh" "$APP/scripts/lib/"
 fi
 
 # install.sh sources scripts/lib/tls.sh and its TLS render step reads the
@@ -130,10 +130,8 @@ mkdir -p "$APP/openhands" "$WORK/ws/.git/info"
   cp "$REPO/openhands/sandbox-gitconfig" "$APP/openhands/sandbox-gitconfig"
 : > "$WORK/ws/.git/info/exclude"
 # The agent scripts are not under test here; stub them so the run stays quiet.
-for s in setup-agent-workspace.sh sync-agent-repos.sh check-hermes-nonroot.sh; do
-  printf '#!/usr/bin/env bash\nexit 0\n' > "$APP/scripts/$s"
-done
-# file against the tree.
+printf '#!/usr/bin/env bash\nexit 0\n' > "$APP/scripts/setup-agent-workspace.sh"
+# Make the scripts executable, as git records them.
 chmod +x "$APP/scripts/"*.sh
 
 LAYOUT="$WORK/etc/haven/haven.env"

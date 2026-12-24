@@ -72,8 +72,8 @@ mkdir -p "$APP/scripts/lib" "$BIN" "$WORK/data" "$WORK/log" "$WORK/work" \
          "$WORK/etc/haven" "$WORK/ws/.git/info"
 cp "$REPO/install.sh" "$APP/install.sh"
 cp "$REPO/scripts/lib/haven-env.sh" "$APP/scripts/lib/"
-[ -f "$REPO/scripts/lib/build-gate.sh" ] || { echo "FATAL: scripts/lib/build-gate.sh is missing; the build gate does not exist in this tree." >&2; exit 2; }
-cp "$REPO/scripts/lib/build-gate.sh" "$APP/scripts/lib/"
+[ -f "$REPO/scripts/lib/progress.sh" ] || { echo "FATAL: scripts/lib/progress.sh is missing" >&2; exit 2; }
+cp "$REPO/scripts/lib/progress.sh" "$APP/scripts/lib/"
 
 # install.sh sources scripts/lib/tls.sh and its TLS render step reads the
 # tracked templates, so the scratch app tree must carry them too.
@@ -87,8 +87,6 @@ cp "$REPO/scripts/lib/admin-network.sh" "$APP/scripts/lib/"
 cp "$REPO/status/Caddyfile.tmpl" "$APP/status/Caddyfile.tmpl"
 cp "$REPO/docker-compose.yml.tmpl" "$APP/docker-compose.yml.tmpl"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$APP/scripts/setup-agent-workspace.sh"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$APP/scripts/sync-agent-repos.sh"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$APP/scripts/check-hermes-nonroot.sh"
 chmod +x "$APP/scripts/"*.sh
 
 LAYOUT="$WORK/etc/haven/haven.env"

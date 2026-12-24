@@ -11,9 +11,6 @@
 #   2. scripts/setup-agent-workspace.sh, run as an ordinary user against a
 #      throwaway clone whose .git/objects is read-only, warns with git's
 #      "insufficient permission" line and the find hint, and still exits 0.
-#   3. scripts/sync-agent-repos.sh names the failing step and reason for a
-#      refresh that cannot fast-forward and for a clone that fails, and
-#      --check names each skipped, stale or errored row.
 #
 #   No network: every remote is a bare repository under a temp dir. Fixture
 #   credential strings are assembled at runtime from parts.
@@ -105,61 +102,6 @@ else
   else
     fail "workspace: expected a reasoned fetch warning, got rc $rc: $(cat "$ARCH/ws.out")"
   fi
-fi
-
-# --- 3. sync-agent-repos.sh: step and reason, --check names ----------------
-SBASE="$ARCH/bare"; mkdir -p "$SBASE"
-mkrepo() {  # name
-  git init -q --bare --initial-branch=main "$SBASE/$1.git"
-  local w="$ARCH/w-$1"
-  git clone -q "file://$SBASE/$1.git" "$w" 2>/dev/null
-  printf 'x\n' > "$w/f"
-  git -C "$w" "${GITID[@]}" add -A
-  git -C "$w" "${GITID[@]}" commit -q -m init
-  git -C "$w" push -q origin HEAD:main
-}
-run_sync() {  # reposdir manifest inventory [args]
-  local d="$1" m="$2" i="$3"; shift 3
-  set +e
-  AGENT_REPOS_DIR="$d" AGENT_REPOS_MANIFEST="$m" AGENT_REPOS_CLONE_BASE="$SBASE" \
-  AGENT_REPOS_INVENTORY_FILE="$i" AGENT_REPOS_OWNER=fixtureowner \
-  OPENHANDS_WORKSPACE="$ARCH/ws-sync" HOME="$ARCH" \
-    "$SCRIPT_DIR/sync-agent-repos.sh" "$@" >"$ARCH/sync.out" 2>&1
-  SYNC_RC=$?
-  set -e
-}
-
-mkrepo div
-R="$ARCH/r"; M="$ARCH/m.txt"; INV="$ARCH/inv.md"
-mkdir -p "$R"; printf 'fixtureowner/div\n' > "$M"
-run_sync "$R" "$M" "$INV"
-git -C "$R/div" "${GITID[@]}" commit -q --allow-empty -m local
-adv="$ARCH/adv"; git clone -q "file://$SBASE/div.git" "$adv" 2>/dev/null
-git -C "$adv" "${GITID[@]}" commit -q --allow-empty -m remote
-git -C "$adv" push -q origin HEAD:main
-run_sync "$R" "$M" "$INV"
-if (( SYNC_RC == 2 )) && grep -q 'Failed to refresh div (main) at merge --ff-only origin/main: fatal: ' "$ARCH/sync.out"; then
-  pass "sync: refresh failure names the merge step and git's reason"
-else
-  fail "sync: expected a step and reason, got rc $SYNC_RC: $(cat "$ARCH/sync.out")"
-fi
-
-mkrepo broken
-rm -rf "${SBASE:?}/broken.git/objects"/*
-R2="$ARCH/r2"; M2="$ARCH/m2.txt"; INV2="$ARCH/inv2.md"
-mkdir -p "$R2"; printf 'fixtureowner/broken\n' > "$M2"
-run_sync "$R2" "$M2" "$INV2"
-if (( SYNC_RC == 2 )) && grep -qE 'Failed to clone broken \(main\): (fatal|error): ' "$ARCH/sync.out"; then
-  pass "sync: clone failure names git's reason"
-else
-  fail "sync: expected a clone reason, got rc $SYNC_RC: $(cat "$ARCH/sync.out")"
-fi
-
-run_sync "$R" "$M" "$INV" --check
-if (( SYNC_RC == 1 )) && grep -q 'check: div: error' "$ARCH/sync.out"; then
-  pass "--check: names the errored repo"
-else
-  fail "--check: expected 'check: div: error', got rc $SYNC_RC: $(cat "$ARCH/sync.out")"
 fi
 
 echo "== done =="

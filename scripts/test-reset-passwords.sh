@@ -17,18 +17,11 @@
 #   Env file          only the HAVEN_AUTH_HASH line changes; every other
 #                     line is byte-for-byte preserved, in order, including a
 #                     file with no trailing newline
-#   Backups           the stack env file and the Hermes config are copied to a
+#   Backups           the stack env file is copied to a
 #                     timestamped backup with mode 0600 before being rewritten
 #   Auth leg          the hash is made in the auth container, carries cost 12,
 #                     is written escaped, and the container is verified to hold
 #                     a 60-byte value; only the auth service is recreated
-#   Hermes configured password_hash is replaced with the container helper's own
-#                     hash, a plaintext password member is removed, and
-#                     username/secret stay byte-identical
-#   Hermes absent     the file is untouched and the exact skip message is
-#                     reported
-#   Env override      a HERMES_DASHBOARD_BASIC_AUTH_* variable in the container
-#                     environment makes the leg refuse and change nothing
 #   Isolation         the password never reaches an argv, a log or any file
 #                     under the test tree
 #   Failure semantics a failing leg exits non-zero and the other legs still run
@@ -37,8 +30,6 @@
 #   Mutation failure  a failed install/mv/chmod/chown is reported, the original
 #                     file is left intact, and the other legs still run
 #   WebUI False       the app helper returning False fails the leg
-#   Restart failure   a requested restart that fails marks the leg failed
-#                     (config still written) and exits non-zero
 #   Empty confirm     an empty confirmation line is refused like a mismatch
 #   Scrubbing         a helper that echoes a password or a sentinel hash to
 #                     stderr cannot leak it into the script's output
@@ -396,34 +387,6 @@ EOF
 
 
 
-hermes_config_with_password() { # <path>
-  cat > "$1" <<'EOF'
-# Hermes profile config (fixture)
-dashboard:
-  enabled: true
-  port: 8787
-  basic_auth:
-    username: owner
-    password: plaintext-should-be-removed
-    secret: fixture-dashboard-secret
-webui:
-  theme: dark
-EOF
-  chmod 600 "$1"
-}
-
-hermes_config_without_auth() { # <path>
-  cat > "$1" <<'EOF'
-# Hermes profile config (fixture)
-dashboard:
-  enabled: true
-  port: 8787
-webui:
-  theme: dark
-EOF
-  chmod 600 "$1"
-}
-
 # run_reset <label> <password-or-empty> [args...]
 # Sets RUN_RC. Password lines go on stdin only.
 # WRAPBIN, when set, is prepended to PATH ahead of the docker stub so a test can
@@ -554,20 +517,18 @@ check "an escaped value never becomes quadrupled" 'no' \
 # ---------------------------------------------------------------------------
 # 2. The happy path: all three legs applied
 # ---------------------------------------------------------------------------
-echo "== configured hermes, one admin =="
+echo "== both legs, one admin =="
 STUB_BCRYPT_SALT="abcdef0123456789abcdef"
 STUB_BCRYPT_COST=""
 export STUB_BCRYPT_SALT
 fresh_fixture happy
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
 cp "${FX}/env/stack.env" "${FX}/stack.before"
-cp "${FX}/data/hermes_data/config.yaml" "${FX}/hermes.before"
 
-run_reset happy "$PASSWORD" --no-restart
+run_reset happy "$PASSWORD"
 check "exit status is 0" "0" "$RUN_RC"
 check "auth leg applied" "yes" "$(grep -q 'auth gate  *applied' "${LOGS}/happy.out" && echo yes || echo no)"
+check "no retired Hermes surface is reported" "no" "$(grep -qi hermes "${LOGS}/happy.out" && echo yes || echo no)"
 check "webui leg applied" "yes" "$(grep -q 'Open WebUI admin  *applied' "${LOGS}/happy.out" && echo yes || echo no)"
-check "hermes leg applied" "yes" "$(grep -q 'Hermes dashboard  *applied' "${LOGS}/happy.out" && echo yes || echo no)"
 
 # --- env file: only the hash line changed, byte for byte -------------------
 grep -v -E '^[[:space:]]*HAVEN_AUTH_HASH=' "${FX}/stack.before" > "${WORK}/before-rest.txt"
@@ -619,36 +580,13 @@ check "compose recreates only auth" "yes" \
   "$(if [[ "$compose_line" == *"--no-deps --force-recreate auth"* ]]; then echo yes; else echo no; fi)"
 check "compose uses the stack env file" "yes" \
   "$(if [[ "$compose_line" == *"--env-file ${FX}/env/stack.env"* ]]; then echo yes; else echo no; fi)"
-for overlay in docker-compose.yml hermes/docker-compose.hermes.yml; do
-  check "compose passes -f ${overlay}" "yes" \
-    "$(if [[ "$compose_line" == *"-f ${FX}/app/${overlay}"* ]]; then echo yes; else echo no; fi)"
-done
+check "compose passes -f docker-compose.yml" "yes" \
+  "$(if [[ "$compose_line" == *"-f ${FX}/app/docker-compose.yml"* ]]; then echo yes; else echo no; fi)"
+check "compose does not pass the retired Hermes overlay" "no" \
+  "$(if [[ "$compose_line" == *"hermes/docker-compose"* ]]; then echo yes; else echo no; fi)"
 # The retired OpenHands overlay (ADR-0012) is no longer part of the file set.
 check "compose does not pass the retired OpenHands overlay" "no" \
   "$(if [[ "$compose_line" == *"openhands/docker-compose.openhands.yml"* ]]; then echo yes; else echo no; fi)"
-
-# --- Hermes: hash replaced, plaintext gone, everything else identical ------
-expected_hermes_hash="scrypt\$fixture\$$(printf '%s' "$PASSWORD" | sha256sum | cut -d' ' -f1)"
-check "the dashboard hash came from Hermes's own helper" "$expected_hermes_hash" \
-  "$(yaml_value "${FX}/data/hermes_data/config.yaml" password_hash)"
-check "the plaintext password member is removed" "0" \
-  "$(grep -c '^[[:space:]]*password:' "${FX}/data/hermes_data/config.yaml" || true)"
-check "the dashboard username is untouched" "    username: owner" \
-  "$(grep -E '^[[:space:]]*username:' "${FX}/data/hermes_data/config.yaml")"
-check "the dashboard secret is untouched" "    secret: fixture-dashboard-secret" \
-  "$(grep -E '^[[:space:]]*secret:' "${FX}/data/hermes_data/config.yaml")"
-check "unrelated config keys survive" "yes" \
-  "$(if grep -q '^  theme: dark' "${FX}/data/hermes_data/config.yaml" && grep -q '^  port: 8787' "${FX}/data/hermes_data/config.yaml"; then echo yes; else echo no; fi)"
-hermes_backups=()
-while IFS= read -r path; do
-  [[ -n "$path" ]] && hermes_backups+=("$path")
-done < <(find "${FX}/data/hermes_data" -maxdepth 1 -name 'config.yaml.bak.*' -print)
-check "the Hermes config has one timestamped backup" "1" "${#hermes_backups[@]}"
-if (( ${#hermes_backups[@]} >= 1 )); then
-  check "the Hermes backup is mode 0600" "600" "$(mode_of "${hermes_backups[0]}")"
-fi
-check "the rewritten Hermes config is mode 0600" "600" \
-  "$(mode_of "${FX}/data/hermes_data/config.yaml")"
 
 # --- the password itself is nowhere ---------------------------------------
 check "the password is not in stdout or stderr" "none" \
@@ -658,16 +596,9 @@ check "the password is not in any captured argv" "none" \
 check "the password is not in any file under the test tree" "none" \
   "$(if grep -rIlF -- "$PASSWORD" "$WORK" >/dev/null 2>&1; then echo found; else echo none; fi)"
 
-# --- no restart without consent -------------------------------------------
-check "no restart was performed" "none" \
-  "$(if [[ -s "$STATE/restart.log" ]]; then echo restart; else echo none; fi)"
-check "the exact restart command is printed" "yes" \
-  "$(if grep -qF 'docker restart hermes-agent' "${LOGS}/happy.out"; then echo yes; else echo no; fi)"
-
 # --- a second run is safe and byte-stable --------------------------------
 cp "${FX}/env/stack.env" "${WORK}/stack.run1"
-cp "${FX}/data/hermes_data/config.yaml" "${WORK}/hermes.run1"
-run_reset again "$PASSWORD" --no-restart
+run_reset again "$PASSWORD"
 check "a second run exits 0" "0" "$RUN_RC"
 if cmp -s "${WORK}/stack.run1" "${FX}/env/stack.env"; then
   ok "a second run leaves the env file byte-identical"
@@ -675,65 +606,15 @@ else
   bad "a second run changed the env file"
   diff -u "${WORK}/stack.run1" "${FX}/env/stack.env" >&2 || true
 fi
-if cmp -s "${WORK}/hermes.run1" "${FX}/data/hermes_data/config.yaml"; then
-  ok "a second run leaves the Hermes config byte-identical"
-else
-  bad "a second run changed the Hermes config"
-fi
-
-# ---------------------------------------------------------------------------
-# 3. Hermes not configured: untouched, and the exact message is reported
-# ---------------------------------------------------------------------------
-echo "== hermes dashboard not configured =="
-fresh_fixture skip
-hermes_config_without_auth "${FX}/data/hermes_data/config.yaml"
-cp "${FX}/data/hermes_data/config.yaml" "${WORK}/hermes-skip.before"
-run_reset skip "$PASSWORD" --no-restart
-check "exit status is 0" "0" "$RUN_RC"
-if cmp -s "${WORK}/hermes-skip.before" "${FX}/data/hermes_data/config.yaml"; then
-  ok "the unconfigured Hermes config is byte-identical"
-else
-  bad "the unconfigured Hermes config was modified"
-fi
-check "no Hermes backup was written" "0" \
-  "$(find "${FX}/data/hermes_data" -maxdepth 1 -name 'config.yaml.bak.*' | wc -l | tr -d ' ')"
-check "the exact skip message is reported" "yes" \
-  "$(if grep -qF 'Hermes dashboard password not configured — skipped (not enabling)' "${LOGS}/skip.out"; then echo yes; else echo no; fi)"
-check "the Hermes leg reports skipped" "yes" \
-  "$(if grep -q 'Hermes dashboard  *skipped' "${LOGS}/skip.out"; then echo yes; else echo no; fi)"
-
-# ---------------------------------------------------------------------------
-# 4. A container env override: refuse, change nothing
-# ---------------------------------------------------------------------------
-echo "== hermes env override =="
-fresh_fixture override
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
-cp "${FX}/data/hermes_data/config.yaml" "${WORK}/hermes-override.before"
-printf '%s\n' "HERMES_DASHBOARD_BASIC_AUTH_USERNAME=owner" > "$STATE/hermes_env"
-run_reset override "$PASSWORD" --no-restart
-check "exit status is 1" "1" "$RUN_RC"
-if cmp -s "${WORK}/hermes-override.before" "${FX}/data/hermes_data/config.yaml"; then
-  ok "the overridden Hermes config is byte-identical"
-else
-  bad "the overridden Hermes config was modified"
-fi
-check "the override is named in the message" "yes" \
-  "$(if grep -qF 'HERMES_DASHBOARD_BASIC_AUTH_USERNAME' "${LOGS}/override.err"; then echo yes; else echo no; fi)"
-check "the override leg reports failed" "yes" \
-  "$(if grep -q 'Hermes dashboard  *failed' "${LOGS}/override.out"; then echo yes; else echo no; fi)"
-check "the auth leg still applied" "yes" \
-  "$(if grep -q 'auth gate  *applied' "${LOGS}/override.out"; then echo yes; else echo no; fi)"
-
 # ---------------------------------------------------------------------------
 # 5. A failing leg does not abort the others
 # ---------------------------------------------------------------------------
 echo "== one leg fails, the others still run =="
 fresh_fixture twoadmins
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
 printf '%s\n' '[{"id": "a-1", "email": "admin-one", "role": "admin"},' \
   ' {"id": "a-2", "email": "admin-two", "role": "admin"}]' \
   > "$STATE/webui_users.json"
-run_reset twoadmins "$PASSWORD" --no-restart
+run_reset twoadmins "$PASSWORD"
 check "exit status is 1" "1" "$RUN_RC"
 check "the webui leg reports failed" "yes" \
   "$(if grep -q 'Open WebUI admin  *failed' "${LOGS}/twoadmins.out"; then echo yes; else echo no; fi)"
@@ -744,19 +625,16 @@ check "no admin was changed" "0" \
   "$(if [[ -f "$STATE/webui_update.log" ]]; then wc -l < "$STATE/webui_update.log" | tr -d ' '; else echo 0; fi)"
 check "the auth leg still applied" "yes" \
   "$(if grep -q 'auth gate  *applied' "${LOGS}/twoadmins.out"; then echo yes; else echo no; fi)"
-check "the Hermes leg still applied" "yes" \
-  "$(if grep -q 'Hermes dashboard  *applied' "${LOGS}/twoadmins.out"; then echo yes; else echo no; fi)"
 
 # ---------------------------------------------------------------------------
 # 6. A weak bcrypt cost is refused before anything is written
 # ---------------------------------------------------------------------------
 echo "== weak bcrypt cost is refused =="
 fresh_fixture weakcost
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
 cp "${FX}/env/stack.env" "${WORK}/stack-weak.before"
 STUB_BCRYPT_COST=10
 export STUB_BCRYPT_COST
-run_reset weakcost "$PASSWORD" --no-restart
+run_reset weakcost "$PASSWORD"
 STUB_BCRYPT_COST=""
 export STUB_BCRYPT_COST
 check "exit status is 1" "1" "$RUN_RC"
@@ -771,19 +649,16 @@ else
 fi
 check "no env backup was written" "0" \
   "$(find "${FX}/env" -maxdepth 1 -name 'stack.env.bak.*' | wc -l | tr -d ' ')"
-check "the Hermes leg still applied" "yes" \
-  "$(if grep -q 'Hermes dashboard  *applied' "${LOGS}/weakcost.out"; then echo yes; else echo no; fi)"
 
 # ---------------------------------------------------------------------------
 # 7. An env file with no trailing newline keeps that shape
 # ---------------------------------------------------------------------------
 echo "== env file without a trailing newline =="
 fresh_fixture nonewline
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
 printf '%s\n%s\n%s' "TLS_DOMAIN=daemonhub.dev" \
   'HAVEN_AUTH_HASH=$2a$14$LEGACYPLACEHOLDER' "LAST_LINE=no-newline" \
   > "${FX}/env/stack.env"
-run_reset nonewline "$PASSWORD" --no-restart
+run_reset nonewline "$PASSWORD"
 check "exit status is 0" "0" "$RUN_RC"
 check "the last line is unchanged" "LAST_LINE=no-newline" \
   "$(tail -n 1 "${FX}/env/stack.env")"
@@ -797,8 +672,7 @@ check "the last line is not merged into the hash line" "yes" \
 # ---------------------------------------------------------------------------
 echo "== --generate =="
 fresh_fixture generate
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
-run_reset generate "" --generate --no-restart
+run_reset generate "" --generate
 check "exit status is 0" "0" "$RUN_RC"
 generated="$(grep -A3 'Generated password, shown once' "${LOGS}/generate.out" \
   | grep -E '^  \S+$' | tail -n 1 | sed 's/^  //')"
@@ -810,39 +684,13 @@ check "the generated value is not stored in the env file" "0" \
   "$(grep -cF -- "$generated" "${FX}/env/stack.env" || true)"
 
 # ---------------------------------------------------------------------------
-# 9. A failed install of the rewritten Hermes config is reported, not applied
-# ---------------------------------------------------------------------------
-echo "== install failure leaves the original intact =="
-fresh_fixture installfail
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
-cp "${FX}/data/hermes_data/config.yaml" "${WORK}/hermes-installfail.before"
-_wrap_mutator install FAIL_INSTALL config.candidate.yaml
-FAIL_INSTALL=23 run_reset installfail "$PASSWORD" --no-restart
-WRAPBIN=""
-check "exit status is 1" "1" "$RUN_RC"
-check "the Hermes leg reports failed" "yes" \
-  "$(if grep -q 'Hermes dashboard  *failed' "${LOGS}/installfail.out"; then echo yes; else echo no; fi)"
-check "the failure detail names the staging step" "yes" \
-  "$(if grep -q 'could not stage the rewritten config.yaml' "${LOGS}/installfail.err"; then echo yes; else echo no; fi)"
-if cmp -s "${WORK}/hermes-installfail.before" "${FX}/data/hermes_data/config.yaml"; then
-  ok "a failed install leaves the original config.yaml intact"
-else
-  bad "a failed install still changed config.yaml"
-fi
-check "the auth leg still applied" "yes" \
-  "$(if grep -q 'auth gate  *applied' "${LOGS}/installfail.out"; then echo yes; else echo no; fi)"
-check "the webui leg still applied" "yes" \
-  "$(if grep -q 'Open WebUI admin  *applied' "${LOGS}/installfail.out"; then echo yes; else echo no; fi)"
-
-# ---------------------------------------------------------------------------
 # 10. A failed chmod / rename in the auth leg is reported, not applied
 # ---------------------------------------------------------------------------
 echo "== auth chmod failure leaves the env file intact =="
 fresh_fixture chmodfail
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
 cp "${FX}/env/stack.env" "${WORK}/stack-chmodfail.before"
 _wrap_mutator chmod FAIL_CHMOD stack.env.tmp
-FAIL_CHMOD=1 run_reset chmodfail "$PASSWORD" --no-restart
+FAIL_CHMOD=1 run_reset chmodfail "$PASSWORD"
 WRAPBIN=""
 check "exit status is 1" "1" "$RUN_RC"
 check "the auth leg reports failed" "yes" \
@@ -854,15 +702,12 @@ if cmp -s "${WORK}/stack-chmodfail.before" "${FX}/env/stack.env"; then
 else
   bad "a failed chmod still changed the stack env file"
 fi
-check "the Hermes leg still applied" "yes" \
-  "$(if grep -q 'Hermes dashboard  *applied' "${LOGS}/chmodfail.out"; then echo yes; else echo no; fi)"
 
 echo "== auth rename failure leaves the env file intact =="
 fresh_fixture renamefail
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
 cp "${FX}/env/stack.env" "${WORK}/stack-renamefail.before"
 _wrap_mutator mv FAIL_MV stack.env.tmp
-FAIL_MV=1 run_reset renamefail "$PASSWORD" --no-restart
+FAIL_MV=1 run_reset renamefail "$PASSWORD"
 WRAPBIN=""
 check "exit status is 1" "1" "$RUN_RC"
 check "the auth leg reports failed" "yes" \
@@ -874,40 +719,16 @@ if cmp -s "${WORK}/stack-renamefail.before" "${FX}/env/stack.env"; then
 else
   bad "a failed rename still changed the stack env file"
 fi
-check "the Hermes leg still applied" "yes" \
-  "$(if grep -q 'Hermes dashboard  *applied' "${LOGS}/renamefail.out"; then echo yes; else echo no; fi)"
-
-# ---------------------------------------------------------------------------
-# 11. A failed ownership application fails closed and leaves the original
-# ---------------------------------------------------------------------------
-echo "== chown failure leaves the original config intact =="
-fresh_fixture chownfail
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
-cp "${FX}/data/hermes_data/config.yaml" "${WORK}/hermes-chownfail.before"
-_wrap_mutator chown FAIL_CHOWN config.yaml.tmp
-FAIL_CHOWN=1 run_reset chownfail "$PASSWORD" --no-restart
-WRAPBIN=""
-check "exit status is 1" "1" "$RUN_RC"
-check "the Hermes leg reports failed" "yes" \
-  "$(if grep -q 'Hermes dashboard  *failed' "${LOGS}/chownfail.out"; then echo yes; else echo no; fi)"
-check "the failure detail names the ownership step" "yes" \
-  "$(if grep -q 'could not preserve the ownership/mode' "${LOGS}/chownfail.err"; then echo yes; else echo no; fi)"
-if cmp -s "${WORK}/hermes-chownfail.before" "${FX}/data/hermes_data/config.yaml"; then
-  ok "a failed chown leaves the original config.yaml intact"
-else
-  bad "a failed chown still changed config.yaml"
-fi
 
 # ---------------------------------------------------------------------------
 # 12. The WebUI helper returning False fails the leg
 # ---------------------------------------------------------------------------
 echo "== webui helper returns False =="
 fresh_fixture webuifalse
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
 cp "${FX}/env/stack.env" "${WORK}/stack-webuifalse.before"
 STUB_WEBUI_UPDATE_RESULT=0
 export STUB_WEBUI_UPDATE_RESULT
-run_reset webuifalse "$PASSWORD" --no-restart
+run_reset webuifalse "$PASSWORD"
 STUB_WEBUI_UPDATE_RESULT=""
 export STUB_WEBUI_UPDATE_RESULT
 check "exit status is 1" "1" "$RUN_RC"
@@ -917,64 +738,12 @@ check "the failure detail names the in-container update" "yes" \
   "$(if grep -q 'the in-container update failed for' "${LOGS}/webuifalse.err"; then echo yes; else echo no; fi)"
 check "the auth leg still applied" "yes" \
   "$(if grep -q 'auth gate  *applied' "${LOGS}/webuifalse.out"; then echo yes; else echo no; fi)"
-check "the Hermes leg still applied" "yes" \
-  "$(if grep -q 'Hermes dashboard  *applied' "${LOGS}/webuifalse.out"; then echo yes; else echo no; fi)"
-
-# ---------------------------------------------------------------------------
-# 13. A requested restart that fails is a failed (partial) leg
-# ---------------------------------------------------------------------------
-echo "== requested restart fails (--restart-hermes) =="
-fresh_fixture restartfail
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
-STUB_RESTART_FAIL=1
-export STUB_RESTART_FAIL
-run_reset restartfail "$PASSWORD" --restart-hermes
-STUB_RESTART_FAIL=""
-export STUB_RESTART_FAIL
-check "exit status is 1" "1" "$RUN_RC"
-check "the Hermes leg reports failed" "yes" \
-  "$(if grep -q 'Hermes dashboard  *failed' "${LOGS}/restartfail.out"; then echo yes; else echo no; fi)"
-check "the detail says the config was written but the restart failed" "yes" \
-  "$(if grep -qF 'config written, restart failed' "${LOGS}/restartfail.out"; then echo yes; else echo no; fi)"
-check "a restart was attempted" "yes" \
-  "$(if [[ -s "$STATE/restart.log" ]]; then echo yes; else echo no; fi)"
-check "the config was still written" "yes" \
-  "$(if grep -q 'password_hash: scrypt' "${FX}/data/hermes_data/config.yaml"; then echo yes; else echo no; fi)"
-
-echo "== requested restart fails (interactive yes) =="
-fresh_fixture restarttty
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
-STUB_RESTART_FAIL=1
-export STUB_RESTART_FAIL
-printf '%s\n%s\ny\n' "$PASSWORD" "$PASSWORD" > "${WORK}/tty-restarttty.in"
-run_reset_tty restarttty "${WORK}/tty-restarttty.in"
-STUB_RESTART_FAIL=""
-export STUB_RESTART_FAIL
-check "exit status is 1" "1" "$RUN_RC"
-check "the Hermes leg reports failed" "yes" \
-  "$(if grep -q 'Hermes dashboard  *failed' "${LOGS}/restarttty.out"; then echo yes; else echo no; fi)"
-check "the detail says the config was written but the restart failed" "yes" \
-  "$(if grep -qF 'config written, restart failed' "${LOGS}/restarttty.out"; then echo yes; else echo no; fi)"
-check "a restart was attempted" "yes" \
-  "$(if [[ -s "$STATE/restart.log" ]]; then echo yes; else echo no; fi)"
-
-echo "== a declined restart is not a failure =="
-fresh_fixture restartno
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
-printf '%s\n%s\nn\n' "$PASSWORD" "$PASSWORD" > "${WORK}/tty-restartno.in"
-run_reset_tty restartno "${WORK}/tty-restartno.in"
-check "exit status is 0" "0" "$RUN_RC"
-check "the Hermes leg reports applied" "yes" \
-  "$(if grep -q 'Hermes dashboard  *applied' "${LOGS}/restartno.out"; then echo yes; else echo no; fi)"
-check "no restart was attempted" "none" \
-  "$(if [[ -s "$STATE/restart.log" ]]; then echo restart; else echo none; fi)"
 
 # ---------------------------------------------------------------------------
 # 14. A confirmation line that is empty is refused exactly like a mismatch
 # ---------------------------------------------------------------------------
 echo "== empty confirmation is refused (stdin) =="
 fresh_fixture emptysecond
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
 set +e
 printf '%s\n\n' "$PASSWORD" | env \
   PATH="${BIN}:${PATH}" STUB_STATE="$STATE" STUB_PY="$PYSTUB" \
@@ -982,18 +751,17 @@ printf '%s\n\n' "$PASSWORD" | env \
   HAVEN_ENV_FILE="${FX}/env/layout.env" \
   HAVEN_STACK_ENV_FILE="${FX}/env/stack.env" \
   HAVEN_APP_DIR="${FX}/app" HAVEN_DATA_DIR="${FX}/data" \
-  "$RESET_SCRIPT" --no-restart > "${LOGS}/emptysecond.out" 2> "${LOGS}/emptysecond.err"
+  "$RESET_SCRIPT" > "${LOGS}/emptysecond.out" 2> "${LOGS}/emptysecond.err"
 RUN_RC=$?
 set -e
 check "exit status is 2" "2" "$RUN_RC"
 check "the mismatch is reported" "yes" \
   "$(if grep -q 'the two passwords do not match' "${LOGS}/emptysecond.err"; then echo yes; else echo no; fi)"
 check "nothing was changed" "0" \
-  "$(grep -c -E '^(auth gate|Open WebUI admin|Hermes dashboard)' "${LOGS}/emptysecond.out" || true)"
+  "$(grep -c -E '^(auth gate|Open WebUI admin)' "${LOGS}/emptysecond.out" || true)"
 
 echo "== empty confirmation is refused (interactive) =="
 fresh_fixture emptysecondtty
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
 printf '%s\n\n' "$PASSWORD" > "${WORK}/tty-emptysecond.in"
 run_reset_tty emptysecondtty "${WORK}/tty-emptysecond.in"
 check "exit status is 2" "2" "$RUN_RC"
@@ -1005,10 +773,9 @@ check "the mismatch is reported" "yes" \
 # ---------------------------------------------------------------------------
 echo "== a helper that echoes the password to stderr does not leak it =="
 fresh_fixture leakpw
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
 STUB_BCRYPT_ECHO_PASSWORD=1
 export STUB_BCRYPT_ECHO_PASSWORD
-run_reset leakpw "$PASSWORD" --no-restart
+run_reset leakpw "$PASSWORD"
 STUB_BCRYPT_ECHO_PASSWORD=""
 export STUB_BCRYPT_ECHO_PASSWORD
 check "exit status is 0" "0" "$RUN_RC"
@@ -1018,53 +785,28 @@ check "the auth leg still applied" "yes" \
   "$(if grep -q 'auth gate  *applied' "${LOGS}/leakpw.out"; then echo yes; else echo no; fi)"
 check "the webui leg still applied" "yes" \
   "$(if grep -q 'Open WebUI admin  *applied' "${LOGS}/leakpw.out"; then echo yes; else echo no; fi)"
-check "the Hermes leg still applied" "yes" \
-  "$(if grep -q 'Hermes dashboard  *applied' "${LOGS}/leakpw.out"; then echo yes; else echo no; fi)"
-
-echo "== a helper that echoes a sentinel hash to stderr does not leak it =="
-fresh_fixture leakhash
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
-SENTINEL_HASH='scrypt$sentinel$DO-NOT-LEAK-9f3a'
-STUB_HERMES_ECHO_SENTINEL="$SENTINEL_HASH"
-export STUB_HERMES_ECHO_SENTINEL
-run_reset leakhash "$PASSWORD" --no-restart
-STUB_HERMES_ECHO_SENTINEL=""
-export STUB_HERMES_ECHO_SENTINEL
-check "exit status is 0" "0" "$RUN_RC"
-check "the sentinel hash is not in the script's stdout or stderr" "none" \
-  "$(if output_of leakhash | grep -F -- "$SENTINEL_HASH" >/dev/null; then echo found; else echo none; fi)"
-check "the Hermes leg still applied" "yes" \
-  "$(if grep -q 'Hermes dashboard  *applied' "${LOGS}/leakhash.out"; then echo yes; else echo no; fi)"
-check "the auth leg still applied" "yes" \
-  "$(if grep -q 'auth gate  *applied' "${LOGS}/leakhash.out"; then echo yes; else echo no; fi)"
 
 # ---------------------------------------------------------------------------
 # 16. The replacement carries the original's owner and mode
 # ---------------------------------------------------------------------------
 echo "== the replacement preserves owner and mode =="
 fresh_fixture ownership
-hermes_config_with_password "${FX}/data/hermes_data/config.yaml"
-orig_uid="$(stat -c '%u' "${FX}/data/hermes_data/config.yaml")"
-orig_gid="$(stat -c '%g' "${FX}/data/hermes_data/config.yaml")"
+orig_uid="$(stat -c '%u' "${FX}/env/stack.env")"
+orig_gid="$(stat -c '%g' "${FX}/env/stack.env")"
 : > "$STATE/chown.log"
 _wrap_chown_logger
-run_reset ownership "$PASSWORD" --no-restart
+run_reset ownership "$PASSWORD"
 WRAPBIN=""
 check "exit status is 0" "0" "$RUN_RC"
-check "the rewritten config keeps the original mode" "600" \
-  "$(mode_of "${FX}/data/hermes_data/config.yaml")"
+check "the rewritten env file keeps the original mode" "600" "$(mode_of "${FX}/env/stack.env")"
 if [[ -s "$STATE/chown.log" ]]; then
   check "chown was applied to the replacement with the original uid:gid" "yes" \
     "$(if grep -qF "${orig_uid}:${orig_gid}" "$STATE/chown.log"; then echo yes; else echo no; fi)"
-  check "the chown targets the staged replacement, not the original" "yes" \
-    "$(if grep -qF 'config.yaml.tmp' "$STATE/chown.log"; then echo yes; else echo no; fi)"
+  check "the env replacement also carried the original owner" "yes" \
+    "$(if grep -qF -- "${FX}/env/stack.env.tmp" "$STATE/chown.log"; then echo yes; else echo no; fi)"
 else
   printf 'SKIPPED: chown not permitted\n'
-  check "the rewritten config keeps the original mode" "600" \
-    "$(mode_of "${FX}/data/hermes_data/config.yaml")"
 fi
-check "the env replacement also carried the original owner" "yes" \
-  "$(if grep -qF -- "${FX}/env/stack.env.tmp" "$STATE/chown.log"; then echo yes; else echo no; fi)"
 
 # ---------------------------------------------------------------------------
 # Summary

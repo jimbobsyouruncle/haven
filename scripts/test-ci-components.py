@@ -35,7 +35,6 @@ class SelectionTests(unittest.TestCase):
             (['scripts/provision-persona.sh', 'persona-apps/GUIDE.md'],
              {'persona', 'hermes_smoke', 'smoke_persona'}),
             (['persona-apps/hermes/compose.yml'], {'persona', 'hermes_smoke', 'smoke_persona'}),
-            (['hermes/docker-compose.hermes.yml'], {'hermes'}),
             (['persona-apps/GUIDE.md', 'hermes/README.md'], set()),
             (['scripts/persona-import-hermes-profile.sh'], {'import'}),
             (['scripts/persona-import-hermes-profile.py'], {'import', 'hermes_smoke', 'smoke_import'}),

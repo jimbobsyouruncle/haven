@@ -2,26 +2,16 @@
 # ---------------------------------------------------------------------------
 # FILE: scripts/test-doctor-agent-repos.sh
 # PURPOSE (plain English):
-#   Proves doctor.sh's agent repo reference-tree check (#383) by RUNNING
-#   doctor.sh, which runs the REAL scripts/sync-agent-repos.sh --check against
-#   synthetic INVENTORY.md files and local git repos. Fully OFFLINE: no Docker,
-#   no network, no root. Host commands are stubbed on PATH.
+#   Proves doctor.sh's checks for leftovers of the retired legacy OpenHands
+#   runtime (ADR-0012) by RUNNING doctor.sh. Fully OFFLINE: no Docker, no
+#   network, no root. Host commands are stubbed on PATH. (The shared Hermes and
+#   agent reference-tree checks this file also covered went with #565.)
 #
 #   Proven here:
-#     (1) a fresh, matching inventory passes with no warning (exit 0 path);
-#         this run is the baseline for the counts below;
-#     (2) error, stale and no-HEAD rows give exactly one extra WARNING (never a
-#         failure) that names each repo under its status;
-#     (3) a missing directory and an old inventory are named too, and the
-#         warning carries no host path;
-#     (4) a row whose name holds anything but a plain repo name is not relayed.
-#
-#   And the Hermes / legacy OpenHands checks of the retirement (ADR-0012):
-#     (5) the baseline: /agent-repos read-only passes, no retirement warning;
-#     (6) a Hermes container still mounting /workspace or /agent-repo warns once;
+#     (1) the baseline: nothing of the retired runtime is left, no warning;
 #     (7) a still-running haven-openhands warns once;
 #     (8) still-running oh-agent-server sandboxes warn once, with the count;
-#     (9) a read-write /agent-repos is a failure.
+#    (10) an .env with the retired runtime settings changes nothing.
 #
 # USAGE:
 #   bash scripts/test-doctor-agent-repos.sh [path-to-doctor.sh]
@@ -71,18 +61,12 @@ case "$me" in
     for a in "$@"; do [[ "$prev" == "-f" ]] && tmpl="$a"; prev="$a"; done
     case "$*" in
       *"com.docker.compose.project=haven-persona-"*) printf '%b' "${PERSONA_RUNNING:-}"; exit 0 ;;
-      *"top hermes-agent"*)  echo '7 hermes gateway run'; exit 0 ;;
-      *"exec hermes-agent"*) exit 1 ;;
-      # hermes-agent exists, so the Hermes mount checks run.
-      "inspect hermes-agent") echo '[]'; exit 0 ;;
       # The retired legacy runtime: absent unless a case says otherwise.
       *"{{.State.Status}} haven-openhands") exit 1 ;;
       *"name=^haven-openhands\$"*) printf '%s' "${LEGACY_OH:-}"; exit 0 ;;
       *"ps --filter name=oh-agent-server"*) printf '%b' "${LEGACY_SB:-}"; exit 0 ;;
     esac
     case "$tmpl" in
-      *'"/agent-repos"'*) echo "${AGENT_REPOS_RW:-false}"; exit 0 ;;
-      *'"/workspace"'*)   printf '%s' "${LEGACY_HERMES_MOUNTS:-}"; exit 0 ;;
       *".Mounts"*)       echo 'false'; exit 0 ;;
       *".Config.User"*)  echo '10001'; exit 0 ;;
       *".State.Status"*) echo running; exit 0 ;;
@@ -172,44 +156,11 @@ OPENHANDS_STATE_DIR=$WORK/ohstate
 EOF
 chmod 600 "$APPD/.env"
 
-# The real --check, with the two libraries it sources.
-cp "$REPO_ROOT/scripts/sync-agent-repos.sh" "$APPD/scripts/"
-cp "$REPO_ROOT/scripts/lib/git-reason.sh" "$APPD/scripts/lib/"
-chmod +x "$APPD/scripts/sync-agent-repos.sh"
-
-REPOS="$WORK/repos"
-mkdir -p "$REPOS"
-GITID=(-c user.name=fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false)
-for r in haven runpod-hybrid-worker shared-actions hybrid-ai fresh-clone; do
-  git init -q "$REPOS/$r"
-  git -C "$REPOS/$r" "${GITID[@]}" commit -q --allow-empty -m init
-done
-head_of() { git -C "$REPOS/$1" rev-parse --short HEAD; }
-NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-OLD="$(date -u -d '100 hours ago' +%Y-%m-%dT%H:%M:%SZ)"
-
-inventory() { # <generated ts> <row>... ; row = "name|head|status"
-  local ts="$1" row name head status
-  shift
-  {
-    printf '# Agent repo reference tree inventory\n\n'
-    printf -- '- Generated (UTC): %s\n' "$ts"
-    printf -- '- Directory: %s\n' "$REPOS"
-    printf -- '- Totals: fixture\n\n'
-    printf '| Repository | Default branch | HEAD | Status | Last sync (UTC) |\n'
-    printf '| --- | --- | --- | --- | --- |\n'
-    for row in "$@"; do
-      IFS='|' read -r name head status <<< "$row"
-      printf '| %s | main | %s | %s | %s |\n' "$name" "$head" "$status" "$ts"
-    done
-  } > "$REPOS/INVENTORY.md"
-}
-
 summary_count() { # <outfile> <passed|warning|failure>
   sed -n "s/.*[^0-9]\\([0-9][0-9]*\\) $2(s).*/\\1/p" "$1" | tail -1
 }
 
-# run_doctor <tag> <reference tree dir>. Sets OUT, WARNED, FAILED.
+# run_doctor <tag>. Sets OUT, WARNED, FAILED.
 run_doctor() {
   OUT="$WORK/out.$1"
   (
@@ -220,7 +171,6 @@ run_doctor() {
     HAVEN_DATA_DIR="$APPD" HAVEN_LOG_DIR="$APPD" HAVEN_WORK_DIR="$APPD" \
     HAVEN_HERMES_DATA_DIR="$APPD/hermes_data" HAVEN_PERSONA_DECLARATIONS="$WORK/absent" \
     HAVEN_BACKUP_CRED_DIR="$CRED" BACKUP_LOG="$WORK/backup.log" \
-    AGENT_REPOS_DIR="$2" \
     timeout 120 bash "$APPD/doctor.sh" --no-cloud
   ) > "$OUT" 2>&1
   WARNED="$(summary_count "$OUT" warning)"; WARNED="${WARNED:-0}"
@@ -236,92 +186,31 @@ expect() { # <label> <extra warnings> <fixed string>
     pass "$1: reports '$3'"
   else
     fail "$1: missing '$3'"
-    grep -F 'reference tree' "$OUT" >&2 || true
   fi
 }
 
-echo "== Running doctor.sh agent repo reference-tree tests =="
-# (1) fresh and matching: the exit-0 path still passes. It is also the
-# baseline: every later case must add exactly one warning and no failure.
-inventory "$NOW" "haven|$(head_of haven)|updated" "shared-actions|$(head_of shared-actions)|up-to-date"
-run_doctor fresh "$REPOS"
+echo "== Running doctor.sh retired-runtime tests =="
+run_doctor fresh
 BASE_WARNED=$WARNED; BASE_FAILED=$FAILED
-if grep -qF 'Agent repo reference tree inventory is fresh and matches' "$OUT" \
-   && ! grep -qF 'reference tree check reported' "$OUT"; then
-  pass "(1) fresh: the check passes with no reference-tree warning"
+if ! grep -qiF 'retired' "$WORK/out.fresh"; then
+  pass "(1) baseline: no retirement warning"
 else
-  fail "(1) fresh: expected the pass line and no warning"
-  grep -F 'reference tree' "$OUT" >&2 || true
+  fail "(1) baseline: unexpected retirement warning"
 fi
-
-# (2) the Jarvis shape: two errors, one stale row, one row with no HEAD.
-inventory "$NOW" "haven|$(head_of haven)|updated" \
-  "runpod-hybrid-worker|$(head_of runpod-hybrid-worker)|error" \
-  "shared-actions|$(head_of shared-actions)|error" \
-  "hybrid-ai|$(head_of hybrid-ai)|stale" \
-  "fresh-clone|-|cloned"
-run_doctor named "$REPOS"
-expect "(2) named" 1 "reported a problem (exit 1) (error: runpod-hybrid-worker, shared-actions; stale: hybrid-ai; no recorded HEAD: fresh-clone)"
-
-# (3) a missing directory (exit 2) and an inventory older than the limit.
-inventory "$OLD" "haven|$(head_of haven)|updated" "gone-repo|abc1234|updated" \
-  "shared-actions|$(head_of shared-actions)|skipped:private"
-run_doctor missing "$REPOS"
-expect "(3) missing" 1 "reported a problem (exit 2) (missing: gone-repo; skipped:private: shared-actions; inventory age: 100h)"
-if grep -qF "$WORK" < <(grep 'reference tree check reported' "$OUT"); then
-  fail "(3) the warning carries a host path"
-else
-  pass "(3) the warning carries no host path"
-fi
-
-# (4) a row name that is not a plain repo name is never relayed.
-inventory "$NOW" "haven|$(head_of haven)|updated" "x;\$(id)|-|error"
-run_doctor odd "$REPOS"
-if grep -qF -e 'x;' -e "\$(id)" < <(grep 'reference tree check reported' "$OUT"); then
-  fail "(4) an odd row name was relayed"
-elif grep -qF 'reference tree check reported a problem (exit 2)' "$OUT"; then
-  pass "(4) an odd row name is dropped and the warning remains"
-else
-  fail "(4) expected the exit-2 warning"
-  grep -F 'reference tree' "$OUT" >&2 || true
-fi
-
-# (5) the baseline run (1): Hermes reads only the read-only reference tree and
-# nothing of the retired runtime is left.
-if grep -qF 'Hermes /agent-repos is mounted read-only' "$WORK/out.fresh" \
-   && ! grep -qiF 'retired' "$WORK/out.fresh"; then
-  pass "(5) baseline: /agent-repos read-only passes and no retirement warning"
-else
-  fail "(5) baseline: expected the /agent-repos pass and no retirement warning"
-fi
-inventory "$NOW" "haven|$(head_of haven)|updated" "shared-actions|$(head_of shared-actions)|up-to-date"
-
-# (6) a Hermes container created before the change still has the clone mounts.
-LEGACY_HERMES_MOUNTS='/workspace /agent-repo ' run_doctor legacy-mounts "$REPOS"
-expect "(6) legacy Hermes mounts" 1 "Hermes still mounts the retired OpenHands clone at /workspace /agent-repo"
 
 # (7) the retired app container is still running.
-LEGACY_OH='haven-openhands' run_doctor legacy-app "$REPOS"
+LEGACY_OH='haven-openhands' run_doctor legacy-app
 expect "(7) legacy app" 1 "Retired legacy OpenHands container haven-openhands is still running"
 
 # (8) two retired sandboxes are still running.
-LEGACY_SB='oh-agent-server-a\noh-agent-server-b\n' run_doctor legacy-sandboxes "$REPOS"
+LEGACY_SB='oh-agent-server-a\noh-agent-server-b\n' run_doctor legacy-sandboxes
 expect "(8) legacy sandboxes" 1 "2 retired OpenHands sandbox container(s) still running"
-
-# (9) a writable reference tree is a failure, not a warning.
-AGENT_REPOS_RW=true run_doctor rw-repos "$REPOS"
-if [[ "$FAILED" == "$((BASE_FAILED + 1))" ]] && grep -qF 'Hermes /agent-repos is mounted READ-WRITE' "$OUT"; then
-  pass "(9) a read-write /agent-repos is one extra failure"
-else
-  fail "(9) expected one extra failure for a read-write /agent-repos (failures ${FAILED}/${BASE_FAILED})"
-fi
 
 # (10) Upgrade fixture (#420): an .env written by an older install still
 # carries the retired 1.10 runtime settings. Doctor must ignore them: the same
 # counts as the baseline, and no OpenHands app-server, sandbox or startup-grace
 # line. The leftover-container warnings of (7) and (8) are the only legacy
 # lines doctor may print, and only for a container that is still running.
-inventory "$NOW" "haven|$(head_of haven)|updated" "shared-actions|$(head_of shared-actions)|up-to-date"
 cp "$APPD/.env" "$WORK/env.before-old-vars"
 cat >> "$APPD/.env" <<'EOF2'
 OPENHANDS_PORT=3001
@@ -336,7 +225,7 @@ OPENHANDS_MEM_LIMIT=3g
 OPENHANDS_CPUS=2.5
 EOF2
 cp "$APPD/.env" "$WORK/env.with-old-vars"
-run_doctor old-env "$REPOS"
+run_doctor old-env
 if [[ "$WARNED" == "$BASE_WARNED" && "$FAILED" == "$BASE_FAILED" ]]; then
   pass "(10) an .env with the retired variables gives the baseline counts"
 else

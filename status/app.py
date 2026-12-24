@@ -88,7 +88,6 @@ DOCKER_SOCK = os.getenv("DOCKER_SOCKET", "/var/run/docker.sock")
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://ollama:11434")
 WEBUI_URL = os.getenv("WEBUI_URL", "http://open-webui:8080")
-HERMES_URL = os.getenv("HERMES_URL", "http://hermes-agent:8501")
 
 # The truthy set is scripts/lib/tls.sh's tls_is_on(), so the browser-facing
 # names agree with what the installer and Caddy treat as "TLS on".
@@ -135,7 +134,6 @@ BACKUP_SYSTEM_HINT = "sudo journalctl -u haven-backup-upload.service -n 50"
 WATCHED = [
     "ollama",
     "open-webui",
-    "hermes-agent",
     "haven-status",
     "haven-proxy",
 ]
@@ -719,9 +717,6 @@ def _collect_status_uncached() -> Dict[str, Any]:
             "ollama": pool.submit(_safe, lambda: probe_http(
                 "Ollama", f"{OLLAMA_URL}/api/tags",
                 "docker compose --env-file .env logs --tail 50 ollama"), "Ollama"),
-            "hermes": pool.submit(_safe, lambda: probe_http(
-                "Hermes Agent", HERMES_URL,
-                "docker compose --env-file .env logs --tail 50 hermes-agent"), "Hermes Agent"),
             "pod": pool.submit(_safe, probe_pod, "GPU pod"),
             "containers": pool.submit(_safe, probe_containers, "Containers"),
             "resources": pool.submit(_safe, probe_resources, "Resources"),
@@ -730,7 +725,7 @@ def _collect_status_uncached() -> Dict[str, Any]:
             "data": pool.submit(_safe, probe_data, "Data"),
             "jobs": pool.submit(_safe, probe_jobs, "Jobs"),
             "logs": pool.submit(lambda: {
-                name: container_logs(name, 40) for name in ("open-webui", "ollama", "hermes-agent")}),
+                name: container_logs(name, 40) for name in ("open-webui", "ollama")}),
             "errors": pool.submit(_safe, recent_errors, "Errors"),
         }
 
@@ -740,7 +735,7 @@ def _collect_status_uncached() -> Dict[str, Any]:
             except Exception:
                 return default
 
-        services = [get("webui", {}), get("ollama", {}), get("hermes", {}), get("pod", {})]
+        services = [get("webui", {}), get("ollama", {}), get("pod", {})]
         containers = get("containers", [])
         resources = get("resources", [])
         checks = (containers if isinstance(containers, list) else [containers])
@@ -779,7 +774,7 @@ def recent_errors() -> List[Dict[str, str]]:
         r"failed|request_failed|request_degraded)\b", re.I)
     ignore = re.compile(r"(GET /health|/api/tags|0 failed|failures=0)", re.I)
     found: List[Dict[str, str]] = []
-    for name in ("open-webui", "ollama", "hermes-agent"):
+    for name in ("open-webui", "ollama"):
         for line in container_logs(name, 120):
             if pattern.search(line) and not ignore.search(line):
                 found.append({"source": name, "line": line[:400]})
@@ -802,7 +797,7 @@ def build_diagnostic() -> str:
     add("")
     add("ABOUT THIS FILE")
     add("---------------")
-    add("Diagnostics for a self-hosted AI stack: Open WebUI, Hermes, Agent Canvas,")
+    add("Diagnostics for a self-hosted AI stack: Open WebUI, Agent Canvas,")
     add("and Ollama in Docker on a Raspberry Pi, with cloud inference fallback.")
     add("")
     add("This bundle contains NO credentials. Log lines are additionally passed")

@@ -159,8 +159,8 @@ fi
 
 # `import auth` is the gate; it must appear once per gated site or handle.
 # Apex HTTPS handles: /status*, /hub*, /ollama/*, /openwebui*, /chat* and the
-# catch-all = 6. Site level of hermes., status. and the wildcard = 3. Total 9.
-GATED=9
+# catch-all = 6. Site level of status. and the wildcard = 2. Total 8.
+GATED=8
 n_import="$(grep -c 'import auth' "$WORK/on" || true)"
 if [[ "$n_import" == "$GATED" ]]; then
   pass "auth-on render has ${n_import} 'import auth' lines (one per gated block)"

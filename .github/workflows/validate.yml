@@ -209,20 +209,11 @@ jobs:
         # and that every isolation case is refused.
         run: bash scripts/test-haven-env.sh
 
-      - name: Hermes non-root preflight tests
-        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true')
-        # Offline. Proves the install.sh preflight reads the real hermes_data on
-        # a split layout, sets aside only the root-owned 0755 secret-guard
-        # entries (sudo builds them), and matches doctor.sh's ownership rule.
-        run: bash scripts/test-hermes-nonroot-preflight.sh
-
-      - name: Agent repo sync and workspace refresh tests
+      - name: Git failure reason tests
         if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
-        # Offline: every remote is a local bare repo, no GitHub API call. Covers
-        # clone/ff/skip/lock/inventory/--check, the failing git step and
-        # reason in refresh warnings, and credential redaction of git errors.
+        # Offline. Covers the failing git step and reason in refresh warnings,
+        # and credential redaction of git errors.
         run: |
-          bash scripts/test-sync-agent-repos.sh
           bash scripts/test-git-reason.sh
 
       - name: Readability probe tests
@@ -359,11 +350,10 @@ jobs:
         # raise no alarm.
         run: bash scripts/test-doctor-personas.sh
 
-      - name: Doctor agent repo reference-tree tests
+      - name: Doctor agent repo tree tests
         if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true')
-        # Offline. RUNS doctor.sh, which runs the real sync-agent-repos.sh
-        # --check on fixture inventories: the WARN names each repo by status,
-        # never a path, and the exit-0 path still passes.
+        # Offline. RUNS doctor.sh on fixture trees: the legacy OpenHands
+        # credential and ownership checks on retained agent repo data.
         run: bash scripts/test-doctor-agent-repos.sh
 
       - name: Doctor proxy and admin console tests
@@ -395,19 +385,6 @@ jobs:
         # missing, altered or unwired module fails; a stopped container warns;
         # a checkout without the patch fails.
         run: bash scripts/test-doctor-webui-agent-guard.sh
-
-      - name: Doctor Hermes tooling and deployed-backup tests
-        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true')
-        # Offline. RUNS doctor.sh (a docker stub that answers only the exact
-        # 'exec hermes-agent shellcheck --version' argv) to prove the probe
-        # runs the binary: a working binary passes, a missing binary in a
-        # running container and an unavailable container each warn (exit 1,
-        # never 2), and a 'command -v' probe can never pass. Runs the real
-        # scripts/deploy-remote.sh to prove it accepts that warning and still
-        # rejects an independent hard failure. Also covers the deployed
-        # backup.sh backups/ exclusion check. The harness fails against a
-        # doctor.sh without the checks.
-        run: bash scripts/test-doctor-b87-tooling.sh
 
       - name: Sandbox firewall tests
         if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
@@ -957,15 +934,8 @@ jobs:
           BACKUP_GROUP_GID=999
           set +a
           docker compose -f docker-compose.yml config --quiet
-          # The overlays are deployed on every install but were never validated
-          # here, so a broken overlay reached the Pi before anything caught it.
-          # The retired 1.10 overlay is no longer deployed (ADR-0012).
-          docker compose -f docker-compose.yml \
-                         -f hermes/docker-compose.hermes.yml \
-                         config --quiet
-
           # --- Unset: compose fails closed ------------------------------------
-          # With HAVEN_DATA_DIR and HAVEN_LOG_DIR unset the two-file
+          # With HAVEN_DATA_DIR and HAVEN_LOG_DIR unset the file's
           # parse must be refused (non-zero) and name ./install.sh, so nobody
           # starts the stack with silently-wrong bind sources. BACKUP_LOG is a
           # separate fail-closed bind (the status backup-log mount), so it is
@@ -973,8 +943,7 @@ jobs:
           set +e
           FAILCLOSED_OUT="$(env -u HAVEN_DATA_DIR -u HAVEN_LOG_DIR -u BACKUP_LOG \
             -u BACKUP_GROUP_GID \
-            docker compose -f docker-compose.yml \
-                           -f hermes/docker-compose.hermes.yml config 2>&1 >/dev/null)"
+            docker compose -f docker-compose.yml config 2>&1 >/dev/null)"
           FAILCLOSED_RC=$?
           set -e
           [ "$FAILCLOSED_RC" -ne 0 ] \
@@ -987,8 +956,7 @@ jobs:
           # mount that decides whether `Backup: ok` can ever appear.
           set +e
           BACKUP_FAILCLOSED_OUT="$(env -u BACKUP_LOG \
-            docker compose -f docker-compose.yml \
-                           -f hermes/docker-compose.hermes.yml config 2>&1 >/dev/null)"
+            docker compose -f docker-compose.yml config 2>&1 >/dev/null)"
           BACKUP_FAILCLOSED_RC=$?
           set -e
           [ "$BACKUP_FAILCLOSED_RC" -ne 0 ] \
@@ -1001,8 +969,7 @@ jobs:
           # goes blind, so the parse must be refused here too.
           set +e
           GROUP_FAILCLOSED_OUT="$(env -u BACKUP_GROUP_GID \
-            docker compose -f docker-compose.yml \
-                           -f hermes/docker-compose.hermes.yml config 2>&1 >/dev/null)"
+            docker compose -f docker-compose.yml config 2>&1 >/dev/null)"
           GROUP_FAILCLOSED_RC=$?
           set -e
           [ "$GROUP_FAILCLOSED_RC" -ne 0 ] \
@@ -1015,10 +982,7 @@ jobs:
           TMPTREE="$(mktemp -d)"
           export HAVEN_DATA_DIR="$TMPTREE/data" HAVEN_LOG_DIR="$TMPTREE/log"
           export BACKUP_LOG="$TMPTREE/log/backup.log"
-          RENDER_SET="$(docker compose -f docker-compose.yml \
-                                       -f hermes/docker-compose.hermes.yml config)"
-          printf '%s\n' "$RENDER_SET" | grep -q "source: $TMPTREE/data/hermes_data" \
-            || { echo "::error::HAVEN_DATA_DIR was not honoured"; exit 1; }
+          RENDER_SET="$(docker compose -f docker-compose.yml config)"
           printf '%s\n' "$RENDER_SET" | grep -q "source: $TMPTREE/data/webui_data" \
             || { echo "::error::HAVEN_DATA_DIR was not honoured"; exit 1; }
           printf '%s\n' "$RENDER_SET" | grep -q "source: $BACKUP_LOG" \
@@ -1045,8 +1009,7 @@ jobs:
           [ "$SYS_BACKUP_LOG" = "/var/log/haven-backup/backup.log" ] \
             || { echo "::error::system mode BACKUP_LOG is not the units' log: $SYS_BACKUP_LOG"; exit 1; }
           RENDER_SYS="$(env BACKUP_LOG="$SYS_BACKUP_LOG" HAVEN_BACKUP_MODE=system \
-            docker compose -f docker-compose.yml \
-                           -f hermes/docker-compose.hermes.yml config)"
+            docker compose -f docker-compose.yml config)"
           printf '%s\n' "$RENDER_SYS" | grep -q "source: $SYS_BACKUP_LOG" \
             || { echo "::error::system mode status mount does not read $SYS_BACKUP_LOG"; exit 1; }
           echo "System-mode status mount reads the units' log: $SYS_BACKUP_LOG"

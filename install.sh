@@ -11,10 +11,6 @@
 #   1. Checks that required programs (docker, git, jq, curl, openssl, sqlite3,
 #      rsync, tailscale, htpasswd) are installed, and stops with instructions if any are
 #      missing.
-#   2. Refreshes the read-only agent repo reference tree Hermes reads at
-#      /agent-repos, so it is current even if a later step fails or stops. A
-#      failure here is a warning, not a stop, and it needs no prompt (it runs in
-#      both interactive and --non-interactive modes).
 #   3. Loads your existing .env file, if there is one, so it only asks you for
 #      things it does not already know. It evaluates the version to determine
 #      if the structure needs to be upgraded.
@@ -26,7 +22,7 @@
 #      true) in .env, or pass --wake-runpod for a single run. Off by default.
 #   8. Creates the data folders if they do not exist (never overwrites them).
 #   9. Writes the .env file with locked-down permissions.
-#  10. Starts the core stack, Hermes Agent, and status reverse proxy, retires
+#   9. Starts the core stack and status reverse proxy, retires
 #      what is left of the legacy OpenHands runtime (ADR-0012), then closes the
 #      sandbox port exposure with DOCKER-USER drops.
 #  11. Verifies local DNS resolution for your subdomains and gives exact Pi-hole rules.
@@ -94,12 +90,9 @@ fi
 # resolved paths are exactly today's.
 # shellcheck source=scripts/lib/haven-env.sh
 source "${SCRIPT_DIR}/scripts/lib/haven-env.sh"
-# shellcheck source=scripts/lib/build-gate.sh
-source "${SCRIPT_DIR}/scripts/lib/build-gate.sh"
+source "${SCRIPT_DIR}/scripts/lib/progress.sh"
 # shellcheck source=scripts/lib/installer-env-render.sh
 source "${SCRIPT_DIR}/scripts/lib/installer-env-render.sh"
-# shellcheck source=scripts/lib/secret-guard-integrity.sh
-source "${SCRIPT_DIR}/scripts/lib/secret-guard-integrity.sh"
 # shellcheck source=scripts/lib/userns-base.sh
 source "${SCRIPT_DIR}/scripts/lib/userns-base.sh"
 # shellcheck source=scripts/lib/userns-setup.sh
@@ -356,7 +349,7 @@ ok "sqlite3 $(sqlite3 --version 2>/dev/null | awk '{print $1}')"
 ok "tailscale $(tailscale version 2>/dev/null | head -n1 || echo '?')"
 
 # --- Make our own helper scripts executable --------------------------------
-for _s in scripts/setup-agent-workspace.sh scripts/sync-agent-repos.sh \
+for _s in scripts/setup-agent-workspace.sh \
           scripts/sandbox-firewall.sh \
           doctor.sh collect-diagnostics.sh backup/backup.sh backup/restore.sh \
           runpod/start.sh; do
@@ -371,17 +364,6 @@ for _s in scripts/setup-agent-workspace.sh scripts/sync-agent-repos.sh \
   fi
 done
 unset _s _f
-
-# ---------------------------------------------------------------------------
-# Refresh the read-only reference tree Hermes sees at /agent-repos first, so it
-# is current even when a later install step fails or stops. A failure here is a
-# warning, not a stop, and it needs no prompt. The script reads AGENT_REPOS_DIR
-# and OPENHANDS_WORKSPACE from the environment, or parses .env itself, and falls
-# back to the same defaults this installer writes below.
-# ---------------------------------------------------------------------------
-log "Syncing the read-only agent repo reference tree..."
-"${APP_DIR}/scripts/sync-agent-repos.sh" \
-  || warn "Agent repo sync failed; Hermes sees a stale tree at ${AGENT_REPOS_DIR}. Re-run scripts/sync-agent-repos.sh by hand."
 
 # ---------------------------------------------------------------------------
 # STEP 2. Load existing .env
@@ -876,8 +858,7 @@ fi
 # --- Retained legacy workspace path -----------------------------------------
 # OPENHANDS_WORKSPACE is resolved by the shared helper above, from the
 # environment, an existing env file, or the default sibling directory.
-# AGENT_REPOS_DIR is resolved by the shared helper the same way. Refreshed near
-# the start of every run by scripts/sync-agent-repos.sh, before .env is loaded.
+# AGENT_REPOS_DIR is resolved by the shared helper the same way (retained data).
 
 # ---------------------------------------------------------------------------
 # STEP 7. Data folders
@@ -920,10 +901,8 @@ done
 # re-owned, except an EMPTY one on a host this very run just made remapped (the
 # empty hermes_data that scripts/bootstrap.sh pre-creates).
 mkdir_mapped() { userns_mkdir_mapped "$1" "$2" "$3" "$USERNS_BASE_VALUE" "$FRESH_REMAP"; }  # DIR UID GID
-HERMES_CONTAINER_UID="${HAVEN_UID:-0}"; HERMES_CONTAINER_GID="${HAVEN_GID:-${HAVEN_UID:-0}}"
 mkdir_mapped "$HAVEN_CADDY_DATA_DIR" 0 0
 chmod 700 "$HAVEN_CADDY_DATA_DIR"
-mkdir_mapped "$HAVEN_HERMES_DATA_DIR" "$HERMES_CONTAINER_UID" "$HERMES_CONTAINER_GID"
 
 # Private status-to-host verification transport. Never publish the status API
 # or grant the verifier access to Docker/session credentials.
@@ -965,7 +944,7 @@ if [[ "$HAVEN_BACKUP_MODE" == "system" && "$(id -u)" == "0" ]]; then
   chmod 700 "$BACKUP_ROOT_CACHE_DIR"
 fi
 
-for d in "$HAVEN_OLLAMA_DATA_DIR" "$HAVEN_WEBUI_DATA_DIR" "$HAVEN_HERMES_DATA_DIR"; do
+for d in "$HAVEN_OLLAMA_DATA_DIR" "$HAVEN_WEBUI_DATA_DIR"; do
   if [[ -d "$d" ]]; then
     ok "$d exists ($(du -sh "$d" 2>/dev/null | cut -f1 || echo '0') on disk) -- untouched."
   else
@@ -1206,13 +1185,9 @@ VLLM_REQUEST_TIMEOUT=${VLLM_REQUEST_TIMEOUT:-900}
 VLLM_MAX_TOKENS=${VLLM_MAX_TOKENS:-4096} 
 PIPE_LOG_LEVEL=${PIPE_LOG_LEVEL:-INFO}
 
-# --- Hermes Agent system orchestrator -------------------------------------
-HERMES_PORT=${HERMES_PORT:-8501}
-HERMES_API_PORT=${HERMES_API_PORT:-8642}
-HERMES_MEM_LIMIT=${HERMES_MEM_LIMIT:-2048m}
-HERMES_CPUS=${HERMES_CPUS:-1.5}
-# Dedicated non-root uid/gid for the Hermes image. No default is written: leaving
-# these unset keeps the legacy uid 0. Set them during the account migration.
+# --- Hermes account ----------------------------------------------------------
+# Dedicated non-root uid/gid written by scripts/bootstrap.sh. Kept for hosts
+# that have it: the retired shared Hermes data stays owned by it.
 HAVEN_UID=${HAVEN_UID:-}
 HAVEN_GID=${HAVEN_GID:-}
 
@@ -1243,8 +1218,7 @@ BACKUP_GROUP_GID=${BACKUP_GROUP_GID:-${BACKUP_GROUP_GID_DEFAULT}}
 
 # --- Retained legacy agent paths (ADR-0012: data stays in place) -----------
 OPENHANDS_WORKSPACE=${OPENHANDS_WORKSPACE}
-# Read-only local copy of every non-fork repo you own. Mounted into Hermes at
-# /agent-repos. Refreshed on every deploy by scripts/sync-agent-repos.sh.
+# Retired reference tree of the shared Hermes (#565). Nothing reads or updates it.
 AGENT_REPOS_DIR=${AGENT_REPOS_DIR}
 OPENHANDS_STATE_DIR=${OPENHANDS_STATE_DIR}
 
@@ -1860,61 +1834,6 @@ retire_conversation_prune() {
 }
 
 # ---------------------------------------------------------------------------
-# STEP 9a-3. The pre_tool_call secret guard ships in the Hermes image
-# ---------------------------------------------------------------------------
-# ADR-0010 option B (#365). The guard, its declaration and its hook consent
-# are part of the image: /opt/haven/agent-hooks/secret-guard.py and
-# /etc/hermes/config.yaml, root-owned and read-only to the runtime uid, and
-# applied by Hermes to every profile. This script no longer places a guard in
-# any profile or writes any profile's config, so a redeploy changes nothing
-# that consent depends on.
-#
-# Earlier revisions placed a root-owned copy at profiles/<p>/agent-hooks/ and
-# declared it in each profile's config.yaml. The managed list replaces those
-# declarations, so they are inert. The copies stay until the image-layer check
-# below passes, so redeploying the previous revision remains a rollback until
-# then (it re-places them and its declarations are still there).
-
-# ---------------------------------------------------------------------------
-# STEP 9a-4. Verify the image-layer secret guard (ADR-0010, #359, #365)
-# ---------------------------------------------------------------------------
-# Read-only. Runs after the stack starts: the layer, its hashes against the
-# tracked files, and the managed entry and consent in every profile. It
-# records secret_guard_integrity_ok, _failed or _unverified and warns on
-# drift. It never repairs and never aborts the deploy here, so the later
-# steps (the sandbox firewall above all) still run; the deploy FAILS on drift
-# because scripts/deploy-remote.sh runs doctor.sh, which fails on the same
-# check. Its outcome is the recorded event.
-verify_secret_guard_integrity() {
-  local owner="${1:-0}" line status rest drift=0 unverified=0 ok_n=0
-  [[ -d "$HAVEN_HERMES_DATA_DIR" ]] || return 0
-  while IFS= read -r line; do
-    status="${line%% *}"; rest="${line#* }"
-    case "$status" in
-      ok) [[ "$rest" == "-" ]] || ok_n=$(( ok_n + 1 )) ;;
-      drift)
-        drift=$(( drift + 1 ))
-        warn "Secret guard DRIFT: ${rest}"
-        if [[ "$rest" == *consent_missing* ]]; then
-          warn "Hook consent is not in force for that profile; the image's /etc/hermes layer pins it. Rebuild Hermes from the approved revision."
-        fi
-        ;;
-      *) unverified=$(( unverified + 1 )) ;;
-    esac
-  done < <(secret_guard_integrity "$HAVEN_HERMES_DATA_DIR" "$APP_DIR" "$owner")
-  if (( drift > 0 )); then
-    warn "The secret guard may not be in force. Investigate privately; see docs/TROUBLESHOOTING.md (secret-guard integrity drift)."
-    event "secret_guard_integrity_failed" "drift=${drift}" "unverified=${unverified}" "ok=${ok_n}"
-  elif (( unverified > 0 )); then
-    event "secret_guard_integrity_unverified" "unverified=${unverified}" "ok=${ok_n}"
-  else
-    ok "Secret guard in force from the image layer in ${ok_n} profile(s)."
-    event "secret_guard_integrity_ok" "ok=${ok_n}"
-  fi
-  return 0
-}
-
-# ---------------------------------------------------------------------------
 # STEP 9a-3. Install the host admin agent (ADR-0009, #370)
 # ---------------------------------------------------------------------------
 # admin/agent/haven-admin-agent.service is rendered with @HAVEN_APP_DIR@ set to
@@ -2142,7 +2061,6 @@ COMPOSE=(
   --env-file "$ENV_FILE"
   --project-directory "$APP_DIR"
   -f "$APP_DIR/docker-compose.yml"
-  -f "$APP_DIR/hermes/docker-compose.hermes.yml"
 )
 # The haven-admin console overlay (ADR-0009, #378), only behind the Haven login:
 # TLS and AUTH_ENABLED on (the admin route exists only in that render) and the
@@ -2208,50 +2126,10 @@ if [ $ATTEMPT -gt $MAX_RETRIES ]; then
     die "Failed to pull images after $MAX_RETRIES attempts. Please check network routing."
 fi
 
-# Non-root Hermes preflight. A no-op unless HAVEN_UID is set and non-zero.
-# It refuses (before anything is started) when the uid is not a system account,
-# or when hermes_data holds entries that uid cannot read. Read-only; no sudo.
-# See scripts/check-hermes-nonroot.sh.
-if ! "${APP_DIR}/scripts/check-hermes-nonroot.sh"; then
-  die "Refusing to start: the Hermes non-root uid is not usable (see above)."
-fi
-
-# ---------------------------------------------------------------------------
-# Deciding whether the Hermes image has to be rebuilt
-# ---------------------------------------------------------------------------
-# The image carries the sha of the inputs it was built from. Rebuild only when
-# that sha differs from the sha of the inputs now. Every uncertain case -- no
-# image, no label, an unreadable label, any error -- rebuilds, so the gate can
-# never leave a stale image serving.
-#
-# The gate lives in scripts/lib/build-gate.sh. The pinned BUILD_INPUTS_SHA is
-# exported around the build so compose can pass it as the build arg; without
-# it the label would be the Dockerfile default and every deploy would rebuild.
-build_gate_decide "$APP_DIR" "$ENV_FILE"
-if [[ "$BUILD_GATE_DECISION" == "cache" ]]; then
-  log "build-gate: cache hit (${BUILD_GATE_SHA})"
-  event "build_gate_cache_hit" "sha=${BUILD_GATE_SHA}"
-else
-  log "build-gate: rebuild (${BUILD_GATE_REASON})"
-  event "build_gate_rebuild" "reason=${BUILD_GATE_REASON}" "sha=${BUILD_GATE_SHA}"
-fi
-
 log "Starting full Hybrid-AI control plane stack..."
-# Docker's build cache covers status, auth and the TLS proxy. The Hermes
-# input check lets us skip its heavier build without hiding other Dockerfile updates.
-build_services=()
-if [[ "$BUILD_GATE_DECISION" == "cache" ]]; then
-  build_services=(status)
-  if tls_is_on; then
-    build_services+=(proxy)
-    if tls_auth_is_on; then
-      build_services+=(auth)
-    fi
-  fi
-fi
 log "Building images..."
 haven_progress_start "build"
-if ! BUILD_INPUTS_SHA="$BUILD_GATE_SHA" "${COMPOSE_BUILD[@]}" build "${build_services[@]}"; then
+if ! "${COMPOSE_BUILD[@]}" build; then
   haven_progress_stop
   PHASE_BUILD=$(( SECONDS - _phase_mark ))
   event "stack_build_failed"
@@ -2359,12 +2237,6 @@ retire_legacy_openhands() {
   return 0
 }
 retire_legacy_openhands || true
-
-# STEP 9a-4: verify the image-layer guard now that hermes-agent runs. Legacy
-# per-profile copies from earlier revisions are left in place: they are inert
-# under the image layer and keep a rollback to the previous revision working.
-verify_secret_guard_integrity || true
-
 
 # ---------------------------------------------------------------------------
 # STEP 9b. Close the sandbox port exposure
@@ -2495,10 +2367,6 @@ if EFFECTIVE_CTX="$(docker exec ollama sh -c 'printf "%s" "${OLLAMA_CONTEXT_LENG
 fi
 
 wait_for "open-webui"   "http://127.0.0.1:3000/health"    600 || HEALTH_FAILED=1
-# Hermes is a core service: a failed wait sets HEALTH_FAILED, so install.sh
-# exits non-zero instead of logging install_success. 300 s covers a cold first
-# start on the Pi (a first run builds and imports the agent tree).
-wait_for "hermes-agent" "http://127.0.0.1:${HERMES_PORT:-8501}" 300 || HEALTH_FAILED=1
 # With TLS on, port 80 is redirect-only (B77), so the readiness probe must hit
 # the certificate-bearing status name over HTTPS and refuse a 3xx. The one
 # exception is the apex-login redirect: forward_auth answers every vhost,
@@ -2562,7 +2430,6 @@ fi
 PI_LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 DOMAINS_TO_CHECK=(
   "$LOCAL_DOMAIN"
-  "hermes.$LOCAL_DOMAIN"
   "status.$LOCAL_DOMAIN"
 )
 MISSING_DNS=()
@@ -3136,7 +3003,6 @@ else
   printf '\n    Health       : %s://%s/health  (plain-text notes at /status and /hub)\n' "${url_scheme}" "${url_domain}"
 fi
 printf '    Open WebUI   : %s://%s\n' "${url_scheme}" "${url_domain}"
-printf '    Hermes Agent : %s://hermes.%s\n' "${url_scheme}" "${url_domain}"
 printf '    Status API   : %s://status.%s/status/api\n' "${url_scheme}" "${url_domain}"
 printf '    Ollama API   : %s://%s/ollama/\n' "${url_scheme}" "${url_domain}"
 printf '    vLLM peer    : http://%s:%s/v1  (on demand)\n\n' "${RUNPOD_HOST:-<unresolved>}" "${VLLM_PORT:-8000}"
@@ -3173,9 +3039,8 @@ unset _rep_marker
 
 printf '\n  Next steps:\n'
 printf '    1. Open %s://%s and log in / set up admin\n' "${url_scheme}" "${url_domain}"
-printf '    2. Open %s://hermes.%s to view persistent memories and skills\n' "${url_scheme}" "${url_domain}"
 if tls_is_on; then
-  printf '    3. Check stack health at https://admin.%s/status or run ./doctor.sh\n\n' "${url_domain}"
+  printf '    2. Check stack health at https://admin.%s/status or run ./doctor.sh\n\n' "${url_domain}"
 else
-  printf '    3. Check stack health at %s://%s/health or run ./doctor.sh\n\n' "${url_scheme}" "${url_domain}"
+  printf '    2. Check stack health at %s://%s/health or run ./doctor.sh\n\n' "${url_scheme}" "${url_domain}"
 fi

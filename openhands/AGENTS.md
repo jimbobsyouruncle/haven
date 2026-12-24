@@ -66,7 +66,7 @@ For Haven tasks, the [root AGENTS.md](../AGENTS.md#standard-development-workflow
       egress for `--config auto`), say so plainly rather than claim a pass.
 
    d. When the target is hybrid-ai, also run
-      `docker compose -f docker-compose.yml -f hermes/docker-compose.hermes.yml config`
+      `docker compose -f docker-compose.yml config`
       for compose changes. Otherwise use the target repository's README and tests.
       When the target repository has its own SAST/static gates, run their local
       equivalents too.

@@ -11,10 +11,8 @@
 #     - status      : the health/diagnostics page
 #     - proxy       : Caddy, giving you one address for everything
 #
-#   Hermes Agent lives in hermes/docker-compose.hermes.yml and is layered on
-#   top as an overlay. The legacy 1.10 overlay
-#   (formerly openhands/) is retired and no longer deployed
-#   (ADR-0012).
+#   Hermes runs per persona from persona-apps/hermes (the shared Hermes is
+#   retired, #565). The legacy 1.10 overlay is retired too (ADR-0012).
 #
 # HOW IT IS RUN:
 #   Never run this by hand. The install.sh script runs it for you, because it
@@ -22,12 +20,7 @@
 #   below. If you run it manually you will get "variable is not set" warnings.
 #
 #   install.sh effectively calls:
-#     docker compose -f docker-compose.yml \
-#                    -f hermes/docker-compose.hermes.yml \
-#                    --env-file .env up -d --remove-orphans
-#
-#   ALWAYS PASS BOTH FILES. A "up -d --remove-orphans" without the overlay
-#   treats the Hermes container as an orphan and DELETES it.
+#     docker compose -f docker-compose.yml --env-file .env up -d --remove-orphans
 #
 # THE PERSISTENCE CONTRACT (important -- read this):
 #   ./ollama_data  -> downloaded AI model files
@@ -338,7 +331,6 @@ services:
       TLS_DOMAIN: ${TLS_DOMAIN:-}
       OLLAMA_URL: http://ollama:11434
       WEBUI_URL: http://open-webui:8080
-      HERMES_URL: http://hermes:8501
       WEBUI_DATA_PATH: /data/webui_data
       BACKUP_LOG_PATH: /data/backup.log
       INSTALL_LOG_PATH: /data/install.log

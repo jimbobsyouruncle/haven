@@ -162,7 +162,6 @@ case "$me" in
       "https://status.${FIX_TLS_DOMAIN}/status/healthz") fin="${FIX_HTTPS_STATUS:-200}" ;;
       "https://${FIX_TLS_DOMAIN}/status/full")     fin="${FIX_HTTPS_APEX_FULL:-404}" ;;
       "https://status.${FIX_TLS_DOMAIN}/status/full") fin="${FIX_HTTPS_STATUS_FULL:-404}" ;;
-      "https://hermes.${FIX_TLS_DOMAIN}/")         fin="${FIX_HTTPS_HERMES:-200}" ;;
       "https://admin.${FIX_TLS_DOMAIN}/")          fin="${FIX_HTTPS_ADMIN:-200}" ;;
     esac
     [[ -z "$fin" ]] && fin=200
@@ -200,8 +199,6 @@ case "$me" in
     for a in "$@"; do [[ "$a" == "info" ]] && exit 0; done
     for a in "$@"; do [[ "$a" == "network" ]] && exit 1; done
     case "$*" in
-      *"top hermes-agent"*)  echo '7 hermes gateway run'; exit 0 ;;
-      *"exec hermes-agent"*) exit 1 ;;
     esac
     if [[ "$*" == *"name=oh-agent-server"* ]]; then
       [[ -n "${FIX_SANDBOXES:-}" ]] || exit 0
@@ -377,7 +374,7 @@ run_doctor on-ok "$APPD/doctor.sh" \
   FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" \
   FIX_HTTPS_APEX_STATUS=200 FIX_HTTPS_APEX_HUB=200 FIX_HTTPS_APEX_APP=200 \
   FIX_HTTPS_APEX_HEALTH=200 FIX_HTTPS_APEX_OPENWEBUI=200 FIX_HTTPS_APEX_ROOT=200 \
-  FIX_HTTPS_STATUS=200 FIX_HTTPS_HERMES=200 \
+  FIX_HTTPS_STATUS=200 \
   FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200
 if grep -q 'Proxy: /status responding over HTTPS' "$OUT"; then
   pass "TLS on: the apex status probe is reported over HTTPS"
@@ -421,7 +418,7 @@ run_doctor on-bypass "$APPD/doctor.sh" \
   FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" \
   FIX_HTTPS_APEX_STATUS=200 FIX_HTTPS_APEX_HUB=200 FIX_HTTPS_APEX_APP=200 \
   FIX_HTTPS_APEX_HEALTH=200 FIX_HTTPS_APEX_OPENWEBUI=200 FIX_HTTPS_APEX_ROOT=200 \
-  FIX_HTTPS_STATUS=200 FIX_HTTPS_HERMES=200 \
+  FIX_HTTPS_STATUS=200 \
   FIX_PORT80_APP=200 FIX_PORT80_LOOPBACK=200
 if grep -q 'port 80 returned HTTP 200' "$OUT"; then
   pass "TLS on: a port-80 200 application answer is reported"
@@ -449,7 +446,7 @@ run_doctor on-https-redir "$APPD/doctor.sh" \
   FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" \
   FIX_HTTPS_APEX_STATUS=200 FIX_HTTPS_APEX_HUB=308 FIX_HTTPS_APEX_APP=200 \
   FIX_HTTPS_APEX_HEALTH=200 FIX_HTTPS_APEX_OPENWEBUI=200 FIX_HTTPS_APEX_ROOT=200 \
-  FIX_HTTPS_STATUS=200 FIX_HTTPS_HERMES=200 \
+  FIX_HTTPS_STATUS=200 \
   FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200
 if grep -q 'over HTTPS returned a redirect (HTTP 308)' "$OUT"; then
   pass "TLS on: an HTTPS 3xx is reported with its code"
@@ -474,12 +471,11 @@ run_doctor on-login "$APPD/doctor.sh" \
   FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" \
   FIX_HTTPS_APEX_STATUS=200 FIX_HTTPS_APEX_HUB=302 FIX_HTTPS_APEX_APP=302 \
   FIX_HTTPS_APEX_HEALTH=200 FIX_HTTPS_APEX_OPENWEBUI=200 FIX_HTTPS_APEX_ROOT=302 \
-  FIX_HTTPS_STATUS=200 FIX_HTTPS_HERMES=302 \
+  FIX_HTTPS_STATUS=200 \
   FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200
 # Only the paths this scenario set to 302. /openwebui is deliberately 200 here,
 # so it must still pass: the assertion is about the redirect paths, not a sweep.
-if ! grep -qE 'Proxy: /(hub|app/) -> .*(HTTP 200)' "$OUT" \
-   && ! grep -qE 'Proxy: / -> hermes site over HTTPS \(HTTP 200' "$OUT"; then
+if ! grep -qE 'Proxy: /(hub|app/) -> .*(HTTP 200)' "$OUT"; then
   pass "TLS on: a 302 to a login page is never counted as a 200 pass"
 else
   fail "TLS on: a redirect to a login page was counted as a healthy 200"
@@ -529,7 +525,7 @@ run_doctor on-auth "$APPD/doctor.sh" \
   FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" \
   FIX_HTTPS_APEX_STATUS=200 FIX_HTTPS_APEX_HUB=401 FIX_HTTPS_APEX_APP=200 \
   FIX_HTTPS_APEX_HEALTH=200 FIX_HTTPS_APEX_OPENWEBUI=200 FIX_HTTPS_APEX_ROOT=200 \
-  FIX_HTTPS_STATUS=200 FIX_HTTPS_HERMES=200 \
+  FIX_HTTPS_STATUS=200 \
   FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200
 if grep -q 'over HTTPS returned HTTP 401' "$OUT"; then
   pass "TLS on: a 401 is reported with its code, not silently accepted"
@@ -551,12 +547,12 @@ fi
 write_env_tls yes
 
 # (b86-1) 302 -> apex /auth/login PASSES for every probe, subdomains included,
-# and all six route checks run (the gate answered, so nothing may be skipped).
+# and all five route checks run (the gate answered, so nothing may be skipped).
 run_doctor on-login-ok "$APPD/doctor.sh" \
   FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" \
   FIX_HTTPS_APEX_STATUS=302 FIX_HTTPS_APEX_HUB=302 FIX_HTTPS_APEX_APP=302 \
   FIX_HTTPS_APEX_HEALTH=302 FIX_HTTPS_APEX_OPENWEBUI=302 FIX_HTTPS_APEX_ROOT=302 \
-  FIX_HTTPS_STATUS=302 FIX_HTTPS_HERMES=302 \
+  FIX_HTTPS_STATUS=302 \
   FIX_HTTPS_LOC="https://${TLS_DOMAIN_FIX}/auth/login?next=%2Fhub" \
   FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200
 if grep -q 'Proxy: /status responding over HTTPS' "$OUT"; then
@@ -569,10 +565,10 @@ if grep -q 'Proxy: /hub -> hub page over HTTPS (HTTP 302 to /auth/login)' "$OUT"
 else
   fail "B86: a 302 to the apex /auth/login was not reported as a route pass"
 fi
-if grep -q 'Proxy: HTTPS route checks run: 6/6' "$OUT"; then
-  pass "B86: all six HTTPS route checks run when the gate passes"
+if grep -q 'Proxy: HTTPS route checks run: 5/5' "$OUT"; then
+  pass "B86: all five HTTPS route checks run when the gate passes"
 else
-  fail "B86: not all six HTTPS route checks ran"
+  fail "B86: not all five HTTPS route checks ran"
 fi
 if ! grep -qE '✗ Proxy:' "$OUT"; then
   pass "B86: the login-gate 302 adds no proxy failure line"
@@ -585,7 +581,7 @@ run_doctor on-login-apex-only "$APPD/doctor.sh" \
   FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" \
   FIX_HTTPS_APEX_STATUS=200 FIX_HTTPS_APEX_HUB=302 FIX_HTTPS_APEX_APP=200 \
   FIX_HTTPS_APEX_HEALTH=200 FIX_HTTPS_APEX_OPENWEBUI=200 FIX_HTTPS_APEX_ROOT=200 \
-  FIX_HTTPS_STATUS=200 FIX_HTTPS_HERMES=200 \
+  FIX_HTTPS_STATUS=200 \
   FIX_HTTPS_LOC="https://${TLS_DOMAIN_FIX}/auth/login" \
   FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200
 if grep -q 'Proxy: /hub -> hub page over HTTPS (HTTP 302 to /auth/login)' "$OUT"; then
@@ -599,13 +595,13 @@ else
   fail "B86: the apex-probe apex-login 302 printed a failure line"
 fi
 
-# (b86-1c) SUBDOMAIN probes (status., hermes.) that redirect to the apex login
-# pass, and the sweep still reports 6/6 with no proxy failure line.
+# (b86-1c) SUBDOMAIN probes (status.) that redirect to the apex login
+# pass, and the sweep still reports 5/5 with no proxy failure line.
 run_doctor on-login-subdomains "$APPD/doctor.sh" \
   FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" \
   FIX_HTTPS_APEX_STATUS=200 FIX_HTTPS_APEX_HUB=200 FIX_HTTPS_APEX_APP=200 \
   FIX_HTTPS_APEX_HEALTH=200 FIX_HTTPS_APEX_OPENWEBUI=200 FIX_HTTPS_APEX_ROOT=200 \
-  FIX_HTTPS_STATUS=302 FIX_HTTPS_HERMES=302 \
+  FIX_HTTPS_STATUS=302 \
   FIX_HTTPS_LOC="https://${TLS_DOMAIN_FIX}/auth/login?next=%2Fstatus%2Fhealthz" \
   FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200
 if grep -q 'Proxy: /status/healthz -> status page over HTTPS (HTTP 302 to /auth/login)' "$OUT"; then
@@ -613,15 +609,10 @@ if grep -q 'Proxy: /status/healthz -> status page over HTTPS (HTTP 302 to /auth/
 else
   fail "B86: a status. probe redirecting to the apex login was refused"
 fi
-if grep -q 'Proxy: / -> hermes site over HTTPS (HTTP 302 to /auth/login)' "$OUT"; then
-  pass "B86: a hermes. probe redirecting to the apex login is a pass"
+if grep -q 'Proxy: HTTPS route checks run: 5/5' "$OUT"; then
+  pass "B86: the subdomain apex-login case reports 5/5"
 else
-  fail "B86: a hermes. probe redirecting to the apex login was refused"
-fi
-if grep -q 'Proxy: HTTPS route checks run: 6/6' "$OUT"; then
-  pass "B86: the subdomain apex-login case reports 6/6"
-else
-  fail "B86: the subdomain apex-login case did not report 6/6"
+  fail "B86: the subdomain apex-login case did not report 5/5"
 fi
 if ! grep -qE '✗ Proxy:' "$OUT"; then
   pass "B86: the subdomain apex-login case adds no proxy failure line"
@@ -634,7 +625,7 @@ run_doctor on-login-other-path "$APPD/doctor.sh" \
   FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" \
   FIX_HTTPS_APEX_STATUS=200 FIX_HTTPS_APEX_HUB=302 FIX_HTTPS_APEX_APP=200 \
   FIX_HTTPS_APEX_HEALTH=200 FIX_HTTPS_APEX_OPENWEBUI=200 FIX_HTTPS_APEX_ROOT=200 \
-  FIX_HTTPS_STATUS=200 FIX_HTTPS_HERMES=200 \
+  FIX_HTTPS_STATUS=200 \
   FIX_HTTPS_LOC="https://${TLS_DOMAIN_FIX}/somewhere-else" \
   FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200
 if grep -q 'over HTTPS returned a redirect (HTTP 302)' "$OUT"; then
@@ -648,7 +639,7 @@ run_doctor on-login-other-host "$APPD/doctor.sh" \
   FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" \
   FIX_HTTPS_APEX_STATUS=200 FIX_HTTPS_APEX_HUB=302 FIX_HTTPS_APEX_APP=200 \
   FIX_HTTPS_APEX_HEALTH=200 FIX_HTTPS_APEX_OPENWEBUI=200 FIX_HTTPS_APEX_ROOT=200 \
-  FIX_HTTPS_STATUS=200 FIX_HTTPS_HERMES=200 \
+  FIX_HTTPS_STATUS=200 \
   FIX_HTTPS_LOC="https://elsewhere.example.test/auth/login" \
   FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200
 if grep -q 'over HTTPS returned a redirect (HTTP 302)' "$OUT"; then
@@ -663,7 +654,7 @@ run_doctor on-login-lookalike "$APPD/doctor.sh" \
   FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" \
   FIX_HTTPS_APEX_STATUS=200 FIX_HTTPS_APEX_HUB=302 FIX_HTTPS_APEX_APP=200 \
   FIX_HTTPS_APEX_HEALTH=200 FIX_HTTPS_APEX_OPENWEBUI=200 FIX_HTTPS_APEX_ROOT=200 \
-  FIX_HTTPS_STATUS=200 FIX_HTTPS_HERMES=200 \
+  FIX_HTTPS_STATUS=200 \
   FIX_HTTPS_LOC="https://evil-${TLS_DOMAIN_FIX}/auth/login" \
   FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200
 if grep -q 'over HTTPS returned a redirect (HTTP 302)' "$OUT"; then
@@ -678,7 +669,7 @@ run_doctor on-gate-302-other "$APPD/doctor.sh" \
   FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" \
   FIX_HTTPS_APEX_STATUS=302 FIX_HTTPS_APEX_HUB=200 FIX_HTTPS_APEX_APP=200 \
   FIX_HTTPS_APEX_HEALTH=200 FIX_HTTPS_APEX_OPENWEBUI=200 FIX_HTTPS_APEX_ROOT=200 \
-  FIX_HTTPS_STATUS=200 FIX_HTTPS_HERMES=200 \
+  FIX_HTTPS_STATUS=200 \
   FIX_HTTPS_LOC="https://${TLS_DOMAIN_FIX}/somewhere-else" \
   FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200
 if grep -q 'is not answering over HTTPS' "$OUT"; then
@@ -686,12 +677,12 @@ if grep -q 'is not answering over HTTPS' "$OUT"; then
 else
   fail "B86: a gate 302 to another path passed the gate probe"
 fi
-if grep -q 'Proxy: HTTPS route checks run: 0/6' "$OUT"; then
-  pass "B86: zero route checks are reported as 0/6"
+if grep -q 'Proxy: HTTPS route checks run: 0/5' "$OUT"; then
+  pass "B86: zero route checks are reported as 0/5"
 else
-  fail "B86: zero route checks were not reported as 0/6"
+  fail "B86: zero route checks were not reported as 0/5"
 fi
-if grep -qE '✓ Proxy: HTTPS route checks run: 0/6' "$OUT"; then
+if grep -qE '✓ Proxy: HTTPS route checks run: 0/5' "$OUT"; then
   fail "B86: zero route checks were reported as a pass"
 else
   pass "B86: zero route checks are never a pass"
@@ -702,7 +693,7 @@ run_doctor on-200 "$APPD/doctor.sh" \
   FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" \
   FIX_HTTPS_APEX_STATUS=200 FIX_HTTPS_APEX_HUB=200 FIX_HTTPS_APEX_APP=200 \
   FIX_HTTPS_APEX_HEALTH=200 FIX_HTTPS_APEX_OPENWEBUI=200 FIX_HTTPS_APEX_ROOT=200 \
-  FIX_HTTPS_STATUS=200 FIX_HTTPS_HERMES=200 \
+  FIX_HTTPS_STATUS=200 \
   FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200
 if grep -q 'Proxy: /hub -> hub page over HTTPS (HTTP 200)' "$OUT"; then
   pass "B86: a 200 is still a pass"
@@ -713,7 +704,7 @@ run_doctor on-503 "$APPD/doctor.sh" \
   FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" \
   FIX_HTTPS_APEX_STATUS=503 FIX_HTTPS_APEX_HUB=200 FIX_HTTPS_APEX_APP=200 \
   FIX_HTTPS_APEX_HEALTH=503 FIX_HTTPS_APEX_OPENWEBUI=200 FIX_HTTPS_APEX_ROOT=200 \
-  FIX_HTTPS_STATUS=503 FIX_HTTPS_HERMES=200 \
+  FIX_HTTPS_STATUS=503 \
   FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200
 if grep -q 'Proxy: /status responding over HTTPS' "$OUT"; then
   pass "B86: a 503 on /status/healthz is still a pass"
@@ -732,7 +723,7 @@ run_doctor on-308-https "$APPD/doctor.sh" \
   FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX" \
   FIX_HTTPS_APEX_STATUS=200 FIX_HTTPS_APEX_HUB=308 FIX_HTTPS_APEX_APP=200 \
   FIX_HTTPS_APEX_HEALTH=200 FIX_HTTPS_APEX_OPENWEBUI=200 FIX_HTTPS_APEX_ROOT=200 \
-  FIX_HTTPS_STATUS=200 FIX_HTTPS_HERMES=200 \
+  FIX_HTTPS_STATUS=200 \
   FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200
 if grep -q 'over HTTPS returned a redirect (HTTP 308)' "$OUT"; then
   pass "B86: a 308 over HTTPS is still refused (B77 preserved)"
@@ -744,7 +735,7 @@ fi
 HEALTHY_HTTPS=(FIX_TLS_DOMAIN="$TLS_DOMAIN_FIX"
   FIX_HTTPS_APEX_STATUS=200 FIX_HTTPS_APEX_HUB=200 FIX_HTTPS_APEX_APP=200
   FIX_HTTPS_APEX_HEALTH=200 FIX_HTTPS_APEX_OPENWEBUI=200 FIX_HTTPS_APEX_ROOT=200
-  FIX_HTTPS_STATUS=200 FIX_HTTPS_HERMES=200 FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200)
+  FIX_HTTPS_STATUS=200 FIX_PORT80_APP=308 FIX_PORT80_LOOPBACK=200)
 ADMIN_LOGIN="https://${TLS_DOMAIN_FIX}/auth/login?next=%2F"
 EXTRA_ENV=$'AUTH_ENABLED=on\nHAVEN_ADMIN_UID=990\nHAVEN_ADMIN_GID=990' write_env_tls yes
 

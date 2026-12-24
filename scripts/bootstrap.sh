@@ -150,7 +150,7 @@ DATA_DIR="$(host_path /var/lib/haven)"
 WORK_DIR="${DATA_DIR}/work"
 LOG_DIR="$(host_path /var/log/haven)"
 # The agent workspace and the repo reference tree are SIBLINGS of the data dir,
-# never children of it. setup-agent-workspace.sh and sync-agent-repos.sh both
+# never children of it. setup-agent-workspace.sh and the retired repo sync both
 # refuse a path inside HAVEN_DATA_DIR (it would sit one traversal away from
 # the stack env file and the backup credentials), so the bootstrap must render
 # these two paths outside it.
@@ -463,10 +463,6 @@ make_dir 0755 "${STACK_ACCOUNT}:${STACK_ACCOUNT}" "$AGENT_REPOS"
 make_dir 0755 root:root "$OPENHANDS_STATE"
 # Empty, owned by the stack account: it is that account's per-user Hermes home.
 make_dir 0700 "${STACK_ACCOUNT}:${STACK_ACCOUNT}" "$HERMES_HOME"
-# Pre-created and owned by the stack account: install.sh's non-root Hermes
-# preflight refuses unless the configured HAVEN_UID owns every entry in
-# hermes_data, and install.sh cannot chown it itself.
-make_dir 0755 "${STACK_ACCOUNT}:${STACK_ACCOUNT}" "$HERMES_DATA"
 make_dir 0755 "${BACKUP_ACCOUNT}:${BACKUP_ACCOUNT}" "$RESTIC_CACHE"
 make_dir 0700 "${DEPLOY_ACCOUNT}:${DEPLOY_ACCOUNT}" "$DEPLOY_HOME"
 make_dir 0755 root:root "$SYSTEMD_DIR"
@@ -717,9 +713,12 @@ run_migration() {
     [[ -r "$stop_env" ]] || stop_env="$STACK_ENV"
     if [[ -r "$stop_env" ]]; then
       log "Stopping the running stack (down, never -v)..."
+      # A checkout from before #565 still has the shared Hermes overlay.
+      local -a stop_files=( -f "${FROM}/docker-compose.yml" )
+      [[ ! -f "${FROM}/hermes/docker-compose.hermes.yml" ]] ||
+        stop_files+=( -f "${FROM}/hermes/docker-compose.hermes.yml" )
       docker compose -p haven --env-file "$stop_env" --project-directory "$FROM" \
-        -f "${FROM}/docker-compose.yml" \
-        -f "${FROM}/hermes/docker-compose.hermes.yml" down \
+        "${stop_files[@]}" down \
         || die 1 "could not stop the stack; refusing to migrate while it runs"
     else
       local running
@@ -810,15 +809,6 @@ run_migration() {
     chown -R "${STACK_ACCOUNT}:${STACK_ACCOUNT}" "$d" 2>/dev/null || \
       warn "could not chown -R ${d} to ${STACK_ACCOUNT}"
   done
-
-  # (j) Refuse the Hermes uid change before install.sh starts: the preflight
-  # reads hermes_data, so its ownership had to be set above first.
-  if [[ -x "${APP_DIR}/scripts/check-hermes-nonroot.sh" ]]; then
-    if ! HAVEN_UID="$STACK_UID" HERMES_DATA_DIR="$HERMES_DATA" \
-         "${APP_DIR}/scripts/check-hermes-nonroot.sh"; then
-      die 1 "the ${STACK_ACCOUNT} uid cannot read ${HERMES_DATA}; fix ownership, then re-run"
-    fi
-  fi
 
   if (( MANIFEST_ENTRIES > 0 )); then
     ok "Migration manifest: ${MANIFEST} (0600, paths only)."
