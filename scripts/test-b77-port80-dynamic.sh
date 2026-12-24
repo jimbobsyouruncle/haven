@@ -42,7 +42,10 @@ SCRATCH="$(mktemp -d)"
 FAILED=0
 CHECKS=0
 NS="b77-$$"
-PROXY_IMAGE="haven-b77-proxy:$$"
+# CI passes the ./caddy image it already built or restored. Otherwise build one
+# here and remove it afterwards.
+PREBUILT_IMAGE="${B77_PROXY_IMAGE:-}"
+PROXY_IMAGE="${PREBUILT_IMAGE:-haven-b77-proxy:$$}"
 # The container-local loopback address. Spelled out so the harness runs the
 # production healthcheck command verbatim.
 LOOPBACK="127.0.0.1"
@@ -50,7 +53,7 @@ LOOPBACK="127.0.0.1"
 cleanup() {
   docker rm -f "${NS}-on" "${NS}-off" "${NS}-upstream" >/dev/null 2>&1 || true
   docker network rm "${NS}-net" >/dev/null 2>&1 || true
-  docker rmi -f "$PROXY_IMAGE" >/dev/null 2>&1 || true
+  [[ -n "$PREBUILT_IMAGE" ]] || docker rmi -f "$PROXY_IMAGE" >/dev/null 2>&1 || true
   rm -rf "$SCRATCH"
 }
 trap cleanup EXIT
@@ -85,7 +88,11 @@ elif [[ -n "$BASE_SHA" ]]; then
 fi
 
 # --- image: the repo's own ./caddy, pinned fallback when the build cannot serve
-if docker build -q -f caddy/Dockerfile -t "$PROXY_IMAGE" caddy >"$SCRATCH/build.log" 2>&1; then
+if [[ -n "$PREBUILT_IMAGE" ]]; then
+  docker image inspect "$PREBUILT_IMAGE" >/dev/null 2>&1 \
+    || { echo "B77_PROXY_IMAGE is not a local image: $PREBUILT_IMAGE" >&2; exit 2; }
+  echo "using the prebuilt ./caddy image: $PROXY_IMAGE"
+elif docker build -q -f caddy/Dockerfile -t "$PROXY_IMAGE" caddy >"$SCRATCH/build.log" 2>&1; then
   echo "built repo ./caddy image: $PROXY_IMAGE"
 else
   cat "$SCRATCH/build.log" >&2
