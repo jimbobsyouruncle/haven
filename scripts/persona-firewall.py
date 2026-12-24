@@ -23,6 +23,40 @@ PROXY_BRIDGE = "haven-files-in"
 PROXY_IP = "10.231.32.2"
 # Each reserved, non-reused UID owns one /28 for reviewed browser routes.
 ROUTE_RANGE = IPv4Network("10.231.64.0/18")
+# The four network settings (#567). The declaration words are true (Internet),
+# false (Off), lan and tailscale. A persona has exactly one.
+MODES = ("true", "false", "lan", "tailscale")
+LAN_RANGES = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+TAILSCALE_RANGES = ("100.64.0.0/10",)
+TAILSCALE_IF = "tailscale0"
+
+
+def egress(mode):
+    """(uplink, blocked, allowed) for a mode, or (None, (), ()) for Off.
+
+    LAN only and Tailscale only match the outgoing interface as well as the
+    address: another Docker bridge is reached through a different interface, so
+    an RFC 1918 range alone never opens another persona or a shared service.
+    Raises ValueError when the interface is missing or ineligible.
+    """
+    # A bool keeps its old meaning: True is Internet, False is Off.
+    mode = {True: "true", False: "false", None: "false"}.get(mode, mode)
+    if mode not in MODES:
+        raise ValueError("unknown network setting")
+    if mode == "false":
+        return None, (), ()
+    if mode == "true":
+        uplink, blocked = firewall.public_uplink()
+        return uplink, blocked, ()
+    if mode == "lan":
+        uplink, _ = firewall.public_uplink()
+        if uplink == TAILSCALE_IF:
+            raise ValueError("the LAN uplink is the Tailscale interface")
+        return uplink, (), LAN_RANGES
+    if (not Path(f"/sys/class/net/{TAILSCALE_IF}").exists()
+            or Path(f"/sys/class/net/{TAILSCALE_IF}/bridge").exists()):
+        raise ValueError("the Tailscale interface is not up")
+    return TAILSCALE_IF, (), TAILSCALE_RANGES
 
 
 def network(name, bridge):
@@ -47,7 +81,7 @@ def network(name, bridge):
     return current
 
 
-def policy(bridge, uplink, blocked, backends=()):
+def policy(bridge, uplink, blocked, backends=(), allowed=()):
     outgoing, incoming = f"{bridge}-out", f"{bridge}-in"
     hooks = {
         "INPUT": [("-i", bridge, *TAG, "-j", "DROP")],
@@ -77,7 +111,8 @@ def policy(bridge, uplink, blocked, backends=()):
         outbound.extend([
             ("-m", "conntrack", "--ctstate", "INVALID,DNAT", "-j", "DROP"),
             *(("-d", dest, "-j", "DROP") for dest in blocked),
-            ("-o", uplink, "-j", "RETURN"),
+            *((("-d", dest, "-o", uplink, "-j", "RETURN") for dest in allowed)
+              if allowed else (("-o", uplink, "-j", "RETURN"),)),
         ])
         inbound.append(("-i", uplink, "-m", "conntrack", "--ctstate", "ESTABLISHED",
                         "-j", "RETURN"))
@@ -238,14 +273,22 @@ def prepare(name, internet, uid=None, routes=()):
         current = network(name, bridge)
     if current is None or current["Internal"]:
         raise ValueError("persona network mode failed verification")
-    uplink, blocked = firewall.public_uplink() if internet else (None, ())
+    # An interface that is missing (Tailscale not up after a reboot) installs the
+    # Off policy first, never a wider or stale one, then stops the launch.
+    try:
+        uplink, blocked, allowed = egress(internet)
+        failure = None
+    except ValueError as error:
+        uplink, blocked, allowed, failure = None, (), (), error
     for family in ("ip6tables", "iptables"):
         ipv4 = family == "iptables"
         hooks, chains = policy(bridge, uplink if ipv4 else None, blocked,
-                               backends if ipv4 else ())
+                               backends if ipv4 else (), allowed)
         for table in ("mangle", "filter"):
             apply(family, table, bridge, hooks, chains)
     apply_proxy_prerouting(bridge, backends)
+    if failure is not None:
+        raise ValueError(f"{failure}; the persona was left with no outside access")
     return backends
 
 
@@ -271,12 +314,15 @@ def check(name, internet, uid=None, routes=()):
     if subnet and not any(all(entry.get(key) == value for key, value in expected_ipam.items())
                           for entry in current["IPAM"]["Config"]):
         return ["network-addressing"]
-    uplink, blocked = firewall.public_uplink() if internet else (None, ())
+    try:
+        uplink, blocked, allowed = egress(internet)
+    except ValueError:
+        return ["uplink"]
     problems = []
     for family in ("ip6tables", "iptables"):
         ipv4 = family == "iptables"
         hooks, chains = policy(bridge, uplink if ipv4 else None, blocked,
-                               backends if ipv4 else ())
+                               backends if ipv4 else (), allowed)
         for table in ("mangle", "filter"):
             if not verify(firewall.rules(family, table), bridge, hooks, chains):
                 problems.append(f"{family}-{table}")
@@ -314,11 +360,11 @@ if __name__ == "__main__":
         checked = len(args) > 2
         parsed = parse_routes(args[3:]) if checked else ()
         if (len(args) < 2 or not re.fullmatch(r"haven-persona-[a-z][a-z0-9-]{0,25}", args[0])
-                or args[1] not in ("true", "false")
+                or args[1] not in MODES
                 or (checked and (not re.fullmatch(r"[1-9][0-9]{2}", args[2]) or parsed is None))):
-            sys.exit("usage: persona-firewall.py --check haven-persona-NAME {true|false} [UID SLOT:PORT...]")
+            sys.exit("usage: persona-firewall.py --check haven-persona-NAME {true|false|lan|tailscale} [UID SLOT:PORT...]")
         try:
-            problems = check(args[0], args[1] == "true", int(args[2]) if checked else None, parsed)
+            problems = check(args[0], args[1], int(args[2]) if checked else None, parsed)
         except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
             sys.exit(f"Persona firewall: check failed ({type(error).__name__})")
         print("verified" if not problems else "mismatch: " + ",".join(problems))
@@ -327,11 +373,11 @@ if __name__ == "__main__":
     routes = parse_routes(sys.argv[4:]) if routed else ()
     if (len(sys.argv) < 3
             or not re.fullmatch(r"haven-persona-[a-z][a-z0-9-]{0,25}", sys.argv[1])
-            or sys.argv[2] not in ("true", "false")
+            or sys.argv[2] not in MODES
             or (routed and (not re.fullmatch(r"[1-9][0-9]{2}", sys.argv[3]) or routes is None))):
-        sys.exit("usage: persona-firewall.py haven-persona-NAME {true|false} [UID SLOT:PORT...]")
+        sys.exit("usage: persona-firewall.py haven-persona-NAME {true|false|lan|tailscale} [UID SLOT:PORT...]")
     try:
-        for backend, port in prepare(sys.argv[1], sys.argv[2] == "true",
+        for backend, port in prepare(sys.argv[1], sys.argv[2],
                                      int(sys.argv[3]) if routed else None, routes):
             print(backend, port)
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:

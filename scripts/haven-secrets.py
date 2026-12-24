@@ -500,7 +500,7 @@ PROVISION = os.path.join(HERE, 'provision-persona.sh')
 USERNS_LIB = os.path.join(HERE, 'lib', 'userns-base.sh')
 DOCKER = ['docker', '--host', 'unix:///var/run/docker.sock']
 IDENTITY = re.compile(r'persona=([a-z][a-z0-9-]*) uid=([1-9][0-9][0-9]) gid=([1-9][0-9][0-9])'
-                      r'(?: apps=[a-z][a-z0-9,-]*)?(?: internet=(?:true|false))? data_dir=(/.+)')
+                      r'(?: apps=[a-z][a-z0-9,-]*)?(?: internet=(?:true|false|lan|tailscale))? data_dir=(/.+)')
 
 
 def clean_env():

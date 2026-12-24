@@ -118,12 +118,14 @@ name:
   one. A removed app's container is removed. Its directory and `projects` are
   kept, and adding it back reuses them. Persona data is never deleted. An app
   that is no longer in the reviewed catalog is named and dropped on apply.
-- **Internet:** the form shows whether internet is on or off. Select
-  **Turn internet off** or **Turn internet on**. Same-persona traffic and the
-  browser routes keep working when it is off. For a persona with Hermes, a
-  warning says that Hermes needs internet to reach any model provider: with
-  it off, Hermes cannot use cloud models or the host's Ollama. The create form
-  shows the same warning when you tick Hermes.
+- **Network:** the form shows the persona's one network setting. Pick
+  **Internet**, **LAN only**, **Tailscale only** or **Off** and select
+  **Change network**. They cannot be combined. Same-persona traffic and the
+  browser routes work in every setting. For a persona with Hermes or Canvas, a
+  warning says it needs a model provider it can reach: Internet reaches cloud
+  models, LAN only and Tailscale only work with a model server on that network,
+  and Off reaches none. The create form shows the same warning when you tick
+  Hermes or Canvas. The Personas table and `doctor.sh` name the setting.
 
 Each change opens the job view.
 
@@ -304,7 +306,7 @@ app's configuration does not affect another's.
   The first-run wizard is skipped, because the WebUI refuses it from behind
   Caddy. Go to **Settings**, **Providers**, enter this persona's own API key,
   then choose a model. The WebUI writes the key to `research_data/persona/.env`,
-  not to the shared Haven Hermes. A cloud provider needs `PERSONA_INTERNET=true`
+  not to the shared Haven Hermes. A cloud provider needs `PERSONA_INTERNET=true`; `lan` or `tailscale` suit a model server on that network
   (step 4). Never set `HERMES_WEBUI_ONBOARDING_OPEN` or
   `HERMES_WEBUI_TRUST_FORWARDED_FOR` to bring the wizard back: they would also
   open the embedded terminal and first-password setup to the browser, and the
@@ -336,9 +338,9 @@ key it did not create. Values are never printed, logged or passed as arguments.
 
 Any persona can enable `canvas`; the `developer` persona is created with `canvas`
 and `files` (the console's "Start as a developer" link on the create page). The
-persona's internet setting governs Canvas like every app: with internet off it
-cannot reach a model provider or GitHub, and with it on it can reach any public
-IPv4 port. Canvas keeps its private state in `<persona>_data/canvas/` (mounted at
+persona's network setting governs Canvas like every app: with Off it cannot
+reach a model provider or GitHub, with Internet it can reach any public IPv4
+port, and with LAN only or Tailscale only it reaches only that network. Canvas keeps its private state in `<persona>_data/canvas/` (mounted at
 both `/persona` and `/home/openhands/.openhands`, so default workspaces stay in
 the encrypted persona directory) and checkouts in the shared `projects` folder,
 which FileBrowser shows too. Other apps of the same persona, such as Hermes, can
@@ -440,6 +442,25 @@ rm -f -- "$next"'
 
 Use `internet-on` to turn it back on. The setting stays in the declaration, so
 later deployments keep it.
+
+A persona has one network setting, written as `PERSONA_INTERNET`:
+
+| Setting | `PERSONA_INTERNET` | Verb | Reaches |
+| --- | --- | --- | --- |
+| Internet | `true` (the default) | `internet-on` | Public IPv4 only |
+| LAN only | `lan` | `lan-only` | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` |
+| Tailscale only | `tailscale` | `tailscale-only` | `100.64.0.0/10` |
+| Off | `false` | `internet-off` | Nothing outside the persona |
+
+LAN only and Tailscale only have no public internet and use IP addresses, not
+names: personas use public DNS, which both block. Use them with a model server
+on that network (for example Ollama on a home server). Another persona and the
+Pi itself stay blocked in every setting, and nothing on the LAN or tailnet can
+open a connection to a persona. Tailscale only needs Tailscale up on the Pi
+(`tailscale0`); if it is not, the persona starts with no outside access or not at
+all. A compromised app in a LAN-only or Tailscale-only persona can reach every
+device on that network, so those devices' own firewalls are the limit (ADR-0008).
+Use `lan-only` or `tailscale-only` the same way as `internet-off` above.
 
 ### 5. Change, update or disable apps
 

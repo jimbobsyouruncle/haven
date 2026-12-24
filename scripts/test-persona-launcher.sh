@@ -37,7 +37,8 @@ id="$(sed -n '1s/^PERSONA_ID=//p' <<< "$input")"
 apps="$(sed -n '2s/^PERSONA_APPS=//p' <<< "$input")"
 printf 'provision %s\n' "$*" >> "$(dirname "$0")/calls.log"
 if [[ -z "$apps" ]]; then printf 'persona=%s disabled\n' "$id"; exit; fi
-printf 'persona=%s uid=995 gid=995 apps=%s data_dir=%s\n' "$id" "$apps" "${STUB_DATA:-/srv/haven}"
+net="$(sed -n '3s/^PERSONA_INTERNET=//p' <<< "$input")"
+printf 'persona=%s uid=995 gid=995 apps=%s%s data_dir=%s\n' "$id" "$apps" "${net:+ internet=$net}" "${STUB_DATA:-/srv/haven}"
 EOF
 
 cat > "$root/scripts/persona-firewall.py" <<'EOF'
@@ -344,6 +345,22 @@ exec {held}>&-
 check "reconcile runs once the apply lock is free" "$root/scripts/persona-reconcile.sh"
 chmod 0775 "$decl"
 if "$root/scripts/persona-reconcile.sh" > /dev/null 2>&1; then check "a writable declaration directory is refused" false; fi
+
+# #567: the four network settings reach the firewall as declared; old declarations keep theirs.
+for word in lan tailscale false; do
+  check "a $word declaration passes $word to the firewall" \
+    launch reconcile "PERSONA_ID=alpha\\nPERSONA_APPS=hermes\\nPERSONA_INTERNET=$word\\n"
+  check "the firewall is called with $word" test "$(calls "^firewall haven-persona-alpha $word 995 ")" = 1
+done
+check "a declaration without a setting stays Internet" launch reconcile "$second"
+check "the firewall is called with true" test "$(calls '^firewall haven-persona-alpha true 995 ')" = 1
+if launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes\nPERSONA_INTERNET=both\n'; then
+  check "an invalid network setting is refused" false
+fi
+for verb in lan-only:lan tailscale-only:tailscale internet-off:false internet-on:true; do
+  check "the ${verb%%:*} verb writes PERSONA_INTERNET=${verb##*:}" \
+    test "$(printf 'PERSONA_ID=alpha\nPERSONA_APPS=hermes\n' | "$root/scripts/persona-hermes.sh" "${verb%%:*}" | tail -1)" = "PERSONA_INTERNET=${verb##*:}"
+done
 
 check "the real firewall derives the same route addresses offline" \
   python3 -B "$scripts/test-persona-firewall.py"

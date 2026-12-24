@@ -69,6 +69,41 @@ proxy ingress and must preserve the peer and backend denials, including with
 internet enabled. Keep Docker socket access, privileged execution,
 infrastructure credentials and peer storage outside persona containers.
 
+### Network setting decision (2026-12-22, #567)
+
+The owner decided that each persona has exactly one of four network settings,
+and that they cannot be combined: **Internet**, **LAN only**, **Tailscale only**
+or **Off**. The setting belongs to the persona and every app in it follows it.
+It is still declared in `PERSONA_INTERNET`: `true` is Internet, `false` is Off
+(both with the same access as before, so no existing declaration changes), `lan`
+is LAN only and `tailscale` is Tailscale only.
+
+| Setting | Reaches | Does not reach |
+| --- | --- | --- |
+| Internet | Public IPv4 only, as before | LAN, Tailscale |
+| LAN only | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | Internet, Tailscale |
+| Tailscale only | `100.64.0.0/10` | Internet, plain LAN addresses |
+| Off | Nothing outside the persona | Everything |
+
+Haven's own Docker networks use RFC 1918 addresses, so an address range alone is
+not enough. The firewall matches the **outgoing interface as well as the
+address**: the LAN uplink for RFC 1918 and `tailscale0` for `100.64.0.0/10`.
+Traffic to another persona or Docker bridge leaves by a different interface and
+stays dropped. The existing drops stay in every setting: traffic to the Pi itself
+(its LAN and Tailscale addresses, so Haven's published ports, SSH and the admin
+console), redirected and invalid connections, and all IPv6. Only replies are
+allowed back; nothing on the LAN or tailnet can open a connection to a persona.
+If the interface is missing, including `tailscale0` not yet up after a reboot, the
+persona gets the Off policy and the launch stops, never a wider rule. A home
+network reached through a Tailscale subnet route is not covered by LAN only,
+because it leaves by `tailscale0`. Personas keep using public DNS, which LAN only
+and Tailscale only block, so the first version uses IP addresses.
+
+**Accepted risk (owner, 2026-12-22):** a compromised app in a LAN-only or
+Tailscale-only persona can reach every device on that network that the Pi may
+reach. Those devices' own firewalls and tailnet rules are the only limit, and a
+tailnet rule sees the Pi, not the persona. This changes no other decision here.
+
 ### Companion WebUI ingress decision — #297
 
 The owner approved a Haven firewall exception scoped to the existing Caddy

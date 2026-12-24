@@ -232,6 +232,110 @@ for label, args in (("a name without the persona prefix", ["--check", "haven-pro
     result = subprocess.run([sys.executable, "-B", str(PATH), *args], capture_output=True, text=True)
     check(f"check refuses {label}", result.returncode != 0 and result.stderr.startswith("usage:"))
 
+# Network settings (#567): Internet, LAN only, Tailscale only and Off.
+def verdict(rules, dest, out_if, dnat=False):
+    """First terminal verdict of an outbound chain for one new connection."""
+    import ipaddress
+    for rule in rules:
+        words = list(rule)
+        def value(flag):
+            return words[words.index(flag) + 1] if flag in words else None
+        if "conntrack" in words and value("--ctstate") == "INVALID,DNAT":
+            if dnat:
+                return words[-1]
+            continue
+        if value("-d") and ipaddress.ip_address(dest) not in ipaddress.ip_network(value("-d")):
+            continue
+        if value("-o") and value("-o") != out_if:
+            continue
+        if "--ctstate" in words or "--sport" in words:
+            continue
+        return words[-1]
+reachable = {"true": "8.8.8.8", "lan": "192.168.1.20", "tailscale": "100.101.102.103"}
+uplinks = {"true": "eth0", "lan": "eth0", "tailscale": "tailscale0"}
+probes = {
+    "public": ("8.8.8.8", "eth0"), "home LAN": ("192.168.1.20", "eth0"),
+    "10.x LAN": ("10.1.2.3", "eth0"), "172.16 LAN": ("172.20.0.9", "eth0"),
+    "tailnet": ("100.101.102.103", "tailscale0"),
+    "tailnet by LAN uplink": ("100.101.102.103", "eth0"),
+    "another persona bridge": ("10.231.120.66", "hpother"),
+    "a Docker bridge": ("172.17.0.2", "docker0"),
+    "LAN via the tailnet": ("192.168.1.20", "tailscale0"),
+}
+expect = {
+    "true": {"public": "RETURN"},
+    "lan": {"home LAN": "RETURN", "10.x LAN": "RETURN", "172.16 LAN": "RETURN"},
+    "tailscale": {"tailnet": "RETURN"},
+    "false": {},
+}
+for mode in ("true", "lan", "tailscale", "false"):
+    uplink = uplinks.get(mode)
+    allowed = {"lan": firewall.LAN_RANGES, "tailscale": firewall.TAILSCALE_RANGES}.get(mode, ())
+    blocked = firewall.firewall.BLOCKED if mode == "true" else ()
+    _, chains = firewall.policy("hpx", uplink, blocked, BACKENDS, allowed)
+    out = chains["hpx-out"]
+    got = {name: verdict([r for r in out if "--sport" not in r], dest, iface) for name, (dest, iface) in probes.items()}
+    check(f"mode {mode}: allowed destinations pass and all others are refused",
+          all((got[name] == "RETURN") == (name in expect[mode]) for name in probes)
+          and got["another persona bridge"] != "RETURN" and got["a Docker bridge"] != "RETURN")
+    check(f"mode {mode}: DNAT and invalid connections are dropped first",
+          mode == "false" or verdict(out, "8.8.8.8", "eth0", dnat=True) == "DROP")
+    check(f"mode {mode}: only replies come back, IPv6 stays dropped",
+          mode == "false" or chains["hpx-in"][-2][-1] == "RETURN" and "ESTABLISHED" in chains["hpx-in"][-2])
+    _, chains6 = firewall.policy("hpx", None, (), ())
+    check(f"mode {mode}: IPv6 has no outside access", chains6["hpx-out"] == [(*firewall.TAG, "-j", "DROP")])
+check("an old declaration (bool) keeps its meaning",
+      firewall.egress(False) == (None, (), ()) and firewall.egress(None) == (None, (), ()))
+check("an unknown setting is refused", firewall.MODES == ("true", "false", "lan", "tailscale")
+      and all(subprocess.run([sys.executable, "-B", str(PATH), "haven-persona-a", bad],
+                             capture_output=True, text=True).stderr.startswith("usage:")
+              for bad in ("both", "LAN", "tailscale,lan", "")))
+
+# Switching between settings: the same chain is rebuilt, nothing is kept.
+states = {}
+for mode in firewall.MODES:
+    uplink = {"true": "eth0", "lan": "eth0", "tailscale": "tailscale0"}.get(mode)
+    allowed = {"lan": firewall.LAN_RANGES, "tailscale": firewall.TAILSCALE_RANGES}.get(mode, ())
+    blocked = firewall.firewall.BLOCKED if mode == "true" else ()
+    hooks, chains = firewall.policy("hpx", uplink, blocked, BACKENDS, allowed)
+    states[mode] = (hooks, chains)
+check("hooks are identical in every setting, so a switch replaces only the chain bodies",
+      len({repr(v[0]) for v in states.values()}) == 1)
+listing = {"hpx-out": list(states["lan"][1]["hpx-out"]), "hpx-in": list(states["lan"][1]["hpx-in"])}
+check("a LAN rule set does not verify as Tailscale or Internet",
+      not firewall.verify({**states["lan"][0], **listing}, "hpx", *states["tailscale"])
+      and not firewall.verify({**states["lan"][0], **listing}, "hpx", *states["true"]))
+# Interfaces that are missing fail closed.
+with patch.object(firewall, "Path") as path:
+    path.return_value.exists.return_value = False
+    try:
+        firewall.egress("tailscale")
+        check("a missing tailscale0 is refused", False)
+    except ValueError:
+        check("a missing tailscale0 is refused", True)
+with patch.object(firewall.firewall, "public_uplink", return_value=("tailscale0", ())):
+    try:
+        firewall.egress("lan")
+        check("a LAN uplink of tailscale0 is refused", False)
+    except ValueError:
+        check("a LAN uplink of tailscale0 is refused", True)
+applied = []
+with patch.object(firewall, "network", side_effect=[CURRENT, CURRENT]), \
+        patch.object(firewall, "egress", side_effect=ValueError("the Tailscale interface is not up")), \
+        patch.object(firewall, "apply", lambda *args: applied.append(args)), \
+        patch.object(firewall, "command", lambda *a, **k: ""):
+    try:
+        firewall.prepare("haven-persona-a", "tailscale", 900, ROUTES)
+        check("prepare stops when the interface is missing", False)
+    except ValueError:
+        filt = [a for a in applied if a[0] == "iptables" and a[1] == "filter"]
+        check("prepare stops, after installing the Off policy first",
+              filt and not any("-o" in " ".join(r) and "RETURN" in r for rules in filt[0][4].values() for r in rules))
+    with patch.object(firewall.firewall, "rules", lambda f, t: {}):
+        check("check reports a missing interface", firewall.check("haven-persona-a", "tailscale", 900, ROUTES) == ["uplink"])
+
+
+
 print("---")
 if failures:
     sys.exit(f"FAILURES: {failures}")

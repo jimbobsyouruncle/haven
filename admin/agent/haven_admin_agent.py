@@ -87,11 +87,11 @@ FILEBROWSER = "/home/filebrowser/filebrowser"
 DECLARATION = re.compile(
     r"PERSONA_ID=([a-z][a-z0-9-]*)\n"
     r"PERSONA_APPS=((?:[a-z][a-z0-9-]*(?:,[a-z][a-z0-9-]*)*)?)"
-    r"(?:\nPERSONA_INTERNET=(true|false))?\n?"
+    r"(?:\nPERSONA_INTERNET=(true|false|lan|tailscale))?\n?"
 )
 IDENTITY = re.compile(
     r"persona=([a-z][a-z0-9-]*) uid=([1-9][0-9][0-9]) gid=[1-9][0-9][0-9]"
-    r" apps=[a-z][a-z0-9,-]*(?: internet=(?:true|false))? data_dir=/\S+"
+    r" apps=[a-z][a-z0-9,-]*(?: internet=(?:true|false|lan|tailscale))? data_dir=/\S+"
 )
 ROUTE_LINE = re.compile(r"([a-z][a-z0-9-]{0,15}) ([a-z][a-z0-9-]{0,62}) \d+ \S+ \d+")
 CONTAINER_LINE = re.compile(r"([a-z0-9][a-z0-9_.-]{0,62})\t([a-z]{1,16})")
@@ -301,8 +301,9 @@ def make_validators(cfg):
         return seen
 
     def internet(value):
-        if not isinstance(value, bool):
-            raise Refused("invalid_field", "internet must be true or false.")
+        # true (Internet), false (Off), or the words "lan" or "tailscale" (#567).
+        if not isinstance(value, bool) and value not in ("lan", "tailscale"):
+            raise Refused("invalid_field", "internet must be true, false, \"lan\" or \"tailscale\".")
         return value
 
     def job_id(value):
@@ -550,14 +551,17 @@ def read_declaration(cfg, persona):
     if not match or match.group(1) != persona:
         raise Refused("unsafe", "The declaration is not in the reviewed format.")
     apps = [a for a in match.group(2).split(",") if a]
-    internet = match.group(3) != "false"
-    return data, stat.S_IMODE(st.st_mode), {"persona": persona, "apps": apps, "internet": internet}
+    word = match.group(3) or "true"
+    # "internet" stays true only for the Internet setting; "network" names the setting.
+    network = {"true": "internet", "false": "off"}.get(word, word)
+    return data, stat.S_IMODE(st.st_mode), {"persona": persona, "apps": apps,
+                                            "internet": word == "true", "network": network}
 
 
 def stage_declaration(cfg, persona, apps, internet, mode):
     """Write a staged declaration beside the live file. Its name never ends in .env."""
     content = (f"PERSONA_ID={persona}\nPERSONA_APPS={','.join(apps)}\n"
-               f"PERSONA_INTERNET={'true' if internet else 'false'}\n").encode()
+               f"PERSONA_INTERNET={internet if internet in ('lan', 'tailscale') else 'true' if internet else 'false'}\n").encode()
     fd, path = tempfile.mkstemp(prefix=f".{persona}.", suffix=".stage", dir=cfg.declarations)
     try:
         if os.geteuid() == 0:
@@ -1624,7 +1628,8 @@ class Agent:
                 apps = []
             else:
                 apps = args["apps"] if op in ("set_apps", "enable_persona") else parsed["apps"]
-            internet = args["internet"] if op == "set_internet" else parsed["internet"]
+            internet = args["internet"] if op == "set_internet" else \
+                (parsed["network"] if parsed["network"] in ("lan", "tailscale") else parsed["internet"])
         stage = stage_declaration(cfg, persona, apps, internet, mode)
         return {
             "steps": [
