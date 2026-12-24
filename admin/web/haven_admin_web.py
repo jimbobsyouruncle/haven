@@ -16,6 +16,7 @@ token matching the console's __Host- cookie, and every field is checked
 against the agent's own rules before anything reaches the agent. The agent
 checks them again. Python standard library only.
 """
+import datetime
 import hmac
 import html
 import http.client
@@ -98,7 +99,29 @@ FORMS = {
     "/encryption-enable": ("enable_persona_encryption", frozenset({"csrf", "typed"})),
     "/encrypt": ("encrypt_persona", frozenset({"csrf", "persona", "confirm", "typed"})),
     "/remove-plaintext": ("remove_persona_plaintext", frozenset({"csrf", "persona", "confirm", "typed"})),
+    # Secret manager (ADR-0014, #571). The pasted value is posted in the body only, typed twice, and
+    # sent to the agent once. The answer is a page that never holds it. There is no reveal.
+    "/secret-set": ("secret_set", frozenset({"csrf", "secret", "value", "again"})),
+    "/secret-rotate": ("secret_rotate", frozenset({"csrf", "persona", "mode", "take_over"})),
+    "/secret-policy": ("secret_policy_set", frozenset({"csrf", "persona", "interval_days", "hour", "limit", "auto"})),
+    "/key-reminder": ("key_reminder_set", frozenset({"csrf", "name", "use", "date"})),
+    "/key-reminder-remove": ("key_reminder_set", frozenset({"csrf", "name"})),
 }
+SECRET_PATHS = ("/secret-set", "/secret-rotate", "/secret-policy", "/key-reminder", "/key-reminder-remove")
+OPENROUTER_KEY = re.compile(r"sk-or-[A-Za-z0-9_-]{16,200}")
+MANAGEMENT_SECRET = "openrouter-management"
+REMINDER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+REMINDER_USE = re.compile(r"[A-Za-z0-9 .,()/-]{1,80}")
+REMINDER_DATE = re.compile(r"20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])")
+# The same rule as the agent: text shaped like a key is never a name or a use.
+KEY_SHAPED = re.compile(r"(?i)\b(sk-|github_pat_|gh[pousr]_|xox[a-z]-|tskey-|akia|bearer|-----begin)|"
+                        r"(?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{20,}")
+POLICY_RANGES = {"interval_days": (7, 365, "Days between rotations"), "hour": (0, 23, "Hour (UTC)"),
+                 "limit": (1, 500, "Monthly limit (USD)")}
+RENEW_STATES = {"expired": ("Expired", "bad"), "renew_now": ("Renew now", "bad"), "renew_soon": ("Renew soon", "warn"),
+                "ok": ("OK", "ok"), "no_date": ("No date set", "warn")}
+RENEW_REASONS = ("rotation failed", "rotation overdue")
+RENEW_LINK = re.compile(r"https://openrouter\.ai/settings/[a-z-]{1,40}")
 # Bulk forms (#478), posted only from the /bulk confirmation page. The persona field repeats; archive
 # also sends one "typed.<persona>" field per persona. No password re-entry (owner decision, #492).
 FORMS["/bulk-disable"] = ("disable_persona", frozenset({"csrf", "persona", "confirm"}))
@@ -162,7 +185,7 @@ DELETE_EFFECT = {
 ENCRYPTION_PATHS = ("/encryption-enable", "/encrypt", "/remove-plaintext")
 ENCRYPTION_OPS = ("enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext")
 # Their jobs have no app links: turn-on has no persona, and remove-plaintext starts nothing.
-NO_APP_LINK_OPS = ("enable_persona_encryption", "remove_persona_plaintext")
+NO_APP_LINK_OPS = ("enable_persona_encryption", "remove_persona_plaintext", "secret_rotate")
 ENABLE_PHRASE = "encrypt new personas"
 ENCRYPTION_ISSUE = "https://github.com/jimbobsyouruncle/haven/issues/389"
 ENCRYPTION_STATES = ("encrypted", "unencrypted", "locked", "inconsistent", "none")
@@ -185,6 +208,12 @@ STEP_LABELS = {
     "marker": "Create the encryption marker",
     "encrypt": "Copy the data into an encrypted directory, check it and swap it in",
     "remove_plaintext": "Check the persona, then delete its plaintext copy",
+    "rotate": "Create, test and install a new key, restart the app, then delete the old key",
+    "create": "Create a key with a monthly limit and install it, then restart the app",
+    "key_create": "Create the persona's key (a failure here does not undo the persona)",
+    "key_disable": "Disable the persona's key at the provider",
+    "key_enable": "Enable the persona's key at the provider",
+    "key_delete": "Delete the persona's key at the provider",
 }
 # The owner-only restore and backup removal steps.
 # Shown wherever an app that needs a model provider meets internet off (#386, #564).
@@ -452,6 +481,53 @@ def build_request(path, fields, catalog, current=None):
         request["archive"] = valid_archive(one(fields, "archive"))
     if path in CREDENTIAL_PATHS:
         request["app"] = "files"
+    if "value" in allowed:
+        # The pasted management key. Typed twice, shape-checked, never echoed, never in a URL.
+        typed = one(fields, "value")
+        if typed != one(fields, "again"):
+            raise FormError("The two entries do not match.")
+        if not OPENROUTER_KEY.fullmatch(typed):
+            raise FormError("That is not an OpenRouter key.")
+        if one(fields, "secret") != MANAGEMENT_SECRET:
+            raise FormError("Unknown secret.")
+        request["secret"], request["value"] = MANAGEMENT_SECRET, typed
+    if "mode" in allowed:
+        mode = one(fields, "mode")
+        if mode not in ("rotate", "create"):
+            raise FormError("Choose rotate or create.")
+        request["mode"] = mode
+        if fields.get("take_over"):
+            if one(fields, "take_over") != "yes":
+                raise FormError("The form could not be read.")
+            request["take_over"] = True
+    for name, (low, high, label) in POLICY_RANGES.items():
+        if name in allowed and fields.get(name) and one(fields, name) != "":
+            text = one(fields, name)
+            if not re.fullmatch(r"[0-9]{1,3}", text) or not low <= int(text) <= high:
+                raise FormError(f"{label}: use a whole number from {low} to {high}.")
+            request[name] = int(text)
+    if "auto" in allowed and fields.get("auto") and one(fields, "auto") != "":
+        if one(fields, "auto") not in ("on", "off"):
+            raise FormError("Automatic rotation must be on or off.")
+        request["auto"] = one(fields, "auto") == "on"
+    if path == "/secret-policy" and set(request) == {"op", "persona"}:
+        raise FormError("Change at least one setting.")
+    if "name" in allowed:
+        name = one(fields, "name")
+        if not REMINDER_NAME.fullmatch(name) or KEY_SHAPED.search(name):
+            raise FormError("Use a lowercase name of up to 32 letters, digits and hyphens. A key is not a name.")
+        request["name"] = name
+    if "use" in allowed:
+        use, date = one(fields, "use"), one(fields, "date")
+        if not REMINDER_USE.fullmatch(use) or KEY_SHAPED.search(use):
+            raise FormError("Describe where the key is used in plain words. A reminder never holds a key.")
+        try:
+            if not REMINDER_DATE.fullmatch(date):
+                raise ValueError
+            datetime.date.fromisoformat(date)
+        except ValueError:
+            raise FormError("Use a real date as YYYY-MM-DD.") from None
+        request["use"], request["date"] = use, date
     if "password" in allowed:
         # Never echo what was typed.
         typed = one(fields, "password")
@@ -969,6 +1045,7 @@ ICONS = {
     "alert": '<path d="M12 3 2.5 20h19z"/><path d="M12 10v4M12 17v.5"/>',
     "trash": '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',
     "lock": '<rect x="5" y="11" width="14" height="9" rx="1"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+    "key": '<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M16 7l3 3M14 9l2 2"/>',
 }
 
 
@@ -1001,6 +1078,7 @@ def sidebar(personas, active, selected):
         + item("create", "/create", "Create persona", "create")
         + item("archives", "/archives", "Archived personas", "archive")
         + item("encryption", "/encryption", "Encryption", "lock")
+        + item("secrets", "/secrets", "Secrets", "key")
         + item("hub", "/hub", "Hub", "shared")
         + item("system", "/system", "System health", "health")
         + "</ul></nav>")
@@ -1556,7 +1634,8 @@ def render_job(domain, job, entry=None, error=None, nav=()):
     persona = job.get("persona") if isinstance(job.get("persona"), str) and PERSONA_NAME.fullmatch(job["persona"]) else None
     tone = {"succeeded": "ok", "running": "warn"}.get(state, "bad")
     steps = [s for s in job.get("steps") or [] if isinstance(s, dict)]
-    failed = next((s for s in steps if s.get("state") == "failed"), None)
+    # A key step that failed after a successful persona change is a note, not a failed job (ADR-0014).
+    failed = next((s for s in steps if s.get("state") == "failed"), None) if state != "succeeded" else None
     parts = [f'<h2>{e(job.get("op"))} {e(persona or "")} {badge(state, tone)}</h2>']
     if failed is not None:
         label = step_label(failed.get("name"))
@@ -1659,10 +1738,15 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         back, label = "/archives", "Back to Archived personas"
     if encryption:
         back, label = "/encryption", "Back to Encryption"
+    if job.get("op") == "secret_rotate":
+        back, label = "/secrets", "Back to Secrets"
     parts.append(f'<p><a href="{e(back)}">{e(label)}</a></p>')
     if encryption:
         return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
                     active="encryption", personas=nav)
+    if job.get("op") == "secret_rotate":
+        return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
+                    active="secrets", personas=nav)
     # A persona's job belongs to that persona's sidebar item while it is listed.
     listed = persona in nav
     return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
@@ -1922,6 +2006,150 @@ def render_status_data(data, csrf):
     return "".join(out)
 
 
+# --------------------------------------------------------------------------
+# Secrets (ADR-0014, #571). Names, states and dates only: no value is ever on a page.
+# --------------------------------------------------------------------------
+
+def day_text(epoch):
+    return time.strftime("%Y-%m-%d", time.gmtime(epoch)) if isinstance(epoch, int) and not isinstance(epoch, bool) \
+        and 0 < epoch < 4102444800 else "-"
+
+
+def renew_rows(items):
+    """Keys to renew: one row per key, every field checked again. A bad row is skipped."""
+    rows = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict) or item.get("state") not in RENEW_STATES:
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not (REMINDER_NAME.fullmatch(name) or re.fullmatch(r"openrouter-persona-[a-z][a-z0-9-]{0,25}", name)):
+            continue
+        label, tone = RENEW_STATES[item["state"]]
+        use = item.get("use") if isinstance(item.get("use"), str) and len(item["use"]) <= 100 else ""
+        days, date = item.get("days"), item.get("date")
+        has_days = isinstance(days, int) and not isinstance(days, bool)
+        left = f"{days} days left" if has_days and days >= 0 else f"{-days} days ago" if has_days else \
+            item["reason"] if item.get("reason") in RENEW_REASONS else ""
+        link = item.get("link") if isinstance(item.get("link"), str) and RENEW_LINK.fullmatch(item["link"]) else None
+        stale = ' <span class="badge warn">date not refreshed for 3 days</span>' if item.get("stale") is True else ""
+        where = (f'<a href="{e(link)}" target="_blank" rel="noopener noreferrer">Make a new key</a>' if link else "")
+        when = date if isinstance(date, str) and REMINDER_DATE.fullmatch(date) else "no date set"
+        detail = "; ".join(part for part in (use, when, left) if part)
+        rows.append(f'<li class="renew"><strong>{e(name)}</strong> {badge(label, tone)}{stale}'
+                    f'<span class="meta">{e(detail)} {where}</span></li>')
+    return rows
+
+
+def render_keys_to_renew(result, heading_id="s-renew"):
+    """The Keys to renew section (Status page and Secrets page). A failed read says so, never shows nothing."""
+    if not isinstance(result, dict) or not isinstance(result.get("keys_to_renew"), list):
+        body = '<p class="hint warn">Key dates are unavailable: the admin agent did not answer.</p>'
+    else:
+        rows = renew_rows(result["keys_to_renew"])
+        body = (f'<ul class="rows">{"".join(rows)}</ul>' if rows else
+                '<p class="empty">No keys are tracked yet. Store the management key or add a tracked key on '
+                '<a href="/secrets">Secrets</a>.</p>')
+    return (f'<section aria-labelledby="{heading_id}"><h2 id="{heading_id}">Keys to renew</h2>{body}'
+            '<p class="hint">Every key Haven does not rotate, soonest first. A failed or overdue automatic '
+            'rotation shows here too. Dates come from you; no date is shown as a warning, never as OK.</p></section>')
+
+
+def secret_row(item, csrf):
+    persona = item.get("persona")
+    name = f"openrouter-persona-{persona}"
+    rotated, nxt = day_text(item.get("rotated")), day_text(item.get("next"))
+    auto = item.get("auto") is True
+    result = item.get("result") if isinstance(item.get("result"), str) and len(item["result"]) <= 60 else "-"
+    state = item.get("state") if item.get("state") in ("active", "disabled", "deleting") else "stored"
+    fields = hidden("csrf", csrf) + hidden("persona", persona)
+    rotate = ""
+    if state == "active":
+        rotate = (f'<form method="post" action="/secret-rotate">{fields}{hidden("mode", "rotate")}'
+                  '<label class="check"><input type="checkbox" name="take_over" value="yes"> Replace a value that was changed '
+                  'outside Haven</label><button type="submit">Rotate now</button></form>')
+    interval, hour = item.get("interval_days"), item.get("hour")
+    limit = item.get("limit")
+    schedule = (f'<form method="post" action="/secret-policy" autocomplete="off">{fields}'
+                f'<label for="d-{e(persona)}">Days between rotations</label>'
+                f'<input id="d-{e(persona)}" name="interval_days" inputmode="numeric" pattern="[0-9]{{1,3}}" placeholder="{e(count(interval))}">'
+                f'<label for="h-{e(persona)}">Hour (UTC)</label>'
+                f'<input id="h-{e(persona)}" name="hour" inputmode="numeric" pattern="[0-9]{{1,2}}" placeholder="{e(count(hour))}">'
+                f'<label for="l-{e(persona)}">Monthly limit (USD), applied at the next rotation</label>'
+                f'<input id="l-{e(persona)}" name="limit" inputmode="numeric" pattern="[0-9]{{1,3}}" placeholder="{e(count(limit))}">'
+                f'<label for="a-{e(persona)}">Automatic rotation</label>'
+                f'<select id="a-{e(persona)}" name="auto"><option value="">Keep ({"on" if auto else "off"})</option>'
+                '<option value="on">On</option><option value="off">Off</option></select>'
+                '<button type="submit">Save schedule</button></form>')
+    return (f'<tr><th scope="row">{e(name)}</th><td data-label="Provider">OpenRouter</td>'
+            f'<td data-label="Where used">{e(persona)}: Hermes</td>'
+            f'<td data-label="Last rotation">{e(rotated)}</td>'
+            f'<td data-label="Next rotation">{e(nxt if auto else "off")}</td>'
+            f'<td data-label="Last result">{e(result)} {badge(state, {"active": "ok", "disabled": "muted"}.get(state, "warn"))}'
+            f'{" " + badge("pending", "warn") if item.get("pending") is True else ""}</td>'
+            f'<td data-label="Actions">{rotate}<details><summary>Schedule</summary>{schedule}</details></td></tr>')
+
+
+def render_secrets(domain, result, csrf, error=None, notice=None, nav=()):
+    banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
+    if notice:
+        banner += f'<p class="callout ok" role="status">{e(notice)}</p>'
+    if not isinstance(result, dict):
+        return page(domain, "Haven admin: secrets", banner + '<p class="banner" role="alert">The admin agent did not answer.</p>',
+                    heading="Secrets", active="secrets", personas=nav)
+    items = [i for i in result.get("secrets") or [] if isinstance(i, dict)]
+    managed = [i for i in items if i.get("kind") == "persona" and isinstance(i.get("persona"), str)
+               and PERSONA_NAME.fullmatch(i["persona"])]
+    management = result.get("management") is True
+    unmanaged = [n for n in result.get("unmanaged") or [] if isinstance(n, str) and PERSONA_NAME.fullmatch(n)]
+    paste = (f'<form method="post" action="/secret-set" class="panel" autocomplete="off">{hidden("csrf", csrf)}'
+             f'{hidden("secret", MANAGEMENT_SECRET)}'
+             f'<p><strong>OpenRouter management key</strong> {badge("stored" if management else "not stored", "ok" if management else "warn")}</p>'
+             '<label for="mk">Paste a management key</label>'
+             '<input id="mk" name="value" type="password" required maxlength="220" autocomplete="new-password" '
+             'autocapitalize="none" spellcheck="false">'
+             '<label for="mk2">Paste it again</label>'
+             '<input id="mk2" name="again" type="password" required maxlength="220" autocomplete="new-password" '
+             'autocapitalize="none" spellcheck="false">'
+             '<p class="hint">It is tested at OpenRouter, then stored encrypted on the Pi. This console cannot show it again: '
+             'there is no reveal. Keep a copy in your password manager. Pasting a new one replaces the old.</p>'
+             '<button type="submit">Test and store</button></form>')
+    table = ("".join(secret_row(i, csrf) for i in managed))
+    keys = (('<table class="personas"><thead><tr><th scope="col">Name</th><th scope="col">Provider</th>'
+             '<th scope="col">Where used</th><th scope="col">Last rotation</th><th scope="col">Next rotation</th>'
+             f'<th scope="col">Last result</th><th scope="col">Actions</th></tr></thead><tbody>{table}</tbody></table>')
+            if managed else '<p class="empty">No persona has a managed key yet.</p>')
+    manage = "".join(
+        f'<li><strong>{e(n)}</strong> has a hand-entered key. '
+        f'<form method="post" action="/secret-rotate">{hidden("csrf", csrf)}{hidden("persona", n)}{hidden("mode", "create")}'
+        f'{hidden("take_over", "yes")}<button type="submit">Manage this key</button></form></li>' for n in unmanaged)
+    manage = ('<section aria-labelledby="s-manage"><h2 id="s-manage">Manage this key</h2>'
+              '<p class="hint">Makes a key Haven owns, with a monthly limit, and replaces the hand-entered one in the persona\'s '
+              'Hermes env file, then restarts only that persona\'s Hermes. Haven cannot delete the old hand-made key: delete it '
+              f'at OpenRouter yourself.</p><ul class="actions">{manage}</ul></section>') if unmanaged else ""
+    reminder = (f'<form method="post" action="/key-reminder" class="panel" autocomplete="off">{hidden("csrf", csrf)}'
+                '<p><strong>Track a key Haven does not hold</strong></p>'
+                '<label for="rn">Name</label><input id="rn" name="name" required maxlength="32" pattern="[a-z][a-z0-9\\-]{0,31}" '
+                'placeholder="tailscale-key">'
+                '<label for="ru">Where it is used</label><input id="ru" name="use" required maxlength="80" placeholder="Tailscale key for the Pi">'
+                '<label for="rd">Renew by (YYYY-MM-DD)</label><input id="rd" name="date" required maxlength="10" '
+                'pattern="20[2-9][0-9]-[01][0-9]-[0-3][0-9]" placeholder="2027-01-31">'
+                '<p class="hint">Only a name, a use and a date. Never paste the key here: text shaped like a key is refused. '
+                'A name of <code>openrouter-management</code> sets that key\'s renew-by date.</p>'
+                '<button type="submit">Save reminder</button></form>')
+    tracked = "".join(
+        f'<li><strong>{e(r["name"])}</strong> <form method="post" action="/key-reminder-remove">{hidden("csrf", csrf)}'
+        f'{hidden("name", r["name"])}<button type="submit">Remove</button></form></li>'
+        for r in (result.get("keys_to_renew") or []) if isinstance(r, dict) and isinstance(r.get("name"), str)
+        and REMINDER_NAME.fullmatch(r["name"]) and r.get("date") is not None)
+    body = (banner + '<section aria-labelledby="s-mgmt"><h2 id="s-mgmt">Management key</h2>' + paste + '</section>'
+            '<section aria-labelledby="s-keys"><h2 id="s-keys">Persona keys</h2>' + keys +
+            '<p class="hint">Rotation restarts the persona\'s Hermes, which ends whatever it is doing. The old key works '
+            'until the new one is tested and in use. No value is ever shown here.</p></section>' + manage
+            + render_keys_to_renew(result) + reminder
+            + (f'<h3>Tracked keys</h3><ul class="actions">{tracked}</ul>' if tracked else ""))
+    return page(domain, "Haven admin: secrets", body, heading="Secrets", active="secrets", personas=nav)
+
+
 def widget(title, href, badge_html, text):
     return (f'<li class="tile"><a href="{e(href)}"><strong>{e(title)}</strong>{badge_html}'
             f'<span class="meta">{e(text)}</span></a></li>')
@@ -1966,7 +2194,7 @@ def deploy_widget(deploy):
     return widget("Last deploy", "/system", badge(state, STATE_TONES[state]), f"commit {(commit or 'unknown')[:12]}")
 
 
-def render_status(domain, widgets, data, reason, csrf, error=None, nav=()):
+def render_status(domain, widgets, data, reason, csrf, error=None, nav=(), secrets_result=None):
     banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
     if data is None:
         body = (f'<section aria-labelledby="s-down"><h2 id="s-down">{e(STATUS_UNAVAILABLE)}</h2>'
@@ -1976,7 +2204,8 @@ def render_status(domain, widgets, data, reason, csrf, error=None, nav=()):
     else:
         body = render_status_data(data, csrf)
     return page(domain, "Haven admin: status",
-                f'{banner}<ul class="tiles widgets" aria-label="At a glance">{"".join(widgets)}</ul>{body}',
+                f'{banner}<ul class="tiles widgets" aria-label="At a glance">{"".join(widgets)}</ul>'
+                f'{render_keys_to_renew(secrets_result)}{body}',
                 heading="Status", active="status", personas=nav)
 
 
@@ -2169,7 +2398,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         its own widget to "unknown"; the sidebar names reuse the same list.
         """
         reads = {}
-        for name in ("list", "deploy_status", "backup_status"):
+        for name in ("list", "deploy_status", "backup_status", "secrets_list"):
             try:
                 result = self.agent({"op": name})
                 reads[name] = result if isinstance(result, dict) else None
@@ -2182,7 +2411,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                    deploy_widget(reads["deploy_status"])]
         data, reason = read_status(self.server.status_target)
         token, csrf_cookie = self.csrf()
-        return self.respond(status, render_status(self.server.domain, widgets, data, reason, token, error, nav),
+        return self.respond(status, render_status(self.server.domain, widgets, data, reason, token, error, nav,
+                                                  reads["secrets_list"]),
                             "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
 
     def diagnostic(self):
@@ -2574,6 +2804,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.encryption_page()
         if parsed.path in ENCRYPTION_PATHS:
             return self.encryption_confirm(parsed.path, parsed.query)
+        if parsed.path == "/secrets":
+            return self.secrets_page()
         if parsed.path == "/credential-set":
             return self.credential_set(parsed.query)
         if parsed.path in CONFIRM:
@@ -2685,11 +2917,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not isinstance(result, dict) or result.get("started") is not True:
                     return self.system(error="The admin agent sent an invalid response.", status=502)
                 return self.system(notice="The backup was started. Its result appears under Latest backup when it finishes.")
+            if path in SECRET_PATHS and path != "/secret-rotate":
+                if not isinstance(result, dict) or not (result.get("stored") is True or result.get("done") is True):
+                    return self.secrets_page(error="The admin agent sent an invalid response.", status=502)
+                notice = {"/secret-set": "The management key was tested and stored. It cannot be shown again.",
+                          "/secret-policy": "The schedule was saved. A new limit applies at the next rotation.",
+                          "/key-reminder": "The reminder was saved.",
+                          "/key-reminder-remove": "The reminder was removed."}[path]
+                return self.secrets_page(notice=notice)
             if path in CREDENTIAL_PATHS:
                 if path == "/credential-set":
                     return self.credential_saved(request["persona"], result)
                 return self.credential(request["persona"], result, path == "/credential-reset")
         except FormError as error:
+            if path in SECRET_PATHS:
+                return self.secrets_page(error=str(error), status=400)
             if path in ENCRYPTION_PATHS:
                 return self.encryption_page(error=str(error), status=400)
             if path == "/backup-run":
@@ -2700,6 +2942,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.create_page(error=str(error), status=400)
             return self.home(error=str(error), status=400)
         except AgentError as failure:
+            if path in SECRET_PATHS:
+                return self.secrets_page(error=str(failure), status=failure.status)
             if path in ENCRYPTION_PATHS:
                 return self.encryption_page(error=str(failure), status=failure.status)
             if path == "/create":
@@ -2711,6 +2955,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.home(requested, error=str(failure), status=failure.status)
         job_id = result.get("job") if isinstance(result, dict) else None
         if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
+            if path in SECRET_PATHS:
+                return self.secrets_page(error="The admin agent sent an invalid response.", status=502)
             if path in ENCRYPTION_PATHS:
                 return self.encryption_page(error="The admin agent sent an invalid response.", status=502)
             if path == "/doctor":
@@ -2721,6 +2967,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.create_page(error="The admin agent sent an invalid response.", status=502)
             return self.home(requested, error="The admin agent sent an invalid response.", status=502)
         return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
+
+    def secrets_page(self, error=None, status=200, notice=None):
+        """GET /secrets: names, states and dates, and the forms. A read; it shows no value."""
+        try:
+            result = self.agent({"op": "secrets_list"})
+            result = result if isinstance(result, dict) else None
+        except AgentError as failure:
+            result, error, status = None, error or str(failure), failure.status
+        token, csrf_cookie = self.csrf()
+        return self.respond(status, render_secrets(self.server.domain, result, token, error, notice, self.nav_names()),
+                            "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
 
     def credential_set(self, query):
         """GET: the form to type FileBrowser's password. Changes nothing."""

@@ -34,7 +34,9 @@ approved by the owner the same day); see
 2026-12-21 so `archive_persona` accepts an enabled persona and disables it first in the same job
 ([#518](https://github.com/jimbobsyouruncle/haven/issues/518), on the owner's request of the same day); see
 [Archiving a running persona](#archiving-a-running-persona). A Secrets page, a Status page
-section and five operations are proposed in [ADR-0014](0014-secret-manager.md) and are not implemented.
+section and five operations are approved in [ADR-0014](0014-secret-manager.md) and are source in
+[#571](https://github.com/jimbobsyouruncle/haven/issues/571); see [Secret manager operations](#secret-manager-operations).
+They are not deployed or verified until the owner check on Jarvis.
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0006](0006-installation-root.md),
 [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294) and the
@@ -860,6 +862,29 @@ The console must not do any of the following:
 
 A universal frontend is still out. The console links to the existing
 `<persona>-<app>.<TLS_DOMAIN>` routes. It does not proxy apps.
+
+
+### Secret manager operations
+
+Five operations from [ADR-0014](0014-secret-manager.md) ([#571](https://github.com/jimbobsyouruncle/haven/issues/571)).
+They use the admin session and the console's exact `Origin` and CSRF checks, and need no re-entry window.
+A pasted secret value is the one input that must reach the root-only tool: it travels in the form body to
+the console, in the agent request, and on a pipe to `scripts/haven-secrets.py`. It is never in a URL, a
+job, an argument, the environment, an audit line, a log or a response, and the console cannot read a stored
+value back.
+
+| Operation | Kind | Fields | What it does |
+| --- | --- | --- | --- |
+| `secrets_list` | read | none | Runs `haven-secrets.py list --json` and rebuilds each row from fixed fields: names, provider, where used, state, last and next rotation, last result, and the Keys to renew section. It also names the Hermes personas whose key Haven does not manage yet. The status service and the public status API get none of it |
+| `secret_set` | secrets | `secret` (`openrouter-management`), `value` (`sk-or-...`) | Passes the value to `set-management openrouter` on standard input. The provider must accept it before it is stored. Returns `{"stored": true}` and nothing else. The audit `args` leave `value` out |
+| `secret_rotate` | write (job) | `persona`, `mode` (`rotate` or `create`), `take_over` | One step, `haven-secrets.py rotate\|create PERSONA [--take-over]`, with the agent's apply lock handed down. `create` with `take_over` is **Manage this key** for a hand-entered key. Refused unless the persona has Hermes and the management key is stored |
+| `secret_policy_set` | secrets | `persona`, any of `interval_days` (7 to 365), `hour` (0 to 23), `limit` (1 to 500), `auto` | Runs `policy`. Whole numbers and a boolean only; out-of-range values are refused. A new limit applies at the next rotation |
+| `key_reminder_set` | secrets | `name`, and `use` with `date` (`YYYY-MM-DD`), or `name` alone to remove | Stores a tracked key's name, use and renew-by date, never a value. Text shaped like a key is refused by the console, the agent and the tool |
+
+**Persona lifecycle.** When the management key is stored, creating a persona with Hermes and the Internet
+adds a final `key_create` step, archive adds `key_disable`, restore adds `key_enable`, and a delete adds
+`key_delete` (for an archive, only when it is the last archive of a persona with no declaration). A key step
+that fails is shown on the job and never fails the persona operation.
 
 ## Consequences and verification
 

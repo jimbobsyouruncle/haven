@@ -186,6 +186,20 @@ esac
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
+# The secret tool (ADR-0014, #571): records its argv, stdin and lock descriptor; `list --json` prints list.json.
+FAKE_SECRETS = """import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+fd = os.environ.get("HAVEN_APPLY_LOCK_FD", "none")
+record = {"argv": sys.argv[1:], "stdin": sys.stdin.read(), "fd": fd, "env": sorted(os.environ),
+          "lock": os.readlink("/proc/self/fd/" + fd) if fd != "none" else None}
+with open(os.path.join(here, "tool.log"), "a") as log:
+    log.write(json.dumps(record) + "\\n")
+rc = os.path.join(here, "rc-" + sys.argv[1])
+if sys.argv[1] == "list" and os.path.exists(os.path.join(here, "list.json")):
+    sys.stdout.write(open(os.path.join(here, "list.json")).read())
+sys.exit(int(open(rc).read()) if os.path.exists(rc) else 0)
+"""
+
 
 class AgentTests(unittest.TestCase):
     def setUp(self):
@@ -234,6 +248,7 @@ class AgentTests(unittest.TestCase):
             lock_path=root / "apply.lock", backup_log=root / "backup.log",
             admin_uid=os.getuid(), admin_gid=os.getgid(), owner_uid=os.getuid(),
             docker=[str(docker)], data_dir=root / "data", journalctl=[str(journalctl)], doctor_lock_path=root / "doctor.lock",
+            secrets_dir=root / "secrets",
         )
         self.cfg.marker = root / "marker"
         self.start_server()
@@ -2773,6 +2788,260 @@ class AgentTests(unittest.TestCase):
 
     def test_encryption_job_timeout_is_long_but_bounded(self):
         self.assertTrue(agent.STEP_TIMEOUT < agent.ENCRYPT_TIMEOUT <= 24 * 3600)
+
+
+    # secret manager (ADR-0014, #571) -----------------------------------------
+
+    CANARY = "sk-or-v1-PASTEDCANARY0123456789abcdef"
+
+    def secret_tool(self, management=True, **listing):
+        path = self.scripts / "haven-secrets.py"
+        path.write_text(FAKE_SECRETS)
+        self.cfg.secrets_dir.mkdir(exist_ok=True)
+        if management:
+            (self.cfg.secrets_dir / "openrouter-management.secret").write_text("x")
+        if listing:
+            (self.scripts / "list.json").write_text(json.dumps(listing))
+
+    def tool_calls(self):
+        log = self.scripts / "tool.log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def test_secret_requests_are_validated_and_never_carry_a_value_out(self):
+        self.secret_tool()
+        bad = [
+            {"op": "secret_set", "secret": "openrouter-management"},
+            {"op": "secret_set", "value": self.CANARY},
+            {"op": "secret_set", "secret": "other", "value": self.CANARY},
+            {"op": "secret_set", "secret": "openrouter-management", "value": "sk-or-short"},
+            {"op": "secret_set", "secret": "openrouter-management", "value": "ghp_" + "a1" * 20},
+            {"op": "secret_set", "secret": "openrouter-management", "value": self.CANARY + "\n; rm"},
+            {"op": "secret_set", "secret": "openrouter-management", "value": 7},
+            {"op": "secret_set", "secret": "openrouter-management", "value": self.CANARY, "path": "/etc"},
+            {"op": "secret_rotate", "persona": "x"}, {"op": "secret_rotate", "persona": "x", "mode": "delete"},
+            {"op": "secret_rotate", "persona": "x", "mode": "rotate", "take_over": "yes"},
+            {"op": "secret_rotate", "persona": "hermes", "mode": "rotate"},
+            {"op": "secret_rotate", "persona": "x", "mode": "rotate", "value": self.CANARY},
+            {"op": "secret_policy_set", "persona": "x"},
+            {"op": "secret_policy_set", "persona": "x", "interval_days": 6}, {"op": "secret_policy_set", "persona": "x", "interval_days": 366},
+            {"op": "secret_policy_set", "persona": "x", "hour": 24}, {"op": "secret_policy_set", "persona": "x", "hour": -1},
+            {"op": "secret_policy_set", "persona": "x", "limit": 0}, {"op": "secret_policy_set", "persona": "x", "limit": 501},
+            {"op": "secret_policy_set", "persona": "x", "limit": True}, {"op": "secret_policy_set", "persona": "x", "limit": "5"},
+            {"op": "secret_policy_set", "persona": "x", "auto": "off"}, {"op": "secret_policy_set", "persona": "x", "provider": "cf"},
+            {"op": "key_reminder_set"}, {"op": "key_reminder_set", "name": "Bad"}, {"op": "key_reminder_set", "name": "k", "use": "u"},
+            {"op": "key_reminder_set", "name": "k", "date": "2027-02-01"},
+            {"op": "key_reminder_set", "name": "k", "use": "u", "date": "2027-02-30"},
+            {"op": "key_reminder_set", "name": "k", "use": "u", "date": "tomorrow"},
+            {"op": "key_reminder_set", "name": "k", "use": self.CANARY, "date": "2027-02-01"},
+            {"op": "key_reminder_set", "name": "k", "use": "token github_pat_11ABCDEFG0123456789_abcdefghij", "date": "2027-02-01"},
+            {"op": "key_reminder_set", "name": "k", "use": "abc123DEF456ghi789JKL012mno", "date": "2027-02-01"},
+            {"op": "key_reminder_set", "name": self.CANARY.lower(), "use": "u", "date": "2027-02-01"},
+            {"op": "key_reminder_set", "name": "k", "use": "semi;colon", "date": "2027-02-01"},
+            {"op": "secrets_list", "persona": "x"},
+        ]
+        for request in bad:
+            with self.subTest(request=request):
+                response = self.call(**request)
+                self.assertFalse(response["ok"], response)
+                self.assertIn(response["error"], ("bad_request", "invalid_field"))
+                self.assertNotIn("CANARY", json.dumps(response))
+        self.assertEqual(self.tool_calls(), [])
+        # An accepted paste: the value reaches the tool on standard input only.
+        response = self.call(op="secret_set", secret="openrouter-management", value=self.CANARY, client="192.0.2.10")
+        self.assertEqual(response, {"ok": True, "result": {"stored": True}})
+        (call,) = self.tool_calls()
+        self.assertEqual((call["argv"], call["stdin"]), (["set-management", "openrouter"], self.CANARY + "\n"))
+        self.assertFalse([name for name in call["env"] if "OPENROUTER" in name or "SECRET" in name or "VALUE" in name])
+        self.assertFalse(any(self.CANARY in value for value in call["argv"] + call["env"]))
+        # A refused paste is reported without the value or the tool's own words.
+        (self.scripts / "rc-set-management").write_text("2")
+        response = self.call(op="secret_set", secret="openrouter-management", value=self.CANARY)
+        self.assertEqual((response["ok"], response["error"]), (False, "failed"))
+        self.assertNotIn("CANARY", json.dumps(response))
+        audit = (self.cfg.audit_log).read_text()
+        self.assertNotIn("CANARY", audit)
+        self.assertNotIn("PASTED", audit)
+        lines = [json.loads(line) for line in audit.splitlines() if "secret_set" in line]
+        self.assertEqual([(l["args"], l["result"]) for l in lines],
+                         [({"secret": "openrouter-management"}, "accepted"), ({"secret": "openrouter-management"}, "ok"),
+                          ({"secret": "openrouter-management"}, "accepted"), ({"secret": "openrouter-management"}, "failed")])
+        # Nothing the agent holds mentions it: not a job, not the job table.
+        self.assertNotIn("CANARY", json.dumps(self.call(op="secrets_list")))
+
+    def test_secret_policy_and_reminder_run_fixed_tool_commands(self):
+        self.secret_tool()
+        response = self.call(op="secret_policy_set", persona="alpha", interval_days=30, hour=4, limit=25, auto=False)
+        self.assertEqual(response, {"ok": True, "result": {"done": True}})
+        self.call(op="secret_policy_set", persona="alpha", auto=True)
+        self.call(op="key_reminder_set", name="tailscale-key", use="Tailscale auth key (Pi)", date="2027-02-01")
+        self.call(op="key_reminder_set", name="tailscale-key")
+        self.assertEqual([c["argv"] for c in self.tool_calls()], [
+            ["policy", "alpha", "--interval-days", "30", "--hour", "4", "--limit", "25", "--auto", "off"],
+            ["policy", "alpha", "--auto", "on"],
+            ["reminder-set", "tailscale-key", "Tailscale auth key (Pi)", "2027-02-01"],
+            ["reminder-remove", "tailscale-key"]])
+        (self.scripts / "rc-policy").write_text("75")
+        self.assertEqual(self.call(op="secret_policy_set", persona="alpha", hour=1)["error"], "busy")
+        (self.scripts / "rc-policy").write_text("1")
+        self.assertEqual(self.call(op="secret_policy_set", persona="alpha", hour=1)["error"], "failed")
+        self.assertEqual([l["result"] for l in self.audit_lines() if l["op"] == "key_reminder_set"], ["accepted", "ok", "accepted", "ok"])
+
+    def test_secrets_list_shows_every_renew_state_from_fixture_dates_and_no_value(self):
+        day = 86400
+        now = 1798000000   # 2026-12-23
+        today = time.strftime("%Y-%m-%d", time.gmtime(now))
+
+        def at(days):
+            return time.strftime("%Y-%m-%d", time.gmtime(now + days * day))
+
+        persona = {"kind": "persona", "persona": "alpha", "state": "active", "limit": 10, "rotated": now - day,
+                   "next": now + 89 * day, "interval_days": 90, "hour": 3, "auto": True, "result": "ok",
+                   "pending": False, "value": self.CANARY, "ident": "SECRETIDENT0123456789"}
+        listing = {
+            "secrets": [{"kind": "management", "persona": None, "state": "stored", "stored": now, "value": self.CANARY},
+                        persona,
+                        dict(persona, persona="beta", result="failed: the app did not come back"),
+                        dict(persona, persona="gamma", next=now - day),
+                        dict(persona, persona="delta", auto=False, next=None)],
+            "reminders": [{"name": "openrouter-management", "use": "Management", "date": at(40), "set": now, "source": "owner"},
+                          {"name": "expired-key", "use": "Old", "date": at(-1), "set": now},
+                          {"name": "seven-days", "use": "Soon", "date": at(7), "set": now},
+                          {"name": "thirty-days", "use": "Later", "date": at(30), "set": now},
+                          {"name": "thirty-one", "use": "Fine", "date": at(31), "set": now},
+                          {"name": "stale-key", "use": "From provider", "date": at(90), "set": now - 4 * day, "source": "provider"},
+                          {"name": "fresh-key", "use": "From provider", "date": at(90), "set": now, "source": "provider"},
+                          {"name": "bad-date", "use": "x", "date": "2027-02-30", "set": now},
+                          {"name": "key-like", "use": "sk-or-v1-0123456789abcdef0123", "date": at(5), "set": now}]}
+        self.secret_tool(**listing)
+        result = agent.read_secrets(self.cfg, now=now)
+        states = {r["name"]: (r["state"], r["days"], r["stale"], r["reason"]) for r in result["keys_to_renew"]}
+        self.assertEqual(states, {
+            "expired-key": ("expired", -1, False, None), "seven-days": ("renew_now", 7, False, None),
+            "thirty-days": ("renew_soon", 30, False, None), "thirty-one": ("ok", 31, False, None),
+            "openrouter-management": ("ok", 40, False, None), "stale-key": ("ok", 90, True, None),
+            "fresh-key": ("ok", 90, False, None),
+            "openrouter-persona-beta": ("renew_now", None, False, "rotation failed"),
+            "openrouter-persona-gamma": ("renew_now", None, False, "rotation overdue")})
+        order = [r["name"] for r in result["keys_to_renew"]]
+        self.assertEqual(order[:3], ["openrouter-persona-beta", "openrouter-persona-gamma", "expired-key"])
+        self.assertEqual(order[3:6], ["seven-days", "thirty-days", "thirty-one"])
+        # No date is shown as a warning state, never OK, and sorts last.
+        (self.scripts / "list.json").write_text(json.dumps({"secrets": listing["secrets"][:1], "reminders": []}))
+        nodate = agent.read_secrets(self.cfg, now=now)["keys_to_renew"]
+        self.assertEqual([(r["name"], r["state"], r["days"]) for r in nodate], [("openrouter-management", "no_date", None)])
+        self.assertEqual(agent.renew_state(today, now), ("renew_now", 0))
+        # Only fixed fields come back: the tool's extra fields, and any value, are dropped.
+        self.assertNotIn("CANARY", json.dumps(result))
+        self.assertNotIn("SECRETIDENT", json.dumps(result))
+        self.assertEqual(sorted(result["secrets"][1]), sorted(["name", "kind", "provider", "persona", "use", "state", "limit",
+                                                               "rotated", "next", "interval_days", "hour", "auto", "result", "pending"]))
+        # Over the socket: a Hermes persona with no managed key is offered "Manage this key".
+        (self.scripts / "list.json").write_text(json.dumps({"secrets": [persona], "reminders": []}))
+        self.declare("alpha", "PERSONA_ID=alpha\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")
+        self.declare("omega", "PERSONA_ID=omega\nPERSONA_APPS=hermes,files\nPERSONA_INTERNET=true\n")
+        self.declare("plain", "PERSONA_ID=plain\nPERSONA_APPS=files\nPERSONA_INTERNET=true\n")
+        response = self.call(op="secrets_list")
+        self.assertEqual(response["result"]["unmanaged"], ["omega"])
+        # An unreadable or malformed tool answer is refused, not guessed at.
+        for text in ("not json", "[]", '{"secrets": 1, "reminders": []}'):
+            (self.scripts / "list.json").write_text(text)
+            self.assertEqual(self.call(op="secrets_list")["error"], "failed")
+        (self.scripts / "rc-list").write_text("2")
+        self.assertEqual(self.call(op="secrets_list")["error"], "failed")
+
+    def test_secret_rotate_is_one_job_that_hands_the_tool_the_apply_lock(self):
+        self.secret_tool()
+        self.declare("alpha", "PERSONA_ID=alpha\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n", mode=0o600)
+        self.declare("nohermes", "PERSONA_ID=nohermes\nPERSONA_APPS=files\nPERSONA_INTERNET=true\n")
+        refused = [({"persona": "alpha", "mode": "rotate"}, "conflict"), ({"persona": "missing", "mode": "create"}, "not_found"),
+                   ({"persona": "nohermes", "mode": "create"}, "conflict")]
+        for request, code in refused:
+            response = self.call(op="secret_rotate", **request)
+            self.assertEqual(response.get("error"), code, (request, response))
+        (self.cfg.secrets_dir / "openrouter-persona-alpha.secret").write_text("x")
+        self.assertEqual(self.call(op="secret_rotate", persona="alpha", mode="create")["error"], "conflict")
+        self.assertEqual(self.tool_calls(), [])
+        job = self.wait_job(self.call(op="secret_rotate", persona="alpha", mode="rotate", client="192.0.2.9")["result"]["job"])
+        self.assertEqual((job["state"], job["persona"], [s["name"] for s in job["steps"]]), ("succeeded", "alpha", ["rotate"]))
+        (call,) = self.tool_calls()
+        self.assertEqual(call["argv"], ["rotate", "alpha"])
+        self.assertEqual(call["lock"], str(self.cfg.lock_path))
+        # Manage this key: a new managed key that replaces the hand-entered one.
+        (self.cfg.secrets_dir / "openrouter-persona-alpha.secret").unlink()
+        job = self.wait_job(self.call(op="secret_rotate", persona="alpha", mode="create", take_over=True)["result"]["job"])
+        self.assertEqual(self.tool_calls()[-1]["argv"], ["create", "alpha", "--take-over"])
+        # A tool failure fails the job and the job page carries only the redacted output.
+        (self.scripts / "rc-create").write_text("3")
+        job = self.wait_job(self.call(op="secret_rotate", persona="alpha", mode="create")["result"]["job"])
+        self.assertEqual(job["state"], "failed")
+        # The job holds no value, and a held lock is refused before anything runs.
+        self.assertNotIn("CANARY", json.dumps(job))
+        lock = agent.try_lock(self.cfg.lock_path)
+        try:
+            before = len(self.tool_calls())
+            self.assertEqual(self.call(op="secret_rotate", persona="alpha", mode="create")["error"], "busy")
+            self.assertEqual(len(self.tool_calls()), before)
+        finally:
+            os.close(lock)
+        # Without a stored management key nothing is planned.
+        (self.cfg.secrets_dir / "openrouter-management.secret").unlink()
+        self.assertEqual(self.call(op="secret_rotate", persona="alpha", mode="create")["error"], "conflict")
+
+    def test_persona_lifecycle_runs_key_steps_that_never_block_the_change(self):
+        self.secret_tool()
+        tool = lambda: [c["argv"] for c in self.tool_calls()]   # noqa: E731
+        # Create with Hermes and the Internet: a key is made last. Without Hermes or the Internet it is not.
+        job = self.wait_job(self.call(op="create_persona", persona="newone", apps=["hermes", "files"], internet=True)["result"]["job"])
+        self.assertEqual(([s["name"] for s in job["steps"]], job["state"], job["message"]),
+                         (["provision", "reconcile", "routes", "key_create"], "succeeded", "Completed."))
+        self.assertEqual(tool(), [["create", "newone"]])
+        for apps, internet in ((["files"], True), (["hermes"], False), (["hermes"], "lan")):
+            name = "no" + "".join(c for c in str(internet).lower() if c.isalpha()) + str(len(apps)) + apps[0][:2]
+            job = self.wait_job(self.call(op="create_persona", persona=name, apps=apps, internet=internet)["result"]["job"])
+            self.assertNotIn("key_create", [s["name"] for s in job["steps"]])
+        self.assertEqual(len(tool()), 1)
+        # A provider failure is reported on the step, and the persona is still created.
+        (self.scripts / "rc-create").write_text("2")
+        job = self.wait_job(self.call(op="create_persona", persona="failkey", apps=["hermes"], internet=True)["result"]["job"])
+        self.assertEqual((job["state"], [s["state"] for s in job["steps"]]), ("succeeded", ["succeeded"] * 3 + ["failed"]))
+        self.assertIn("a key step failed", job["message"])
+        self.assertTrue((self.decl / "failkey.env").exists())
+        (self.scripts / "rc-create").unlink()
+        # Archive disables the key, restore enables it, a persona delete removes it. Only managed keys.
+        for persona in ("newone", "failkey"):
+            (self.cfg.secrets_dir / f"openrouter-persona-{persona}.secret").write_text("x")
+        self.declare("plainone", "PERSONA_ID=plainone\nPERSONA_APPS=\nPERSONA_INTERNET=false\n", mode=0o600)
+        self.declare("newone", "PERSONA_ID=newone\nPERSONA_APPS=\nPERSONA_INTERNET=false\n", mode=0o600)
+        mark = len(tool())
+        self.wait_job(self.call(op="archive_persona", persona="plainone", confirm="plainone")["result"]["job"])
+        self.assertEqual(tool()[mark:], [])
+        job = self.wait_job(self.call(op="archive_persona", persona="newone", confirm="newone")["result"]["job"])
+        self.assertEqual(([s["name"] for s in job["steps"]], tool()[mark:]), (["archive", "key_disable"], [["disable", "newone"]]))
+        (self.decl / "newone.env").unlink()
+        (self.scripts / "list.out").write_text("")
+        self.make_archive("newone-20261219T120000Z")
+        job = self.wait_job(self.call(op="restore_persona", archive="newone-20261219T120000Z")["result"]["job"])
+        self.assertEqual((job["state"], tool()[mark + 1:]), ("succeeded", [["enable", "newone"]]))
+        self.declare("failkey", "PERSONA_ID=failkey\nPERSONA_APPS=\nPERSONA_INTERNET=false\n", mode=0o600)
+        (self.scripts / "rc-delete").write_text("2")
+        job = self.wait_job(self.call(op="delete_persona", persona="failkey", confirm="failkey")["result"]["job"])
+        self.assertEqual((job["state"], [s["name"] for s in job["steps"]]), ("succeeded", ["delete", "key_delete"]))
+        self.assertIn("a key step failed", job["message"])
+        self.assertEqual(tool()[-1], ["delete", "failkey"])
+        # Deleting an archive removes the key only for the last archive of a persona that is gone.
+        self.make_archive("gone-20261219T120000Z")
+        self.make_archive("gone-20261220T120000Z")
+        (self.cfg.secrets_dir / "openrouter-persona-gone.secret").write_text("x")
+        before = len(tool())
+        self.wait_job(self.call(op="delete_persona", archive="gone-20261219T120000Z", confirm_archive="gone-20261219T120000Z")["result"]["job"])
+        self.assertEqual(len(tool()), before)
+        (self.root / "data/persona-archive/gone-20261219T120000Z").rmdir()   # the fake script removes nothing
+        self.wait_job(self.call(op="delete_persona", archive="gone-20261220T120000Z", confirm_archive="gone-20261220T120000Z")["result"]["job"])
+        self.assertEqual(tool()[before:], [["delete", "gone"]])
+        # Without a stored management key none of these plans gains a key step.
+        (self.cfg.secrets_dir / "openrouter-management.secret").unlink()
+        job = self.wait_job(self.call(op="create_persona", persona="nomgmt", apps=["hermes"], internet=True)["result"]["job"])
+        self.assertNotIn("key_create", [s["name"] for s in job["steps"]])
 
 
 class MappedPeerTests(unittest.TestCase):

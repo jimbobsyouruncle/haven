@@ -66,6 +66,24 @@ RESERVED_PERSONAS = frozenset({"backup", "deploy", "hermes", "ollama", "webui", 
 APP_NAME = re.compile(r"[a-z][a-z0-9-]{0,15}")
 RESERVED_APPS = frozenset({"persona", "projects"})
 JOB_ID = re.compile(r"[0-9a-f]{32}")
+# ADR-0014 secret manager (#571). The console never holds a stored value: these shapes are the only
+# text that crosses the socket, and a pasted value is passed to the tool on standard input only.
+OPENROUTER_KEY = re.compile(r"sk-or-[A-Za-z0-9_-]{16,200}")
+MANAGEMENT_SECRET = "openrouter-management"
+REMINDER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+REMINDER_USE = re.compile(r"[A-Za-z0-9 .,()/-]{1,80}")
+REMINDER_DATE = re.compile(r"(20[2-9][0-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])")
+# Text shaped like a key: a known prefix or a long mixed token. The tool applies the same rule again.
+KEY_SHAPED = re.compile(r"(?i)\b(sk-|github_pat_|gh[pousr]_|xox[a-z]-|tskey-|akia|bearer|-----begin)|"
+                        r"(?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{20,}")
+SECRETS_TIMEOUT = 120
+KEY_STEPS = {"key_create": "create", "key_disable": "disable", "key_enable": "enable", "key_delete": "delete"}
+# A key step that fails never fails the persona change (ADR-0014): the job is reported as completed.
+SOFT_STEPS = frozenset(KEY_STEPS)
+LOCK_STEPS = SOFT_STEPS | {"rotate", "create"}
+STALE_SECONDS = 3 * 86400
+RENEW_LINKS = {MANAGEMENT_SECRET: "https://openrouter.ai/settings/management-keys"}
+INT_FIELDS = {"interval_days": (7, 365), "hour": (0, 23), "limit": (1, 500)}
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 # Archive directory names, as persona-archive.sh creates them (#445): <persona>-<UTC time>.
 ARCHIVE_NAME = re.compile(r"([a-z][a-z0-9-]{0,25})-([0-9]{8})T([0-9]{6})Z")
@@ -169,6 +187,8 @@ class Config:
         # HAVEN_LOG_DIR/deploy holds <sha>.log, the deploy unit's run logs (deploy_log, #429).
         deploy_log_dir = more.pop("deploy_log_dir", None)
         self.deploy_log_dir = Path(deploy_log_dir) if deploy_log_dir else None
+        # The secret store (ADR-0014, #571). Only file names are looked at here, never contents.
+        self.secrets_dir = Path(more.pop("secrets_dir", None) or "/etc/haven/secrets")
         # Removal from backups (#508): the unit's state directory, the group it reads the request as, and
         # the longest the agent waits for it. Tests inject their own.
         forget_dir = more.pop("forget_dir", None)
@@ -366,7 +386,52 @@ def make_validators(cfg):
         # The archive name the owner typed. parse_request also requires it to equal archive.
         return archive(value)
 
-    return {"sha": sha, "phrase": phrase, "password": password, "confirm_archive": confirm_archive, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
+    def secret(value):
+        if value != MANAGEMENT_SECRET:
+            raise Refused("invalid_field", "Unknown secret.")
+        return value
+
+    def secret_value(value):
+        # Never echoes the value. A pasted value is checked for shape here and again by the tool.
+        if not isinstance(value, str) or not OPENROUTER_KEY.fullmatch(value):
+            raise Refused("invalid_field", "That is not an OpenRouter key.")
+        return value
+
+    def mode(value):
+        if value not in ("rotate", "create"):
+            raise Refused("invalid_field", "mode must be rotate or create.")
+        return value
+
+    def bounded(low, high):
+        def validate(value):
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                raise Refused("invalid_field", f"Use a whole number from {low} to {high}.")
+            return value
+        return validate
+
+    def reminder_name(value):
+        if not isinstance(value, str) or not REMINDER_NAME.fullmatch(value) or KEY_SHAPED.search(value):
+            raise Refused("invalid_field", "Use a lowercase name of up to 32 letters, digits and hyphens. A key is not a name.")
+        return value
+
+    def reminder_use(value):
+        if not isinstance(value, str) or not REMINDER_USE.fullmatch(value) or KEY_SHAPED.search(value):
+            raise Refused("invalid_field", "Describe where the key is used in plain words. A reminder never holds a key.")
+        return value
+
+    def reminder_date(value):
+        if not isinstance(value, str) or not REMINDER_DATE.fullmatch(value):
+            raise Refused("invalid_field", "Use a date as YYYY-MM-DD.")
+        try:
+            datetime.date.fromisoformat(value)
+        except ValueError:
+            raise Refused("invalid_field", "Use a real date as YYYY-MM-DD.") from None
+        return value
+
+    return {"secret": secret, "value": secret_value, "mode": mode, "take_over": flag, "auto": flag,
+            "interval_days": bounded(*INT_FIELDS["interval_days"]), "hour": bounded(*INT_FIELDS["hour"]),
+            "limit": bounded(*INT_FIELDS["limit"]), "name": reminder_name, "use": reminder_use,
+            "date": reminder_date, "sha": sha, "phrase": phrase, "password": password, "confirm_archive": confirm_archive, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
             "app": credential_app, "archive": archive, "personas": bulk(valid_persona), "confirms": bulk(confirm),
             "archives": bulk(archive), "confirm_archives": bulk(confirm_archive), "remove_from_backups": flag}
 
@@ -430,6 +495,15 @@ OPERATIONS = {
     # The owner types the password; the agent sets it as reset does and returns no value.
     "app_credential_set": ("secret", frozenset({"persona", "app", "password"}),
                            frozenset({"persona", "app", "password"})),
+    # ADR-0014 secret manager (#571). secrets_list returns names, states and dates, never a value.
+    # secret_set takes a pasted value that goes to the tool on standard input only. secret_rotate
+    # is a job. secret_policy_set and key_reminder_set change settings within fixed bounds.
+    "secrets_list": ("read", frozenset(), frozenset()),
+    "secret_set": ("secrets", frozenset({"secret", "value"}), frozenset({"secret", "value"})),
+    "secret_rotate": ("write", frozenset({"persona", "mode", "take_over"}), frozenset({"persona", "mode"})),
+    "secret_policy_set": ("secrets", frozenset({"persona", "interval_days", "hour", "limit", "auto"}),
+                          frozenset({"persona"})),
+    "key_reminder_set": ("secrets", frozenset({"name", "use", "date"}), frozenset({"name"})),
 }
 # ADR-0009 "Bulk disable and archive" (#478): these two ops take either one `persona` (with `confirm`
 # for archive) or `personas` (with `confirms`), never both. The batch runs as one job.
@@ -449,7 +523,7 @@ META_FIELDS = frozenset({"op", "client", "reauth_until"})
 # operation cannot gain a window requirement silently.
 FRESH_OPS = frozenset()
 # Request fields that hold a secret: validated, used, and never put in the audit record.
-SECRET_FIELDS = frozenset({"password"})
+SECRET_FIELDS = frozenset({"password", "value"})
 
 
 def parse_request(cfg, raw):
@@ -491,6 +565,10 @@ def parse_request(cfg, raw):
             raise Refused("bad_request", "Missing field.")
     if op == "delete_persona" and fields - {"remove_from_backups"} not in DELETE_FORMS:
         raise Refused("bad_request", "Give one persona, one archive or a list of either, each with its typed name.")
+    if op == "secret_policy_set" and len(fields) < 2:
+        raise Refused("bad_request", "Give at least one setting to change.")
+    if op == "key_reminder_set" and fields - {"name"} not in (set(), {"use", "date"}):
+        raise Refused("bad_request", "Give a use and a date, or only the name to remove the reminder.")
     if op == "restore_persona" and fields not in RESTORE_FORMS:
         raise Refused("bad_request", "Give one archive or a list of archives.")
     client = request.get("client")
@@ -581,9 +659,12 @@ def stage_declaration(cfg, persona, apps, internet, mode):
 # Script execution
 # --------------------------------------------------------------------------
 
-def run(cfg, argv, stdin_path=None, timeout=STEP_TIMEOUT, env=None, pass_fds=()):
-    """Run a fixed argv, never through a shell. Return (rc, raw output)."""
-    stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
+def run(cfg, argv, stdin_path=None, timeout=STEP_TIMEOUT, env=None, pass_fds=(), stdin_data=None):
+    """Run a fixed argv, never through a shell. Return (rc, raw output).
+
+    stdin_data is written to a pipe, never to a file or an argument (a pasted secret, #571).
+    """
+    stdin = open(stdin_path, "rb") if stdin_path else subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL
     try:
         proc = subprocess.Popen(
             argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -591,7 +672,7 @@ def run(cfg, argv, stdin_path=None, timeout=STEP_TIMEOUT, env=None, pass_fds=())
             pass_fds=pass_fds,
         )
         try:
-            out, _ = proc.communicate(timeout=timeout)
+            out, _ = proc.communicate(input=stdin_data, timeout=timeout)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
             out, _ = proc.communicate()
@@ -1302,6 +1383,110 @@ class Jobs:
         return None
 
 
+# --------------------------------------------------------------------------
+# Secret manager (ADR-0014, #571)
+# --------------------------------------------------------------------------
+
+def tool_argv(cfg, *args):
+    """The one fixed command for the root-only secret tool. Arguments are validated words and numbers."""
+    return ["python3", "-IB", str(cfg.scripts / "haven-secrets.py"), *args]
+
+
+def store_has(cfg, name):
+    """True if a stored secret of that name exists. Looks at a file name only, never its content."""
+    try:
+        return stat.S_ISREG(os.lstat(cfg.secrets_dir / f"{name}.secret").st_mode)
+    except OSError:
+        return False
+
+
+def key_step(cfg, step, persona):
+    return (step, tool_argv(cfg, KEY_STEPS[step], persona), False)
+
+
+def whole(value, low=0):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= low else None
+
+
+def renew_state(date, now):
+    """(state, days left) for a renew-by date as YYYY-MM-DD, relative to `now` in UTC. No date is never OK."""
+    if date is None:
+        return "no_date", None
+    days = (datetime.date.fromisoformat(date) - datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date()).days
+    if days < 0:
+        return "expired", days
+    if days <= 7:
+        return "renew_now", days
+    return ("renew_soon" if days <= 30 else "ok"), days
+
+
+def read_secrets(cfg, now=None):
+    """The tool's JSON listing, rebuilt field by field, with the Keys to renew section. Never a value."""
+    now = time.time() if now is None else now
+    rc, out = run(cfg, tool_argv(cfg, "list", "--json"), timeout=READ_TIMEOUT)
+    try:
+        data = json.loads(out.decode("utf-8")) if rc == 0 and len(out) <= 256 * 1024 else None
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("secrets"), list) or not isinstance(data.get("reminders"), list):
+        raise Refused("failed", "The secret list could not be read.")
+    dates = {}
+    tracked = []
+    for item in data["reminders"][:200]:
+        name, use, date = (item.get(k) if isinstance(item, dict) else None for k in ("name", "use", "date"))
+        if not (isinstance(name, str) and REMINDER_NAME.fullmatch(name) and isinstance(use, str)
+                and REMINDER_USE.fullmatch(use) and isinstance(date, str) and REMINDER_DATE.fullmatch(date)
+                and not KEY_SHAPED.search(use)):
+            continue
+        try:
+            datetime.date.fromisoformat(date)
+        except ValueError:
+            continue
+        source = "provider" if item.get("source") == "provider" else "owner"
+        refreshed = whole(item.get("refreshed")) or whole(item.get("set")) or 0
+        stale = source == "provider" and now - refreshed > STALE_SECONDS
+        dates[name] = (date, stale)
+        tracked.append({"name": name, "use": use, "date": date, "stale": stale})
+    secrets_out, renew = [], []
+    managed = set()
+    for item in data["secrets"][:200]:
+        if not isinstance(item, dict) or item.get("kind") not in ("management", "persona"):
+            continue
+        persona = item.get("persona")
+        if item["kind"] == "persona" and not (isinstance(persona, str) and PERSONA_NAME.fullmatch(persona)):
+            continue
+        name = MANAGEMENT_SECRET if item["kind"] == "management" else f"openrouter-persona-{persona}"
+        result = item.get("result") if isinstance(item.get("result"), str) and len(item["result"]) <= 60 else None
+        row = {"name": name, "kind": item["kind"], "provider": "OpenRouter", "persona": persona,
+               "use": "Creates each persona's key" if persona is None else f"{persona}: Hermes (OPENROUTER_API_KEY)",
+               "state": item.get("state") if item.get("state") in ("active", "disabled", "deleting", "stored") else "stored",
+               "limit": whole(item.get("limit")), "rotated": whole(item.get("rotated")), "next": whole(item.get("next")),
+               "interval_days": whole(item.get("interval_days")), "hour": whole(item.get("hour")),
+               "auto": item.get("auto") is not False, "result": result, "pending": item.get("pending") is True}
+        secrets_out.append(row)
+        if persona is not None:
+            managed.add(persona)
+            failed = bool(result) and result.startswith(("failed", "stopped"))
+            overdue = row["auto"] and row["next"] is not None and row["next"] < now and row["state"] == "active"
+            if failed or overdue:
+                renew.append({"name": name, "use": row["use"], "date": None, "state": "renew_now", "days": None,
+                              "stale": False, "reason": "rotation failed" if failed else "rotation overdue",
+                              "link": None})
+    if any(r["kind"] == "management" for r in secrets_out):
+        date, stale = dates.pop(MANAGEMENT_SECRET, (None, False))
+        state, days = renew_state(date, now)
+        renew.append({"name": MANAGEMENT_SECRET, "use": "OpenRouter management key", "date": date, "state": state,
+                      "days": days, "stale": stale, "reason": None, "link": RENEW_LINKS[MANAGEMENT_SECRET]})
+    for item in tracked:
+        if item["name"] in dates:
+            state, days = renew_state(item["date"], now)
+            renew.append(dict(item, state=state, days=days, reason=None, link=RENEW_LINKS.get(item["name"])))
+    # Soonest first: a failed rotation or an expired key leads, then by days left, and no date last.
+    renew.sort(key=lambda r: (r["days"] if r["days"] is not None else (10 ** 6 if r["state"] == "no_date" else -10 ** 6), r["name"]))
+    return {"management": any(r["kind"] == "management" for r in secrets_out), "secrets": secrets_out,
+            "keys_to_renew": renew, "unmanaged": []}
+
+
 def delete_personas(plan, default):
     """The personas a delete plan names, once each, in order: a persona's own name, or an archive's persona."""
     names = []
@@ -1356,6 +1541,11 @@ class Agent:
                     record["result"] = "accepted"
                     self.audit(record)
                     response = {"ok": True, "result": self.credential(op, args)}
+                elif kind == "secrets":
+                    # Fail closed, as for credentials. A pasted value is never in the record.
+                    record["result"] = "accepted"
+                    self.audit(record)
+                    response = {"ok": True, "result": self.secrets_write(op, args)}
                 elif kind == "backup":
                     # start_backup audits the accepted request before the unit is started.
                     return self.start_backup(record)
@@ -1401,12 +1591,59 @@ class Agent:
             return deploy_log(self.cfg, args["sha"])
         if op == "encryption_status":
             return encryption_status(self.cfg)
+        if op == "secrets_list":
+            return self.secrets_list()
         if op == "job":
             job = self.jobs.get(args["id"])
             if job is None:
                 raise Refused("not_found", "Unknown job id.")
             return job
         raise Refused("unknown_op", "Unknown operation.")
+
+    def secrets_list(self):
+        """Secrets and Keys to renew, plus the Hermes personas whose key Haven does not manage yet."""
+        result = read_secrets(self.cfg)
+        managed = {row["persona"] for row in result["secrets"] if row["persona"]}
+        names = sorted(entry[:-4] for entry in os.listdir(declarations_dir(self.cfg)) if entry.endswith(".env"))
+        for name in names:
+            if PERSONA_NAME.fullmatch(name) and name not in RESERVED_PERSONAS and name not in managed:
+                try:
+                    found = read_declaration(self.cfg, name)
+                except Refused:
+                    continue
+                if found and "hermes" in found[2]["apps"]:
+                    result["unmanaged"].append(name)
+        return result
+
+    def secrets_write(self, op, args):
+        """Run the fixed tool command for a settings change or a pasted value. Returns no value, ever."""
+        cfg = self.cfg
+        if op == "secret_set":
+            # The value travels on a pipe to the tool. It is not in argv, the environment, a file or a job.
+            rc, _ = run(cfg, tool_argv(cfg, "set-management", "openrouter"), timeout=SECRETS_TIMEOUT,
+                        stdin_data=args["value"].encode("ascii") + b"\n")
+            if rc == 0:
+                return {"stored": True}
+            raise Refused("failed", "OpenRouter did not accept that key. Nothing was stored." if rc == 2 else
+                          "The key could not be stored.")
+        if op == "secret_policy_set":
+            persona = args["persona"]
+            argv = tool_argv(cfg, "policy", persona)
+            for field, flag in (("interval_days", "--interval-days"), ("hour", "--hour"), ("limit", "--limit")):
+                if field in args:
+                    argv += [flag, str(args[field])]
+            if "auto" in args:
+                argv += ["--auto", "on" if args["auto"] else "off"]
+        else:
+            name = args["name"]
+            argv = tool_argv(cfg, "reminder-set", name, args["use"], args["date"]) if "use" in args else \
+                tool_argv(cfg, "reminder-remove", name)
+        rc, _ = run(cfg, argv, timeout=SECRETS_TIMEOUT)
+        if rc == 75:
+            raise Refused("busy", "A persona change is running. Try again later.")
+        if rc != 0:
+            raise Refused("failed", "The change was refused. Nothing was changed.")
+        return {"done": True}
 
     def credential(self, op, args):
         """Reveal or reset FileBrowser's admin password. The value is only returned, never stored here."""
@@ -1594,6 +1831,8 @@ class Agent:
             return {"steps": [("routes", routes, False)], "stage": None, "live": None}
         if op == "restore_persona":
             return self.plan_restore(args["archive"])
+        if op == "secret_rotate":
+            return self.plan_secret_rotate(args)
         if op in ENCRYPTION_WRITES:
             return self.plan_encryption(op, args)
         current = read_declaration(cfg, persona)
@@ -1602,12 +1841,14 @@ class Agent:
                 raise Refused("not_found", "No declaration for that persona.")
             # Fixed argv: the script, then the validated name. No other input.
             archive = ("archive", [str(cfg.scripts / "persona-archive.sh"), persona], False)
+            # The key is disabled once the data is archived (ADR-0014). A provider failure never blocks it.
+            keys = [key_step(cfg, "key_disable", persona)] if store_has(cfg, f"openrouter-persona-{persona}") else []
             if not current[2]["apps"]:
-                return {"steps": [archive], "stage": None, "live": None}
+                return {"steps": [archive] + keys, "stage": None, "live": None}
             # An enabled persona is disabled first in the same job (#518, as delete_persona does). If any
             # disable step fails, the archive step never runs and the persona is left as it was.
             group = self.plan("disable_persona", {"persona": persona})
-            return dict(group, steps=group["steps"] + [archive])
+            return dict(group, steps=group["steps"] + [archive] + keys)
         if op == "create_persona":
             if current is not None:
                 raise Refused("exists", "That persona already has a declaration.")
@@ -1631,12 +1872,17 @@ class Agent:
             internet = args["internet"] if op == "set_internet" else \
                 (parsed["network"] if parsed["network"] in ("lan", "tailscale") else parsed["internet"])
         stage = stage_declaration(cfg, persona, apps, internet, mode)
+        steps = [
+            ("provision", [str(cfg.scripts / "provision-persona.sh"), "--declaration"], True),
+            ("reconcile", [str(cfg.scripts / "persona-hermes.sh"), "reconcile"], True),
+            ("routes", routes, False),
+        ]
+        if op == "create_persona" and internet is True and "hermes" in apps and store_has(cfg, MANAGEMENT_SECRET):
+            # Hermes gets its own key with a monthly limit. If the provider is unreachable the persona
+            # still exists and the Secrets page shows the key as missing (ADR-0014).
+            steps.append(key_step(cfg, "key_create", persona))
         return {
-            "steps": [
-                ("provision", [str(cfg.scripts / "provision-persona.sh"), "--declaration"], True),
-                ("reconcile", [str(cfg.scripts / "persona-hermes.sh"), "reconcile"], True),
-                ("routes", routes, False),
-            ],
+            "steps": steps,
             "stage": stage,
             "live": declarations_dir(cfg, persona),
         }
@@ -1660,17 +1906,25 @@ class Agent:
                 raise Refused("not_found", "No such archive.") from None
             if not stat.S_ISDIR(st.st_mode):
                 raise Refused("not_found", "No such archive.")
-            return {"steps": [("delete", [script, "--archive", archive], False)], "stage": None,
-                    "live": None, "persona": ARCHIVE_NAME.fullmatch(archive).group(1), "timeout": DELETE_TIMEOUT}
+            owner = ARCHIVE_NAME.fullmatch(archive).group(1)
+            # The key goes with the last archive of a persona that no longer exists, never while it could return.
+            others = [name for name in os.listdir(cfg.data_dir / "persona-archive")
+                      if name != archive and ARCHIVE_NAME.fullmatch(name) and ARCHIVE_NAME.fullmatch(name).group(1) == owner]
+            keys = [key_step(cfg, "key_delete", owner)] if (
+                not others and read_declaration(cfg, owner) is None
+                and store_has(cfg, f"openrouter-persona-{owner}")) else []
+            return {"steps": [("delete", [script, "--archive", archive], False)] + keys, "stage": None,
+                    "live": None, "persona": owner, "timeout": DELETE_TIMEOUT}
         persona = args["persona"]
         current = read_declaration(cfg, persona)
         if current is None:
             raise Refused("not_found", "No declaration for that persona.")
         delete = ("delete", [script, "--persona", persona], False)
+        keys = [key_step(cfg, "key_delete", persona)] if store_has(cfg, f"openrouter-persona-{persona}") else []
         if not current[2]["apps"]:
-            return {"steps": [delete], "stage": None, "live": None, "timeout": DELETE_TIMEOUT}
+            return {"steps": [delete] + keys, "stage": None, "live": None, "timeout": DELETE_TIMEOUT}
         group = self.plan("disable_persona", {"persona": persona})
-        return dict(group, steps=group["steps"] + [delete], timeout=DELETE_TIMEOUT)
+        return dict(group, steps=group["steps"] + [delete] + keys, timeout=DELETE_TIMEOUT)
 
     def plan_bulk(self, op, personas):
         """Plan a batch (#478): the single-persona plan for each name, one group each, run in order.
@@ -1756,6 +2010,24 @@ class Agent:
         return {"steps": [("remove_plaintext", [script, persona, "--remove-plaintext"], False)],
                 "stage": None, "live": None, "timeout": ENCRYPT_TIMEOUT, "inherit_lock": True}
 
+    def plan_secret_rotate(self, args):
+        """Plan one rotation, or the creation of a managed key (with take_over: Manage this key)."""
+        cfg, persona, mode = self.cfg, args["persona"], args["mode"]
+        found = read_declaration(cfg, persona)
+        if found is None:
+            raise Refused("not_found", "No declaration for that persona.")
+        if "hermes" not in found[2]["apps"]:
+            raise Refused("conflict", "The persona must have Hermes enabled.")
+        if not store_has(cfg, MANAGEMENT_SECRET):
+            raise Refused("conflict", "Store the OpenRouter management key first.")
+        if mode == "rotate" and not store_has(cfg, f"openrouter-persona-{persona}"):
+            raise Refused("conflict", "That persona has no managed key yet. Create one.")
+        if mode == "create" and store_has(cfg, f"openrouter-persona-{persona}"):
+            raise Refused("conflict", "That persona already has a managed key. Rotate it.")
+        argv = tool_argv(cfg, mode, persona) + (["--take-over"] if args.get("take_over") else [])
+        # The tool verifies and uses this agent's apply lock, and restarts only that persona's app.
+        return {"steps": [(mode, argv, False)], "stage": None, "live": None}
+
     def plan_restore(self, archive):
         """Refuse an unknown archive or a persona name in use, then plan the one restore step."""
         cfg = self.cfg
@@ -1771,7 +2043,8 @@ class Agent:
         if read_declaration(cfg, persona) is not None:
             raise Refused("conflict", "A persona with that name already exists. Archive or rename it first.")
         # Fixed argv: the script, then the validated archive name. No other input.
-        return {"steps": [("restore", [str(cfg.scripts / "persona-restore.sh"), archive], False)],
+        keys = [key_step(cfg, "key_enable", persona)] if store_has(cfg, f"openrouter-persona-{persona}") else []
+        return {"steps": [("restore", [str(cfg.scripts / "persona-restore.sh"), archive], False)] + keys,
                 "stage": None, "live": None, "persona": persona}
 
     def run_group(self, job, group, offset, lock, bulk):
@@ -1793,14 +2066,18 @@ class Agent:
                         os.close(directory)
                 self.jobs.set(job["steps"][step], state="running")
                 extra = {}
-                if group.get("inherit_lock"):
+                soft = name in SOFT_STEPS
+                if group.get("inherit_lock") or name in LOCK_STEPS:
                     # persona-encrypt.sh takes the apply lock itself: hand it this one, which it verifies.
                     extra = {"env": {"PATH": CLEAN_PATH, "LC_ALL": "C", "HAVEN_APPLY_LOCK_FD": str(lock)},
                              "pass_fds": (lock,)}
                 rc, out = run(self.cfg, argv, stdin_path=stage if from_stage else None,
                               timeout=group.get("timeout", STEP_TIMEOUT), **extra)
                 self.jobs.set(job["steps"][step], state="succeeded" if rc == 0 else "failed", output=redact(out))
-                if rc != 0:
+                if rc != 0 and soft:
+                    # A provider failure never blocks a persona operation: it is reported and the job goes on.
+                    self.jobs.set(job, key_note=True)
+                elif rc != 0:
                     failed = True
                     break
         except Exception:
@@ -1836,7 +2113,8 @@ class Agent:
         replaced = any(r for _, r in outcomes)
         stage = None if bulk else plan["stage"]
         if not failed:
-            message = "Completed."
+            message = "Completed, but a key step failed. The persona change was made. See Secrets." \
+                if job.get("key_note") else "Completed."
         elif bulk:
             ok = sum(1 for f, _ in outcomes if not f)
             noun = "archives" if "archive" in groups[0] else "personas"

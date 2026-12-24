@@ -8,7 +8,9 @@ instead of adding a vault product or a key broker. The same day the owner chose 
 Cloudflare as the providers Haven manages, with their management keys on the Pi, and asked for a Status
 page section on manual keys nearing expiry. **Implementation:** part 1 (store, tool, OpenRouter provider,
 launcher restart and rotation with rollback) is source in that pull request. It is not deployed or
-verified until the owner check on Jarvis. Parts 2 to 4 (agent operations, console, timer, doctor,
+verified until the owner check on Jarvis. Part 2 (the five agent operations, the Secrets page, the persona lifecycle hooks, the Keys to renew
+section and Manage this key) is source in the [#571](https://github.com/jimbobsyouruncle/haven/issues/571)
+pull request and is not deployed or verified until its owner check on Jarvis. Parts 3 and 4 (timer, doctor,
 pasted keys, Cloudflare) are not implemented. *History: until the owner's merge this line read
 "Proposed, 2026-12-22 ... Nothing is implemented, deployed or verified."*
 **Amends:** [ADR-0002](0002-persona-credentials.md), which left automatic rotation and credential
