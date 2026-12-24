@@ -382,7 +382,7 @@ rc=0
 run_install ok "$WORK/upgrade.log" || rc=$?
 check "an upgrade with retained hermes_data exits 0" "0" "$rc"
 check "the upgrade leaves hermes_data unchanged" "$HERMES_BEFORE" "$(hermes_tree)"
-if grep -E '^compose .* up ' "$WORK/docker-compose.argv" | grep -qF -- '--remove-orphans'; then
+if grep -qF -- '--remove-orphans' <<< "$(grep -E '^compose .* up ' "$WORK/docker-compose.argv")"; then
   ok "compose up removes orphans, so the retired hermes-agent container goes"
 else
   bad "compose up does not remove the retired hermes-agent container"

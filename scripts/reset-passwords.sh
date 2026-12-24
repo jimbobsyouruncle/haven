@@ -79,7 +79,6 @@ trap 'printf "reset-passwords: unexpected failure at line %s\n" "$LINENO" >&2' E
 say()      { printf '%s\n' "$*"; }
 note()     { printf '[*] %s\n' "$*"; }
 ok()       { printf '[OK] %s\n' "$*"; }
-warn()     { printf '[!] %s\n' "$*" >&2; }
 fail_msg() { printf '[X] %s\n' "$*" >&2; }
 
 usage() {

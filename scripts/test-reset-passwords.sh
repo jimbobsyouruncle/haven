@@ -498,10 +498,6 @@ env_value() { # <file> <key>
   grep -E "^[[:space:]]*$2=" "$1" | tail -n 1 | sed "s/^[[:space:]]*$2=//" || true
 }
 
-yaml_value() { # <file> <key>
-  grep -E "^[[:space:]]*$2:" "$1" | tail -n 1 | sed -E "s/^[[:space:]]*$2:[[:space:]]*//" || true
-}
-
 mode_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 
 # ---------------------------------------------------------------------------

@@ -1441,7 +1441,6 @@
 - say()
 - note()
 - ok()
-- warn()
 - fail_msg()
 - usage()
 - need()
