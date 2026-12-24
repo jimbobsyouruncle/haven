@@ -101,12 +101,16 @@ is what removes the admin-account login from the deploy path.
 ### Component validation policy
 
 The required names remain **Security & SAST gate** and **Check agent context maps**
-(enforced by the main ruleset). Validation uses native step conditionals within
-one job. The small
+(enforced by the main ruleset). Validation runs as four parallel jobs
+(`persona`, `deploy`, `host`, `services`), and native step conditionals pick each
+job's tests. Every test step names exactly one group; the selection regressions
+fail if one does not. The `Validate sources` result the gate reads succeeds only
+when all four jobs do. The `services` job caches the Caddy test image, keyed by
+everything in `caddy/`; that image is never published or deployed. The small
 [switch table](../scripts/ci-components.py) emits booleans for those conditionals.
 It compares the exact PR base SHA to HEAD with NUL-delimited paths and renames
-expanded into both paths. Invalid/missing PR metadata or Git failure fails the
-job; it cannot silently skip tests. Unknown paths select full validation.
+expanded into both paths. Invalid/missing PR metadata or Git failure fails
+every job; it cannot silently skip tests. Unknown paths select full validation.
 `changed_only` defaults to false; only the SAST caller opts in, and only PR
 events use selection. Deployment, weekly and manual SAST runs stay full.
 

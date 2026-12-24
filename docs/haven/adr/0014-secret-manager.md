@@ -50,7 +50,9 @@ gets its own key automatically.
   the env file writes. The admin agent runs it with fixed arguments and passes a typed value on
   standard input only. A daily systemd timer runs the same tool for due rotations.
 - **Console.** A Secrets page lists each secret's name, provider, where it is used, last rotation,
-  next rotation and last result. The owner can paste a value, rotate now and set the schedule.
+  next rotation and last result, grouped into sections by kind of secret (#595): Model keys (Hermes) first, then
+  Tracked keys, and Other for a key no section owns. A section is one entry in `SECTIONS` in the console, so the next
+  kind of secret adds an entry, not a page. The owner can paste a value, rotate now and set the schedule.
   **There is no reveal**: a stored value is never sent back to the console.
 
 ### GitHub fine-grained tokens

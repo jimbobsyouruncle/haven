@@ -122,6 +122,36 @@ class SelectionTests(unittest.TestCase):
                             ('docs', 'README.md'), ('shared', 'scripts/lib/haven-env.sh')):
             print(f'{label}: {len(steps(path))}/{len(blocks)} validation steps selected')
 
+    def test_every_step_runs_in_exactly_one_group(self):
+        # The groups run as parallel matrix jobs. A test step without a group,
+        # or with a group that is not in the matrix, must fail here.
+        workflow = (ROOT / '.github/workflows/validate.yml').read_text()
+        groups = re.search(r'^        group: \[(.+)\]$', workflow, re.M)[1].split(', ')
+        self.assertIn('fail-fast: false', workflow)
+        self.assertNotIn('exclude:', workflow)
+        self.assertEqual(len(groups), len(set(groups)))
+        shared, used = [], set()
+        for block in re.split(r'^      - name: ', workflow, flags=re.M)[1:]:
+            name = block.splitlines()[0]
+            condition = re.search(r'^        if: (.+)$', block, re.M)
+            if not condition or 'matrix.' not in condition[1]:
+                shared.append(name)
+                continue
+            with self.subTest(step=name):
+                # Parentheses matter: && binds tighter than || in expressions.
+                match = re.fullmatch(
+                    r"matrix\.group == '(\w+)'"
+                    r"(?: && (?:steps\.components\.outputs\.\w+ == 'true'"
+                    r"|\(steps\.components\.outputs\.\w+ == 'true'"
+                    r"(?: \|\| steps\.components\.outputs\.\w+ == 'true')+\)))?",
+                    condition[1])
+                self.assertIsNotNone(match, condition[1])
+                self.assertIn(match[1], groups)
+                used.add(match[1])
+        self.assertEqual(used, set(groups))
+        self.assertEqual([name.split(' $')[0] for name in shared],
+                         ['Checkout', 'Select component tests', 'PR checkout', 'Set up Python'])
+
     def test_aggregate_gate_fails_closed(self):
         workflow = (ROOT / '.github/workflows/sast-checks.yml').read_text()
         gate = workflow.split('      - name: Require every check to succeed\n', 1)[1]

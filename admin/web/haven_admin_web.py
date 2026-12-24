@@ -2016,6 +2016,36 @@ def day_text(epoch):
         and 0 < epoch < 4102444800 else "-"
 
 
+PERSONA_KEY_NAME = re.compile(r"openrouter-persona-[a-z][a-z0-9-]{0,25}")
+
+
+def _hermes_owns(name, item):
+    return name == MANAGEMENT_SECRET or bool(PERSONA_KEY_NAME.fullmatch(name))
+
+
+def _tracked_owns(name, item):
+    # A reminder is the only kind of key with an owner-given date and no Haven-held value.
+    return isinstance(item, dict) and item.get("date") is not None
+
+
+# Secret sections (#595). THE ONE PLACE TO ADD THE NEXT KIND OF SECRET: add one entry here (name, heading, help
+# text, where it is used, what rotating it does, which secret names it owns, and a "render" function that takes
+# (result, csrf) and returns that section's own controls) plus the agent and tool operations it needs. "owns" is
+# asked with a secret's name and its Keys to renew row; the first section that owns a name takes it, and a name
+# nobody owns is listed under Other. A section with no keys is hidden unless "always" is set (its form is the only
+# way to add the first key). This is data about the page only: it grants nothing, and no value is ever in it.
+SECTIONS = ()  # filled in below, after the render functions the entries point at
+OTHER_SECTION = {"id": "other", "title": "Other",
+                 "help": "Keys that belong to no section above. They are listed so none is hidden; Haven has no controls for them."}
+
+
+def section_for(name, item=None):
+    for section in SECTIONS:
+        if section["owns"](name, item):
+            return section
+    return OTHER_SECTION
+
+
 def renew_rows(items):
     """Keys to renew: one row per key, every field checked again. A bad row is skipped."""
     rows = []
@@ -2023,7 +2053,7 @@ def renew_rows(items):
         if not isinstance(item, dict) or item.get("state") not in RENEW_STATES:
             continue
         name = item.get("name")
-        if not isinstance(name, str) or not (REMINDER_NAME.fullmatch(name) or re.fullmatch(r"openrouter-persona-[a-z][a-z0-9-]{0,25}", name)):
+        if not isinstance(name, str) or not (REMINDER_NAME.fullmatch(name) or PERSONA_KEY_NAME.fullmatch(name)):
             continue
         label, tone = RENEW_STATES[item["state"]]
         use = item.get("use") if isinstance(item.get("use"), str) and len(item["use"]) <= 100 else ""
@@ -2040,7 +2070,7 @@ def renew_rows(items):
             when = ""
         detail = "; ".join(part for part in (use, when, left, note) if part)
         rows.append(f'<li class="renew"><strong>{e(name)}</strong> {badge(label, tone)}{stale}'
-                    f'<span class="meta">{e(detail)} {where}</span></li>')
+                    f'<span class="meta">Section: {e(section_for(name, item)["title"])}. {e(detail)} {where}</span></li>')
     return rows
 
 
@@ -2093,13 +2123,8 @@ def secret_row(item, csrf):
             f'<td data-label="Actions">{rotate}<details><summary>Schedule</summary>{schedule}</details></td></tr>')
 
 
-def render_secrets(domain, result, csrf, error=None, notice=None, nav=()):
-    banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
-    if notice:
-        banner += f'<p class="callout ok" role="status">{e(notice)}</p>'
-    if not isinstance(result, dict):
-        return page(domain, "Haven admin: secrets", banner + '<p class="banner" role="alert">The admin agent did not answer.</p>',
-                    heading="Secrets", active="secrets", personas=nav)
+def render_hermes_section(result, csrf):
+    """Model keys (Hermes): the management key, the persona keys and Manage this key."""
     items = [i for i in result.get("secrets") or [] if isinstance(i, dict)]
     managed = [i for i in items if i.get("kind") == "persona" and isinstance(i.get("persona"), str)
                and PERSONA_NAME.fullmatch(i["persona"])]
@@ -2128,10 +2153,17 @@ def render_secrets(domain, result, csrf, error=None, notice=None, nav=()):
         f'<li><strong>{e(n)}</strong> has a hand-entered key. '
         f'<form method="post" action="/secret-rotate">{hidden("csrf", csrf)}{hidden("persona", n)}{hidden("mode", "create")}'
         f'{hidden("take_over", "yes")}<button type="submit">Manage this key</button></form></li>' for n in unmanaged)
-    manage = ('<section aria-labelledby="s-manage"><h2 id="s-manage">Manage this key</h2>'
+    manage = ('<div><h3 id="s-manage">Manage this key</h3>'
               '<p class="hint">Makes a key Haven owns, with a monthly limit, and replaces the hand-entered one in the persona\'s '
               'Hermes env file, then restarts only that persona\'s Hermes. Haven cannot delete the old hand-made key: delete it '
-              f'at OpenRouter yourself.</p><ul class="actions">{manage}</ul></section>') if unmanaged else ""
+              f'at OpenRouter yourself.</p><ul class="actions">{manage}</ul></div>') if unmanaged else ""
+    return ('<h3 id="s-mgmt">Management key</h3>' + paste + '<h3 id="s-keys">Persona keys</h3>' + keys +
+            '<p class="hint">Rotation restarts the persona\'s Hermes, which ends whatever it is doing. The old key works '
+            'until the new one is tested and in use. No value is ever shown here.</p>' + manage)
+
+
+def render_tracked_section(result, csrf):
+    """Tracked keys: a name, a use and a date only. Haven holds no value."""
     reminder = (f'<form method="post" action="/key-reminder" class="panel" autocomplete="off">{hidden("csrf", csrf)}'
                 '<p><strong>Track a key Haven does not hold</strong></p>'
                 '<label for="rn">Name</label><input id="rn" name="name" required maxlength="32" pattern="[a-z][a-z0-9\\-]{0,31}" '
@@ -2147,12 +2179,58 @@ def render_secrets(domain, result, csrf, error=None, notice=None, nav=()):
         f'{hidden("name", r["name"])}<button type="submit">Remove</button></form></li>'
         for r in (result.get("keys_to_renew") or []) if isinstance(r, dict) and isinstance(r.get("name"), str)
         and REMINDER_NAME.fullmatch(r["name"]) and r.get("date") is not None)
-    body = (banner + '<section aria-labelledby="s-mgmt"><h2 id="s-mgmt">Management key</h2>' + paste + '</section>'
-            '<section aria-labelledby="s-keys"><h2 id="s-keys">Persona keys</h2>' + keys +
-            '<p class="hint">Rotation restarts the persona\'s Hermes, which ends whatever it is doing. The old key works '
-            'until the new one is tested and in use. No value is ever shown here.</p></section>' + manage
-            + render_keys_to_renew(result) + reminder
-            + (f'<h3>Tracked keys</h3><ul class="actions">{tracked}</ul>' if tracked else ""))
+    return reminder + (f'<h3>Tracked keys</h3><ul class="actions">{tracked}</ul>' if tracked else "")
+
+
+def render_other_section(result, csrf):
+    names = []
+    for i in result.get("secrets") or []:
+        n = i.get("name") if isinstance(i, dict) else None
+        if isinstance(n, str) and REMINDER_NAME.fullmatch(n) and section_for(n, i) is OTHER_SECTION:
+            names.append(n)
+    for r in result.get("keys_to_renew") or []:
+        n = r.get("name") if isinstance(r, dict) else None
+        if isinstance(n, str) and REMINDER_NAME.fullmatch(n) and section_for(n, r) is OTHER_SECTION and n not in names:
+            names.append(n)
+    return f'<ul class="actions">{"".join(f"<li><strong>{e(n)}</strong></li>" for n in names)}</ul>' if names else ""
+
+
+SECTIONS = (
+    {"id": "hermes", "title": "Model keys (Hermes)", "owns": _hermes_owns, "always": True, "render": render_hermes_section,
+     "help": "The OpenRouter keys behind each persona's Hermes.",
+     "used": "Each persona's Hermes env file (OPENROUTER_API_KEY).",
+     "rotation": "Rotating a persona key makes a new one, tests it, and restarts only that persona's Hermes."},
+    {"id": "tracked", "title": "Tracked keys", "owns": _tracked_owns, "always": True, "render": render_tracked_section,
+     "help": "Keys Haven does not hold: only a name, a use and a renew-by date.",
+     "used": "Wherever you use them; Haven shows when to renew.",
+     "rotation": "Haven cannot rotate these. Make a new key where it is issued, then update the date."},
+)
+
+
+def render_sections(result, csrf):
+    """One block per section that has keys (or is always shown), described by SECTIONS."""
+    out = []
+    for section in SECTIONS + (OTHER_SECTION,):
+        render = section.get("render") or render_other_section
+        inner = render(result, csrf)
+        if not inner and not section.get("always"):
+            continue
+        sid = f's-sec-{section["id"]}'
+        facts = "".join(f'<li><strong>{label}:</strong> {e(section[key])}</li>'
+                        for label, key in (("Used by", "used"), ("Rotating", "rotation")) if section.get(key))
+        out.append(f'<section aria-labelledby="{sid}"><h2 id="{sid}">{e(section["title"])}</h2>'
+                   f'<p class="hint">{e(section["help"])}</p>' + (f'<ul class="hint">{facts}</ul>' if facts else "") + inner + "</section>")
+    return "".join(out)
+
+
+def render_secrets(domain, result, csrf, error=None, notice=None, nav=()):
+    banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
+    if notice:
+        banner += f'<p class="callout ok" role="status">{e(notice)}</p>'
+    if not isinstance(result, dict):
+        return page(domain, "Haven admin: secrets", banner + '<p class="banner" role="alert">The admin agent did not answer.</p>',
+                    heading="Secrets", active="secrets", personas=nav)
+    body = banner + render_sections(result, csrf) + render_keys_to_renew(result)
     return page(domain, "Haven admin: secrets", body, heading="Secrets", active="secrets", personas=nav)
 
 

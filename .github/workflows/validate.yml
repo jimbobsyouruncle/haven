@@ -13,9 +13,18 @@ permissions:
 
 jobs:
   validate:
-    name: Validate sources
+    # Four runners share the steps below, so the groups run at the same time.
+    # Every test step names exactly one group; scripts/test-ci-components.py
+    # fails if a step has none, so a test cannot silently stop running.
+    # Groups are balanced by run time. A step may only rely on packages or
+    # images set up earlier in its own group.
+    name: Validate sources (${{ matrix.group }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [persona, deploy, host, services]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,14 +59,17 @@ jobs:
           test "$(git rev-parse HEAD^1)" = "$BASE_SHA"
 
       - name: Component selection regression tests
+        if: matrix.group == 'services'
         run: python3 scripts/test-ci-components.py
 
       - name: PR update train tests
+        if: matrix.group == 'services'
         # Offline: runs the workflow's script against a fake gh. Needs jq,
         # which the runner image provides.
         run: python3 scripts/test-pr-update-train.py
 
       - name: Shell syntax check
+        if: matrix.group == 'services'
         # "bash -n" parses a script without running it. Catches typos and
         # unbalanced quotes safely.
         run: bash scripts/check-repo-static.sh shell-syntax
@@ -68,47 +80,48 @@ jobs:
           python-version: "3.11"
 
       - name: Python syntax check
+        if: matrix.group == 'services'
         # status/app.py is bind-mounted straight into the container with no
         # build step, so a syntax error there ships undetected.
         run: bash scripts/check-repo-static.sh python-syntax
 
       - name: Identity inventory safety tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'services' && steps.components.outputs.full == 'true'
         # Offline Git fixtures: immutable objects only, no local config reads.
         run: python3 docs/haven/identity/test_inventory.py
 
       - name: Generated pipe is in sync with its sources
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.inference == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.inference == 'true')
         # runpod_pipe.py is concatenated from runpod_core.py and
         # pipe_wrapper.py. A forgotten rebuild means the file you paste into
         # Open WebUI is not the code that was reviewed.
         run: python3 openwebui/build_pipe.py --check
 
       - name: Install test dependency (httpx)
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.inference == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.inference == 'true')
         # Behavioural tests import httpx, which this job does not otherwise install.
         run: python -m pip install "httpx==0.28.1"
 
       - name: Pipe behavioural tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.inference == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.inference == 'true')
         # Mesh-address enforcement, credential scrubbing and stream-truncation
         # detection are security properties, not conveniences.
         run: python3 openwebui/test_refactor.py
 
       - name: Install auth test dependency (bcrypt)
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.auth == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.auth == 'true')
         # The auth service checks bcrypt hashes, so its tests need the same
         # exact pin the image ships. See auth/requirements-test.txt.
         run: python3 -m pip install "bcrypt==4.2.1"
 
       - name: Auth service tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.auth == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.auth == 'true')
         # Offline. Covers open-redirect rejection, the single generic login
         # error, per-IP rate limiting and fail-closed start-up.
         run: python3 -m unittest discover -s auth -p 'test_*.py' -v
 
       - name: Backup script fixture tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true')
         # backup.sh must never build SQL text or a SQLite URI from a file name
         # found in container-written data, must verify captured databases, and
         # must report a run that missed durable state as incomplete. Fully
@@ -116,11 +129,11 @@ jobs:
         run: bash scripts/test-backup.sh --canvas-root
 
       - name: Mapped-ID offset reader tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'persona' && steps.components.outputs.full == 'true'
         run: bash scripts/test-userns-base.sh
 
       - name: userns-remap new-host setup tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'persona' && steps.components.outputs.full == 'true'
         # Offline, non-root. docker, systemctl, useradd, getent and chown are
         # stubs on PATH and every path is a scratch directory: a new host, a
         # re-run on a remapped host, existing hosts left alone, id range and
@@ -128,7 +141,7 @@ jobs:
         run: bash scripts/test-userns-setup.sh
 
       - name: Persona provisioning and Canvas setup fixtures
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'persona' && steps.components.outputs.full == 'true'
         run: |
           if ! command -v htpasswd >/dev/null; then
             sudo -n apt-get install -y apache2-utils
@@ -139,7 +152,7 @@ jobs:
           sudo -n bash scripts/test-persona-delete.sh
 
       - name: Persona encryption fixtures (fscrypt)
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'persona' && steps.components.outputs.full == 'true'
         # ADR-0011. Real fscrypt v2 on a scratch ext4 image with a fixture
         # device key: ciphertext on disk, locked starts refused, boot unlock,
         # wrong device key refused and crypto-erase on discard. The secret store
@@ -157,14 +170,14 @@ jobs:
           sudo -n bash scripts/test-persona-boot-unlock.sh
 
       - name: Compose published-port check
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         # Offline. Parses every Compose file (no Docker): only the proxy may
         # publish ports (80, 443); every other service must bind 127.0.0.1,
         # and Hermes' API port 8642 must not be published (#555).
         run: python3 scripts/test-compose-ports.py
 
       - name: Persona app declaration and launcher fixtures
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'persona' && steps.components.outputs.full == 'true'
         # Offline. Checks unsafe app declarations are refused, a second
         # compatible app needs no core change, and deployment reconcile keeps
         # running services. Root only provides a private /run mount namespace.
@@ -173,7 +186,7 @@ jobs:
           sudo -n bash scripts/test-persona-launcher.sh
 
       - name: Hermes profile import fixtures (ADR-0003, #563)
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'persona' && steps.components.outputs.full == 'true'
         # Offline. A synthetic multi-profile hermes_data. Covers job, key and
         # chat selection, no other profile's data copied, the root-credential
         # fallback, a refused non-empty persona, interruption and re-run at every
@@ -185,26 +198,26 @@ jobs:
           sudo -n python3 scripts/test-persona-import-hermes-profile.py
 
       - name: Repository identity tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         # Offline selector validation and embedded alias consistency.
         run: bash scripts/test-repository-identity.sh
 
       - name: Shared path helper tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         # Offline. Proves defaults equal today's paths, that an env-file value
         # is parsed and never executed, that every refused value is refused,
         # and that every isolation case is refused.
         run: bash scripts/test-haven-env.sh
 
       - name: Hermes non-root preflight tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true')
         # Offline. Proves the install.sh preflight reads the real hermes_data on
         # a split layout, sets aside only the root-owned 0755 secret-guard
         # entries (sudo builds them), and matches doctor.sh's ownership rule.
         run: bash scripts/test-hermes-nonroot-preflight.sh
 
       - name: Agent repo sync and workspace refresh tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         # Offline: every remote is a local bare repo, no GitHub API call. Covers
         # clone/ff/skip/lock/inventory/--check, the failing git step and
         # reason in refresh warnings, and credential redaction of git errors.
@@ -213,14 +226,14 @@ jobs:
           bash scripts/test-git-reason.sh
 
       - name: Readability probe tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true' || steps.components.outputs.status == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true' || steps.components.outputs.status == 'true')
         # Offline. Proves the open(2)-based readability probe used in system
         # mode succeeds where access(2)-based `[[ -r ]]`/`find -readable` would
         # misreport a CAP_DAC_READ_SEARCH-readable file as unreadable.
         run: bash scripts/test-read-probe.sh
 
       - name: Backup system-unit static tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true')
         # Offline. Asserts every directive of the privilege split: the capture
         # unit's capability and no-network/no-credential shape, the upload
         # unit's credentials and no-read-privilege shape, and the fixed
@@ -229,21 +242,21 @@ jobs:
         run: bash scripts/test-backup-system-units.sh
 
       - name: Backup mode / timer tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true')
         # Offline. Proves HAVEN_BACKUP_MODE steers doctor.sh,
         # collect-diagnostics.sh, scripts/deploy-remote.sh and backup.sh to the
         # right timer and systemctl scope in both modes.
         run: bash scripts/test-backup-mode-timers.sh
 
       - name: Backup container-control helper tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true')
         # Offline. Proves backup/backup-containers.sh is root-only, uses a fixed
         # container list, writes only under /run/haven-backup, is idempotent
         # on unpause and never starts or stops a container.
         run: bash scripts/test-backup-containers.sh
 
       - name: Doctor backup-probe tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true')
         # Offline, grep-level. Proves doctor.sh's repository probe exports
         # RESTIC_PASSWORD_FILE, resolves repo-password with backup.sh's
         # CREDENTIALS_DIRECTORY precedence, and never invokes restic before the
@@ -252,7 +265,7 @@ jobs:
         run: bash scripts/test-doctor-backup-probe.sh
 
       - name: Doctor RunPod key tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true')
         # Offline. RUNS doctor.sh (stubbed curl/getent/tailscale/docker and
         # fixture .env files) to prove two things. A GPU pod that is merely
         # asleep no longer fails the deploy gate: a well-formed
@@ -269,26 +282,26 @@ jobs:
         run: bash scripts/test-doctor-runpod-key.sh
 
       - name: Private Backups socket tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.backup == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.backup == 'true')
         # Real local Unix socket, no Docker or external network. Tests least
         # privilege, endpoint scope, stale socket recovery and verifier curl.
         run: python3 status/test_backup_socket.py
 
       - name: Read-only Docker proxy tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.status == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.status == 'true')
         # Real local Unix sockets and a fake Docker: allowlist, refused verbs,
         # paths, queries, upgrade and request-smuggling attempts.
         run: python3 status/test_docker_proxy.py
 
       - name: Admin agent tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'services' && steps.components.outputs.full == 'true'
         # Offline. Real Unix socket with stub persona scripts: schema and
         # caller refusals, apply lock, audit lines, job lifecycle, and a failed
         # step leaving the declaration unchanged. No root, Docker or network.
         run: python3 -B admin/agent/test_haven_admin_agent.py
 
       - name: Admin web console tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'services' && steps.components.outputs.full == 'true'
         # Offline. Real loopback HTTP server and a fake agent on a real Unix
         # socket: zero, one and several personas, HTML escaping of every
         # displayed value, GET/HEAD only, security headers. No root, Docker
@@ -296,7 +309,7 @@ jobs:
         run: python3 -B admin/web/test_haven_admin_web.py
 
       - name: GPU pod wake-readiness tile tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.inference == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.inference == 'true')
         # Offline, no Docker, no network. Proves status/app.py's GPU pod tile
         # reports WAKE READINESS, not pod reachability: an unresolved MagicDNS
         # name (a stopped pod, normal most of the time) is info when a RunPod
@@ -308,7 +321,7 @@ jobs:
         run: python3 status/test_pod_probe.py
 
       - name: Doctor resolv.conf ownership tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true')
         # Offline. RUNS doctor.sh (stubbed tailscale/docker/systemctl and
         # fixture resolv.conf files, named through the internal
         # DOCTOR_RESOLV_CONF seam) to prove the new warn-only resolv.conf
@@ -328,7 +341,7 @@ jobs:
         run: bash scripts/test-doctor-resolv-conf.sh
 
       - name: Doctor backup-count tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true')
         # Offline. RUNS doctor.sh (stubbed host commands, fixture backup logs)
         # to prove the failure count is DISTINCT run(s), not lines: one failed
         # run writes TWO event=backup_failed lines (die() plus the ERR trap),
@@ -339,7 +352,7 @@ jobs:
         run: bash scripts/test-doctor-backup-counts.sh
 
       - name: Doctor declared-persona tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true')
         # Offline. RUNS doctor.sh against synthetic declarations and backup
         # logs: stopped apps and uncovered persona data warn once, while hosts
         # without declarations and declarations newer than the last capture
@@ -347,14 +360,14 @@ jobs:
         run: bash scripts/test-doctor-personas.sh
 
       - name: Doctor agent repo reference-tree tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true')
         # Offline. RUNS doctor.sh, which runs the real sync-agent-repos.sh
         # --check on fixture inventories: the WARN names each repo by status,
         # never a path, and the exit-0 path still passes.
         run: bash scripts/test-doctor-agent-repos.sh
 
       - name: Doctor proxy and admin console tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true')
         # Offline. RUNS doctor.sh against a fixture-driven curl and docker: with
         # TLS on, port 80 must redirect and a 3xx over HTTPS fails (B77/B86).
         # The haven-admin console (#378): a healthy container passes, a missing
@@ -364,7 +377,7 @@ jobs:
         run: bash scripts/test-doctor-proxy-b77.sh
 
       - name: Doctor sandbox-firewall tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true')
         # Offline. RUNS doctor.sh (stubbed iptables and a recorded DOCKER-USER
         # chain) to prove the new warning-only sandbox-firewall check: a chain
         # applied by the REAL scripts/sandbox-firewall.sh passes, a missing rule
@@ -376,7 +389,7 @@ jobs:
         run: bash scripts/test-doctor-sandbox-firewall.sh
 
       - name: Doctor WebUI agent guard tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true')
         # Offline. RUNS doctor.sh's WebUI agent guard check (#401) against a
         # docker stub and the tracked patch: a matching, wired module passes; a
         # missing, altered or unwired module fails; a stopped container warns;
@@ -384,7 +397,7 @@ jobs:
         run: bash scripts/test-doctor-webui-agent-guard.sh
 
       - name: Doctor Hermes tooling and deployed-backup tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true')
         # Offline. RUNS doctor.sh (a docker stub that answers only the exact
         # 'exec hermes-agent shellcheck --version' argv) to prove the probe
         # runs the binary: a working binary passes, a missing binary in a
@@ -397,7 +410,7 @@ jobs:
         run: bash scripts/test-doctor-b87-tooling.sh
 
       - name: Sandbox firewall tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         # Offline. RUNS scripts/sandbox-firewall.sh against stubbed docker and
         # iptables to prove the bridge-scoped rule set: the stateful conntrack
         # ACCEPT above every owned DROP, app->sandbox control ports and
@@ -409,7 +422,7 @@ jobs:
         run: bash scripts/test-sandbox-firewall.sh
 
       - name: Rehearsal harness tests (ADR-0013 option B, stage 1)
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'persona' && steps.components.outputs.full == 'true'
         # Offline. No Docker, no real iptables or namespaces, no account
         # changes: ip, docker, dockerd, iptables-save and the user tools are
         # stubs on PATH and every host path is relocated to a scratch root.
@@ -426,15 +439,15 @@ jobs:
           sudo -n bash scripts/test-rehearsal-userns.sh
 
       - name: Canvas firewall boundary
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         run: sudo unshare --net -- python3 scripts/test-canvas-firewall.py
 
       - name: Canvas supervisor recovery
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         run: sudo bash scripts/test-canvas-recovery.sh
 
       - name: Canvas deploy stop/build/start order
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         # Offline install.sh order and stubbed lifecycle cases, plus the real
         # runtime start hold against a disposable systemd unit (needs root).
         run: sudo bash scripts/test-canvas-deploy-order.sh
@@ -442,19 +455,19 @@ jobs:
 
 
       - name: Persona Docker network boundary
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'persona' && steps.components.outputs.full == 'true'
         run: sudo --preserve-env=GITHUB_ACTIONS bash scripts/test-persona-network.sh
 
       - name: Desired-state deployment tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.doctor == 'true'
+        if: matrix.group == 'deploy' && (steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.doctor == 'true')
         run: python3 scripts/test-deploy-host.py
 
       - name: Deployment provenance tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         run: bash scripts/test-deploy-provenance.sh
 
       - name: Headless deploy forced-command tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         # Offline. Proves the forced-command entrypoint accepts only
         # `deploy <40-lowercase-hex>`, refuses every other form with exit 2 and
         # nothing run, uses the SYSTEM manager, gives a non-zero exit on unit
@@ -464,12 +477,12 @@ jobs:
 
 
       - name: Container image upgrade and rollback smoke
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         run: bash scripts/test-container-upgrade.sh
 
 
       - name: Headless deploy trigger tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         # Offline. Proves scripts/deploy-trigger.sh sends exactly one command
         # string (`deploy <sha>`) to the literal `haven-deploy` account,
         # refuses a malformed sha without invoking ssh, refuses a host-key
@@ -480,7 +493,7 @@ jobs:
         run: bash scripts/test-deploy-trigger.sh
 
       - name: Host bootstrap / migration tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         # Offline, with no root, Docker or network. Proves scripts/bootstrap.sh
         # refuses a non-root caller and every bad input with its own exit code,
         # creates the three system accounts and the FHS layout idempotently,
@@ -491,7 +504,7 @@ jobs:
         run: bash scripts/test-bootstrap.sh
 
       - name: Install health-gate tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         # Offline. Proves install.sh exits non-zero and withholds install_success
         # when the hermes-agent health wait fails, so the bootstrap's hand-off
         # cannot cut over an unhealthy Hermes. Docker, curl and friends are
@@ -499,7 +512,7 @@ jobs:
         run: bash scripts/test-install-health.sh
 
       - name: Deploy wiring install tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         # Offline, no root, no Docker, no network. Proves install.sh re-applies
         # deploy/haven-deploy@.service and deploy/50-haven-deploy.rules
         # on every deploy (including --no-start), so a fix to either file
@@ -511,7 +524,7 @@ jobs:
         run: bash scripts/test-deploy-wiring-install.sh
 
       - name: Install auth env-leak tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.auth == 'true'
+        if: matrix.group == 'deploy' && (steps.components.outputs.full == 'true' || steps.components.outputs.auth == 'true')
         # Offline, no root, no Docker, no network. Proves install.sh's compose
         # phase cannot leak the Compose-escaped HAVEN_AUTH_HASH and
         # HAVEN_AUTH_USER that STEP 2 exported: `docker compose up` reads
@@ -524,7 +537,7 @@ jobs:
         run: bash scripts/test-install-auth-env-leak.sh
 
       - name: Conversation prune lease-guard tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         # Offline, no root, no Docker, no network. RUNS
         # scripts/prune-conversations.sh against throwaway fixture trees under
         # mktemp -d to prove the lease guard in BOTH directions: a live lease
@@ -537,7 +550,7 @@ jobs:
         run: bash scripts/test-prune-conversations.sh
 
       - name: Doctor lease-less conversation tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true'
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true')
         # Offline, no root, no Docker, no network. RUNS doctor.sh against
         # fixture conversation trees to prove the lease-less check in BOTH
         # directions: a lease-complete root passes, a root with lease-less
@@ -550,7 +563,7 @@ jobs:
         run: bash scripts/test-doctor-lease-less.sh
 
       - name: Docker build-cache prune tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         # Offline, no root, no Docker, no network. Proves
         # scripts/prune-docker-cache.sh caps the build cache and degrades
         # safely: docker absent -> exit 0, daemon down -> exit 0, success ->
@@ -563,7 +576,7 @@ jobs:
         run: bash scripts/test-prune-docker-cache.sh
 
       - name: Uninstall teardown tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         # Offline, no root, no Docker, no network. Proves scripts/uninstall.sh
         # removes the right things and nothing else: a full install invokes the
         # compose `down --remove-orphans` with the three -f files (exact argv),
@@ -578,7 +591,7 @@ jobs:
         run: bash scripts/test-uninstall.sh
 
       - name: Env pin migration tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         # Offline. Proves install.sh's STEP 2b migration moves a stale
         # :1.8 / 1.26.0-python pin in an existing .env to the current defaults,
         # preserves an owner-chosen pin untouched, writes the new defaults when
@@ -588,7 +601,7 @@ jobs:
 
 
       - name: Status backup-log env tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.backup == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.backup == 'true')
         # Offline. Proves install.sh's STEP 8 template writes the RESOLVED
         # BACKUP_LOG that docker-compose.yml now uses as the status service's
         # backup-log mount source: user mode yields <log dir>/backup.log (the
@@ -605,7 +618,7 @@ jobs:
         run: bash scripts/test-status-backup-log-env.sh
 
       - name: Status backup-log probe tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.backup == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.backup == 'true')
         # Offline. Pins the reader half of the contract in status/app.py:
         # absent, unreadable and empty are three DISTINCT warn messages (the
         # unreadable one names permission denied, the reader's uid and the
@@ -618,7 +631,7 @@ jobs:
         run: bash scripts/test-status-backup-probe.sh
 
       - name: Status hub URL / domain-cutover tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.proxy == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.proxy == 'true')
         # Offline, no Docker, no network, no third-party dependency. Imports
         # status/app.py fresh with a known env for each case and renders both
         # the hub page and the status page from a fixture data dict. With TLS
@@ -631,7 +644,7 @@ jobs:
         run: python3 status/test_hub_urls.py
 
       - name: Tailscale address retirement tests
-        if: steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
         # Offline. Proves install.sh's STEP 2b retirement of the stored
         # TAILSCALE_IP: a legacy value that matches the address RUNPOD_HOST
         # resolves to today is dropped and the MagicDNS name takes over; any
@@ -642,7 +655,7 @@ jobs:
         run: bash scripts/test-install-tailscale-migration.sh
 
       - name: Secret-guard hook tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.hermes == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.hermes == 'true')
         # Offline. Proves hermes/agent-hooks/secret-guard.py blocks secret-file
         # arguments, environment dumps and secret-harvest shell commands,
         # allows a benign payload, and FAILS CLOSED (exit 2) on unrecognised
@@ -656,7 +669,7 @@ jobs:
         run: bash scripts/test-secret-guard.sh
 
       - name: TLS compose render tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true')
         # Offline. Renders the TLS-off and TLS-on compose/Caddyfile variants in
         # a throwaway tree. Beyond the existing byte-identity, allowlist and
         # hardening checks, it asserts the TLS-on render's proxy `build:`
@@ -665,10 +678,38 @@ jobs:
         # `docker compose build proxy` failed on the first TLS enablement.
         run: bash scripts/test-tls-installer-render.sh --compose
 
+      - name: Restore the Caddy test image
+        id: caddy-image
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true')
+        # Compiling Caddy with its DNS modules takes over a minute. The key covers
+        # everything the image is built from (caddy/, with pinned digests and
+        # versions), so any change there builds it again. This image is only
+        # tested, never published or deployed. A pull request's cache is not
+        # visible to main or to other pull requests.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/caddy-test-image.tar
+          key: caddy-test-image-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('caddy/**') }}
+
+      - name: Load or build the Caddy test image
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true')
+        env:
+          CACHE_HIT: ${{ steps.caddy-image.outputs.cache-hit }}
+          IMAGE_TAR: ${{ runner.temp }}/caddy-test-image.tar
+        run: |
+          set -euo pipefail
+          if [ "$CACHE_HIT" = true ]; then
+            docker load -i "$IMAGE_TAR"
+          else
+            docker build -t haven-caddy:ci ./caddy
+            docker save -o "$IMAGE_TAR" haven-caddy:ci
+          fi
+          docker run --rm --network none --entrypoint caddy haven-caddy:ci version
+
       - name: B77 port-80 redirect-only dynamic tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true')
         # Needs Docker (ubuntu-latest). Renders the REAL production variants
-        # through scripts/lib/tls.sh, builds the repo's own ./caddy image, and
+        # through scripts/lib/tls.sh, uses the repo's own ./caddy image (built above), and
         # asserts with a live Caddy that, with TLS on, every http://LOCAL_DOMAIN,
         # hermes. and status. application path answers 308 to the matching
         # certificate-bearing TLS_DOMAIN name with no body and no 200. Also
@@ -677,9 +718,12 @@ jobs:
         # non-TLS variant must stay byte-identical to status/Caddyfile and keep
         # routing content on :80. No production contact: dummy certs, a fake
         # DNS token, stubbed upstreams, and --network none for validation runs.
+        env:
+          B77_PROXY_IMAGE: haven-caddy:ci
         run: bash scripts/test-b77-port80-dynamic.sh
+
       - name: TLS Caddyfile validation tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true')
         # Offline; docker and caddy are stubbed as shell functions. Proves
         # tls_validate_caddyfile hands the validator the same runtime values
         # the proxy's compose `environment:` block supplies (ACME_EMAIL,
@@ -692,7 +736,7 @@ jobs:
         run: bash scripts/test-tls-caddy-validation.sh
 
       - name: TLS check harness tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true')
         # Offline/loopback: a throwaway openssl CA and `openssl s_server` on
         # [IP_ADDRESS], no Docker, no root, no network. Runs the REAL
         # scripts/tls-check.sh against real handshakes, including that a
@@ -700,7 +744,7 @@ jobs:
         run: bash scripts/test-tls-check.sh
 
       - name: Auth render tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true')
         # Offline. Renders the managed Caddyfile template in a throwaway tree
         # with AUTH_ENABLED off and on. Proves the login gate is emitted ONLY
         # when AUTH_ENABLED=on: the off render is byte-identical to the tracked
@@ -717,7 +761,7 @@ jobs:
         run: bash scripts/test-auth-render.sh
 
       - name: Password reset script tests
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.auth == 'true' || steps.components.outputs.hermes == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.auth == 'true' || steps.components.outputs.hermes == 'true')
         # Offline. NO Docker, NO network. `docker` is a stub on PATH and the
         # in-container Python packages (bcrypt, yaml,
         # plugins.dashboard_auth.basic, open_webui.*) are fixtures, so the REAL
@@ -737,7 +781,7 @@ jobs:
         run: bash scripts/test-reset-passwords.sh
 
       - name: Validate rendered Caddyfiles with real Caddy (TLS x auth matrix)
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true')
         # The only guard that runs a REAL Caddy over the RENDERED file: every
         # other suite stubs `caddy` textually, so none of them can catch a
         # snippet that is imported but never defined. It renders each supported
@@ -779,7 +823,7 @@ jobs:
           # (--network none).
           printf '%s\n' 'dummy-cloudflare-token-for-ci-only-not-a-secret' > "$WORK/dummy_dns_token"
 
-          docker build -t haven-caddy:ci ./caddy
+          # haven-caddy:ci was loaded or built from ./caddy in the step above.
 
           # LOCAL_DOMAIN and TLS_DOMAIN must differ: with TLS on, the template
           # renders both an http://LOCAL_DOMAIN site and an http://TLS_DOMAIN
@@ -881,7 +925,7 @@ jobs:
           echo "case (d) render is byte-identical to case (a)"
 
       - name: Same-origin guard request tests (real Caddy)
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true' || steps.components.outputs.hermes == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true' || steps.components.outputs.hermes == 'true')
         # #412 / ADR-0008. Renders the managed Caddyfile (TLS + auth), runs the
         # pinned stock Caddy image on loopback with stub auth and app backends,
         # and sends cross-site, same-origin, Origin-fallback and WebSocket
@@ -894,7 +938,7 @@ jobs:
         run: bash scripts/test-same-origin-guard.sh
 
       - name: Compose schema check
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true' || steps.components.outputs.hermes == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.backup == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true' || steps.components.outputs.hermes == 'true' || steps.components.outputs.status == 'true' || steps.components.outputs.backup == 'true')
         # Dummy values just so the file can be parsed. "config --quiet"
         # validates structure without starting anything. HAVEN_DATA_DIR and
         # HAVEN_LOG_DIR must be set because the compose bind sources are
@@ -1009,7 +1053,7 @@ jobs:
           rm -rf "$(dirname "$HAVEN_LOG_DIR")"
 
       - name: Validate status/Caddyfile parses
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true')
         # The allowlist assertion below reads the Caddyfile as text, so it
         # cannot catch a syntax error. Let Caddy itself parse the file with the
         # same image the stack pins.
@@ -1019,7 +1063,7 @@ jobs:
             caddy:2.11-alpine caddy validate --config /etc/caddy/Caddyfile
 
       - name: Assert proxy allowlist is intact
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true')
         # A future edit could remove `import trusted_only` from a sensitive
         # route and silently expose the status page or the unauthenticated
         # Ollama API. This fails the build if that happens. The same pass also
@@ -1028,7 +1072,7 @@ jobs:
         run: bash scripts/check-repo-static.sh proxy-allowlist
 
       - name: Assert secure_headers coverage
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true')
         # The (secure_headers) snippet was dropped once before, taking the
         # uniform response headers and the Server suppression with it. This
         # reads status/Caddyfile as text and fails if the snippet is missing or
@@ -1038,7 +1082,7 @@ jobs:
         run: bash scripts/check-repo-static.sh secure-headers
 
       - name: Assert Hermes gateway autostart is pinned to the default profile
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.hermes == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.hermes == 'true')
         # The gateway runs as the default profile. A sticky named active profile
         # (e.g. ciso) in the bind-mounted hermes_data/ would otherwise capture a
         # bare `hermes gateway run` and be refused a gateway, leaving the kanban
@@ -1049,7 +1093,7 @@ jobs:
         run: bash scripts/check-repo-static.sh hermes-autostart
 
       - name: Assert the WebUI is pinned to the /opt agent and fails closed
-        if: steps.components.outputs.full == 'true' || steps.components.outputs.hermes == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.hermes == 'true')
         # The WebUI (PID 1) must load code and Python from /opt/hermes-agent, not
         # from the data-volume copy a production volume still holds. These four
         # strings are what make that true; a future edit that drops one would
@@ -1058,17 +1102,20 @@ jobs:
         run: bash scripts/check-repo-static.sh webui-pin
 
       - name: Assert no secrets are tracked
+        if: matrix.group == 'services'
         # Last line of defence. If .env or a data folder ever got committed,
         # this stops the build and tells you to clean up git history.
         run: bash scripts/check-repo-static.sh no-tracked-secrets
 
       - name: Assert no display-masked literals in code
+        if: matrix.group == 'services'
         # A display mask turns a real value into a bracketed placeholder in
         # tool output. Copying one into a URL or fixture ships a broken
         # executable value. This fails the build if one is committed.
         run: bash scripts/check-no-masked-literals.sh
 
       - name: Report IP literals in code (warn only)
+        if: matrix.group == 'services'
         # Warn mode: prints environment-specific IPv4 literals and always exits
         # 0. The report is the burn-down list for a later error-mode change.
         run: bash scripts/check-no-ip-literals.sh
