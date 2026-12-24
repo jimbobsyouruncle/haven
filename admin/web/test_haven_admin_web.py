@@ -3438,6 +3438,55 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("The secret list could not be read.", page)
         self.assertIn("Key dates are unavailable", self.get("/status")[2])
 
+    def test_secrets_page_groups_keys_into_sections_and_names_the_section_in_keys_to_renew(self):
+        self.personas(persona("alpha"))
+        self.secrets_reply()
+        _, _, page = self.get("/secrets")
+        hermes = page[page.index('id="s-sec-hermes"'):page.index('id="s-sec-tracked"')]
+        tracked = page[page.index('id="s-sec-tracked"'):page.index('id="s-renew"')]
+        self.assertIn("Model keys (Hermes)", hermes)
+        for text in ("Management key", "Persona keys", "openrouter-persona-alpha", "Manage this key", "Test and store",
+                     "Rotate now", "Used by", "Rotating"):
+            self.assertIn(text, hermes)
+        self.assertIn("Tracked keys", tracked)
+        self.assertIn('action="/key-reminder"', tracked)
+        self.assertIn("expired-key", tracked)
+        self.assertNotIn("openrouter-persona-alpha", tracked)
+        # An unowned key (a row with no date and no home) is listed under Other, never hidden.
+        self.assertIn("<strong>nodate</strong></li></ul></section>", page)
+        self.secrets_reply(keys_to_renew=[
+            {"name": "openrouter-persona-beta", "use": "beta: Hermes", "date": None, "state": "renew_now", "days": None,
+             "stale": False, "reason": "rotation failed", "link": None},
+            {"name": "seven", "use": "Soon key", "date": "2026-12-30", "state": "renew_now", "days": 7, "stale": False, "link": None},
+            {"name": "mystery", "use": "Unknown kind", "date": None, "state": "no_date", "days": None, "stale": False}])
+        _, _, page = self.get("/secrets")
+        other = page[page.index('id="s-sec-other"'):]
+        other = other[:other.index("</section>")]
+        self.assertIn("<strong>mystery</strong>", other)
+        self.assertNotIn("seven", other)
+        # Keys to renew stays one table in the same order and names each key's section.
+        renew = page[page.index('id="s-renew"'):]
+        renew = renew[:renew.index("</section>")]
+        order = [renew.index(f"<strong>{n}</strong>") for n in ("openrouter-persona-beta", "seven", "mystery")]
+        self.assertEqual(order, sorted(order))
+        for text in ("Section: Model keys (Hermes).", "Section: Tracked keys.", "Section: Other."):
+            self.assertIn(text, renew)
+        # No section content is ever a value; the management form and rotation forms are unchanged.
+        self.assertNotIn("CANARY", page)
+        for text in ('action="/secret-set"', 'action="/secret-rotate"', 'action="/secret-policy"'):
+            self.assertIn(text, page)
+        # A section with nothing in it and no always flag is hidden.
+        self.secrets_reply(management=False, unmanaged=[], secrets=[], keys_to_renew=[])
+        saved = web.SECTIONS
+        web.SECTIONS = saved + ({"id": "later", "title": "Later kind", "help": "h", "owns": lambda n, i: False,
+                                 "render": lambda r, c: ""},)
+        try:
+            empty = self.get("/secrets")[2]
+            self.assertNotIn("Later kind", empty)
+            self.assertNotIn('id="s-sec-other"', empty)
+        finally:
+            web.SECTIONS = saved
+
     def test_secret_forms_validate_post_once_and_never_echo_or_expose_the_value(self):
         self.personas(persona("alpha"))
         self.secrets_reply()
