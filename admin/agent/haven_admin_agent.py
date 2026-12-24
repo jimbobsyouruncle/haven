@@ -1462,7 +1462,8 @@ def read_secrets(cfg, now=None):
                "state": item.get("state") if item.get("state") in ("active", "disabled", "deleting", "stored") else "stored",
                "limit": whole(item.get("limit")), "rotated": whole(item.get("rotated")), "next": whole(item.get("next")),
                "interval_days": whole(item.get("interval_days")), "hour": whole(item.get("hour")),
-               "auto": item.get("auto") is not False, "result": result, "pending": item.get("pending") is True}
+               "auto": item.get("auto") is not False, "result": result, "pending": item.get("pending") is True,
+               "expiry": item.get("expiry") if item.get("expiry") in ("date", "never", "failed") else None}
         secrets_out.append(row)
         if persona is not None:
             managed.add(persona)
@@ -1475,14 +1476,20 @@ def read_secrets(cfg, now=None):
     if any(r["kind"] == "management" for r in secrets_out):
         date, stale = dates.pop(MANAGEMENT_SECRET, (None, False))
         state, days = renew_state(date, now)
+        lookup = next(r["expiry"] for r in secrets_out if r["kind"] == "management")
+        # #592: OpenRouter said the key never expires (no date to warn about), or the lookup failed (the date shown is the last good one).
+        note = "date lookup failed" if lookup == "failed" else "never expires" if lookup == "never" and date is None else None
+        if note == "never expires":
+            state = "ok"
         renew.append({"name": MANAGEMENT_SECRET, "use": "OpenRouter management key", "date": date, "state": state,
-                      "days": days, "stale": stale, "reason": None, "link": RENEW_LINKS[MANAGEMENT_SECRET]})
+                      "days": days, "stale": stale, "reason": None, "note": note, "link": RENEW_LINKS[MANAGEMENT_SECRET]})
     for item in tracked:
         if item["name"] in dates:
             state, days = renew_state(item["date"], now)
             renew.append(dict(item, state=state, days=days, reason=None, link=RENEW_LINKS.get(item["name"])))
     # Soonest first: a failed rotation or an expired key leads, then by days left, and no date last.
-    renew.sort(key=lambda r: (r["days"] if r["days"] is not None else (10 ** 6 if r["state"] == "no_date" else -10 ** 6), r["name"]))
+    renew.sort(key=lambda r: (r["days"] if r["days"] is not None else
+                              (10 ** 6 if r["state"] == "no_date" else 10 ** 6 + 1 if r["state"] == "ok" else -10 ** 6), r["name"]))
     return {"management": any(r["kind"] == "management" for r in secrets_out), "secrets": secrets_out,
             "keys_to_renew": renew, "unmanaged": []}
 
@@ -1602,6 +1609,9 @@ class Agent:
 
     def secrets_list(self):
         """Secrets and Keys to renew, plus the Hermes personas whose key Haven does not manage yet."""
+        if store_has(self.cfg, MANAGEMENT_SECRET):
+            # #592: refresh key dates older than a day. The answer is not used: a failure shows in the listing.
+            run(self.cfg, tool_argv(self.cfg, "refresh-expiry", "--stale"), timeout=READ_TIMEOUT)
         result = read_secrets(self.cfg)
         managed = {row["persona"] for row in result["secrets"] if row["persona"]}
         names = sorted(entry[:-4] for entry in os.listdir(declarations_dir(self.cfg)) if entry.endswith(".env"))

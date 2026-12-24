@@ -2868,6 +2868,38 @@ class AgentTests(unittest.TestCase):
         # Nothing the agent holds mentions it: not a job, not the job table.
         self.assertNotIn("CANARY", json.dumps(self.call(op="secrets_list")))
 
+    def test_looked_up_expiry_refreshes_before_listing_and_orders_with_manual_dates(self):
+        """#592: refresh-expiry --stale runs first; never, failed and dated management rows come out right."""
+        now = int(time.time())
+        management = {"kind": "management", "persona": None, "state": "stored", "stored": now, "value": "LEAKME-extra-field"}
+        manual = {"name": "manual-key", "use": "Manual", "date": time.strftime("%Y-%m-%d", time.gmtime(now + 20 * 86400)), "set": now}
+        self.secret_tool(secrets=[dict(management, expiry="never")], reminders=[manual])
+        agent.read_secrets(self.cfg, now=now)
+        self.call(op="secrets_list")
+        self.assertEqual([c["argv"] for c in self.tool_calls()], [["list", "--json"], ["refresh-expiry", "--stale"], ["list", "--json"]])
+        by_name = lambda: {r["name"]: r for r in agent.read_secrets(self.cfg, now=now)["keys_to_renew"]}
+        row = by_name()["openrouter-management"]
+        self.assertEqual((row["state"], row["days"], row["date"], row["note"]), ("ok", None, None, "never expires"))
+        self.assertEqual([r["name"] for r in agent.read_secrets(self.cfg, now=now)["keys_to_renew"]], ["manual-key", "openrouter-management"])
+        day = time.strftime("%Y-%m-%d", time.gmtime(now + 40 * 86400))
+        reminder = {"name": "openrouter-management", "use": "OpenRouter management key", "date": day, "set": now,
+                    "source": "provider", "refreshed": now}
+        self.secret_tool(secrets=[dict(management, expiry="failed")], reminders=[reminder, manual])
+        row = by_name()["openrouter-management"]
+        self.assertEqual((row["state"], row["days"], row["date"], row["note"]), ("ok", 40, day, "date lookup failed"))
+        self.secret_tool(secrets=[dict(management, expiry="never")], reminders=[reminder])
+        self.assertEqual(by_name()["openrouter-management"]["note"], None)
+        # The lookup is skipped when no management key is stored, and a failing refresh never blocks the list.
+        self.secret_tool(management=False, secrets=[], reminders=[])
+        (self.cfg.secrets_dir / "openrouter-management.secret").unlink()
+        (self.scripts / "tool.log").unlink()
+        self.call(op="secrets_list")
+        self.assertEqual([c["argv"] for c in self.tool_calls()], [["list", "--json"]])
+        self.secret_tool(secrets=[management], reminders=[])
+        (self.scripts / "rc-refresh-expiry").write_text("2")
+        self.assertTrue(self.call(op="secrets_list")["ok"])
+        self.assertNotIn("LEAKME", json.dumps(agent.read_secrets(self.cfg, now=now)))
+
     def test_secret_policy_and_reminder_run_fixed_tool_commands(self):
         self.secret_tool()
         response = self.call(op="secret_policy_set", persona="alpha", interval_days=30, hour=4, limit=25, auto=False)
@@ -2934,7 +2966,7 @@ class AgentTests(unittest.TestCase):
         # Only fixed fields come back: the tool's extra fields, and any value, are dropped.
         self.assertNotIn("LEAKME", json.dumps(result))
         self.assertEqual(sorted(result["secrets"][1]), sorted(["name", "kind", "provider", "persona", "use", "state", "limit",
-                                                               "rotated", "next", "interval_days", "hour", "auto", "result", "pending"]))
+                                                               "rotated", "next", "interval_days", "hour", "auto", "result", "pending", "expiry"]))
         # Over the socket: a Hermes persona with no managed key is offered "Manage this key".
         (self.scripts / "list.json").write_text(json.dumps({"secrets": [persona], "reminders": []}))
         self.declare("alpha", "PERSONA_ID=alpha\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")

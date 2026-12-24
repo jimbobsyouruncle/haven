@@ -121,6 +121,7 @@ POLICY_RANGES = {"interval_days": (7, 365, "Days between rotations"), "hour": (0
 RENEW_STATES = {"expired": ("Expired", "bad"), "renew_now": ("Renew now", "bad"), "renew_soon": ("Renew soon", "warn"),
                 "ok": ("OK", "ok"), "no_date": ("No date set", "warn")}
 RENEW_REASONS = ("rotation failed", "rotation overdue")
+RENEW_NOTES = ("never expires", "date lookup failed")
 RENEW_LINK = re.compile(r"https://openrouter\.ai/settings/[a-z-]{1,40}")
 # Bulk forms (#478), posted only from the /bulk confirmation page. The persona field repeats; archive
 # also sends one "typed.<persona>" field per persona. No password re-entry (owner decision, #492).
@@ -2064,7 +2065,10 @@ def renew_rows(items):
         stale = ' <span class="badge warn">date not refreshed for 3 days</span>' if item.get("stale") is True else ""
         where = (f'<a href="{e(link)}" target="_blank" rel="noopener noreferrer">Make a new key</a>' if link else "")
         when = date if isinstance(date, str) and REMINDER_DATE.fullmatch(date) else "no date set"
-        detail = "; ".join(part for part in (use, when, left) if part)
+        note = item.get("note") if item.get("note") in RENEW_NOTES else ""
+        if note == "never expires":
+            when = ""
+        detail = "; ".join(part for part in (use, when, left, note) if part)
         rows.append(f'<li class="renew"><strong>{e(name)}</strong> {badge(label, tone)}{stale}'
                     f'<span class="meta">Section: {e(section_for(name, item)["title"])}. {e(detail)} {where}</span></li>')
     return rows
@@ -2081,7 +2085,7 @@ def render_keys_to_renew(result, heading_id="s-renew"):
                 '<a href="/secrets">Secrets</a>.</p>')
     return (f'<section aria-labelledby="{heading_id}"><h2 id="{heading_id}">Keys to renew</h2>{body}'
             '<p class="hint">Every key Haven does not rotate, soonest first. A failed or overdue automatic '
-            'rotation shows here too. Dates come from you; no date is shown as a warning, never as OK.</p></section>')
+            'rotation shows here too. Dates come from OpenRouter where it reports one, otherwise from you; no date is shown as a warning, never as OK.</p></section>')
 
 
 def secret_row(item, csrf):

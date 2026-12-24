@@ -100,6 +100,12 @@ makes no provider call, and a date older than 3 days is marked stale. An automat
 only when its rotation failed or is overdue. Doctor reports the same states: a warning for renew soon
 and no date, a failure for renew now and expired.
 
+**OpenRouter lookup (#592).** The tool asks `GET /key` for each held key's own `expires_at`, right after the
+management key is stored and, as a bounded exception to "opening the page makes no provider call", when the
+Secrets page loads and a date is over a day old (an hour after a failed lookup). A null date shows "never
+expires". A failed or unreadable answer keeps the last date and shows "date lookup failed". The lookup uses the
+existing request code and host only, and the key stays in the Authorization header.
+
 The section uses `secrets_list` through the agent. The status service gets no key data, and the public
 status API shows none.
 
