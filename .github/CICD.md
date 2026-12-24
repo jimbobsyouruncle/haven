@@ -82,7 +82,7 @@ is what removes the admin-account login from the deploy path.
 
 ## The pull-request gate
 
-`sast-checks.yml` is the one workflow that runs on every pull request to `main`. It has no `paths:` filter on its triggers, so a docs-only pull request still produces the `Security & SAST gate` check the branch ruleset requires. Source validation selects component steps as described below. The only whole job that is filtered is `hermes-nonroot-smoke`, and only by an in-workflow `changes` job: it is skipped only when the shared component mapping excludes Hermes and full validation. Every other job stays unfiltered; `schedule`/`workflow_dispatch` run full validation. It runs on `pull_request` (opened, synchronize, reopened — not `ready_for_review`, so marking a draft ready re-runs nothing), on manual `workflow_dispatch`, and on a weekly `schedule` (Mondays) for a CodeQL baseline and a Semgrep rule-drift check. There is no push-to-main trigger.
+`sast-checks.yml` is the one workflow that runs on every pull request to `main`. It has no `paths:` filter on its triggers, so a docs-only pull request still produces the `Security & SAST gate` check the branch ruleset requires. Source validation selects component steps as described below. The only whole job that is filtered is `hermes-nonroot-smoke`, and only by an in-workflow `changes` job: it is skipped only when the shared component mapping finds no path that can reach it. Every other job stays unfiltered; `schedule`/`workflow_dispatch` run full validation. It runs on `pull_request` (opened, synchronize, reopened — not `ready_for_review`, so marking a draft ready re-runs nothing), on manual `workflow_dispatch`, and on a weekly `schedule` (Mondays) for a CodeQL baseline and a Semgrep rule-drift check. There is no push-to-main trigger.
 
 | Job | Check | What it catches |
 |---|---|---|
@@ -91,7 +91,7 @@ is what removes the admin-account login from the deploy path.
 | `validate` | `Validate sources` | Calls reusable `validate.yml` for source tests. |
 | `codeql` | `Analyze (python)` and `Analyze (actions)` | CodeQL advanced setup for Python and GitHub Actions. |
 | `changes` | Detect Hermes changes | Diffs the exact PR base SHA against HEAD using the shared component mapping (including full fallback), passing the SHA through `env:`. Fails closed (`set -euo pipefail`); an empty base (schedule, dispatch) sets the smoke to run. No third-party action. |
-| `hermes-nonroot-smoke` | Hermes non-root smoke | Builds the Hermes image as uid/gid `10001` and runs it as `10001` with `--cap-drop ALL --security-opt no-new-privileges`, no secrets, and a `10001`-owned `/root/.hermes` seeded with a **decoy** agent (a valid Agent source root that writes a marker if imported). Checks `id -u`, HTTP 200 on 8501 within 180 s, liveness at +60 s, the gateway is up, and the local kanban patch is in `/opt/hermes-agent`. Then the pinning checks: PID 1 maps Python only from `/opt/hermes-agent` (never `/root/.hermes`), the decoy marker is absent, one `/api/onboarding/status` request (which imports `run_agent`) answers 200, `bash -lc 'command -v hermes'` resolves to `/usr/local/bin/hermes`, and `docker diff` shows no change under `/app` or `/opt`. Prints `docker diff` (paths only). Skipped only when the `changes` job successfully selects no Hermes/full coverage. |
+| `hermes-nonroot-smoke` | Hermes non-root smoke | Builds the Hermes image as uid/gid `10001` and runs it as `10001` with `--cap-drop ALL --security-opt no-new-privileges`, no secrets, and a `10001`-owned `/root/.hermes` seeded with a **decoy** agent (a valid Agent source root that writes a marker if imported). Checks `id -u`, HTTP 200 on 8501 within 180 s, liveness at +60 s, the gateway is up, and the local kanban patch is in `/opt/hermes-agent`. Then the pinning checks: PID 1 maps Python only from `/opt/hermes-agent` (never `/root/.hermes`), the decoy marker is absent, one `/api/onboarding/status` request (which imports `run_agent`) answers 200, `bash -lc 'command -v hermes'` resolves to `/usr/local/bin/hermes`, and `docker diff` shows no change under `/app` or `/opt`. Prints `docker diff` (paths only). Skipped only when the `changes` job successfully finds no path that can reach the smoke. |
 | `gate` | **`Security & SAST gate`** | The single required check. Always runs; requires `success` from every job, with one exception: `hermes-nonroot-smoke` may be `skipped`, and only when `changes` succeeded. A `failure` or `cancelled` anywhere still reds it. |
 
 **CodeQL advanced setup.** CodeQL previously ran as GitHub "default setup", a dynamic workflow GitHub created and ran on each pull request and each push to `main`. This workflow replaces it with advanced setup: a checked-in `codeql` job, pinned to `github/codeql-action` `33d7b85da1a04171e211befe2c739303b9a4c066` (`v4.39.3`), analysing `python` and `actions` with `build-mode: none`, publishing under the category `/language:<lang>`. Results also appear on the weekly schedule run under **Security → Code scanning**. The `codeql` job is the only job that widens permissions, adding `security-events: write` and `actions: read`; the workflow default is `contents: read`.
@@ -122,10 +122,20 @@ events use selection. Deployment, weekly and manual SAST runs stay full.
 | Status app/tests, image and named status fixtures | Status probes, private backup API, status mount and log contracts, verifier and Compose. The status ARM64 workflow qualifies the image and mounted app. | Temporary files, mocked DNS/API, real local Unix socket |
 | `openwebui/` | Generated pipe and behavioral tests; status wake probe and doctor API/mesh consumers | httpx/mock streams and synthetic worker responses; no worker source or live RunPod |
 | `hermes/`, secret-guard fixture | Guard installation/negative input tests, password reset, image pin assertions and Compose; separate ARM64 non-root smoke | Guard fixtures are offline; smoke builds pinned upstream dependencies and starts a local isolated container |
+| `admin/web/`, the console agent script and its CLI (`admin`) | Agent and web console tests, deploy wiring install, TLS/Compose render. The agent's systemd unit and Compose file stay full. | Stub persona scripts, real loopback and Unix sockets; no root or Docker |
+| `scripts/haven-secrets.py` and its test (`secrets`) | Encryption fixtures (which run the secret store tests), admin agent | Fake provider and fixture device key |
+| `persona-apps/`, named persona scripts and fixtures (`persona`) | Provisioning, archive/restore/delete, encryption, app declaration and launcher, profile import, published ports, admin agent, doctor persona checks. `persona-firewall.py`, `persona-keys.py`, the boot scripts and shared libraries stay full. | Scratch data directories and fixture keys |
+| Hermes profile import scripts and fixtures (`import`) | Profile import fixtures | Synthetic multi-profile data |
+| userns rehearsal, cutover and re-own scripts and fixtures (`userns`) | Mapped-ID reader, new-host setup, rehearsal harness | Stubbed host commands; no production daemon |
 | Doctor and named doctor fixtures | Doctor plus backup/status/inference contracts, remote deployment exit mapping and verifier | Stubbed host/API commands; healthy/degraded/failing states, no production diagnosis |
 | Shared paths (including TLS helpers and Caddy routing/auth templates), install/deploy mechanics, firewall/isolation, CI configuration/selection, unknown paths | Full existing suite, including provenance, authorization, destructive restore and rollback protections | Existing fixtures; no live destructive restores |
 | Markdown, LICENSE, generated navigation maps | Universal baseline only | No component behavior changes |
 | Context generator, freshness checker and its fixture | Universal baseline and the required Agent context job | Agent context generation and freshness fixtures exercise these files directly |
+
+The `admin`, `secrets`, `persona`, `import` and `userns` rows also run the shared
+path helper tests, which scan every script in the tree. The selection
+regressions fail when a test step names a file from one of these rows but is not
+selected by it.
 
 Groups explicitly include their consumer tests rather than assuming directories
 are independent. Test-script changes follow the same boundary; new/unclassified
@@ -136,7 +146,12 @@ backup/auth/docs/shared/CI changes, unions, unknown paths, deleted/renamed code,
 invalid bases, and actual workflow selection. They also execute the aggregate
 gate with failure, cancellation, missing and unexpected skipped results.
 The smoke may be skipped only when a successful detector explicitly requests
-that skip. Selection/workflow/shared/unknown changes exercise the ARM64 smoke.
+that skip. The selector lists what the ARM64 smoke uses (the Hermes image, the
+persona scripts it starts and the libraries they source) and what is known not
+to reach it, such as `install.sh` or `admin/`. Any other path runs the smoke. Its
+two long persona steps, coexistence and the copied job, are each skipped when
+the change can only affect the other. The regressions follow the smoke's scripts
+and fail when one of them is not listed.
 
 | Check | Before #214 | After #214 | Cost / security rationale |
 | --- | --- | --- | --- |

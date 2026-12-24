@@ -129,11 +129,11 @@ jobs:
         run: bash scripts/test-backup.sh --canvas-root
 
       - name: Mapped-ID offset reader tests
-        if: matrix.group == 'persona' && steps.components.outputs.full == 'true'
+        if: matrix.group == 'persona' && (steps.components.outputs.full == 'true' || steps.components.outputs.userns == 'true')
         run: bash scripts/test-userns-base.sh
 
       - name: userns-remap new-host setup tests
-        if: matrix.group == 'persona' && steps.components.outputs.full == 'true'
+        if: matrix.group == 'persona' && (steps.components.outputs.full == 'true' || steps.components.outputs.userns == 'true')
         # Offline, non-root. docker, systemctl, useradd, getent and chown are
         # stubs on PATH and every path is a scratch directory: a new host, a
         # re-run on a remapped host, existing hosts left alone, id range and
@@ -141,7 +141,7 @@ jobs:
         run: bash scripts/test-userns-setup.sh
 
       - name: Persona provisioning and Canvas setup fixtures
-        if: matrix.group == 'persona' && steps.components.outputs.full == 'true'
+        if: matrix.group == 'persona' && (steps.components.outputs.full == 'true' || steps.components.outputs.persona == 'true')
         run: |
           if ! command -v htpasswd >/dev/null; then
             sudo -n apt-get install -y apache2-utils
@@ -152,7 +152,7 @@ jobs:
           sudo -n bash scripts/test-persona-delete.sh
 
       - name: Persona encryption fixtures (fscrypt)
-        if: matrix.group == 'persona' && steps.components.outputs.full == 'true'
+        if: matrix.group == 'persona' && (steps.components.outputs.full == 'true' || steps.components.outputs.persona == 'true' || steps.components.outputs.secrets == 'true')
         # ADR-0011. Real fscrypt v2 on a scratch ext4 image with a fixture
         # device key: ciphertext on disk, locked starts refused, boot unlock,
         # wrong device key refused and crypto-erase on discard. The secret store
@@ -170,14 +170,14 @@ jobs:
           sudo -n bash scripts/test-persona-boot-unlock.sh
 
       - name: Compose published-port check
-        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && (steps.components.outputs.full == 'true' || steps.components.outputs.persona == 'true')
         # Offline. Parses every Compose file (no Docker): only the proxy may
         # publish ports (80, 443); every other service must bind 127.0.0.1,
         # and Hermes' API port 8642 must not be published (#555).
         run: python3 scripts/test-compose-ports.py
 
       - name: Persona app declaration and launcher fixtures
-        if: matrix.group == 'persona' && steps.components.outputs.full == 'true'
+        if: matrix.group == 'persona' && (steps.components.outputs.full == 'true' || steps.components.outputs.persona == 'true')
         # Offline. Checks unsafe app declarations are refused, a second
         # compatible app needs no core change, and deployment reconcile keeps
         # running services. Root only provides a private /run mount namespace.
@@ -186,7 +186,7 @@ jobs:
           sudo -n bash scripts/test-persona-launcher.sh
 
       - name: Hermes profile import fixtures (ADR-0003, #563)
-        if: matrix.group == 'persona' && steps.components.outputs.full == 'true'
+        if: matrix.group == 'persona' && (steps.components.outputs.full == 'true' || steps.components.outputs.persona == 'true' || steps.components.outputs.import == 'true')
         # Offline. A synthetic multi-profile hermes_data. Covers job, key and
         # chat selection, no other profile's data copied, the root-credential
         # fallback, a refused non-empty persona, interruption and re-run at every
@@ -203,7 +203,7 @@ jobs:
         run: bash scripts/test-repository-identity.sh
 
       - name: Shared path helper tests
-        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && (steps.components.outputs.full == 'true' || steps.components.outputs.admin == 'true' || steps.components.outputs.secrets == 'true' || steps.components.outputs.persona == 'true' || steps.components.outputs.import == 'true' || steps.components.outputs.userns == 'true')
         # Offline. Proves defaults equal today's paths, that an env-file value
         # is parsed and never executed, that every refused value is refused,
         # and that every isolation case is refused.
@@ -294,14 +294,14 @@ jobs:
         run: python3 status/test_docker_proxy.py
 
       - name: Admin agent tests
-        if: matrix.group == 'services' && steps.components.outputs.full == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.admin == 'true' || steps.components.outputs.secrets == 'true' || steps.components.outputs.persona == 'true')
         # Offline. Real Unix socket with stub persona scripts: schema and
         # caller refusals, apply lock, audit lines, job lifecycle, and a failed
         # step leaving the declaration unchanged. No root, Docker or network.
         run: python3 -B admin/agent/test_haven_admin_agent.py
 
       - name: Admin web console tests
-        if: matrix.group == 'services' && steps.components.outputs.full == 'true'
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.admin == 'true')
         # Offline. Real loopback HTTP server and a fake agent on a real Unix
         # socket: zero, one and several personas, HTML escaping of every
         # displayed value, GET/HEAD only, security headers. No root, Docker
@@ -352,7 +352,7 @@ jobs:
         run: bash scripts/test-doctor-backup-counts.sh
 
       - name: Doctor declared-persona tests
-        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true')
+        if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.doctor == 'true' || steps.components.outputs.persona == 'true')
         # Offline. RUNS doctor.sh against synthetic declarations and backup
         # logs: stopped apps and uncovered persona data warn once, while hosts
         # without declarations and declarations newer than the last capture
@@ -422,7 +422,7 @@ jobs:
         run: bash scripts/test-sandbox-firewall.sh
 
       - name: Rehearsal harness tests (ADR-0013 option B, stage 1)
-        if: matrix.group == 'persona' && steps.components.outputs.full == 'true'
+        if: matrix.group == 'persona' && (steps.components.outputs.full == 'true' || steps.components.outputs.userns == 'true')
         # Offline. No Docker, no real iptables or namespaces, no account
         # changes: ip, docker, dockerd, iptables-save and the user tools are
         # stubs on PATH and every host path is relocated to a scratch root.
@@ -512,7 +512,7 @@ jobs:
         run: bash scripts/test-install-health.sh
 
       - name: Deploy wiring install tests
-        if: matrix.group == 'deploy' && steps.components.outputs.full == 'true'
+        if: matrix.group == 'deploy' && (steps.components.outputs.full == 'true' || steps.components.outputs.admin == 'true')
         # Offline, no root, no Docker, no network. Proves install.sh re-applies
         # deploy/haven-deploy@.service and deploy/50-haven-deploy.rules
         # on every deploy (including --no-start), so a fix to either file
@@ -669,7 +669,7 @@ jobs:
         run: bash scripts/test-secret-guard.sh
 
       - name: TLS compose render tests
-        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true')
+        if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.proxy == 'true' || steps.components.outputs.auth == 'true' || steps.components.outputs.admin == 'true')
         # Offline. Renders the TLS-off and TLS-on compose/Caddyfile variants in
         # a throwaway tree. Beyond the existing byte-identity, allowlist and
         # hardening checks, it asserts the TLS-on render's proxy `build:`
