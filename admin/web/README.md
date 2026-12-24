@@ -289,3 +289,12 @@ style attribute is used.
 ```bash
 python3 -B admin/web/test_haven_admin_web.py
 ```
+
+- **Secrets (#571, ADR-0014).** The sidebar item opens `GET /secrets`: the management key form (the value typed
+  twice in a password field, posted to `/secret-set`, never shown again), a table of persona keys (name, provider,
+  where used, last and next rotation, last result) with **Rotate now** and a schedule form (`/secret-rotate`,
+  `/secret-policy`), **Manage this key** for a Hermes persona whose key is hand-entered, and a form for tracked keys
+  (`/key-reminder`, `/key-reminder-remove`: a name, a use and a date, never a key; key-shaped text is refused). The Status
+  page gets a **Keys to renew** section from `secrets_list`: expired, renew now (7 days), renew soon (30), OK, no date set
+  and stale, soonest first; a failed read says so. The console holds a pasted value in memory only while it forwards it (a compromised console could capture it at paste time), has no reveal, puts none in a URL, a log,
+  a job or a response, and the status service gets no key data.

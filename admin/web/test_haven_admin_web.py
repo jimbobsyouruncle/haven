@@ -38,7 +38,7 @@ JOB = "0123456789abcdef0123456789abcdef"
 WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disable_persona", "enable_persona",
           "archive_persona", "restore_persona", "doctor", "app_credential_reveal", "app_credential_reset",
           "app_credential_set", "enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext",
-          "delete_persona", "backup_run"}
+          "delete_persona", "backup_run", "secret_set", "secret_rotate", "secret_policy_set", "key_reminder_set"}
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
     "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
@@ -1857,7 +1857,7 @@ class ConsoleTests(unittest.TestCase):
             self.status.requests.clear()
             self.get(path)
             self.assertEqual(self.status_calls(), [("GET", "/status/full")], path)
-            self.assertEqual(sorted(self.agent_ops()), ["backup_status", "deploy_status", "list"], path)
+            self.assertEqual(sorted(self.agent_ops()), ["backup_status", "deploy_status", "list", "secrets_list"], path)
 
     def test_status_page_when_the_status_service_is_down(self):
         self.personas(persona("assistant"))
@@ -1956,7 +1956,7 @@ class ConsoleTests(unittest.TestCase):
         self.personas(persona("assistant"))
         self.get("/status")
         self.assertEqual(self.writes(), [])
-        self.assertTrue(set(self.agent_ops()) <= {"list", "deploy_status", "backup_status"})
+        self.assertTrue(set(self.agent_ops()) <= {"list", "deploy_status", "backup_status", "secrets_list"})
 
     def test_old_dashboard_bookmarks_redirect_to_the_new_pages(self):
         self.personas(persona("assistant"))
@@ -2253,7 +2253,7 @@ class ConsoleTests(unittest.TestCase):
                 self.assertNotIn("<button", body)
                 self.assertNotRegex(body, r"(?i)turn off|disable encryption|remove the marker</a>|href=\"/[a-z-]*(tune2fs|otp)")
                 for link in re.findall(r'href="(/[^"]*)"', body):
-                    self.assertRegex(link, r"^/($|static/|encryption|encrypt\?|remove-plaintext\?|persona\?|status|personas|create|archives|hub|system)")
+                    self.assertRegex(link, r"^/($|static/|encryption|encrypt\?|remove-plaintext\?|persona\?|status|personas|create|archives|hub|system|secrets)")
         self.assertEqual(self.writes(), [])
 
     def test_encryption_page_marker_states(self):
@@ -3372,6 +3372,154 @@ class ConsoleTests(unittest.TestCase):
             self.assertNotIn("<style", lowered)
             self.assertNotRegex(lowered, r"\sstyle\s*=")
         self.assertIn("&lt;script&gt;", web.render_system(DOMAIN, {"state": "failed", "time": HOSTILE}, None, TOKEN))
+
+    # secret manager (ADR-0014, #571) -----------------------------------------
+
+    PASTED = "sk-or-v1-PASTEDCANARY0123456789abcdef"
+
+    def secrets_reply(self, **more):
+        day = 86400
+        now = int(time.time())
+        listing = {"management": True, "unmanaged": ["omega"], "secrets": [
+            {"name": "openrouter-management", "kind": "management", "provider": "OpenRouter", "persona": None, "state": "stored"},
+            {"name": "openrouter-persona-alpha", "kind": "persona", "provider": "OpenRouter", "persona": "alpha",
+             "use": "alpha: Hermes", "state": "active", "limit": 10, "rotated": now - day, "next": now + 89 * day,
+             "interval_days": 90, "hour": 3, "auto": True, "result": "ok", "pending": True}],
+            "keys_to_renew": [
+                {"name": "openrouter-persona-beta", "use": "beta: Hermes", "date": None, "state": "renew_now", "days": None,
+                 "stale": False, "reason": "rotation failed", "link": None},
+                {"name": "expired-key", "use": "Old key", "date": "2026-12-01", "state": "expired", "days": -22, "stale": False, "link": None},
+                {"name": "seven", "use": "Soon key", "date": "2026-12-30", "state": "renew_now", "days": 7, "stale": False, "link": None},
+                {"name": "thirty", "use": "Later key", "date": "2027-01-20", "state": "renew_soon", "days": 28, "stale": False, "link": None},
+                {"name": "openrouter-management", "use": "OpenRouter management key", "date": "2027-06-01", "state": "ok", "days": 160,
+                 "stale": True, "link": "https://openrouter.ai/settings/management-keys"},
+                {"name": "nodate", "use": "No date key", "date": None, "state": "no_date", "days": None, "stale": False, "link": None},
+                {"name": HOSTILE, "use": "x", "date": None, "state": "ok", "days": 1, "stale": False, "link": None},
+                {"name": "evil", "use": HOSTILE, "date": "2027-01-01", "state": "ok", "days": 9, "stale": False,
+                 "link": "https://evil.example/x"}]}
+        listing.update(more)
+        self.agent.replies["secrets_list"] = {"ok": True, "result": listing}
+
+    def test_secrets_page_and_keys_to_renew_show_every_state_and_never_a_value(self):
+        self.personas(persona("alpha"))
+        self.secrets_reply()
+        status, headers, page = self.get("/secrets")
+        self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
+        for text in ("openrouter-persona-alpha", "OpenRouter", "alpha: Hermes", "Last rotation", "Next rotation", "Last result",
+                     "Rotate now", "Save schedule", "Manage this key", "Test and store", 'type="password"', "stored"):
+            self.assertIn(text, page)
+        self.assertEqual(self.agent.requests.count({"op": "secrets_list"}), 1)
+        # Every state, soonest first, from the fixture; the hostile row, a bad link and the hostile use are inert.
+        _, _, status_page = self.get("/status")
+        section = status_page[status_page.index('id="s-renew"'):]
+        section = section[:section.index("</section>")]
+        order = [section.index(f"<strong>{name}</strong>") for name in
+                 ("openrouter-persona-beta", "expired-key", "seven", "thirty", "openrouter-management", "nodate")]
+        self.assertEqual(order, sorted(order))
+        for label in ("Expired", "Renew now", "Renew soon", "OK", "No date set", "rotation failed", "date not refreshed for 3 days",
+                      "7 days left", "22 days ago", "Make a new key"):
+            self.assertIn(label, section)
+        self.assertEqual(section.count('class="badge ok">OK<'), 2)
+        for absent in (HOSTILE, "evil.example", "Make a new key</a></span></li><li class=\"renew\"><strong>evil"):
+            self.assertNotIn(absent, section)
+        self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;", section)
+        self.assertEqual(section.count("Make a new key"), 1)
+        self.assertIn('href="https://openrouter.ai/settings/management-keys"', section)
+        # The status service gets only its own request, and the page holds no value at all.
+        self.assertEqual(self.status_calls(), [("GET", "/status/full")])
+        self.assertNotIn("CANARY", page + status_page)
+        self.assertNotRegex(page, r'<input[^>]+name="value"[^>]+value=')
+        # No date set is a warning, never OK. A failed agent read says so on both pages.
+        self.secrets_reply(keys_to_renew=[{"name": "nodate", "use": "k", "date": None, "state": "no_date", "days": None, "stale": False}])
+        self.assertIn('class="badge warn">No date set<', self.get("/status")[2])
+        self.agent.replies["secrets_list"] = {"ok": False, "error": "failed", "message": "The secret list could not be read."}
+        status, _, page = self.get("/secrets")
+        self.assertEqual(status, 409)
+        self.assertIn("The secret list could not be read.", page)
+        self.assertIn("Key dates are unavailable", self.get("/status")[2])
+
+    def test_secret_forms_validate_post_once_and_never_echo_or_expose_the_value(self):
+        self.personas(persona("alpha"))
+        self.secrets_reply()
+        self.agent.replies["secret_set"] = {"ok": True, "result": {"stored": True}}
+        self.agent.replies["secret_policy_set"] = {"ok": True, "result": {"done": True}}
+        self.agent.replies["key_reminder_set"] = {"ok": True, "result": {"done": True}}
+        self.agent.replies["secret_rotate"] = {"ok": True, "result": {"job": JOB}}
+        paste = [("secret", "openrouter-management"), ("value", self.PASTED), ("again", self.PASTED)]
+        status, headers, body = self.post("/secret-set", paste)
+        self.assertEqual(status, 200)
+        self.assertIn("tested and stored", body)
+        self.assertNotIn("PASTED", body + json.dumps(headers))
+        self.assertNotIn("Location", headers)
+        (sent,) = [r for r in self.agent.requests if r.get("op") == "secret_set"]
+        self.assertEqual((sent["secret"], sent["value"]), ("openrouter-management", self.PASTED))
+        # Refused before any agent call, with a message that does not repeat the entry.
+        self.agent.requests.clear()
+        for fields in ([("secret", "openrouter-management"), ("value", self.PASTED), ("again", self.PASTED + "x")],
+                       [("secret", "openrouter-management"), ("value", "sk-or-short"), ("again", "sk-or-short")],
+                       [("secret", "openrouter-management"), ("value", "ghp_" + "a1" * 20), ("again", "ghp_" + "a1" * 20)],
+                       [("secret", "other"), ("value", self.PASTED), ("again", self.PASTED)],
+                       [("secret", "openrouter-management"), ("value", self.PASTED)],
+                       paste + [("extra", "1")], paste + [("value", self.PASTED)]):
+            status, _, body = self.post("/secret-set", fields)
+            self.assertEqual(status, 400, fields)
+            self.assertNotIn("PASTED", body)
+            self.assertNotIn("a1a1", body)
+        self.assertEqual(self.writes(), [])
+        # Origin and CSRF come first. A paste in the query string is ignored: GET never writes.
+        self.assertEqual(self.post("/secret-set", paste, origin="https://evil.example")[0], 403)
+        self.assertEqual(self.post("/secret-set", paste, token="x" * 43)[0], 403)
+        status, _, body = self.get("/secrets?value=" + self.PASTED)
+        self.assertEqual((status, self.writes()), (200, []))
+        self.assertNotIn("PASTED", body)
+        # An agent refusal shows its fixed message, never the value.
+        self.agent.replies["secret_set"] = {"ok": False, "error": "failed", "message": "OpenRouter did not accept that key. Nothing was stored."}
+        status, _, body = self.post("/secret-set", paste)
+        self.assertEqual(status, 409)
+        self.assertIn("did not accept", body)
+        self.assertNotIn("PASTED", body)
+        # Policy: blank fields are left out, bounds are enforced here and again by the agent, auto is on/off only.
+        self.agent.requests.clear()
+        status, _, body = self.post("/secret-policy", [("persona", "alpha"), ("interval_days", "30"), ("hour", ""), ("limit", "25"), ("auto", "off")])
+        self.assertEqual(status, 200)
+        self.assertEqual(self.writes(), [{"op": "secret_policy_set", "persona": "alpha", "interval_days": 30, "limit": 25, "auto": False,
+                                          "client": "192.0.2.7"}])
+        self.agent.requests.clear()
+        for fields in ([("persona", "alpha")], [("persona", "alpha"), ("interval_days", "6")], [("persona", "alpha"), ("hour", "24")],
+                       [("persona", "alpha"), ("limit", "501")], [("persona", "alpha"), ("limit", "1e2")],
+                       [("persona", "alpha"), ("auto", "maybe")], [("persona", "Bad"), ("hour", "1")]):
+            self.assertEqual(self.post("/secret-policy", fields)[0], 400, fields)
+        # Reminders: a key-shaped name or use is refused here, before the agent sees it.
+        for fields in ([("name", "k"), ("use", self.PASTED), ("date", "2027-02-01")],
+                       [("name", self.PASTED.lower()), ("use", "fine"), ("date", "2027-02-01")],
+                       [("name", "k"), ("use", "github_pat_11ABCDEFG0123456789_abcdefghij"), ("date", "2027-02-01")],
+                       [("name", "k"), ("use", "fine"), ("date", "2027-02-30")], [("name", "K"), ("use", "fine"), ("date", "2027-02-01")]):
+            status, _, body = self.post("/key-reminder", fields)
+            self.assertEqual(status, 400, fields)
+            self.assertNotIn("PASTED", body)
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.post("/key-reminder", [("name", "tailscale-key"), ("use", "Tailscale key (Pi)"), ("date", "2027-02-01")])[0], 200)
+        self.assertEqual(self.post("/key-reminder-remove", [("name", "tailscale-key")])[0], 200)
+        self.assertEqual([(w["op"], w.get("use")) for w in self.writes()], [("key_reminder_set", "Tailscale key (Pi)"), ("key_reminder_set", None)])
+        # Rotate and Manage this key are jobs; take_over is only ever the word yes.
+        self.agent.requests.clear()
+        status, headers, _ = self.post("/secret-rotate", [("persona", "alpha"), ("mode", "create"), ("take_over", "yes")])
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        self.assertEqual(self.writes()[0]["take_over"], True)
+        self.assertEqual(self.post("/secret-rotate", [("persona", "alpha"), ("mode", "rotate"), ("take_over", "true")])[0], 400)
+        self.assertEqual(self.post("/secret-rotate", [("persona", "alpha"), ("mode", "delete")])[0], 400)
+        # The job page labels the key steps, and a key step that failed under a succeeded job is not a failed job.
+        self.agent.replies["job"] = {"ok": True, "result": {
+            "id": JOB, "op": "create_persona", "persona": "alpha", "state": "succeeded", "message": "Completed, but a key step failed. See Secrets.",
+            "steps": [{"name": "provision", "state": "succeeded", "output": []}, {"name": "key_create", "state": "failed", "output": ["no"]}]}}
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertNotIn("Failed at step", body)
+        self.assertIn("a key step failed", body)
+        self.assertIn("Create the persona&#x27;s key", body)
+        # No script, form or link posts the value anywhere but /secret-set.
+        _, _, page = self.get("/secrets")
+        self.assertEqual(re.findall(r'<form[^>]*action="([^"]+)"[^>]*>(?:(?!</form>).)*name="value"', page, re.S), ["/secret-set"])
+        self.assertEqual(page.count("<script"), 1)   # only the console's own script file
 
 
 class ConfigTests(unittest.TestCase):

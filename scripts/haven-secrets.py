@@ -21,7 +21,14 @@ Commands (run as root; every mutating one takes the persona apply lock):
   recover [PERSONA]
                   Finish or undo an interrupted rotation from its pending record.
                   Every mutating command does this first for its persona.
-  list            Names, states and dates only. Never a value.
+  policy PERSONA [--interval-days N] [--hour H] [--limit USD] [--auto on|off]
+                  Set a managed key's rotation interval, quiet hour, monthly limit
+                  and automatic-rotation switch within fixed bounds (#571). A new
+                  limit applies to the next rotation.
+  reminder-set NAME USE YYYY-MM-DD | reminder-remove NAME
+                  A tracked key: a name, where it is used and a renew-by date.
+                  Never a value; text shaped like a key is refused (#571).
+  list [--json]   Names, states and dates only. Never a value.
 
 Exit codes: 0 done, 1 refused, 2 a provider or host step failed (state restored),
 3 stopped because the value changed outside Haven, 4 a step is left to retry,
@@ -90,6 +97,13 @@ DESTINATIONS = {
         'app': 'hermes',
     },
 }
+REMINDER_NAME = re.compile(r'[a-z][a-z0-9-]{0,31}')
+REMINDER_USE = re.compile(r'[A-Za-z0-9 .,()/-]{1,80}')
+REMINDER_DATE = re.compile(r'(20[2-9][0-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])')
+# Text that looks like a key: a known prefix, or a long mixed token. A reminder holds a name, never a value.
+KEY_SHAPED = re.compile(r'(?i)\b(sk-|github_pat_|gh[pousr]_|xox[a-z]-|tskey-|akia|bearer|-----begin)|'
+                        r'(?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{20,}')
+MIN_INTERVAL, MAX_INTERVAL = 7, 365
 SECRET_NAME = re.compile(r'openrouter-(management|persona-[a-z][a-z0-9-]{0,25})')
 PERSONA_NAME = re.compile(r'[a-z][a-z0-9-]{0,25}')
 RESERVED = {'backup', 'deploy', 'hermes', 'ollama', 'webui'}
@@ -98,6 +112,7 @@ IDENT = re.compile(r'[A-Za-z0-9]{8,128}')
 
 DEFAULT_LIMIT = 10          # USD a month, for a persona's key
 MIN_LIMIT, MAX_LIMIT = 1, 500
+DEFAULT_HOUR = 3            # quiet hour (UTC) for automatic rotation
 INTERVAL_DAYS = 90          # ADR-0014 default rotation interval
 EXPIRY_MARGIN_DAYS = 30     # expiry is the next planned rotation plus this
 
@@ -277,7 +292,8 @@ class Store:
 
     @staticmethod
     def check(kind, name):
-        if kind not in ('secret', 'pending') or not SECRET_NAME.fullmatch(name):
+        pattern = REMINDER_NAME if kind == 'reminder' else SECRET_NAME
+        if kind not in ('secret', 'pending', 'reminder') or not pattern.fullmatch(name):
             raise Refusal('Unknown secret.')
         return f'{name}.{kind}'
 
@@ -338,7 +354,8 @@ class Store:
                 return []
             found = []
             for entry in os.listdir(dfd):
-                if entry.endswith('.' + kind) and SECRET_NAME.fullmatch(entry[:-len(kind) - 1]):
+                if entry.endswith('.' + kind) and (REMINDER_NAME if kind == 'reminder' else SECRET_NAME).fullmatch(
+                        entry[:-len(kind) - 1]):
                     found.append(entry[:-len(kind) - 1])
             return sorted(found)
 
@@ -679,6 +696,14 @@ def persona_secret(persona):
     return f'openrouter-persona-{persona}'
 
 
+def valid_date(text):
+    try:
+        datetime.date.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
+
+
 def now_iso(epoch):
     return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
@@ -827,7 +852,7 @@ class Manager:
         limit = entry['limit'] if entry else self.limit
         old = {'value': current, 'ident': entry['ident'] if entry else None}
         label = f'haven-{persona}-{now_iso(self.clock())[:10].replace("-", "")}-{os.urandom(3).hex()}'
-        interval = (INTERVAL_DAYS + EXPIRY_MARGIN_DAYS) * 86400
+        interval = ((entry or {}).get('interval_days', INTERVAL_DAYS) + EXPIRY_MARGIN_DAYS) * 86400
         expires = now_iso(self.clock() + interval)
         pending = {'step': 'creating', 'label': label, 'limit': limit, 'old': old, 'new': None}
         self.checkpoint('lock')
@@ -887,6 +912,66 @@ class Manager:
         return 'rotated' if not create else 'created'
 
     limit = DEFAULT_LIMIT
+
+    def set_policy(self, persona, changes):
+        """Change a managed key's schedule, quiet hour, monthly limit or switch. Takes effect at the next run."""
+        self.check_persona(persona)
+        secret = persona_secret(persona)
+        entry = self.store.get('secret', secret)
+        if not entry:
+            raise Refusal('This persona has no managed key.')
+        for field, (low, high) in (('interval_days', (MIN_INTERVAL, MAX_INTERVAL)), ('hour', (0, 23)),
+                                   ('limit', (MIN_LIMIT, MAX_LIMIT))):
+            if field in changes and not (isinstance(changes[field], int) and low <= changes[field] <= high):
+                raise Refusal(f'{field} is out of range.')
+        if 'auto' in changes and not isinstance(changes['auto'], bool):
+            raise Refusal('auto must be on or off.')
+        entry.update(changes)
+        self.store.put('secret', secret, entry)
+        return 'policy set'
+
+    def set_reminder(self, name, use, date):
+        if not REMINDER_NAME.fullmatch(name or ''):
+            raise Refusal('Use a lowercase name of up to 32 letters, digits and hyphens.')
+        if not REMINDER_USE.fullmatch(use or '') or KEY_SHAPED.search(use) or KEY_SHAPED.search(name):
+            raise Refusal('The text is not accepted. A reminder holds a name and a use, never a key.')
+        if not REMINDER_DATE.fullmatch(date or '') or not valid_date(date):
+            raise Refusal('Use a real date as YYYY-MM-DD.')
+        self.store.put('reminder', name, {'use': use, 'date': date, 'set': int(self.clock()), 'source': 'owner'})
+        return 'reminder set'
+
+    def remove_reminder(self, name):
+        if not REMINDER_NAME.fullmatch(name or ''):
+            raise Refusal('Use a lowercase name of up to 32 letters, digits and hyphens.')
+        self.store.delete('reminder', name)
+        return 'reminder removed'
+
+    def listing(self):
+        """Names, states, whole numbers and fixed words only. Never a value."""
+        pending = self.store.names('pending')
+        rows = []
+        for name in self.store.names('secret'):
+            data = self.store.get('secret', name)
+            managed = name.startswith('openrouter-persona-')
+            interval = data.get('interval_days', INTERVAL_DAYS)
+            auto = data.get('auto', True) is not False
+            rotated = data.get('rotated')
+            rows.append({
+                'name': name, 'kind': 'persona' if managed else 'management', 'provider': 'openrouter',
+                'persona': name[len('openrouter-persona-'):] if managed else None,
+                'state': STATE_TEXT.get(data.get('state'), 'stored'), 'limit': data.get('limit'),
+                'rotated': rotated if isinstance(rotated, int) else None,
+                'stored': data.get('stored') if isinstance(data.get('stored'), int) else None,
+                'interval_days': interval, 'hour': data.get('hour', DEFAULT_HOUR), 'auto': auto,
+                'next': rotated + interval * 86400 if managed and auto and isinstance(rotated, int) else None,
+                'result': RESULT_TEXT.get(data.get('result')), 'pending': name in pending})
+        reminders = []
+        for name in self.store.names('reminder'):
+            data = self.store.get('reminder', name)
+            reminders.append({'name': name, 'use': data.get('use'), 'date': data.get('date'), 'set': data.get('set'),
+                              'source': 'provider' if data.get('source') == 'provider' else 'owner',
+                              'refreshed': data.get('refreshed', data.get('set'))})
+        return {'secrets': rows, 'reminders': reminders}
 
     def disable(self, persona, enable=False):
         self.check_persona(persona)
@@ -987,18 +1072,28 @@ def parse(argv):
     if not argv:
         raise Refusal('Usage: haven-secrets.py COMMAND ... (see the module help).')
     command, rest = argv[0], argv[1:]
-    options = {'fd': None, 'limit': DEFAULT_LIMIT, 'take_over': False}
+    options = {'fd': None, 'limit': DEFAULT_LIMIT, 'take_over': False, 'json': False, 'policy': {}}
     positional = []
     i = 0
     while i < len(rest):
         arg = rest[i]
         if arg == '--take-over':
             options['take_over'] = True
-        elif arg in ('--fd', '--limit'):
+        elif arg == '--json':
+            options['json'] = True
+        elif arg in ('--fd', '--limit', '--interval-days', '--hour', '--auto'):
             i += 1
             if i >= len(rest):
                 raise Refusal('A flag is missing its value.')
-            if arg == '--fd':
+            if arg == '--auto':
+                if rest[i] not in ('on', 'off'):
+                    raise Refusal('--auto needs on or off.')
+                options['policy']['auto'] = rest[i] == 'on'
+            elif arg in ('--interval-days', '--hour'):
+                if not re.fullmatch(r'[0-9]{1,3}', rest[i]):
+                    raise Refusal(f'{arg} needs a whole number.')
+                options['policy']['interval_days' if arg == '--interval-days' else 'hour'] = int(rest[i])
+            elif arg == '--fd':
                 if not re.fullmatch(r'[3-9]|[1-9][0-9]{1,3}', rest[i]):
                     raise Refusal('--fd needs a descriptor number.')
                 options['fd'] = int(rest[i])
@@ -1006,13 +1101,14 @@ def parse(argv):
                 if not re.fullmatch(r'[0-9]{1,4}', rest[i]) or not MIN_LIMIT <= int(rest[i]) <= MAX_LIMIT:
                     raise Refusal(f'--limit must be a whole number of USD from {MIN_LIMIT} to {MAX_LIMIT}.')
                 options['limit'] = int(rest[i])
+                options['policy']['limit'] = int(rest[i])
         elif arg.startswith('-'):
             raise Refusal('Unknown option.')
         else:
             positional.append(arg)
         i += 1
     shapes = {'set-management': 1, 'create': 1, 'rotate': 1, 'disable': 1, 'enable': 1, 'delete': 1,
-              'recover': (0, 1), 'list': 0}
+              'recover': (0, 1), 'list': 0, 'policy': 1, 'reminder-set': 3, 'reminder-remove': 1}
     if command not in shapes:
         raise Refusal('Unknown command.')
     allowed = shapes[command] if isinstance(shapes[command], tuple) else (shapes[command],)
@@ -1020,8 +1116,12 @@ def parse(argv):
         raise Refusal('Wrong number of arguments.')
     if options['fd'] is not None and command != 'set-management':
         raise Refusal('--fd applies to set-management only.')
-    if options['limit'] != DEFAULT_LIMIT and command != 'create':
-        raise Refusal('--limit applies to create only.')
+    if options['limit'] != DEFAULT_LIMIT and command not in ('create', 'policy'):
+        raise Refusal('--limit applies to create and policy only.')
+    if (options['json'] and command != 'list') or (options['policy'].keys() - {'limit'} and command != 'policy'):
+        raise Refusal('That option does not apply to this command.')
+    if command == 'policy' and not options['policy']:
+        raise Refusal('Give at least one setting to change.')
     if options['take_over'] and command not in ('create', 'rotate'):
         raise Refusal('--take-over applies to create and rotate only.')
     return command, positional, options
@@ -1036,6 +1136,9 @@ def run_command(argv, manager_factory=make_manager, stdin=None):
     command, positional, options = parse(argv)
     if os.geteuid() != 0 and not TEST_MODE:
         raise Refusal('Run as root.')
+    if command == 'list' and options['json']:
+        say(json.dumps(manager_factory().listing(), sort_keys=True, separators=(',', ':')))
+        return OK
     if command == 'list':
         manager = manager_factory()
         for name in manager.store.names('secret'):
@@ -1065,7 +1168,16 @@ def run_command(argv, manager_factory=make_manager, stdin=None):
             for persona in names:
                 say(f'{persona}: {manager.recover(persona) or "nothing pending"}')
             return OK
+        if command == 'reminder-set':
+            say(manager.set_reminder(*positional))
+            return OK
+        if command == 'reminder-remove':
+            say(manager.remove_reminder(positional[0]))
+            return OK
         persona = positional[0]
+        if command == 'policy':
+            say(f'{persona}: {manager.set_policy(persona, options["policy"])}.')
+            return OK
         if command == 'create':
             result = manager.rotate(persona, take_over=options['take_over'], create=True)
         elif command == 'rotate':

@@ -1301,6 +1301,56 @@ class Processes(unittest.TestCase):
                 case()
 
 
+    def test_policy_reminders_and_listing(self):
+        """#571: policy bounds, key-shaped reminders refused, the JSON listing holds no value."""
+        self.assertEqual(self.run_driver('create', 'alpha').returncode, 0)
+        before = self.tree.store().get('secret', 'openrouter-persona-alpha')
+        ok = self.run_driver('policy', 'alpha', '--interval-days', '30', '--hour', '4', '--limit', '25', '--auto', 'off')
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        entry = self.tree.store().get('secret', 'openrouter-persona-alpha')
+        self.assertEqual((entry['interval_days'], entry['hour'], entry['limit'], entry['auto']), (30, 4, 25, False))
+        self.assertEqual(entry['value'], before['value'], 'a policy change never touches the key')
+        for argv in (('policy', 'alpha'), ('policy', 'alpha', '--interval-days', '6'), ('policy', 'alpha', '--interval-days', '366'),
+                     ('policy', 'alpha', '--hour', '24'), ('policy', 'alpha', '--limit', '501'), ('policy', 'alpha', '--auto', 'maybe'),
+                     ('policy', 'beta', '--hour', '1'), ('policy', 'openrouter-management', '--hour', '1'),
+                     ('policy', 'alpha', '--hour', 'CANARY1'), ('list', '--auto', 'on'), ('rotate', 'alpha', '--hour', '3')):
+            with self.subTest(argv=argv):
+                result = self.run_driver(*argv)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn(b'CANARY', result.stdout + result.stderr)
+        self.assertEqual(self.tree.store().get('secret', 'openrouter-persona-alpha')['hour'], 4)
+        good = self.run_driver('reminder-set', 'tailscale-key', 'Tailscale auth key for the Pi', '2027-02-01')
+        self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertEqual(self.run_driver('reminder-set', 'openrouter-management', 'Management key', '2027-03-01').returncode, 0)
+        for argv in (('reminder-set', 'k', 'sk-or-v1-0123456789abcdef0123', '2027-02-01'),
+                     ('reminder-set', 'k', 'use github_pat_11ABCDEFG0123456789_abcdefghij', '2027-02-01'),
+                     ('reminder-set', 'k', 'ghp_0123456789abcdefghij0123456789abcd', '2027-02-01'),
+                     ('reminder-set', 'k', 'abc123DEF456ghi789JKL012mno', '2027-02-01'),
+                     ('reminder-set', 'sk-or-v1-0123456789abcdef0123', 'fine', '2027-02-01'),
+                     ('reminder-set', 'Bad Name', 'fine', '2027-02-01'), ('reminder-set', 'k', 'fine', '2027-02-30'),
+                     ('reminder-set', 'k', 'fine', '27-02-01'), ('reminder-set', 'k', 'bad;chars', '2027-02-01'),
+                     ('reminder-set', 'k', 'x' * 81, '2027-02-01'), ('reminder-set', 'k', 'fine'),
+                     ('reminder-remove',), ('reminder-remove', 'Bad')):
+            with self.subTest(argv=argv):
+                result = self.run_driver(*argv)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn(b'0123456789abcdef', result.stdout + result.stderr)
+        self.assertEqual(self.tree.store().names('reminder'), ['openrouter-management', 'tailscale-key'])
+        listing = self.run_driver('list', '--json')
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        for value in (MANAGEMENT, entry['value']):
+            self.assertNotIn(value.encode(), listing.stdout + listing.stderr)
+        data = json.loads(listing.stdout)
+        persona = [row for row in data['secrets'] if row['kind'] == 'persona'][0]
+        self.assertEqual((persona['persona'], persona['interval_days'], persona['hour'], persona['auto'], persona['next']),
+                         ('alpha', 30, 4, False, None))
+        self.assertEqual([r['name'] for r in data['reminders']], ['openrouter-management', 'tailscale-key'])
+        self.assertTrue(all(set(row) <= {'name', 'kind', 'provider', 'persona', 'state', 'limit', 'rotated', 'stored',
+                                         'interval_days', 'hour', 'auto', 'next', 'result', 'pending'} for row in data['secrets']))
+        self.assertEqual(self.run_driver('reminder-remove', 'tailscale-key').returncode, 0)
+        self.assertEqual(self.tree.store().names('reminder'), ['openrouter-management'])
+
+
 if __name__ == '__main__':
     if os.environ.get('HAVEN_SECRETS_TEST_DRIVER'):
         driver()

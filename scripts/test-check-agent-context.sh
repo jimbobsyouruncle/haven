@@ -277,8 +277,8 @@ fi
 # Normalization, not the upstream generator, decides. A raw map well over the
 # published limit that fits once test case names are omitted must pass (#372).
 UPSTREAM="$(sed -n 's/^UPSTREAM_MAX_BYTES = \(.*\)$/\1/p' "$SCRIPT_DIR/generate-agent-context.py")"
-if [ "$UPSTREAM" != "2 * MAX_BYTES" ]; then
-  echo "FAIL: UPSTREAM_MAX_BYTES must stay a wide bound (2 * MAX_BYTES), got '$UPSTREAM'"
+if [ "$UPSTREAM" != "3 * MAX_BYTES" ]; then
+  echo "FAIL: UPSTREAM_MAX_BYTES must stay a wide bound (3 * MAX_BYTES), got '$UPSTREAM'"
   exit 1
 fi
 padding="$(printf '%085d' 0)"

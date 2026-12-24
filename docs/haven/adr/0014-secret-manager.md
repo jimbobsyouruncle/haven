@@ -8,7 +8,9 @@ instead of adding a vault product or a key broker. The same day the owner chose 
 Cloudflare as the providers Haven manages, with their management keys on the Pi, and asked for a Status
 page section on manual keys nearing expiry. **Implementation:** part 1 (store, tool, OpenRouter provider,
 launcher restart and rotation with rollback) is source in that pull request. It is not deployed or
-verified until the owner check on Jarvis. Parts 2 to 4 (agent operations, console, timer, doctor,
+verified until the owner check on Jarvis. Part 2 (the five agent operations, the Secrets page, the persona lifecycle hooks, the Keys to renew
+section and Manage this key) is source in the [#571](https://github.com/jimbobsyouruncle/haven/issues/571)
+pull request and is not deployed or verified until its owner check on Jarvis. Parts 3 and 4 (timer, doctor,
 pasted keys, Cloudflare) are not implemented. *History: until the owner's merge this line read
 "Proposed, 2026-12-22 ... Nothing is implemented, deployed or verified."*
 **Amends:** [ADR-0002](0002-persona-credentials.md), which left automatic rotation and credential
@@ -200,7 +202,9 @@ provider hosts over verified HTTPS and never sends anything but key-management r
 - **A persona's agent can read its own GitHub token** and use it on every repository the token covers until
   it expires or is revoked. Select only the repositories that persona needs. Branch protection still
   applies.
-- **Control of the console** can replace, rotate or stop rotating keys, but not read them.
+- **Control of the console** can replace, rotate or stop rotating keys. It cannot read a stored key back, but a
+  pasted key is held in the console's memory while it is forwarded to the agent, so a compromised console could
+  capture it at paste time. The owner accepted this on 2026-12-23 (#571). Pasting at the CLI hidden prompt avoids it.
 - **Env files stay in backups**, inside restic's encryption. Rotated keys in old snapshots are dead.
 - **A new Pi cannot open the store.** The owner pastes the management keys again, so they must also
   be kept in the owner's password manager.
