@@ -81,11 +81,12 @@ case "$me" in
     for a in "$@"; do [[ "$prev" == "-f" ]] && tmpl="$a"; prev="$a"; done
     case "$*" in
       *"com.docker.compose.project=haven-persona-"*)
+        if [[ " $* " == *" -q "* ]]; then printf '%b' "${PERSONA_HERMES_CID:-}"; exit 0; fi
         # The status listing asks for {{.Status}}; the running listing does not.
         if [[ "$*" == *".Status"* ]]; then printf '%b' "${PERSONA_STATUS:-}"; else printf '%b' "${PERSONA_RUNNING:-}"; fi
         exit 0 ;;
-      *"top hermes-agent"*)  echo '7 hermes gateway run'; exit 0 ;;
-      *"exec hermes-agent"*) exit 1 ;;
+      *"top persona-cid"*)  echo '7 hermes gateway run'; exit 0 ;;
+      *"exec persona-cid"*) exit 1 ;;
     esac
     case "$tmpl" in
       *".Mounts"*)       echo 'false'; exit 0 ;;
@@ -153,6 +154,8 @@ done
 
 # --- scratch app ------------------------------------------------------------
 cp "$REPO_ROOT/scripts/lib/haven-env.sh" "$APPD/scripts/lib/"
+cp "$REPO_ROOT/scripts/lib/secret-guard-integrity.sh" "$APPD/scripts/lib/"
+mkdir -p "$APPD/hermes/patches/webui"; cp "$REPO_ROOT/hermes/patches/webui/0001-haven-agent-guard.patch" "$APPD/hermes/patches/webui/"
 cp "$DOCTOR" "$APPD/doctor.sh"
 chmod +x "$APPD/doctor.sh"
 
@@ -195,7 +198,7 @@ run_doctor() {
     cd "$APPD" || exit 1
     PATH="$BIN:$PATH" HOME="$WORK/home" SHELL=/bin/bash USER=fixture \
     REAL_JQ="$REAL_JQ" BRIDGE_IP="$BRIDGE_IP" PERSONA_RUNNING="${PERSONA_RUNNING:-}" \
-    PERSONA_STATUS="${PERSONA_STATUS:-}" DOCTOR_PERSONA_FIREWALL_TEST="${DOCTOR_PERSONA_FIREWALL_TEST:-}" \
+    PERSONA_STATUS="${PERSONA_STATUS:-}" PERSONA_HERMES_CID="${PERSONA_HERMES_CID:-}" DOCTOR_PERSONA_FIREWALL_TEST="${DOCTOR_PERSONA_FIREWALL_TEST:-}" \
     HAVEN_APP_DIR="$APPD" HAVEN_ENV_FILE="$APPD/.env" \
     HAVEN_DATA_DIR="$APPD" HAVEN_LOG_DIR="$APPD" HAVEN_WORK_DIR="$APPD" \
     HAVEN_HERMES_DATA_DIR="$APPD/hermes_data" HAVEN_PERSONA_DECLARATIONS="$2" \
@@ -249,6 +252,13 @@ declare_alpha hermes,notes '4 hours ago'
 PERSONA_RUNNING='hermes\nnotes\n' run_doctor healthy "$DECL"
 expect "healthy" 0 "Persona alpha apps running: hermes,notes"
 expect "healthy coverage" 0 "Persona alpha data included in the latest backup capture"
+
+# #565: the shared container's checks now run against the persona's Hermes.
+PERSONA_HERMES_CID='persona-cid\n' PERSONA_RUNNING='hermes\nnotes\n' run_doctor hermes-checks "$DECL"
+for want in 'Secret guard' 'WebUI agent guard' 'shellcheck' 'gateway process is running' 'code location'; do
+  if grep -q "Persona alpha: .*$want" "$OUT"; then pass "persona Hermes: checks $want"
+  else fail "persona Hermes: no '$want' line"; fi
+done
 
 PERSONA_RUNNING='hermes\n' run_doctor stopped "$DECL"
 expect "stopped app" 1 "Persona alpha apps not running: notes"

@@ -4,8 +4,8 @@
 # PURPOSE (plain English):
 #   Offline tests for the pre_tool_call secret guard
 #   (hermes/agent-hooks/secret-guard.py), for the image layer that ships it
-#   (hermes/managed/, ADR-0010 option B, #365), and for the read-only check,
-#   doctor line and deploy step that verify that layer.
+#   (hermes/managed/, ADR-0010 option B, #365), and for the read-only check
+#   and doctor line that verify that layer.
 #
 #   Fully offline: NO network, NO real ~/.hermes, NO container. `docker` is a
 #   stub on PATH that maps the check's read-only exec calls onto a fixture
@@ -37,10 +37,6 @@
 #                    container's own user
 #   Doctor           doctor_secret_guard_integrity: one PASS; one FAIL naming
 #                    the layer and profile reasons; WARN when it cannot decide
-#   Deploy           verify_secret_guard_integrity under install.sh's
-#                    set -Eeuo pipefail + ERR trap: events recorded, never
-#                    aborts; legacy per-profile copies are never touched
-#                    (rollback); consent is warned about only when missing
 #
 # The container-level evidence (a real image, the runtime uid, gateway and
 # WebUI) is not offline; see the PR for the scratch-container run.
@@ -244,7 +240,7 @@ ME="$(id -u)"
 APP="$WORK/app"
 CTR="$WORK/ctr"
 CFG="$WORK/cfg"
-DATA="$WORK/data"
+DATA="$CTR/root/.hermes"
 BIN="$WORK/bin"
 mkdir -p "$APP/hermes/agent-hooks" "$APP/hermes/managed" "$CFG" "$BIN"
 cp "$GUARD" "$APP/hermes/agent-hooks/secret-guard.py"
@@ -291,11 +287,11 @@ while [[ "$1" == -e ]]; do
   [[ "$2" == HERMES_MANAGED_DIR=* ]] && override=1
   shift 2
 done
-[[ "$1" == hermes-agent ]] || exit 98
+[[ "$1" == persona-hermes ]] || exit 98
 shift
 case "$1" in
   /bin/sh)
-    [[ -f "$WORK/layer.fail" ]] && exit 1
+    [[ -f "$WORK/layer.fail" && "$3" == *stat* ]] && exit 1
     script="$3"; shift 4
     mapped=()
     for p in "$@"; do mapped+=("$CTR$p"); done
@@ -320,15 +316,15 @@ STUB
 chmod +x "$BIN/docker"
 export WORK CTR CFG
 
-integ() { PATH="$BIN:$PATH" secret_guard_integrity "$DATA" "$APP" "${1:-$ME}"; }
+integ() { PATH="$BIN:$PATH" secret_guard_integrity persona-hermes "$APP" "${1:-$ME}"; }
 
 reset_ctr
 check "(I1) a clean layer and profiles are ok; dot, named-default and non-directory entries are skipped" \
   $'ok -\nok default\nok alpha' "$(integ)"
 DOCKER_RUNNING=false
-check "(I2) hermes-agent not running is unverified, never ok" "unverified - no_transport" "$(integ)"
+check "(I2) a stopped container is unverified, never ok" "unverified - no_transport" "$(integ)"
 check "(I2) no docker at all is unverified" "unverified - no_transport" \
-  "$(PATH="/usr/bin:/bin" secret_guard_integrity "$DATA" "$APP" "$ME")"
+  "$(PATH="/usr/bin:/bin" secret_guard_integrity persona-hermes "$APP" "$ME")"
 reset_ctr
 chmod u+w "$CTR/opt/haven/agent-hooks/secret-guard.py"
 printf '# planted\n' >> "$CTR/opt/haven/agent-hooks/secret-guard.py"
@@ -397,7 +393,7 @@ reset_ctr
 check "(I15) unreadable layer metadata is unverified" "unverified - layer_unreadable" "$(integ | head -1)"
 
 # ---------------------------------------------------------------------------
-# doctor.sh and install.sh wrappers: the exact function bodies, extracted.
+# doctor.sh wrapper: the exact function bodies, extracted.
 # ---------------------------------------------------------------------------
 extract_function() {
   local file="$1" name="$2"
@@ -419,7 +415,7 @@ fail() { printf 'FAIL %s\n' "\$1"; }
 source "$LIB"
 $DOC_FN
 EOF
-doc() { PATH="$BIN:$PATH" bash -c "source '$WORK/doctor-shim.sh'; doctor_secret_guard_integrity '$DATA' '$APP' '${1:-$ME}'"; }
+doc() { PATH="$BIN:$PATH" bash -c "source '$WORK/doctor-shim.sh'; doctor_secret_guard_integrity persona-hermes '$APP' '${1:-$ME}'"; }
 reset_ctr
 check "(D1) one PASS line when intact" \
   "PASS Secret guard in force from the image layer in 2 profile(s): root-owned, tracked hashes, managed fail-closed entry and consent" "$(doc)"
@@ -427,80 +423,11 @@ printf 'x: 1\n' >> "$CTR/etc/hermes/config.yaml"; printf 'false\n' > "$CFG/alpha
 check "(D2) one FAIL naming the layer and the profile" \
   "FAIL Secret guard DRIFT: image layer: managed_config_hash; alpha: consent_missing" "$(doc)"
 reset_ctr; DOCKER_RUNNING=false
-check "(D3) WARN, never PASS, with hermes-agent stopped" "WARN Secret guard not checked: hermes-agent is not running" "$(doc)"
+check "(D3) WARN, never PASS, with the container stopped" "WARN Secret guard not checked: Hermes is not running" "$(doc)"
 reset_ctr; : > "$CFG/alpha.fail"
 check "(D4) WARN, never PASS, when a profile cannot be read" "WARN Secret guard check incomplete: alpha: config_get_failed" "$(doc)"
 reset_ctr; : > "$WORK/layer.fail"
 check "(D5) WARN, never PASS, when the layer cannot be read" "WARN Secret guard check incomplete: layer_unreadable" "$(doc)"
-
-echo
-echo "== deploy: verify; legacy copies are left in place =="
-{
-  cat <<'SHIM'
-set -Eeuo pipefail
-trap 'echo TRAPPED' ERR
-warn()  { printf "[ ! ] %s\n" "$*"; }
-ok()    { printf "[ OK ] %s\n" "$*"; }
-event() { local name="$1"; shift; printf "EVENT event=%s %s\n" "$name" "$*" >> "$INSTALL_LOG"; }
-SHIM
-  printf 'source %q\n' "$LIB"
-  printf 'APP_DIR=%q\nHAVEN_HERMES_DATA_DIR=%q\n' "$APP" "$DATA"
-  extract_function "$REPO/install.sh" verify_secret_guard_integrity
-} > "$WORK/deploy-shim.sh"
-INSTALL_LOG="$WORK/install.log"
-export INSTALL_LOG
-deploy_run() {
-  : > "$INSTALL_LOG"
-  PATH="$BIN:$PATH" bash -c "source '$WORK/deploy-shim.sh'
-    verify_secret_guard_integrity '$ME' || true
-    echo DONE" > "$WORK/deploy.out" 2>&1
-}
-legacy() {
-  local p
-  for p in "$@"; do
-    mkdir -p "$DATA/profiles/$p/agent-hooks"
-    cp "$GUARD" "$DATA/profiles/$p/agent-hooks/secret-guard.py"
-    chmod 0755 "$DATA/profiles/$p/agent-hooks" "$DATA/profiles/$p/agent-hooks/secret-guard.py"
-  done
-}
-reset_ctr; legacy alpha
-deploy_run
-if grep -q 'EVENT event=secret_guard_integrity_ok ok=2' "$INSTALL_LOG"; then ok "(V1) secret_guard_integrity_ok recorded"
-else bad "(V1) no secret_guard_integrity_ok event: $(cat "$INSTALL_LOG")"; fi
-if [[ -f "$DATA/profiles/alpha/agent-hooks/secret-guard.py" ]] && ! grep -q legacy "$INSTALL_LOG"; then
-  ok "(V2) an ok check leaves the legacy copies in place (rollback kept)"
-else bad "(V2) legacy copies were touched: $(cat "$INSTALL_LOG")"; fi
-if grep -qE 'remove_legacy|_legacy_guard_find|secret_guard_legacy' "$REPO/install.sh"; then
-  bad "(V2) install.sh still carries a legacy-copy removal"
-else ok "(V2) install.sh carries no legacy-copy removal"; fi
-if grep -q TRAPPED "$WORK/deploy.out" || ! grep -q '^DONE$' "$WORK/deploy.out"; then
-  bad "(V3) the deploy aborted or the ERR trap fired: $(cat "$WORK/deploy.out")"
-else ok "(V3) the ERR trap did not fire and the deploy continued"; fi
-
-reset_ctr; legacy alpha
-chmod u+w "$CTR/opt/haven/agent-hooks/secret-guard.py"; printf '#\n' >> "$CTR/opt/haven/agent-hooks/secret-guard.py"
-chmod 0555 "$CTR/opt/haven/agent-hooks/secret-guard.py"
-deploy_run
-if grep -q 'EVENT event=secret_guard_integrity_failed drift=1 unverified=0 ok=2' "$INSTALL_LOG" &&
-   grep -q 'Secret guard DRIFT: - guard_hash' "$WORK/deploy.out"; then ok "(V4) drift is recorded and named"
-else bad "(V4) drift not recorded: $(cat "$INSTALL_LOG" "$WORK/deploy.out")"; fi
-if grep -q TRAPPED "$WORK/deploy.out" || ! grep -q '^DONE$' "$WORK/deploy.out"; then bad "(V4) drift aborted the deploy"
-else ok "(V4) drift never aborts the deploy"; fi
-
-reset_ctr; legacy alpha; DOCKER_RUNNING=false
-deploy_run
-if grep -q 'secret_guard_integrity_unverified unverified=1 ok=0' "$INSTALL_LOG"; then
-  ok "(V5) unverified is recorded"
-else bad "(V5) unverified run: $(cat "$INSTALL_LOG")"; fi
-
-reset_ctr; printf 'false\n' > "$CFG/alpha.accept"
-deploy_run
-if grep -q 'Hook consent is not in force for that profile' "$WORK/deploy.out"; then ok "(V6) missing consent gets its own warning"
-else bad "(V6) no consent warning"; fi
-reset_ctr
-deploy_run
-if grep -qi 'consent' "$WORK/deploy.out"; then bad "(V6) a clean deploy still talks about consent"
-else ok "(V6) a clean deploy prints no consent warning"; fi
 
 if [[ -d "$CTR" ]]; then chmod -R u+w "${CTR:?}"; fi
 

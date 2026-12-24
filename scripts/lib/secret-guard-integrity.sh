@@ -3,7 +3,7 @@
 # FILE: scripts/lib/secret-guard-integrity.sh
 # PURPOSE (plain English):
 #   The ONE read-only check that the pre_tool_call secret guard is in force
-#   for every Hermes profile. doctor.sh and install.sh both source it.
+#   for every profile of a persona's Hermes. doctor.sh sources it.
 #   Source it; do not run it.
 #
 # WHAT IT CHECKS (ADR-0010 option B with detection C, issue #365):
@@ -14,7 +14,7 @@
 #   This check DETECTS a wrong image or a container changed by hand. It never
 #   repairs anything.
 #
-#   Over `docker exec` into the running hermes-agent container, as the
+#   Over `docker exec` into the running persona Hermes container, as the
 #   container's own user, read-only:
 #     1. the layer: no symlinks, owned by OWNER_UID, exact modes, and each
 #        file's SHA-256 equal to the tracked file in APP_DIR;
@@ -25,7 +25,7 @@
 #        open on a parse error, so this also proves the managed file parses.
 #
 # WHAT THIS PROVIDES:
-#   secret_guard_integrity DATA_DIR APP_DIR [OWNER_UID]
+#   secret_guard_integrity CONTAINER APP_DIR [OWNER_UID]
 #     Prints one line for the layer, then one line per profile:
 #       ok -                       the layer is intact
 #       drift - <reason>[,...]     the layer is wrong
@@ -34,9 +34,10 @@
 #       drift <profile> <reason>[,...]
 #       unverified <profile> <reason>
 #     With no transport it prints only "unverified - no_transport".
-#     Profiles are `default` (the hermes_data root) and each directory under
-#     DATA_DIR/profiles whose name does not start with a dot. A named profile
-#     called `default` is skipped: `-p default` always means the root.
+#     Profiles are `default` (/root/.hermes) and each directory under
+#     /root/.hermes/profiles whose name does not start with a dot, listed
+#     inside the container: persona data is private to root on the host. A named
+#     profile called `default` is skipped: `-p default` always means the root.
 #     OWNER_UID defaults to 0 (root). Only the offline tests pass another value.
 #
 #   Layer drift reasons (each is a FAIL):
@@ -49,10 +50,10 @@
 #     managed_entry_missing  hooks.pre_tool_call is not exactly the managed list
 #     consent_missing        hooks_auto_accept is not true
 #   Unverified reasons (a WARN; the check could not decide):
-#     no_transport      no docker, or hermes-agent is not running
+#     no_transport      no docker, or the container is not running
 #     layer_unreadable  the layer's metadata could not be read
 #     source_missing    a tracked file is absent from APP_DIR
-#     profiles_unreadable  DATA_DIR/profiles could not be listed (`default`
+#     profiles_unreadable  the profiles directory could not be listed (`default`
 #                       is still checked)
 #     config_get_failed the Hermes CLI could not read the profile's config
 #
@@ -66,7 +67,7 @@
 # for the image layer, which is the control; it is not a security assurance.
 # ---------------------------------------------------------------------------
 
-SECRET_GUARD_CONTAINER="hermes-agent"
+SECRET_GUARD_CONTAINER=""   # set by secret_guard_integrity
 SECRET_GUARD_CONTAINER_CLI="/opt/hermes-agent/.hermes/bin/hermes"
 SECRET_GUARD_IMAGE_PATH="/opt/haven/agent-hooks/secret-guard.py"
 # The effective hooks.pre_tool_call every profile must report. Keep in step
@@ -89,13 +90,13 @@ _sg_join() {
   printf '%s' "$out"
 }
 
-# _sg_running -- succeed when docker exists and hermes-agent is running.
+# _sg_running -- succeed when docker exists and the container is running.
 _sg_running() {
   command -v docker >/dev/null 2>&1 &&
     [[ "$(docker inspect -f '{{.State.Running}}' "$SECRET_GUARD_CONTAINER" 2>/dev/null)" == "true" ]]
 }
 
-# _sg_exec ARG... -- docker exec into hermes-agent as its own user.
+# _sg_exec ARG... -- docker exec into the container as its own user.
 _sg_exec() {
   docker exec "$SECRET_GUARD_CONTAINER" "$@"
 }
@@ -231,8 +232,8 @@ _sg_profile() {
 }
 
 secret_guard_integrity() {
-  local data="$1" app="$2" owner="${3:-0}"
-  local root="${data%/}/profiles" entry profile
+  local app="$2" owner="${3:-0}" names profile
+  SECRET_GUARD_CONTAINER="$1"
 
   if ! _sg_running; then
     printf 'unverified - no_transport\n'
@@ -241,20 +242,19 @@ secret_guard_integrity() {
   _sg_layer "$app" "$owner"
 
   _sg_profile default
-  if [[ -L "$root" || ( -e "$root" && ! -d "$root" ) ]]; then
+  # shellcheck disable=SC2016 # expanded by the container's sh, not here
+  if ! names="$(_sg_exec /bin/sh -c 'r="$1"
+      if [ -L "$r" ] || { [ -e "$r" ] && [ ! -d "$r" ]; }; then exit 3; fi
+      [ -d "$r" ] || exit 0
+      [ -r "$r" ] && [ -x "$r" ] || exit 3
+      for d in "$r"/*; do if [ -d "$d" ]; then printf "%s\n" "${d##*/}"; fi; done' \
+      sh /root/.hermes/profiles 2>/dev/null)"; then
     printf 'unverified - profiles_unreadable\n'
     return 0
   fi
-  [[ -d "$root" ]] || return 0
-  if [[ ! -r "$root" || ! -x "$root" ]]; then
-    printf 'unverified - profiles_unreadable\n'
-    return 0
-  fi
-  for entry in "$root"/*; do
-    [[ -d "$entry" ]] || continue
-    profile="$(basename -- "$entry")"
-    case "$profile" in .*|default) continue ;; esac
+  while IFS= read -r profile; do
+    case "$profile" in ""|.*|default) continue ;; esac
     _sg_profile "$profile"
-  done
+  done <<<"$names"
   return 0
 }

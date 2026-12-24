@@ -140,7 +140,7 @@ run_helper() { # env... -- verb...
 
 BASE_ENV=(
   "PATH=$BIN:$PATH"
-  "RUNNING_NAMES=open-webui hermes-agent ollama"
+  "RUNNING_NAMES=open-webui ollama"
   "ID_UID_OVERRIDE=0"
 )
 
@@ -206,20 +206,16 @@ rm -rf "$RUN_DIR"
 run_helper "${BASE_ENV[@]}" -- pause
 assert "pause succeeds" test "$HELPER_RC" -eq 0
 assert "pause pauses open-webui"       bash -c "grep -qx 'pause open-webui' '$DOCKER_LOG'"
-assert "pause pauses hermes-agent"     bash -c "grep -qx 'pause hermes-agent' '$DOCKER_LOG'"
 assert "pause records exactly the paused set" \
-  bash -c "[[ \"\$(cat '$RUN_DIR/paused')\" == \$'open-webui\nhermes-agent' ]]"
+  bash -c "[[ \"\$(cat '$RUN_DIR/paused')\" == 'open-webui' ]]"
 assert "pause never stops a container"  bash -c "! grep -Eq '^(stop|start|kill|rm) ' '$DOCKER_LOG'"
 assert "pause never starts a container" bash -c "! grep -q '^start ' '$DOCKER_LOG'"
 
 # c2) a container that is not running is skipped, never started.
 rm -rf "$RUN_DIR"
 run_helper "PATH=$BIN:$PATH" \
-  "RUNNING_NAMES=open-webui" "ID_UID_OVERRIDE=0" -- pause
-assert "pause skips a container that is not running" \
-  bash -c "! grep -qx 'pause hermes-agent' '$DOCKER_LOG'"
-assert "pause avoids freezing either writer if one is down" \
-  bash -c "! grep -q '^pause ' '$DOCKER_LOG'"
+  "RUNNING_NAMES=ollama" "ID_UID_OVERRIDE=0" -- pause
+assert "pause skips a writer that is not running" bash -c "! grep -q '^pause ' '$DOCKER_LOG'"
 assert "stopped writer leaves an empty record for online capture" test ! -s "$RUN_DIR/paused"
 
 run_helper "${BASE_ENV[@]}" "BACKUP_NO_PAUSE=1" -- pause
@@ -228,12 +224,12 @@ assert "policy opt-out makes no Docker call" test ! -s "$DOCKER_LOG"
 run_helper "${BASE_ENV[@]}" -- unpause
 assert "cleanup after online fallback makes no Docker call" test ! -s "$DOCKER_LOG"
 
-run_helper "${BASE_ENV[@]}" "FAIL_PAUSE=hermes-agent" -- pause
-assert "partial pause recovers and permits online capture" test "$HELPER_RC" -eq 0
-assert "partial pause resumes the first writer" grep -qx 'unpause open-webui' "$DOCKER_LOG"
-assert "partial pause leaves an empty record" test ! -s "$RUN_DIR/paused"
+run_helper "${BASE_ENV[@]}" "FAIL_PAUSE=open-webui" -- pause
+assert "failed pause recovers and permits online capture" test "$HELPER_RC" -eq 0
+assert "failed pause resumes the writer" grep -qx 'unpause open-webui' "$DOCKER_LOG"
+assert "failed pause leaves an empty record" test ! -s "$RUN_DIR/paused"
 
-run_helper "${BASE_ENV[@]}" "FAIL_PAUSE=hermes-agent" "FAIL_UNPAUSE=open-webui" "STILL_PAUSED=open-webui" -- pause
+run_helper "${BASE_ENV[@]}" "FAIL_PAUSE=open-webui" "FAIL_UNPAUSE=open-webui" "STILL_PAUSED=open-webui" -- pause
 assert "unconfirmed rollback fails capture" test "$HELPER_RC" -eq 1
 assert "unconfirmed rollback retains the recovery record" test -s "$RUN_DIR/paused"
 run_helper "${BASE_ENV[@]}" "BACKUP_NO_PAUSE=1" -- pause
@@ -245,7 +241,7 @@ rm -rf "$RUN_DIR"
 run_helper "${BASE_ENV[@]}" -- unpause
 assert "unpause succeeds when nothing is paused" test "$HELPER_RC" -eq 0
 assert "unpause unpauses the fixed set" \
-  bash -c "grep -qx 'unpause open-webui' '$DOCKER_LOG' && grep -qx 'unpause hermes-agent' '$DOCKER_LOG'"
+  bash -c "grep -qx 'unpause open-webui' '$DOCKER_LOG'"
 assert "unpause never stops or starts a container" \
   bash -c "! grep -Eq '^(stop|start|kill|rm) ' '$DOCKER_LOG'"
 assert "unpause clears the paused record" bash -c "[[ ! -e '$RUN_DIR/paused' ]]"

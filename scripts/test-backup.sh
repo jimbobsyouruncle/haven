@@ -359,20 +359,20 @@ assert "case b: all rows kept through the copy"  bash -c "[[ \"\$( '$REAL_SQLITE
 assert "case b: backup_success emitted"          log_has 'backup_success'
 assert "case b: paused capture reported"         grep -qF 'Paused for point-in-time capture' "$TMPROOT/out"
 assert "case b: no NUL warning"                  bash -c "! grep -q 'ignored null byte' '$TMPROOT/out'"
-DOCKER_STOPPED=hermes-agent run_backup "case-b-stopped"
+DOCKER_STOPPED=open-webui run_backup "case-b-stopped"
 check "case b: stopped writer permits online backup" 0 "$RUN_RC"
-assert "case b: stopped writer diagnosed" grep -qF 'Cannot confirm hermes-agent is running' "$TMPROOT/out"
+assert "case b: stopped writer diagnosed" grep -qF 'Cannot confirm open-webui is running' "$TMPROOT/out"
 assert "case b: no pause with a stopped writer" bash -c "! grep -q '^pause ' '$DOCKER_LOG'"
-DOCKER_FAIL_PAUSE=hermes-agent run_backup "case-b-pause-failure"
+DOCKER_FAIL_PAUSE=open-webui run_backup "case-b-pause-failure"
 check "case b: failed pause permits online backup" 0 "$RUN_RC"
-assert "case b: failed pause diagnosed" grep -qF 'Docker pause failed for hermes-agent' "$TMPROOT/out"
+assert "case b: failed pause diagnosed" grep -qF 'Docker pause failed for open-webui' "$TMPROOT/out"
 assert "case b: first writer resumed on partial pause" grep -qx 'unpause open-webui' "$DOCKER_LOG"
 assert "case b: fallback uses online capture" grep -qF 'Capturing SQLite databases online' "$TMPROOT/out"
 assert "case b: daemon output is suppressed" bash -c "! grep -q 'sensitive daemon error' '$TMPROOT/out'"
-DOCKER_INTERRUPT_PAUSE=hermes-agent run_backup "case-b-interrupt"
+DOCKER_INTERRUPT_PAUSE=open-webui run_backup "case-b-interrupt"
 check "case b: TERM interrupts the backup" 143 "$RUN_RC"
 assert "case b: TERM resumes first writer" grep -qx 'unpause open-webui' "$DOCKER_LOG"
-assert "case b: TERM resumes in-flight pause" grep -qx 'unpause hermes-agent' "$DOCKER_LOG"
+assert "case b: TERM resumes in-flight pause" grep -qx 'unpause open-webui' "$DOCKER_LOG"
 export BACKUP_NO_PAUSE=1
 
 # ---------------------------------------------------------------------------
@@ -445,44 +445,28 @@ assert "case f: .backup path used"        sqlite_log_has '.backup "'
 assert "case f: VACUUM INTO never used"   sqlite_log_lacks 'VACUUM INTO'
 
 # ---------------------------------------------------------------------------
-# Case h: a hermes_data database cannot be captured and BACKUP_ALLOW_AGENT_STOP
-# is unset. The cold copy must DECLINE to stop hermes-agent, leave that database
-# out of the snapshot, keep every other database, and exit 3 -- never 1.
+# Case h: a database in the retained hermes_data tree cannot be captured. The
+# tree has no writer (#565), so it is retried cold without stopping anything; it
+# still fails, stays out of the snapshot and exits 3 -- never 1.
 # ---------------------------------------------------------------------------
 rm -rf "$REPO/hermes_data"; mkdir -p "$REPO/hermes_data"
 sqlite3 "$REPO/hermes_data/keep.db" 'CREATE TABLE t(a); INSERT INTO t VALUES (1);'
 printf 'SQLite format 3\0' > "$REPO/hermes_data/boom.db"
 rm -f "$REPO/webui_data/webui.db"; mkdir -p "$REPO/webui_data"
 sqlite3 "$REPO/webui_data/webui.db" 'CREATE TABLE chat(id); INSERT INTO chat VALUES (1);'
-unset BACKUP_ALLOW_AGENT_STOP
 run_backup "case-h"
 check "case h: incomplete exit code" 3 "$RUN_RC"
 assert "case h: NO backup_failed"              log_lacks 'backup_failed'
 assert "case h: backup_incomplete logged"      log_has 'backup_incomplete'
-assert "case h: cold_copy_agent_stop_declined" log_has 'cold_copy_agent_stop_declined'
-assert "case h: hermes-agent NOT stopped"      docker_log_lacks 'hermes-agent'
+assert "case h: cold_copy_failed logged"       log_has 'cold_copy_failed'
+assert "case h: no container stopped"          bash -c "! grep -q '^stop ' '$DOCKER_LOG'"
 assert "case h: boom.db not staged"            bash -c "[[ ! -e '$CAPTURE/databases/hermes_data/boom.db' ]]"
 assert "case h: other hermes db still staged"  bash -c "[[ -f '$CAPTURE/databases/hermes_data/keep.db' ]]"
 assert "case h: webui db still staged"         bash -c "[[ -f '$CAPTURE/databases/webui_data/webui.db' ]]"
 
 # ---------------------------------------------------------------------------
-# Case i: the same, but BACKUP_ALLOW_AGENT_STOP=1. The cold copy MAY stop
-# hermes-agent, but the database still cannot be captured cold, so it fails
-# (cold_copy_failed) and the run still exits 3 -- never 1.
-# ---------------------------------------------------------------------------
-unset BACKUP_ALLOW_AGENT_STOP
-export BACKUP_ALLOW_AGENT_STOP=1
-run_backup "case-i"
-unset BACKUP_ALLOW_AGENT_STOP
-check "case i: incomplete exit code" 3 "$RUN_RC"
-assert "case i: hermes-agent IS stopped"      docker_log_has 'hermes-agent'
-assert "case i: cold_copy_failed logged"      log_has 'cold_copy_failed'
-assert "case i: NO backup_failed"             log_lacks 'backup_failed'
-assert "case i: boom.db not staged"           bash -c "[[ ! -e '$CAPTURE/databases/hermes_data/boom.db' ]]"
-
-# ---------------------------------------------------------------------------
 # Case j: a webui_data database cannot be captured. Only open-webui may be
-# stopped; hermes-agent must be left alone. Exit 3.
+# stopped. Exit 3.
 # ---------------------------------------------------------------------------
 rm -rf "$REPO/hermes_data"; mkdir -p "$REPO/hermes_data"
 sqlite3 "$REPO/hermes_data/state.db" 'CREATE TABLE s(k); INSERT INTO s VALUES (1);'
@@ -491,7 +475,6 @@ run_backup "case-j"
 unset SQLITE_FAIL_MARKER
 check "case j: incomplete exit code" 3 "$RUN_RC"
 assert "case j: open-webui IS stopped"    docker_log_has 'open-webui'
-assert "case j: hermes-agent NOT stopped" docker_log_lacks 'hermes-agent'
 assert "case j: NO backup_failed"         log_lacks 'backup_failed'
 
 # ---------------------------------------------------------------------------
@@ -822,7 +805,7 @@ assert "case q: credentials read from CREDENTIALS_DIRECTORY" log_has 'backup_suc
 # command at all; it reads the paused list and host facts from the runtime dir.
 # ---------------------------------------------------------------------------
 CONTROL_RUN="$TMPROOT/control-run"; mkdir -p "$CONTROL_RUN/host-info"
-printf 'open-webui\nhermes-agent\n' > "$CONTROL_RUN/paused"
+printf 'open-webui\n' > "$CONTROL_RUN/paused"
 chmod 600 "$CONTROL_RUN/paused"
 printf '27.0.0\n' > "$CONTROL_RUN/host-info/platform-docker.txt"
 printf 'llama3:latest\n' > "$CONTROL_RUN/host-info/ollama-models.txt"
@@ -834,10 +817,10 @@ assert "case r: NO docker command was called in external mode" bash -c "[[ ! -s 
 assert "case r: CONSISTENCY is paused from the runtime file" bash -c "grep -qx 'consistency=paused' '$STAGE/STATUS'"
 assert "case r: host facts copied into staging/host" bash -c "[[ -f '$STAGE/host/platform-docker.txt' ]]"
 assert "case r: docker version came from the helper file" bash -c "grep -qx 'docker=27.0.0' '$STAGE/host/platform.txt'"
-printf 'open-webui\nopen-webui\n' > "$CONTROL_RUN/paused"
+: > "$CONTROL_RUN/paused"
 run_backup_env BACKUP_CONF_DIR="$EMPTYCONF" HAVEN_WORK_DIR="$STAGE_WORK" BACKUP_CONTAINER_CONTROL=external BACKUP_CONTROL_RUN_DIR="$CONTROL_RUN" -- --non-interactive --stage-only
-check "case r: external backup with an incomplete pause record succeeds" 0 "$RUN_RC"
-assert "case r: duplicate entries cannot count as a full pause" grep -qx 'consistency=online' "$STAGE/STATUS"
+check "case r: external backup with an empty pause record succeeds" 0 "$RUN_RC"
+assert "case r: an empty record is not a pause" grep -qx 'consistency=online' "$STAGE/STATUS"
 assert "case r: external online backup issues no Docker command" test ! -s "$DOCKER_LOG"
 
 # ---------------------------------------------------------------------------
@@ -1284,12 +1267,12 @@ check "case z1: dry run exits 0" 0 "$RUN_RC"
 assert "case z1: no pause/unpause argv at all" \
   bash -c "! grep -qE '^(un)?pause ' '$DOCKER_LOG'"
 assert "case z1: no app-container inspect from the pause path" \
-  bash -c "! grep -qE '^inspect -f \{\{\.State\.Status\}\} (open-webui|hermes-agent)$' '$DOCKER_LOG'"
+  bash -c "! grep -qE '^inspect -f \{\{\.State\.Status\}\} open-webui$' '$DOCKER_LOG'"
 assert "case z1: report still reached the Repository line" \
   bash -c "grep -qF 'Repository: s3:https://example.invalid/bucket' '$TMPROOT/out'"
 
 # Case z2: the non-dry-run path is unchanged by the dry-run fix. The pause
-# order is exactly open-webui then hermes-agent, an unpause follows, and the
+# is exactly open-webui, an unpause follows, and the
 # whole docker argv stream matches the expected sequence exactly, so an added,
 # dropped or reordered container action fails.
 rm -rf "$BIG_WORK/.backup-staging"
@@ -1299,20 +1282,16 @@ check "case z2: real run exits 0" 0 "$RUN_RC"
 FIXED_DOCKER="$TMPROOT/docker-fixed.log"
 cp "$DOCKER_LOG" "$FIXED_DOCKER"
 PAUSE_SEQ="$(grep -E '^pause ' "$FIXED_DOCKER" | awk '{print $2}' | tr '\n' ' ')"
-assert "case z2: pause order is open-webui then hermes-agent" \
-  test "$PAUSE_SEQ" = "open-webui hermes-agent "
+assert "case z2: exactly open-webui is paused" \
+  test "$PAUSE_SEQ" = "open-webui "
 assert "case z2: unpause follows the capture" \
-  bash -c "grep -qE '^unpause open-webui$' '$FIXED_DOCKER' && grep -qE '^unpause hermes-agent$' '$FIXED_DOCKER'"
+  bash -c "grep -qE '^unpause open-webui$' '$FIXED_DOCKER'"
 Z2_EXPECTED="$TMPROOT/docker-expected.log"
 cat > "$Z2_EXPECTED" <<'EOF'
 inspect -f {{.State.Status}} open-webui
-inspect -f {{.State.Status}} hermes-agent
 inspect -f {{.State.Status}} open-webui
 pause open-webui
-inspect -f {{.State.Status}} hermes-agent
-pause hermes-agent
 unpause open-webui
-unpause hermes-agent
 inspect -f {{.State.Status}} ollama
 exec ollama ollama list
 version --format {{.Server.Version}}
@@ -1323,7 +1302,7 @@ assert "case z2: docker argv stream matches the expected sequence" \
 # Case z3: external mode keeps its contract -- backup.sh issues NO docker command
 # -- and a dry run there reports the consistency the root helper produced.
 CONTROL_DRY="$TMPROOT/control-dry"; mkdir -p "$CONTROL_DRY/host-info"
-printf 'open-webui\nhermes-agent\n' > "$CONTROL_DRY/paused"
+printf 'open-webui\n' > "$CONTROL_DRY/paused"
 chmod 600 "$CONTROL_DRY/paused"
 printf '27.0.0\n' > "$CONTROL_DRY/host-info/platform-docker.txt"
 rm -rf "$BIG_WORK/.backup-staging"
@@ -1839,86 +1818,21 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------
-# hermes_data ownership (#343): doctor counts and restore ownership.
+# hermes_data restore ownership (#343).
 #
-#   own1) doctor.sh's hermes_data_ownership_counts counts as expected only the
-#         exact root-owned 0755 secret-guard directory and file of each
-#         non-dot profile; every other non-HAVEN_UID entry, including a guard
-#         with the wrong owner, mode, type or depth, stays foreign. A stub find
-#         supplies uid-0 records, which an unprivileged run cannot create.
-#   own2) real find output parses (runs unprivileged on a scratch tree).
 #   own3) restore.sh's restore_hermes_ownership, invoked as a uid other than
 #         HAVEN_UID, targets HAVEN_UID:HAVEN_GID, never the invoker, and puts
 #         only real (non-symlink) guard entries of non-dot profiles back to
 #         root:root 0755. Without HAVEN_UID it keeps the legacy invoker chown.
 #         A failed chown warns and records restore_hermes_ownership_failed.
 #   own4) with --canvas-root (CI, sudo): a real root-run restore ends with
-#         HAVEN_UID ownership plus root-owned guard entries, and the doctor
-#         count over that tree is "0 4".
+#         HAVEN_UID ownership plus root-owned guard entries.
 # ---------------------------------------------------------------------------
 OWN="$TMPROOT/own"
 OWN_STUB="$OWN/stub"
 mkdir -p "$OWN_STUB"
-sed -n '/^hermes_data_ownership_counts() {/,/^}/p' "$REPO_SRC/doctor.sh" > "$OWN/counts.sh"
 sed -n '/^restore_hermes_ownership() {/,/^}/p' "$REPO_SRC/backup/restore.sh" > "$OWN/restore-own.sh"
-assert "own: doctor counting function extracted" grep -q '^}' "$OWN/counts.sh"
 assert "own: restore ownership function extracted" grep -q '^}' "$OWN/restore-own.sh"
-
-# own1: stub find replays NUL-separated "%U %m %y %P" records, and only when
-# asked for exactly the entries not owned by the configured uid.
-cat > "$OWN_STUB/find" <<'EOF'
-#!/usr/bin/env bash
-[[ "$1" == "$OWN_DIR" && "$2" == "!" && "$3" == -uid && "$4" == 999 && "$5" == -printf ]] || exit 9
-cat "$OWN_RECORDS"
-EOF
-chmod +x "$OWN_STUB/find"
-own_counts() {  # own_counts <records-file>
-  # shellcheck disable=SC2016 # $1/$2 expand in the child shell, not here.
-  env PATH="$OWN_STUB:$PATH" OWN_DIR="$OWN/hd" OWN_RECORDS="$1" \
-    bash -c 'source "$1"; hermes_data_ownership_counts "$2" 999' _ "$OWN/counts.sh" "$OWN/hd"
-}
-printf '%s\0' \
-  '0 755 d profiles/builder/agent-hooks' \
-  '0 755 f profiles/builder/agent-hooks/secret-guard.py' \
-  '0 755 d profiles/reviewer two/agent-hooks' \
-  '0 755 f profiles/reviewer two/agent-hooks/secret-guard.py' > "$OWN/guard-only"
-printf '%s\0' \
-  '0 755 d profiles/builder/agent-hooks' \
-  '0 755 f profiles/builder/agent-hooks/secret-guard.py' \
-  '0 755 d profiles/reviewer two/agent-hooks' \
-  '0 755 f profiles/reviewer two/agent-hooks/secret-guard.py' \
-  '0 4755 f profiles/a/agent-hooks/secret-guard.py' \
-  '0 775 d profiles/b/agent-hooks' \
-  '1000 755 f profiles/c/agent-hooks/secret-guard.py' \
-  '0 755 l profiles/d/agent-hooks/secret-guard.py' \
-  '0 755 f profiles/e/agent-hooks' \
-  '0 755 d profiles/f/agent-hooks/secret-guard.py' \
-  '0 755 f profiles/g/h/agent-hooks/secret-guard.py' \
-  '0 755 f profiles/.hidden/agent-hooks/secret-guard.py' \
-  $'0 755 d profiles/n/agent-hooks\nx' \
-  '0 755 f profiles/u/agent-hooks/other.py' \
-  '0 755 f agent-hooks/secret-guard.py' \
-  '0 600 f profiles/builder/.env' \
-  '0 755 d ' > "$OWN/mixed"
-: > "$OWN/none"
-mkdir -p "$OWN/hd"
-assert "own1: only expected guard entries -> 0 foreign, 4 guard" test "$(own_counts "$OWN/guard-only")" = "0 4"
-assert "own1: wrong owner/mode/type/depth/dot/newline/other guard copies stay foreign" \
-  test "$(own_counts "$OWN/mixed")" = "13 4"
-assert "own1: nothing foreign -> 0 0" test "$(own_counts "$OWN/none")" = "0 0"
-
-# own2: the real find format parses. Every entry here belongs to the test
-# account, so as the configured uid nothing is foreign, and against any other
-# uid every entry (even a 0755 agent-hooks path, not root-owned) is foreign.
-mkdir -p "$OWN/real/profiles/p/agent-hooks"
-printf 'x\n' > "$OWN/real/profiles/p/agent-hooks/secret-guard.py"
-chmod 0755 "$OWN/real/profiles/p/agent-hooks" "$OWN/real/profiles/p/agent-hooks/secret-guard.py"
-# shellcheck disable=SC2016 # $1..$3 expand in the child shell, not here.
-own_real() { bash -c 'source "$1"; hermes_data_ownership_counts "$2" "$3"' _ "$OWN/counts.sh" "$OWN/real" "$1"; }
-if (( EUID != 0 )); then
-  assert "own2: real find, own uid -> 0 0" test "$(own_real "$(id -u)")" = "0 0"
-  assert "own2: real find, other uid -> all 5 entries foreign" test "$(own_real 65534)" = "5 0"
-fi
 
 # own3: chown/chmod are stubs that log argv; id reports an invoker uid that
 # differs from HAVEN_UID, so a target derived from the invoker is visible.
@@ -1935,7 +1849,6 @@ cat > "$OWN_STUB/id" <<'EOF'
 #!/usr/bin/env bash
 echo 4242
 EOF
-rm -f "$OWN_STUB/find"
 chmod +x "$OWN_STUB/chown" "$OWN_STUB/chmod" "$OWN_STUB/id"
 OD="$OWN/data"
 OH="$OD/hermes_data"
@@ -2015,11 +1928,6 @@ if [[ ${1:-} == --canvas-root ]]; then
     "$(stat -c '%u:%g' "$RH" "$RH/kanban/state.db" "$RH/profiles/builder/.env" | sort -u)" = 24568:24569
   assert "own4: guard entries root:root 0755" test \
     "$(stat -c '%u:%g:%a' "$RH"/profiles/*/agent-hooks "$RH"/profiles/*/agent-hooks/secret-guard.py | sort -u)" = 0:0:755
-  assert "own4: doctor counts nothing foreign over the restored tree" test \
-    "$(sudo -n bash -c 'source "$1"; hermes_data_ownership_counts "$2" 24568' _ "$OWN/counts.sh" "$RH")" = "0 4"
-  sudo -n chown 0:0 "$RH/kanban/state.db"
-  assert "own4: doctor still counts a stray root-owned file" test \
-    "$(sudo -n bash -c 'source "$1"; hermes_data_ownership_counts "$2" 24568' _ "$OWN/counts.sh" "$RH")" = "1 4"
   sudo -n rm -rf -- "$RD"
 fi
 

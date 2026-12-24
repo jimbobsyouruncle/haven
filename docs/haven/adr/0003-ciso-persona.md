@@ -34,6 +34,12 @@ into the persona `ciso`, once. It is the separate decision that [ADR-0002](0002-
 - Coder does not inherit CISO mail permissions. The `developer` persona starts fresh and takes nothing from the old team profiles (#564).
 - The copy runs once, as an owner step on the host. No pull request deletes `hermes_data` and no automation runs the import.
 
+## Retirement of the shared Hermes (#565, 2026-12-24)
+
+The owner accepted the daily digests from `ciso` and the shared `hermes-agent` service was removed: its Compose overlay, its `hermes.<TLS_DOMAIN>` and LAN routes, its Hub and status entries, its doctor checks and the agent-repo reference sync that only it read. Its secret guard, WebUI guard, shellcheck, gateway and pinned-code checks now run against each persona's Hermes container. No deploy, script or migration deletes `hermes_data`; the backup copies it while it exists and `restore.sh` still restores it from older snapshots. The persona name `hermes` stays reserved.
+
+**Rollback** is reverting that change and deploying. `hermes_data` is untouched, so the service returns with the state it had. Before it is used again, `ciso` must be disabled or its jobs paused, or each job runs twice.
+
 ## Alternatives and consequences
 
 Combining CISO and Coder reduces setup but violates least privilege; separate personas add scheduling and monitoring overhead. Leaving the digest in the shared Hermes (the 2026-12-21 choice) keeps the shared agent, which the owner no longer wants.

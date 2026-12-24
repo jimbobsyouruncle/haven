@@ -69,17 +69,13 @@
 #
 # CONTAINER CONTROL:
 #   Containers are paused/stopped by CONTAINER NAME with plain docker
-#   commands, never via 'docker compose'. hermes-agent lives in an overlay
-#   compose file, so a compose call without every -f file cannot see it and
-#   fails silently -- which once meant the "cold copy" ran against live DBs.
+#   commands, never via 'docker compose'.
 #   Anything this script pauses or stops is resumed by the EXIT trap, even if
 #   the script fails part-way.
 #
 #   The cold-copy fallback stops ONLY the containers a failed database needs.
-#   hermes-agent is stopped ONLY when BACKUP_ALLOW_AGENT_STOP=1 is set, because
-#   stopping it kills in-flight agent sessions; without that flag the cold copy
-#   declines, the database stays out of the snapshot, and the run is INCOMPLETE
-#   (exit 3) -- never a retry loop that stops the stack every 15 minutes.
+#   A retained hermes_data tree (the retired shared Hermes, #565) has no writer,
+#   so its databases are copied cold without stopping anything.
 #
 #   BACKUP_CONTAINER_CONTROL=external means a root helper owns container
 #   control, so this script must call NO docker command at all -- no pause,
@@ -191,8 +187,7 @@ CONTROL_RUN_DIR="${BACKUP_CONTROL_RUN_DIR:-/run/haven-backup-control}"
 # is the same one doctor.sh and install.sh operate on.
 COMPOSE=(docker compose -p haven --env-file "$HAVEN_STACK_ENV_FILE"
          --project-directory "$HAVEN_APP_DIR"
-         -f "$HAVEN_APP_DIR/docker-compose.yml"
-         -f "$HAVEN_APP_DIR/hermes/docker-compose.hermes.yml")
+         -f "$HAVEN_APP_DIR/docker-compose.yml")
 
 # Persona declarations (root-owned, one <name>.env per persona). Only this
 # directory is read from /etc/haven. The key store beside it
@@ -200,7 +195,7 @@ COMPOSE=(docker compose -p haven --env-file "$HAVEN_STACK_ENV_FILE"
 PERSONA_DECLARATIONS="${HAVEN_PERSONA_DECLARATIONS:-/etc/haven/personas}"
 
 # Container names (not compose service names) that write durable state.
-APP_CONTAINERS=(open-webui hermes-agent)
+APP_CONTAINERS=(open-webui)
 PAUSED_CONTAINERS=()
 STOPPED_CONTAINERS=()
 
@@ -969,9 +964,8 @@ fi
 
 # ---------------------------------------------------------------------------
 # Durable hermes_data: ONE exclude list, used for BOTH the file capture and the
-# database discovery. hermes_data is the ONLY durable Hermes state that survives
-# a container recreate (hermes/docker-compose.hermes.yml mounts
-# ./hermes_data:/root/.hermes). We capture it by EXCLUSION, not by an
+# database discovery. hermes_data holds the retired shared Hermes' state (#565); it
+# is captured while it exists. We capture it by EXCLUSION, not by an
 # allow-list, because an allow-list once dropped state (a rebuilt-by-hand
 # BACKLOG.md) that lived only in state.db.
 #
@@ -1681,37 +1675,27 @@ if (( DB_FAILED > 0 )); then
   else
     # Which containers do the FAILED databases need? Match their absolute paths
     # against the fixed data-dir prefixes (ours, not container-provided).
-    wfail=0; afail=0; agent_declined=0; agent_allowed=0
+    wfail=0; afail=0
     for db in "${FAILED_DBS[@]}"; do
       [[ "$db" == "${HAVEN_WEBUI_DATA_DIR}/"* ]] && wfail=1
-      if [[ "$db" == "${HAVEN_HERMES_DATA_DIR}/"* ]]; then
-        afail=1
-        if [[ "${BACKUP_ALLOW_AGENT_STOP:-0}" == "1" ]]; then
-          agent_allowed=1
-        else
-          agent_declined=1
-        fi
-      fi
+      [[ "$db" == "${HAVEN_HERMES_DATA_DIR}/"* ]] && afail=1
     done
 
-    # webui_frozen/agent_frozen = the container owning the failed databases is
-    # frozen (stopped/paused) at a single point in time, so they may be copied
-    # cold. When there is nothing to freeze for a class it counts as frozen; a
-    # database whose container could NOT be frozen is left out of the snapshot
-    # instead of being copied while it is still being written.
-    webui_frozen=0; agent_frozen=0; stop_failed=0
+    # webui_frozen = the container owning the failed databases is frozen
+    # (stopped/paused) at a single point in time, so they may be copied cold.
+    # When there is nothing to freeze it counts as frozen; a database whose
+    # container could NOT be frozen is left out of the snapshot instead of being
+    # copied while it is still being written. hermes_data has no writer.
+    webui_frozen=0; stop_failed=0
     (( wfail )) || webui_frozen=1
-    (( afail )) || agent_frozen=1
 
     cold_targets=()
     (( wfail )) && cold_targets+=(open-webui)
-    (( afail && agent_allowed )) && cold_targets+=(hermes-agent)
     for c in "${cold_targets[@]}"; do
       is_running "$c" || continue
       if docker stop "$c" >/dev/null 2>&1; then
         STOPPED_CONTAINERS+=("$c")
         [[ "$c" == "open-webui" ]] && webui_frozen=1
-        [[ "$c" == "hermes-agent" ]] && agent_frozen=1
       else
         # Do NOT die: unable to stop is an INCOMPLETE run, not an abort, and
         # nothing may be copied while the database is still being written.
@@ -1728,18 +1712,12 @@ if (( DB_FAILED > 0 )); then
       restart_stopped
     else
       cold_handled=0
-      if (( agent_declined )); then
-        event "cold_copy_agent_stop_declined" "failed_dbs=${DB_FAILED}"
-        warn "hermes-agent is left running: stopping it kills in-flight agent sessions. Set BACKUP_ALLOW_AGENT_STOP=1 to let the cold copy stop it."
-        mark_incomplete "cold_copy_agent_stop_declined"
-        cold_handled=1
-      fi
       if (( wfail && ! webui_frozen )); then
         warn "open-webui could not be frozen, so its failed databases stay out of this snapshot; the run is INCOMPLETE."
         mark_incomplete "cold_copy_stop_failed:open-webui"
         cold_handled=1
       fi
-      if (( (wfail && webui_frozen) || (afail && agent_frozen) )); then
+      if (( (wfail && webui_frozen) || afail )); then
         warn "Falling back to a cold copy. Only the containers the failed databases need are stopped."
         event "cold_copy_fallback" "failed_dbs=${DB_FAILED}"
         CONSISTENCY="cold"
@@ -1748,9 +1726,6 @@ if (( DB_FAILED > 0 )); then
           [[ -f "$db" && ! -L "$db" ]] || continue
           # Skip a database whose container is not frozen: it is left out (which
           # makes the run incomplete) rather than copied while being written.
-          if [[ "$db" == "${HAVEN_HERMES_DATA_DIR}/"* ]] && (( ! agent_frozen )); then
-            continue
-          fi
           if [[ "$db" == "${HAVEN_WEBUI_DATA_DIR}/"* ]] && (( ! webui_frozen )); then
             continue
           fi

@@ -271,18 +271,12 @@ cat > "$GIT_FIXTURE_SRC/doctor.sh" <<'EOF'
 printf 'doctor.sh invoked\n'
 exit "${DOCTOR_RC:-0}"
 EOF
-cat > "$GIT_FIXTURE_SRC/scripts/check-hermes-nonroot.sh" <<'EOF'
-#!/usr/bin/env bash
-printf 'check-hermes-nonroot uid=%s dir=%s\n' "${HAVEN_UID:-}" "${HERMES_DATA_DIR:-}" >> "$EVENTS"
-exit "${PREFLIGHT_RC:-0}"
-EOF
 printf '# fixture deploy unit\n[Service]\nUser=root\n' > "$GIT_FIXTURE_SRC/deploy/haven-deploy@.service"
 printf '// fixture polkit rule\n' > "$GIT_FIXTURE_SRC/deploy/50-haven-deploy.rules"
 printf '# fixture firewall unit\n[Service]\nExecStart=/opt/haven/scripts/sandbox-firewall.sh apply\n' \
   > "$GIT_FIXTURE_SRC/deploy/haven-firewall.service"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$GIT_FIXTURE_SRC/scripts/deploy-forced-command.sh"
 chmod +x "$GIT_FIXTURE_SRC/install.sh" "$GIT_FIXTURE_SRC/doctor.sh" \
-         "$GIT_FIXTURE_SRC/scripts/check-hermes-nonroot.sh" \
          "$GIT_FIXTURE_SRC/scripts/deploy-forced-command.sh"
 
 # ---------------------------------------------------------------------------
@@ -571,7 +565,7 @@ fi
 
 # The legacy .env carries EMPTY HAVEN_UID=/HAVEN_GID= (the base
 # install.sh STEP 8 writes them blank). The bootstrap must still hand install.sh
-# the layout file, whose ids are authoritative, and the Hermes preflight must be
+# the layout file, whose ids are authoritative,
 # run with the haven uid -- never an empty one. This is the migration-side
 # proof for the empty-uid defect (AC1).
 layout_uid="$(grep -E '^HAVEN_UID=' "$R2/etc/haven/haven.env" | cut -d= -f2-)"
@@ -581,13 +575,6 @@ if [[ -n "$layout_uid" && "$layout_uid" != "0" ]]; then
   ok "the migrated layout file carries a non-zero HAVEN_UID (${layout_uid})"
 else
   bad "the migrated layout file HAVEN_UID is empty or zero (${layout_uid})"
-fi
-have "the Hermes preflight ran with the layout uid (not empty)" "$(cat "$EVENTS")" \
-  "check-hermes-nonroot uid=${layout_uid} "
-if grep -qE 'check-hermes-nonroot uid= ' "$EVENTS"; then
-  bad "the Hermes preflight ran with an EMPTY uid"
-else
-  ok "the Hermes preflight never ran with an empty uid"
 fi
 # The stack file the migration produced is the moved legacy .env: byte-identical
 # and still carrying its own (empty) ids. install.sh rewrites it on the hand-off;
@@ -1051,8 +1038,8 @@ mkdir -p "$INST_APP/scripts/lib" "$INST_APP/status" "$INST_BIN" \
          "$INST/ws" "$INST/repos" "$INST/ohstate" "$INST/conf" "$INST/restic"
 cp "$REPO/install.sh" "$INST_APP/install.sh"
 cp "$REPO/scripts/lib/haven-env.sh" "$INST_APP/scripts/lib/"
-[ -f "$REPO/scripts/lib/build-gate.sh" ] || { echo "FATAL: scripts/lib/build-gate.sh is missing; the build gate does not exist in this tree." >&2; exit 2; }
-cp "$REPO/scripts/lib/build-gate.sh" "$INST_APP/scripts/lib/"
+[ -f "$REPO/scripts/lib/progress.sh" ] || { echo "FATAL: scripts/lib/progress.sh is missing" >&2; exit 2; }
+cp "$REPO/scripts/lib/progress.sh" "$INST_APP/scripts/lib/"
 # The real install.sh sources scripts/lib/tls.sh at startup and its TLS render
 # step reads the tracked templates, so this scratch app tree must carry them.
 cp "$REPO/scripts/lib/tls.sh" "$INST_APP/scripts/lib/"
@@ -1063,7 +1050,7 @@ cp "$REPO/scripts/lib/userns-setup.sh" "$INST_APP/scripts/lib/"
 cp "$REPO/scripts/lib/admin-network.sh" "$INST_APP/scripts/lib/"
 cp "$REPO/status/Caddyfile.tmpl" "$INST_APP/status/Caddyfile.tmpl"
 cp "$REPO/docker-compose.yml.tmpl" "$INST_APP/docker-compose.yml.tmpl"
-cp "$REPO/scripts/setup-agent-workspace.sh" "$REPO/scripts/sync-agent-repos.sh" "$INST_APP/scripts/"
+cp "$REPO/scripts/setup-agent-workspace.sh" "$INST_APP/scripts/"
 cp "$REPO/scripts/lib/git-reason.sh" "$INST_APP/scripts/lib/"
 
 for d in docker git jq curl openssl sqlite3 rsync tailscale; do

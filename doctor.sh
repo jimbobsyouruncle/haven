@@ -94,62 +94,17 @@ env_get() {
   printf '%s' ""
 }
 
-# Same idea, but for a named file, and it reports the two failure modes
-# separately: "absent" when the file or the key line is missing/empty, and
-# "unreadable" when the file exists but this user cannot read it. Only presence
-# is ever tested; the value is returned to a shell variable and never printed.
-env_key_state() {
-  local file="$1" key="$2"
-  [[ -f "$file" ]] || { printf 'absent'; return; }
-  [[ -r "$file" ]] || { printf 'unreadable'; return; }
-  local v
-  v="$(grep -E "^${key}=" "$file" 2>/dev/null | tail -1 | cut -d= -f2-)"
-  v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"
-  if [[ -n "$v" ]]; then printf 'set'; else printf 'absent'; fi
-  unset v
-}
 
-# hermes_data_ownership_counts DIR UID -- prints "<foreign> <guard>".
-# <foreign> counts entries under DIR (DIR included) not owned by UID. Earlier
-# revisions of install.sh placed each profile's agent-hooks/ directory and
-# agent-hooks/secret-guard.py root-owned 0755. The guard now ships in the image
-# (#365); install.sh leaves these legacy copies in place (inert under the image
-# layer). While they remain (or after a restore of an older backup) exactly those
-# paths, owned by uid 0, with mode exactly 0755 and of the expected type
-# (directory, regular file), are counted as <guard> instead. A guard entry with any other owner, mode or type
-# (a symlink, a setuid bit, a uid-1000 copy) stays <foreign>. Counts only.
-hermes_data_ownership_counts() {
-  local dir="$1" uid="$2" entry e_uid e_mode e_type e_rel foreign=0 guard=0
-  # Profiles whose name starts with a dot are skipped by the installer.
-  local dir_re='^profiles/[^/.][^/]*/agent-hooks$'
-  local file_re='^profiles/[^/.][^/]*/agent-hooks/secret-guard\.py$'
-  while IFS= read -r -d '' entry; do
-    # Split by parameter expansion, not read: a name may hold any byte but
-    # NUL, including spaces and newlines.
-    e_uid="${entry%% *}";  entry="${entry#* }"
-    e_mode="${entry%% *}"; entry="${entry#* }"
-    e_type="${entry%% *}"; e_rel="${entry#* }"
-    if [[ "$e_uid" == 0 && "$e_mode" == 755 ]] &&
-       { [[ "$e_type" == d && "$e_rel" =~ $dir_re ]] ||
-         [[ "$e_type" == f && "$e_rel" =~ $file_re ]]; }; then
-      guard=$(( guard + 1 ))
-    else
-      foreign=$(( foreign + 1 ))
-    fi
-  done < <(find "$dir" ! -uid "$uid" -printf '%U %m %y %P\0' 2>/dev/null)
-  printf '%s %s\n' "$foreign" "$guard"
-}
-
-# doctor_secret_guard_integrity DATA APP [OWNER_UID] -- ONE pass/warn/fail line
+# doctor_secret_guard_integrity CONTAINER APP [OWNER_UID] [PREFIX] -- ONE pass/warn/fail line
 # for the pre_tool_call secret guard, plus at most one line each for drift and
 # unverified parts (ADR-0010 option B with detection C, #365). The guard ships
-# in the Hermes image; this checks the running container's layer against the
+# in the Hermes image; this checks a persona's running container layer against the
 # tracked files and the managed entry and consent in every profile. Separate
-# from the hermes_data ownership count. Drift is a FAIL; a check that could
+# from the other checks. Drift is a FAIL; a check that could
 # not decide is a WARN, never a PASS. OWNER_UID defaults to 0; only offline
 # tests pass another.
 doctor_secret_guard_integrity() {
-  local data="$1" app="$2" owner="${3:-0}" line status name reason
+  local container="$1" app="$2" owner="${3:-0}" prefix="${4:-}" line status name reason
   local ok=0 layer="" drift=0 unverified=0 drift_list="" unv_list=""
   while IFS= read -r line; do
     status="${line%% *}"; line="${line#* }"
@@ -169,25 +124,108 @@ doctor_secret_guard_integrity() {
       drift) drift=$(( drift + 1 )); drift_list+="${drift_list:+; }${name}: ${reason}" ;;
       *) unverified=$(( unverified + 1 )); unv_list+="${unv_list:+; }${name}: ${reason}" ;;
     esac
-  done < <(secret_guard_integrity "$data" "$app" "$owner")
+  done < <(secret_guard_integrity "$container" "$app" "$owner")
 
   if [[ "$unv_list" == "no_transport" ]]; then
-    warn "Secret guard not checked: hermes-agent is not running" \
-         "Start it with ./install.sh, then re-run ./doctor.sh."
+    warn "${prefix}Secret guard not checked: Hermes is not running" \
+         "Reconcile the persona, then re-run ./doctor.sh."
     return 0
   fi
   if (( drift > 0 )); then
-    fail "Secret guard DRIFT: ${drift_list}" \
-         "The guard may not be in force. Investigate privately before changing anything, then rebuild Hermes from the approved revision with ./install.sh. Never edit the image by hand. See docs/TROUBLESHOOTING.md (secret-guard integrity drift)."
+    fail "${prefix}Secret guard DRIFT: ${drift_list}" \
+         "The guard may not be in force. Investigate privately before changing anything, then reconcile the persona to rebuild Hermes from the approved revision. Never edit the image by hand. See docs/TROUBLESHOOTING.md (secret-guard integrity drift)."
   fi
   if (( unverified > 0 )); then
-    warn "Secret guard check incomplete: ${unv_list}" \
-         "Re-run ./doctor.sh as root with hermes-agent running. See docs/TROUBLESHOOTING.md (secret-guard integrity drift)."
+    warn "${prefix}Secret guard check incomplete: ${unv_list}" \
+         "Re-run ./doctor.sh as root with the persona running. See docs/TROUBLESHOOTING.md (secret-guard integrity drift)."
   fi
   if (( drift == 0 && unverified == 0 )) && [[ "$layer" == "ok" ]]; then
-    pass "Secret guard in force from the image layer in ${ok} profile(s): root-owned, tracked hashes, managed fail-closed entry and consent"
+    pass "${prefix}Secret guard in force from the image layer in ${ok} profile(s): root-owned, tracked hashes, managed fail-closed entry and consent"
   fi
   return 0
+}
+
+# --- Persona Hermes checks (ADR-0010, #365, #401; moved here by #565) --------
+# Every persona's Hermes is built from hermes/, so the checks that once watched
+# the shared container run against each persona's. All are read-only.
+
+# The Haven patch makes each WebUI agent register the declared pre_tool_call
+# hooks (refusing to start otherwise) and caps its toolsets. Compare the module
+# in the running image with the tracked patch and confirm the loader is wired.
+# Diagnostic only, not an assurance.
+doctor_webui_agent_guard() {  # CONTAINER [PREFIX]
+  local container="$1" prefix="${2:-}"
+  local patch="${APP_DIR}/hermes/patches/webui/0001-haven-agent-guard.patch"
+  local want have running
+  if [[ ! -f "$patch" ]]; then
+    fail "${prefix}WebUI agent guard patch is missing from the checkout" "Restore hermes/patches/webui/ from the approved revision."
+    return 0
+  fi
+  want="$(awk '/^\+\+\+ b\/api\/haven_agent_guard\.py$/ {f=1; getline; next}
+               f && /^diff --git / {f=0}
+               f {print substr($0, 2)}' "$patch" | sha256sum | awk '{print $1}')"
+  running="$(docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null || true)"
+  if [[ "$running" != "true" ]]; then
+    warn "${prefix}WebUI agent guard could not be checked" "Hermes is not running. Reconcile the persona, then re-run this check."
+    return 0
+  fi
+  have="$(docker exec "$container" sha256sum /app/api/haven_agent_guard.py 2>/dev/null | awk '{print $1}')"
+  if [[ -z "$have" ]]; then
+    fail "${prefix}WebUI agent guard is NOT present in the running Hermes image" \
+         "WebUI chats may run without the declared pre_tool_call guard. Reconcile the persona to rebuild from the approved revision."
+  elif [[ "$have" != "$want" ]]; then
+    fail "${prefix}WebUI agent guard in the running image does not match the tracked patch" \
+         "Reconcile the persona to rebuild from the approved revision; do not edit the image by hand."
+  elif ! docker exec "$container" grep -Fq '_haven_install(AIAgent)' /app/api/agent_runtime.py 2>/dev/null; then
+    fail "${prefix}WebUI agent guard is present but not wired into the agent loader" \
+         "Reconcile the persona to rebuild from the approved revision."
+  else
+    pass "${prefix}WebUI agent guard matches the tracked patch and is wired into the agent loader"
+  fi
+}
+
+# Gateway process, pinned-code location and the shellcheck tooling dependency.
+doctor_persona_hermes_runtime() {  # CONTAINER PREFIX
+  local container="$1" prefix="$2" paths
+  if docker exec "$container" shellcheck --version >/dev/null 2>&1; then
+    pass "${prefix}shellcheck present in the Hermes container"
+  else
+    warn "${prefix}shellcheck is not usable in the Hermes container" \
+         "Check the running image against the approved build, then reconcile the persona."
+  fi
+  if docker top "$container" 2>/dev/null \
+       | grep -E '(^|[[:space:]])(hermes[[:space:]]+)?(-p[[:space:]]+default[[:space:]]+)?gateway[[:space:]]+run([[:space:]]|$)' >/dev/null; then
+    pass "${prefix}Hermes gateway process is running"
+  else
+    warn "${prefix}Hermes gateway process is NOT running" \
+         "Inspect the gateway process and startup logs locally before restarting Hermes."
+  fi
+  # Mapped paths show where PID 1 loaded native code. A path alone cannot
+  # establish the integrity of the image or the backing mount.
+  paths="$(docker exec "$container" sh -c 'cat /proc/1/maps' 2>/dev/null \
+             | awk '{print $6}' | grep -E '/venv/|/site-packages/' || true)"
+  if [[ -z "$paths" ]]; then
+    warn "${prefix}Hermes WebUI code location could not be read" \
+         "Could not read PID 1's mapped Python paths. Re-run when Hermes is up."
+  elif printf '%s\n' "$paths" | grep '/root/\.hermes' >/dev/null; then
+    warn "${prefix}Hermes WebUI (PID 1) is running code from the data volume (/root/.hermes)" \
+         "Inspect the running image, interpreter and mounts privately, then plan a rebuild with rollback."
+  elif printf '%s\n' "$paths" | grep -vE '^/opt/hermes-agent/' >/dev/null; then
+    warn "${prefix}Hermes WebUI (PID 1) maps Python code outside the pinned install" \
+         "Inspect the running image, interpreter and mounts privately."
+  else
+    pass "${prefix}Hermes WebUI (PID 1) mapped Python paths are under /opt/hermes-agent"
+  fi
+}
+
+doctor_persona_hermes() {  # PERSONA
+  local pn="$1" cid
+  cid="$(docker ps -q --filter "label=com.docker.compose.project=haven-persona-${pn}" \
+           --filter "label=com.docker.compose.service=hermes" --filter status=running 2>/dev/null | head -n1)"
+  [[ -n "$cid" ]] || return 0   # a stopped app is already reported
+  doctor_secret_guard_integrity "$cid" "$APP_DIR" 0 "Persona ${pn}: "
+  doctor_webui_agent_guard "$cid" "Persona ${pn}: "
+  doctor_persona_hermes_runtime "$cid" "Persona ${pn}: "
 }
 
 # --- RunPod control API: validate RUNPOD_API_KEY with ONE read-only query ---
@@ -276,23 +314,19 @@ runpod_key_check() {
 }
 
 # ---------------------------------------------------------------------------
-# Hermes / kanban locations and thresholds.
+# Locations.
 # Overridable from the environment so the checks can be exercised against
 # throwaway fixtures without touching the live deployment. Production defaults
 # point at the real bind-mounted paths under the deployment directory.
 # ---------------------------------------------------------------------------
-HERMES_DATA_DIR="${HERMES_DATA_DIR:-${HAVEN_HERMES_DATA_DIR}}"
-DOCTOR_TRIAGE_STALL_MIN="${DOCTOR_TRIAGE_STALL_MIN:-15}"
 DEPLOY_ENV="${DEPLOY_ENV:-$HAVEN_ENV_FILE}"
 
-# Every compose command must use the same project, env file and BOTH compose
-# files (the base file and the Hermes overlay). Running without the overlay
-# makes `--remove-orphans` treat hermes-agent as an orphan -- so remedies always
-# print the full form. The legacy OpenHands overlay is retired (ADR-0012).
+# Every compose command must use the same project, env files and compose file,
+# so remedies always print the full form.
 # BOTH resolved env files are passed: the layout file holds the host paths and
 # identity settings, the stack file holds the runtime config and secrets. When
 # the two resolve to the same path, passing it twice is accepted.
-COMPOSE_CMD="docker compose -p haven --env-file ${HAVEN_ENV_FILE} --env-file ${ENV_FILE} --project-directory ${APP_DIR} -f ${APP_DIR}/docker-compose.yml -f ${APP_DIR}/hermes/docker-compose.hermes.yml"
+COMPOSE_CMD="docker compose -p haven --env-file ${HAVEN_ENV_FILE} --env-file ${ENV_FILE} --project-directory ${APP_DIR} -f ${APP_DIR}/docker-compose.yml"
 # The haven-admin console overlay (ADR-0009, #378) is part of the stack only
 # when install.sh deploys it: TLS and AUTH_ENABLED on and the haven-admin
 # identity in the env file. The same predicate as install.sh.
@@ -516,39 +550,16 @@ if [[ -f "$ENV_FILE" ]]; then
     fi
   done
 
-  # The Hermes decomposer falls back to OpenRouter when no GPU pod is warm. If
-  # this key is blank, every decompose tick fails and cards sit in Triage with
-  # no visible error. Presence only -- the value is never printed.
+  # Open WebUI falls back to OpenRouter when no GPU pod is warm. Presence only
+  # -- the value is never printed.
   OR_KEY="$(env_get OPENROUTER_API_KEY)"
   if [[ -n "$OR_KEY" ]]; then
     pass "OPENROUTER_API_KEY is set in the env file"
   else
     warn "OPENROUTER_API_KEY is empty in the env file" \
-         "The Hermes decomposer and the OpenRouter fallback need it. Set it (see .env.example), then: ${COMPOSE_CMD} up -d"
+         "Open WebUI's OpenRouter fallback needs it. Set it (see .env.example), then: ${COMPOSE_CMD} up -d"
   fi
   unset OR_KEY
-
-  # --- OpenRouter credential present for board profiles ---------------------
-  # Each Hermes profile has its own .env under hermes_data/. A board-running
-  # profile (default/builder/reviewer) with no OpenRouter key stalls its board
-  # exactly like the deployment-wide case above. If hermes_data is absent there
-  # are no profiles to check, so emit a single warn rather than one per path.
-  if [[ ! -d "$HERMES_DATA_DIR" ]]; then
-    warn "OpenRouter credential present for board profiles: ${HERMES_DATA_DIR} not present" \
-         "No Hermes profiles on this host, so their OpenRouter credentials cannot be checked. Run ./install.sh to create ${HERMES_DATA_DIR}."
-  else
-    for prof_env in "${HERMES_DATA_DIR}/.env" \
-                    "${HERMES_DATA_DIR}/profiles/builder/.env" \
-                    "${HERMES_DATA_DIR}/profiles/reviewer/.env"; do
-      case "$(env_key_state "$prof_env" OPENROUTER_API_KEY)" in
-        set)        pass "OPENROUTER_API_KEY is set in ${prof_env}" ;;
-        unreadable) warn "cannot read ${prof_env}" \
-                         "The OpenRouter credential in this profile cannot be verified by this user." ;;
-        *)          warn "OPENROUTER_API_KEY is missing or empty in ${prof_env}" \
-                         "Set it in that profile's env file (see .env.example) and restart Hermes: ${COMPOSE_CMD} up -d hermes" ;;
-      esac
-    done
-  fi
 
   # --- GPU pod MagicDNS name resolves inside the mesh ----------------------
   # The deployment stores the pod's MagicDNS NAME (RUNPOD_HOST), never an
@@ -797,238 +808,6 @@ elif [[ -n "$ADMIN_STATE" ]]; then
        "It needs TLS, AUTH_ENABLED=on and the haven-admin identity. Re-run ./install.sh to remove it."
 fi
 
-# --- Hermes :: shellcheck is present in the image ----------------------------
-# The repo's own shell lint and the hermes harnesses assume shellcheck is in the
-# image: it is an apt package in the root layer, and the runtime uid cannot add
-# it (no root, and the layer cleans the apt lists). The binary itself is run:
-# 'docker exec' needs an executable, so a shell builtin such as 'command -v'
-# can never succeed there. Missing or unprobeable tooling is a WARNING only --
-# the image dependency and the repository lint gate stay, but a convenience
-# tool must not fail a deployment. Two read-only probes at most: one exec, plus
-# one inspect only when the exec did not succeed.
-SHELLCHECK_RC=0
-docker exec hermes-agent shellcheck --version >/dev/null 2>&1 || SHELLCHECK_RC=$?
-if (( SHELLCHECK_RC == 0 )); then
-  pass "shellcheck present in the hermes-agent container"
-else
-  HERMES_RUNNING="$(docker inspect -f '{{.State.Running}}' hermes-agent 2>/dev/null || true)"
-  if [[ "$HERMES_RUNNING" == "true" ]]; then
-    warn "shellcheck is NOT present in the hermes-agent container" \
-         "Check the running image against the approved digest and confirm shellcheck is installed there. Use the reviewed deployment procedure if replacement is needed."
-  else
-    warn "shellcheck presence in the hermes-agent container could not be checked" \
-         "The container is absent or not running. Start it with ./install.sh, then re-run this check."
-  fi
-fi
-
-# --- Hermes :: secret guard from the image layer (ADR-0010, #365) -----------
-# Read-only. The guard, its declaration and consent ship root-owned in the
-# image (/opt/haven, /etc/hermes). This detects a wrong image or a container
-# changed by hand; the root-owned layer is what prevents the runtime from
-# changing them.
-if [[ -d "$HERMES_DATA_DIR" ]]; then
-  doctor_secret_guard_integrity "$HERMES_DATA_DIR" "$APP_DIR"
-fi
-
-# --- Hermes :: WebUI agent guard patch (#401) ----------------------------------
-# Read-only. The WebUI builds agents itself; the Haven patch makes each one
-# register the declared pre_tool_call hooks (refusing to start otherwise) and
-# caps its toolsets. Compare the module in the running image with the tracked
-# patch and confirm the loader is wired. Diagnostic only, not an assurance.
-# Called from the hermes-agent block below, once the container exists.
-doctor_webui_agent_guard() {
-  local patch="${APP_DIR}/hermes/patches/webui/0001-haven-agent-guard.patch"
-  local want have running
-  if [[ ! -f "$patch" ]]; then
-    fail "WebUI agent guard patch is missing from the checkout" "Restore hermes/patches/webui/ from the approved revision."
-    return 0
-  fi
-  want="$(awk '/^\+\+\+ b\/api\/haven_agent_guard\.py$/ {f=1; getline; next}
-               f && /^diff --git / {f=0}
-               f {print substr($0, 2)}' "$patch" | sha256sum | awk '{print $1}')"
-  running="$(docker inspect -f '{{.State.Running}}' hermes-agent 2>/dev/null || true)"
-  if [[ "$running" != "true" ]]; then
-    warn "WebUI agent guard could not be checked" "hermes-agent is not running. Start it with ./install.sh, then re-run this check."
-    return 0
-  fi
-  have="$(docker exec hermes-agent sha256sum /app/api/haven_agent_guard.py 2>/dev/null | awk '{print $1}')"
-  if [[ -z "$have" ]]; then
-    fail "WebUI agent guard is NOT present in the running hermes-agent image" \
-         "WebUI chats may run without the declared pre_tool_call guard. Rebuild Hermes from the approved revision with ./install.sh."
-  elif [[ "$have" != "$want" ]]; then
-    fail "WebUI agent guard in the running image does not match the tracked patch" \
-         "Rebuild Hermes from the approved revision with ./install.sh; do not edit the image by hand."
-  elif ! docker exec hermes-agent grep -Fq '_haven_install(AIAgent)' /app/api/agent_runtime.py 2>/dev/null; then
-    fail "WebUI agent guard is present but not wired into the agent loader" \
-         "Rebuild Hermes from the approved revision with ./install.sh."
-  else
-    pass "WebUI agent guard matches the tracked patch and is wired into the agent loader"
-  fi
-}
-
-# --- Hermes :: read-only reference tree, no legacy OpenHands clone ----------
-#   1. /agent-repos is the reference tree of repository clones, mounted
-#      READ-ONLY. If it ever became writable, Hermes could edit those clones.
-#   2. The legacy OpenHands clone mounts (/workspace, /agent-repo) were
-#      removed with that runtime (ADR-0012). A container that still has one
-#      predates the change and needs recreating.
-if docker info >/dev/null 2>&1; then
-  if docker inspect hermes-agent >/dev/null 2>&1; then
-    REPO_RW="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/agent-repos"}}{{.RW}}{{end}}{{end}}' hermes-agent 2>/dev/null)"
-    if [[ "$REPO_RW" == "false" ]]; then
-      pass "Hermes /agent-repos is mounted read-only"
-    elif [[ "$REPO_RW" == "true" ]]; then
-      fail "Hermes /agent-repos is mounted READ-WRITE" \
-           "It must be ':ro'. Fix hermes/docker-compose.hermes.yml, then: ${COMPOSE_CMD} up -d hermes"
-    else
-      warn "Hermes has no /agent-repos mount" \
-           "Hermes cannot read the repository reference tree. Check hermes/docker-compose.hermes.yml, then: ${COMPOSE_CMD} up -d hermes"
-    fi
-    LEGACY_MOUNTS="$(docker inspect -f '{{range .Mounts}}{{if or (eq .Destination "/workspace") (eq .Destination "/agent-repo")}}{{.Destination}} {{end}}{{end}}' hermes-agent 2>/dev/null)"
-    LEGACY_FOUND=""
-    for LEGACY_DEST in /workspace /agent-repo; do
-      [[ " $LEGACY_MOUNTS " == *" $LEGACY_DEST "* ]] && LEGACY_FOUND="${LEGACY_FOUND:+$LEGACY_FOUND }$LEGACY_DEST"
-    done
-    if [[ -n "$LEGACY_FOUND" ]]; then
-      warn "Hermes still mounts the retired OpenHands clone at ${LEGACY_FOUND}" \
-           "Those mounts were removed (ADR-0012). Recreate the container: ${COMPOSE_CMD} up -d hermes"
-    fi
-    unset LEGACY_MOUNTS LEGACY_FOUND LEGACY_DEST
-
-    doctor_webui_agent_guard
-
-    # The gateway ("gateway run") is the long-lived process that drains the
-    # kanban queue. Read-only host probe via docker top; never docker exec.
-    if docker top hermes-agent 2>/dev/null \
-         | grep -E '(^|[[:space:]])(hermes[[:space:]]+)?gateway[[:space:]]+run([[:space:]]|$)' >/dev/null; then
-      pass "Hermes gateway process is running inside hermes-agent"
-    else
-      warn "Hermes gateway process NOT running inside hermes-agent" \
-           "Inspect the gateway process and service startup logs locally before restarting Hermes."
-    fi
-
-    # --- Hermes code location (WARN only) ---------------------------------
-    # Mapped paths show where PID 1 loaded native code. A path alone
-    # cannot establish the integrity of the image or the backing mount.
-    PID1_CODE_PATHS="$(docker exec hermes-agent sh -c 'cat /proc/1/maps' 2>/dev/null \
-                       | awk '{print $6}' | grep -E '/venv/|/site-packages/' || true)"
-    if [[ -z "$PID1_CODE_PATHS" ]]; then
-      warn "Hermes WebUI code location could not be read" \
-           "Could not read PID 1's mapped Python paths (container not running or no shell). Re-run when Hermes is up."
-    elif printf '%s\n' "$PID1_CODE_PATHS" | grep '/root/\.hermes' >/dev/null; then
-      warn "Hermes WebUI (PID 1) is running code from the data volume (/root/.hermes)" \
-           "Inspect the running image digest, interpreter and backing mounts privately. If they differ from the approved pinned install, plan a controlled rebuild and recreate with rollback before changing the service."
-    elif printf '%s\n' "$PID1_CODE_PATHS" | grep -vE '^/opt/hermes-agent/' >/dev/null; then
-      warn "Hermes WebUI (PID 1) maps Python code outside the pinned install" \
-           "Inspect the running image digest, interpreter and backing mounts privately."
-    else
-      pass "Hermes WebUI (PID 1) mapped Python paths are under /opt/hermes-agent"
-    fi
-
-    # --- Hermes effective uid ---------------------------------------------
-    # WARN (never fail) while Hermes runs as uid 0: that is the legacy default
-    # on every existing host, and the account migration sets HAVEN_UID to
-    # move it to a dedicated non-root service uid.
-    HERMES_RUN_UID="$(docker inspect -f '{{.Config.User}}' hermes-agent 2>/dev/null)"
-    case "$HERMES_RUN_UID" in
-      ""|"0"|"0:0"|"root"|"root:root")
-        warn "Hermes runs as root (uid 0)" \
-             "Check the installed identity configuration and use the reviewed identity migration procedure before changing the runtime UID or GID."
-        ;;
-      *)
-        pass "Hermes runs as a non-root uid (${HERMES_RUN_UID})"
-        ;;
-    esac
-
-    # hermes_data should be owned by the configured non-root uid. Count only,
-    # never names: the report must not leak directory contents. Legacy
-    # root-owned secret-guard copies are counted separately (see
-    # hermes_data_ownership_counts).
-    CFG_UID="$(env_get HAVEN_UID)"
-    if [[ -n "$CFG_UID" && "$CFG_UID" != "0" && "$CFG_UID" =~ ^[0-9]+$ && -d "$HERMES_DATA_DIR" ]]; then
-      read -r FOREIGN GUARD_ENTRIES <<<"$(hermes_data_ownership_counts "$HERMES_DATA_DIR" "$(( CFG_UID + ${USERNS_BASE:-0} ))")"
-      if [[ "${FOREIGN:-0}" -gt 0 ]]; then
-        warn "hermes_data has ${FOREIGN} entries owned by a UID other than HAVEN_UID=${CFG_UID}" \
-             "Privately verify the intended owner, group, mount and read requirements for each affected entry, including credentials. Use the reviewed identity procedure for any targeted correction. Legacy root-owned 0755 secret-guard copies are not counted."
-      else
-        pass "hermes_data is owned by HAVEN_UID=${CFG_UID} (${GUARD_ENTRIES:-0} legacy root-owned secret-guard entries not counted; inert under the image layer)"
-      fi
-    fi
-  else
-    warn "hermes-agent container not found" "Cannot verify the /agent-repos mount. Run ./install.sh."
-  fi
-
-  # --- Kanban Triage not stalled --------------------------------------------
-  # With kanban.auto_decompose enabled, a healthy card leaves Triage within
-  # about 60s. A card that stays in Triage past the threshold -- whose only
-  # event is 'created' -- means the decomposer never picked it up: the silent
-  # failure that let a board sit idle for 35 minutes on 2026-10-13.
-  #
-  # Card text is untrusted input, so only ids and counts leave SQL; titles,
-  # bodies, comments and event payloads are never selected or printed. The
-  # database is opened read-only, and every failure path degrades to one warn.
-  #
-  # The threshold must be a whole number of minutes. A stray suffix (e.g.
-  # "15m") would make the arithmetic below throw "value too great for base" and
-  # print no Triage result at all, so validate it and fall back to 15.
-  if [[ ! "$DOCTOR_TRIAGE_STALL_MIN" =~ ^[0-9]+$ ]]; then
-    warn "DOCTOR_TRIAGE_STALL_MIN='${DOCTOR_TRIAGE_STALL_MIN}' is not a whole number of minutes" \
-         "Using the default of 15 minutes. Set it to an integer (minutes), e.g. DOCTOR_TRIAGE_STALL_MIN=15 ./doctor.sh"
-    DOCTOR_TRIAGE_STALL_MIN=15
-  fi
-  if [[ ! -d "$HERMES_DATA_DIR" ]]; then
-    warn "Kanban Triage not stalled: ${HERMES_DATA_DIR} not present" \
-         "No Hermes data on this host, so the kanban pipeline cannot be checked."
-  elif ! command -v sqlite3 >/dev/null 2>&1; then
-    warn "Kanban Triage not stalled: sqlite3 not available" \
-         "Cannot read the kanban databases. Install sqlite3: sudo apt-get install -y sqlite3"
-  else
-    KANBAN_DBS=()
-    for db in "${HERMES_DATA_DIR}"/kanban/boards/*/kanban.db; do
-      [[ -f "$db" ]] && KANBAN_DBS+=("$db")
-    done
-    if (( ${#KANBAN_DBS[@]} == 0 )); then
-      warn "Kanban Triage not stalled: no board database found" \
-           "Expected ${HERMES_DATA_DIR}/kanban/boards/*/kanban.db. Create a board in the Hermes WebUI."
-    else
-      NOW_EPOCH="$(date +%s)"
-      THRESH_EPOCH=$(( NOW_EPOCH - DOCTOR_TRIAGE_STALL_MIN * 60 ))
-      for db in "${KANBAN_DBS[@]}"; do
-        BOARD="$(basename "$(dirname "$db")")"
-        # Counts come straight from SQL. The id list is the only per-row data
-        # selected, and it is joined with sed -- no card text is ever read.
-        # `set -o pipefail` (set at the top) makes $? reflect sqlite3's own
-        # exit status, so a corrupt, locked, unreadable or non-SQLite file is
-        # detected instead of being mistaken for a healthy empty result.
-        STALL_COUNT="$(sqlite3 "file:${db}?mode=ro" \
-          "SELECT COUNT(*) FROM tasks WHERE status='triage' AND created_at < ${THRESH_EPOCH};" 2>/dev/null \
-          | head -1)"
-        RC=$?
-        if (( RC != 0 )) || [[ ! "$STALL_COUNT" =~ ^[0-9]+$ ]]; then
-          warn "Kanban Triage not stalled: cannot query board ${BOARD}" \
-               "The kanban database at ${db} could not be read (corrupt, locked, non-SQLite or unreadable). Inspect it read-only, e.g.: sqlite3 \"file:${db}?mode=ro\" 'PRAGMA quick_check;'. See docs/TROUBLESHOOTING.md."
-          continue
-        fi
-        if [[ "$STALL_COUNT" == "0" ]]; then
-          pass "Kanban Triage not stalled on board ${BOARD}"
-          continue
-        fi
-        # Of those, how many have no event other than 'created' -- the failure
-        # signature: the decomposer never touched them.
-        CREATED_ONLY="$(sqlite3 "file:${db}?mode=ro" \
-          "SELECT COUNT(*) FROM tasks t WHERE t.status='triage' AND t.created_at < ${THRESH_EPOCH} AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = t.id AND e.kind <> 'created');" 2>/dev/null \
-          | head -1)"
-        [[ "$CREATED_ONLY" =~ ^[0-9]+$ ]] || CREATED_ONLY="?"
-        STALL_IDS="$(sqlite3 "file:${db}?mode=ro" \
-          "SELECT id FROM tasks WHERE status='triage' AND created_at < ${THRESH_EPOCH};" 2>/dev/null \
-          | sed '/^$/d' | tr '\n' ' ' | sed 's/ *$//')"
-        warn "Kanban Triage stalled on board ${BOARD}: ${STALL_COUNT} task(s) older than ${DOCTOR_TRIAGE_STALL_MIN}m (ids: ${STALL_IDS}); ${CREATED_ONLY} have no event other than 'created'" \
-             "The auto-decomposer is not picking up Triage cards. Check the auxiliary provider/credential: hermes -p default config get auxiliary ; confirm OPENROUTER_API_KEY is set in the default profile .env; then: ${COMPOSE_CMD} up -d --force-recreate hermes. See docs/TROUBLESHOOTING.md."
-      done
-    fi
-  fi
-fi
-
 # ---------------------------------------------------------------------------
 # 4. Services actually responding
 # ---------------------------------------------------------------------------
@@ -1080,7 +859,7 @@ if (( PROXY_TLS_ON )); then
          "Set TLS_DOMAIN in .env, then re-run ./doctor.sh"
   else
     # --resolve pins the HOST BEING PROBED to this host's own address, so
-    # hermes./status. names get the same treatment as the apex and nothing
+    # status. names get the same treatment as the apex and nothing
     # reaches real DNS. No -L: a redirect is observed and judged, never
     # followed into looking healthy.
     proxy_https_code() {  # URL [HOST]
@@ -1178,7 +957,7 @@ if (( PROXY_TLS_ON )); then
       esac
     }
 
-    # How many of the six route checks actually ran. Zero is a warn, never a
+    # How many of the five route checks actually ran. Zero is a warn, never a
     # pass: a skipped probe must not read as a verified proxy.
     PROXY_HTTPS_RUN=0
     if proxy_https_gate_answer "https://${PROXY_TLS_DOMAIN}/status/healthz" "$PROXY_TLS_DOMAIN"; then
@@ -1188,7 +967,6 @@ if (( PROXY_TLS_ON )); then
       proxy_https_verdict /health       "health summary"
       proxy_https_verdict /openwebui    "Open WebUI alias"
       proxy_https_verdict /status/healthz "status page" "status.${PROXY_TLS_DOMAIN}"
-      proxy_https_verdict /             "hermes site" "hermes.${PROXY_TLS_DOMAIN}"
     else
       warn "Proxy: https://${PROXY_TLS_DOMAIN}/status/healthz is not answering over HTTPS" \
            "With TLS on, port 80 redirects only. Check: docker logs --tail 30 haven-proxy; docker logs --tail 30 haven-status"
@@ -1196,9 +974,9 @@ if (( PROXY_TLS_ON )); then
     proxy_https_full_not_served "$PROXY_TLS_DOMAIN"
     proxy_https_full_not_served "status.${PROXY_TLS_DOMAIN}"
     if (( PROXY_HTTPS_RUN > 0 )); then
-      pass "Proxy: HTTPS route checks run: ${PROXY_HTTPS_RUN}/6"
+      pass "Proxy: HTTPS route checks run: ${PROXY_HTTPS_RUN}/5"
     else
-      warn "Proxy: HTTPS route checks run: 0/6" \
+      warn "Proxy: HTTPS route checks run: 0/5" \
            "No HTTPS route was checked, so the proxy is not verified. Check: docker logs --tail 30 haven-proxy"
     fi
 
@@ -1240,7 +1018,6 @@ if (( PROXY_TLS_ON )); then
 
     proxy_http_redirect_only "${PROXY_TLS_DOMAIN}" /hub
     proxy_http_redirect_only "status.${PROXY_TLS_DOMAIN}" /status/healthz
-    proxy_http_redirect_only "hermes.${PROXY_TLS_DOMAIN}" /
     unset -f proxy_http_redirect_only
     unset -f proxy_https_code proxy_https_location proxy_https_login_gate \
               proxy_https_gate_answer proxy_https_verdict \
@@ -1361,62 +1138,6 @@ else
     warn "An agent clone git config could not be read" \
          "Check the file permissions under: ${CRED_ROOTS[*]}. See docs/TROUBLESHOOTING.md."
   fi
-fi
-
-# --- Agent repo reference-tree freshness (read-only) ------------------------
-# scripts/sync-agent-repos.sh --check reads INVENTORY.md and confirms every
-# listed repo is still present and on the recorded HEAD. It uses no network and
-# writes nothing. Exit 0 is a pass; exit 1 (stale, or a skipped row) or exit 2
-# (missing dir, HEAD mismatch, inventory unreadable) is a WARNING here, never a
-# failure -- a stale reference tree must not turn a deploy red.
-SYNC_CHECK="${APP_DIR}/scripts/sync-agent-repos.sh"
-AR_SET="${AGENT_REPOS_DIR:-$(env_get AGENT_REPOS_DIR)}"
-if [[ -z "$AR_SET" ]]; then
-  : # Reference tree not configured; nothing to check.
-elif [[ ! -d "$AR_SET" ]]; then
-  warn "Agent repo reference tree directory is missing: ${AR_SET}" \
-       "Verify the configured reference tree path and inventory before provisioning or syncing."
-elif [[ ! -x "$SYNC_CHECK" ]]; then
-  warn "Agent repo sync check is missing or not executable" \
-       "Restore scripts/sync-agent-repos.sh from the repository."
-else
-  SYNC_RC=0
-  SYNC_OUT="$("$SYNC_CHECK" --check 2>&1)" || SYNC_RC=$?
-  if (( SYNC_RC == 0 )); then
-    pass "Agent repo reference tree inventory is fresh and matches"
-  else
-    # Name the repos. Only the per-repo "check:" lines are relayed, reduced to
-    # a repo name and a fixed status word, both matched against a strict
-    # pattern: never a path, URL or free text. Grouped as "status: a, b".
-    SYNC_GROUPS=()
-    declare -A SYNC_NAMES=()
-    while IFS= read -r SYNC_LINE; do
-      [[ "$SYNC_LINE" == *"check: "* ]] || continue
-      SYNC_LINE="$(tr -cd '[:print:]' <<< "${SYNC_LINE#*check: }")"
-      if [[ "$SYNC_LINE" =~ ^([A-Za-z0-9._-]+):\ (skipped:[A-Za-z0-9._-]+|stale|error|no\ recorded\ HEAD)$ ]]; then
-        SYNC_KEY="${BASH_REMATCH[2]}"; SYNC_REPO="${BASH_REMATCH[1]}"
-      elif [[ "$SYNC_LINE" =~ ^HEAD\ mismatch\ for\ ([A-Za-z0-9._-]+): ]]; then
-        SYNC_KEY="HEAD mismatch"; SYNC_REPO="${BASH_REMATCH[1]}"
-      elif [[ "$SYNC_LINE" =~ ^missing\ directory\ for\ ([A-Za-z0-9._-]+): ]]; then
-        SYNC_KEY="missing"; SYNC_REPO="${BASH_REMATCH[1]}"
-      elif [[ "$SYNC_LINE" =~ ^inventory\ is\ stale:\ generated\ ([0-9]+)h\ ago ]]; then
-        SYNC_KEY="inventory age"; SYNC_REPO="${BASH_REMATCH[1]}h"
-      else
-        continue
-      fi
-      [[ -v "SYNC_NAMES[$SYNC_KEY]" ]] || SYNC_GROUPS+=("$SYNC_KEY")
-      SYNC_NAMES[$SYNC_KEY]+="${SYNC_NAMES[$SYNC_KEY]:+, }${SYNC_REPO}"
-    done <<< "$SYNC_OUT"
-    SYNC_DETAIL=""
-    for SYNC_KEY in "${SYNC_GROUPS[@]}"; do
-      SYNC_DETAIL+="${SYNC_DETAIL:+; }${SYNC_KEY}: ${SYNC_NAMES[$SYNC_KEY]}"
-    done
-    (( ${#SYNC_DETAIL} <= 300 )) || SYNC_DETAIL="${SYNC_DETAIL:0:297}..."
-    warn "Agent repo reference tree check reported a problem (exit ${SYNC_RC})${SYNC_DETAIL:+ (${SYNC_DETAIL})}" \
-         "Run scripts/sync-agent-repos.sh --check locally to inspect inventory age, skipped or stale rows, missing or mismatched HEADs and errors. Review ownership and working trees before authorizing a sync."
-    unset SYNC_GROUPS SYNC_NAMES SYNC_LINE SYNC_KEY SYNC_REPO SYNC_DETAIL
-  fi
-  unset SYNC_OUT
 fi
 
 # ---------------------------------------------------------------------------
@@ -2005,6 +1726,7 @@ if (( ${#PERSONA_FILES[@]} )); then
       elif [[ -z "$PBAD" ]]; then
         pass "Persona ${PN} apps running: ${PAPPS}"
       fi
+      if [[ ",${PAPPS}," == *",hermes,"* ]]; then doctor_persona_hermes "$PN"; fi
     else
       info "Persona ${PN}: Docker is not readable by this account; app state not checked."
     fi

@@ -185,7 +185,7 @@ class ConsoleTests(unittest.TestCase):
         _, _, hub = self.get("/hub")
         self.assertIn("No personas yet", hub)
         self.assertIn('<a href="/create">Create persona</a>', hub)
-        for link in ("https://example.test/", "https://hermes.example.test/", "https://canvas.example.test/"):
+        for link in ("https://example.test/", "https://canvas.example.test/"):
             self.assertIn(f'href="{link}"', hub)
         self.assertIn('<a href="/status">', hub)  # the console's own Status page, not status.<domain>
         self.assertNotIn("status.example.test", hub)
@@ -2008,7 +2008,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertEqual(self.agent.requests, [{"op": "list"}])  # one list call
         self.assertIn("<h2 id=\"hub-shared\">Shared services</h2>", body)
-        for link in ("https://example.test/", "https://hermes.example.test/", "https://canvas.example.test/"):
+        for link in ("https://example.test/", "https://canvas.example.test/"):
             self.assertIn(f'href="{link}"', body)
         self.assertIn('href="https://assistant-files.example.test/"', body)
         self.assertIn('href="https://research-hermes.example.test/"', body)
@@ -2025,7 +2025,7 @@ class ConsoleTests(unittest.TestCase):
         status, _, body = self.get("/hub")
         self.assertEqual(status, 200)
         self.assertIn('role="alert">&lt;script&gt;', body)
-        self.assertIn('href="https://hermes.example.test/"', body)
+        self.assertIn('href="https://canvas.example.test/"', body)
         self.assertNotIn("<script>alert", body)
 
     def test_new_pages_are_get_only_and_not_post_routes(self):

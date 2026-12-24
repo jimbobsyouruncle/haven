@@ -33,13 +33,6 @@ http://status.{$LOCAL_DOMAIN} {
 	}
 }
 
-http://hermes.{$LOCAL_DOMAIN} {
-	import trusted_only
-	import secure_headers
-
-	reverse_proxy hermes:8501
-}
-
 http://{$LOCAL_DOMAIN} {
 	# Both snippets must be imported inside each handle: Caddy runs a matching
 	# handle before the site-level directives, so a site-level import alone

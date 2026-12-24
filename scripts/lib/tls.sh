@@ -349,7 +349,7 @@ tls_validate_settings() {
   # needs Caddy's challenge listener on port 80.
   export ACME_AUTO_HTTPS="disable_redirects"
   # Written to .env by install.sh; exported so it survives this function.
-  export TLS_HOSTS="${TLS_DOMAIN},hermes.${TLS_DOMAIN},status.${TLS_DOMAIN}"
+  export TLS_HOSTS="${TLS_DOMAIN},status.${TLS_DOMAIN}"
 }
 
 # ---------------------------------------------------------------------------
@@ -947,7 +947,6 @@ tls_print_urls() {
   tls_is_on || return 0
   printf '    Service Hub  : https://%s/hub\n' "${TLS_DOMAIN}"
   printf '    Open WebUI   : https://%s\n' "${TLS_DOMAIN}"
-  printf '    Hermes Agent : https://hermes.%s\n' "${TLS_DOMAIN}"
   printf '    Status Page  : https://status.%s\n' "${TLS_DOMAIN}"
   printf '    Ollama API   : https://%s/ollama/\n' "${TLS_DOMAIN}"
   tls_print_ca_caution
@@ -980,7 +979,6 @@ tls_check_dns() {
   docs/tls-acme-design.md), then restart the resolver:
 
     address=/${TLS_DOMAIN}/${ip:-<pi-lan-ip>}
-    address=/hermes.${TLS_DOMAIN}/${ip:-<pi-lan-ip>}
     address=/status.${TLS_DOMAIN}/${ip:-<pi-lan-ip>}
 
     sudo pihole restartdns   # or: sudo systemctl restart pihole-FTL

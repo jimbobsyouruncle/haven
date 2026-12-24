@@ -278,11 +278,13 @@ with tempfile.TemporaryDirectory() as tmp:
     # root-written directory cannot be forgotten.
     repo = Path(__file__).parent.parent
     src = set()
-    for f in ("docker-compose.yml", "docker-compose.yml.tmpl", "hermes/docker-compose.hermes.yml", "admin/docker-compose.admin.yml"):
+    for f in ("docker-compose.yml", "docker-compose.yml.tmpl", "admin/docker-compose.admin.yml"):
         src |= set(re.findall(r"source:\s*\$\{HAVEN_DATA_DIR[^}]*\}/([^/\s]+)", (repo / f).read_text()))
     known = set(reown.ROOT_OWNED_DIRS) | set(reown.OTHER_DATA_DIRS)
     check("every HAVEN_DATA_DIR bind source is classified as root-owned or not", src <= known and bool(src))
-    check("every allowlisted directory is a compose bind source", set(reown.ROOT_OWNED_DIRS) <= src)
+    # hermes_data is retained data of the retired shared Hermes (#565): no bind, still re-ownable.
+    check("every allowlisted directory is a compose bind source or retained data",
+          set(reown.ROOT_OWNED_DIRS) - {"hermes_data"} <= src)
     doc = (repo / "docs/haven/rehearsal-userns.md").read_text()
     check("the runbook lists every allowlisted directory", all(f"`{n}`" in doc for n in reown.ROOT_OWNED_DIRS))
 

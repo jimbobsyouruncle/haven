@@ -16,7 +16,7 @@ service names and host paths retain their working compatibility names. See the
 
 Most self-hosted AI setups force a choice: run small models you own on hardware you control, or use large capable models on someone else's servers with your data in their logs.
 
-This project refuses the tradeoff. A Raspberry Pi in your house runs the chat interface, stores every conversation, manages persistent memory via Hermes Agent, and holds your document library. Small models answer directly on the Pi. When you need real capability, a GPU server wakes up in the cloud, joins your private network, answers, and switches itself off after fifteen idle minutes — billing you for the minutes used rather than the hours available. An optional OpenRouter integration provides a serverless fallback when spinning up the dedicated GPU isn't necessary.
+This project refuses the tradeoff. A Raspberry Pi in your house runs the chat interface, stores every conversation, runs isolated assistant personas with their own Hermes memory, and holds your document library. Small models answer directly on the Pi. When you need real capability, a GPU server wakes up in the cloud, joins your private network, answers, and switches itself off after fifteen idle minutes — billing you for the minutes used rather than the hours available. An optional OpenRouter integration provides a serverless fallback when spinning up the dedicated GPU isn't necessary.
 
 Your RunPod prompts travel over an encrypted private network. The cloud server keeps no logs. Nothing is stored anywhere except on the disk in your Pi.
 
@@ -25,12 +25,12 @@ Your RunPod prompts travel over an encrypted private network. The cloud server k
 - Conversations, documents, embeddings, and agent memories live on your hardware and never leave it.
 - A 32-billion-parameter coding model on demand, typically a few dollars a month rather than a fixed subscription.
 - Optional fallback to OpenRouter for fast, serverless cloud inference without cold boots, for ordinary chat. See [current and target guarantees](#inference-and-recovery-current-and-target-guarantees) for sensitive and restricted work.
-- Autonomous workflow orchestration and persistent long-term memory via Hermes Agent.
+- Autonomous workflow orchestration and persistent long-term memory via per-persona Hermes Agents.
 - No public ports and no port forwarding. The proxy is the one listener that faces the
   LAN and the tailnet: port 80 always, plus port 443 when TLS is on. Nothing is
   published to the internet unless you forward it yourself.
 - Push to `main` and your Pi updates itself, without ever touching your data.
-- Streamlined local DNS: `yourdomain.com` for chat, `hermes.` for orchestration, and `status.` for health. Agent Canvas is not on these hostnames; it has its own authenticated ingress ([openhands/README.md](openhands/README.md)).
+- Streamlined local DNS: `yourdomain.com` for chat, `status.` for health, and `<persona>-<app>.` for persona apps. Agent Canvas is not on these hostnames; it has its own authenticated ingress ([openhands/README.md](openhands/README.md)).
 - Nightly (03:15) encrypted backups to Cloudflare R2 covering chats, documents, vectors, memories, connections, pipes, and settings — a failed disk is an inconvenience, not a catastrophe. The Haven recovery targets are [not yet met](#inference-and-recovery-current-and-target-guarantees).
 
 ---
@@ -45,14 +45,14 @@ Your RunPod prompts travel over an encrypted private network. The cloud server k
 |  |  Raspberry Pi  ::  local control plane                     |  |
 |  |                                                            |  |
 |  |   Open WebUI ---- chat UI, history, documents              |  |
-|  |   Hermes Agent -- system orchestration, memory, skills     |  |
+|  |   Personas    -- isolated Hermes memory, skills and files  |  |
 |  |        |                                                   |  |
 |  |        +---> Ollama ---- small models, runs on the Pi      |  |
 |  |        |                                                   |  |
 |  |        +---> runpod_pipe.py --+                            |  |
 |  |        +---> OpenRouter API --|--> (Serverless fallback)   |  |
 |  |                               |                            |  |
-|  |   ./webui_data  ./ollama_data  ./hermes_data               |  |
+|  |   ./webui_data  ./ollama_data  ./<persona>_data            |  |
 |  +───────────────────────────────┼────────────────────────────+  |
 +──────────────────────────────────┼───────────────────────────────+
                                    |
@@ -92,7 +92,7 @@ The Compose files and the host scripts define several Docker networks. Container
 
 | Network | Defined in | Members | Purpose |
 |---|---|---|---|
-| `haven` | `docker-compose.yml` (the Compose default, `name: haven`) | Ollama, Open WebUI, Hermes (overlay), status, auth, the proxy | Normal service-to-service traffic. Not isolated from the host |
+| `haven` | `docker-compose.yml` (the Compose default, `name: haven`) | Ollama, Open WebUI, status, auth, the proxy | Normal service-to-service traffic. Not isolated from the host |
 | `haven-admin` | `admin/docker-compose.admin.yml` (`internal`, `172.28.250.0/28`) | Caddy (`.2`), the admin console (`.3`), the status service (`.4`) | The console's only peers. No route off the host |
 | `haven-persona-proxy` | `docker-compose.yml.tmpl`, TLS render (`10.231.32.0/29`) | Caddy only | Caddy's way into persona apps; the persona firewall matches its interface |
 | `haven-canvas-ingress` | `docker-compose.yml.tmpl`, Canvas region (`internal`, `172.31.253.0/29`) | Caddy and Agent Canvas | Canvas's authenticated ingress |
@@ -106,8 +106,6 @@ Host ports, and who can reach them:
 | Service | Host bind | Reached by |
 |---|---|---|
 | Open WebUI | `127.0.0.1:3000` | the Pi only (SSH tunnel; the LAN and tailnet use Caddy) |
-| Hermes Agent UI | `127.0.0.1:${HERMES_PORT:-8501}` | the Pi only (the LAN and tailnet use Caddy) |
-| Hermes Agent API | not published (`8642`) | nothing on the host |
 | Ollama | `127.0.0.1:11434` | the Pi only |
 | Caddy proxy | `80` on all interfaces | your browser, on the LAN and the tailnet |
 | Caddy proxy | `443` on all interfaces, only when `TLS_ENABLED=yes` | your browser, on the LAN and the tailnet |
@@ -172,18 +170,15 @@ During setup, `install.sh` configures a local domain (e.g., `yourhostname.com`).
 |---|---|---|
 | `http://yourhostname.com/hub` | TLS on: redirects to the console hub page. TLS off: a plain-text note | LAN + tailnet |
 | `http://yourhostname.com` | Open WebUI (The chat interface) | Anyone (it has its own login) |
-| `http://hermes.yourhostname.com` | Hermes Agent UI (System orchestrator) | LAN + tailnet |
 | `http://status.yourhostname.com` | Small health API (`/status/api`); the status page is in the admin console | LAN + tailnet |
 | `http://yourhostname.com/ollama/` | Local model API, for scripts | LAN + tailnet |
 | `http://yourhostname.com/health` | One word — `ok`, `warn`, or `fail` | Anyone |
 
 > **DNS Note:** `install.sh` will check if your chosen domain resolves to the Pi's IP address and provide exact Pi-hole A-Record configurations if it doesn't.
 
-## Hermes Agent system orchestrator
+## Hermes Agent
 
-The project includes **Hermes Agent**, a persistent memory and skill orchestration engine. Hermes sits alongside Open WebUI, managing long-term user context, storing explicit memories in `hermes_data/`, and providing a framework for custom tool skills. It operates independently of the chat interface, ensuring that your AI assistant retains knowledge of your preferences, environment, and ongoing projects across distinct chat sessions.
-
-Hermes reads repository code from the reference tree at `/agent-repos` (mounted read-only). See [hermes/README.md](hermes/README.md).
+**Hermes Agent** runs per persona: each persona that declares the `hermes` app gets its own container, memory, skills and keys, kept in that persona's own storage. There is no shared Hermes service (retired in #565). See [persona-apps/GUIDE.md](persona-apps/GUIDE.md) and [hermes/README.md](hermes/README.md). If an older install left `hermes_data/` behind, no deploy deletes it.
 
 ## Personas and the admin console
 
@@ -439,7 +434,7 @@ Follow [`runpod/README.md`](runpod/README.md). At the end you will have a pod ID
 ./install.sh
 ```
 
-It prompts for your local domain, OpenRouter API key, RunPod API key, and pod ID. It will generate your `.env` and start the stack — Ollama, Open WebUI, Hermes Agent, the status proxy, and Agent Canvas.
+It prompts for your local domain, OpenRouter API key, RunPod API key, and pod ID. It will generate your `.env` and start the stack — Ollama, Open WebUI, the status proxy, and Agent Canvas.
 
 The installer only *looks* for the GPU pod on your tailnet (a read-only `tailscale status`). It does **not** start the paid pod, and neither does the CI deploy, which runs `./install.sh --non-interactive` after an owner merge with application changes. The pod starts on demand when you pick the cloud model in Open WebUI. To make the installer start an offline pod too, set `RUNPOD_AUTO_WAKE=1` (or `true`) in `.env`, or run `./install.sh --wake-runpod` for a single run. The default is `RUNPOD_AUTO_WAKE=0`.
 
@@ -447,7 +442,7 @@ On a new host (no Haven data, no Docker containers, images or volumes), run as r
 
 ### Step 4 — Verify Local DNS
 
-If `install.sh` flags that your subdomains (e.g., `hermes.yourhostname.com`) are missing, add the exact A-Records it prints to your local Pi-hole or DNS server, pointing to the Pi's local IP address.
+If `install.sh` flags that your subdomains (e.g., `status.yourhostname.com`) are missing, add the exact A-Records it prints to your local Pi-hole or DNS server, pointing to the Pi's local IP address.
 
 ### Step 5 — Configure Open WebUI
 
@@ -469,7 +464,7 @@ Open `http://yourhostname.com/hub` in a browser to see everything at once, or fr
 ./doctor.sh
 ```
 
-Everything should report healthy. Ensure you can access `http://hermes.yourhostname.com` to manage long-term agent memory, and open Agent Canvas through its ingress to verify workspace isolation.
+Everything should report healthy. Open Agent Canvas through its ingress to verify workspace isolation.
 
 #### What `./doctor.sh` fails on, and what it only warns about
 
@@ -536,7 +531,7 @@ Put that in a password manager. Rehearse a restore before you need one:
 | `openwebui/` | The Python bridge to the cloud GPU | [`openwebui/README.md`](openwebui/README.md) |
 | `status/` | Small health API (`status.<domain>`) and the Caddy reverse-proxy template; the status page itself is in the admin console | [`status/README.md`](status/README.md) |
 | `runpod/` | Guide to the rented-GPU worker. The worker's `start.sh`, `Dockerfile` and build workflow live in [`jimbobsyouruncle/runpod-hybrid-worker`](https://github.com/jimbobsyouruncle/runpod-hybrid-worker) | [`runpod/README.md`](runpod/README.md) |
-| `hermes/` | Hermes Agent system orchestrator | [hermes/README.md](hermes/README.md) |
+| `hermes/` | Hermes Agent image, run per persona | [hermes/README.md](hermes/README.md) |
 | `admin/` | Owner-only web admin console (`admin/web`), its root host agent (`admin/agent`) and the Compose overlay | [`admin/web/README.md`](admin/web/README.md), [`admin/agent/README.md`](admin/agent/README.md) |
 | `auth/` | The Haven sign-in service behind Caddy's `forward_auth` | [`auth/README.md`](auth/README.md) |
 | `caddy/` | Dockerfile for the Caddy image with the ACME DNS provider modules (Cloudflare, RFC 2136) used for TLS | Commented inline; see [`status/README.md`](status/README.md) |
@@ -546,7 +541,7 @@ Put that in a password manager. Rehearse a restore before you need one:
 | `backup/` | Encrypted backups to Cloudflare R2 | [`backup/README.md`](backup/README.md) |
 | `deploy/` | Headless deploy pieces (**active after bootstrap**) | [`deploy/README.md`](deploy/README.md) |
 | `webui_data/` | **Your data.** Chats, documents, vectors | Created at runtime, never committed |
-| `hermes_data/` | **Your data.** Persistent agent memories/skills | Created at runtime, never committed |
+| `hermes_data/` | **Your data** from the retired shared Hermes, on older installs only | Never committed, never deleted by a deploy |
 | `ollama_data/` | Downloaded model files | Created at runtime, never committed |
 
 ## Agent context maps
@@ -611,8 +606,7 @@ neither the `docker` nor the `systemd-journal` group. Full detail, including the
 `authorized_keys` line and the refusal exit codes, is in
 [`deploy/README.md`](deploy/README.md).
 
-A deploy rebuilds the Hermes image only when its build inputs changed, and its
-log is timestamped per line with a per-phase duration summary. The deploy unit
+A deploy's is timestamped per line with a per-phase duration summary. The deploy unit
 gives up after 45 min, inside the 60 min workflow step, so the step reports the
 real `Result=`. See
 [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md), "The build phase of a deploy".
@@ -631,7 +625,7 @@ every path is exactly the default above.
 | `HAVEN_APP_DIR` | Program/repository directory | the repo directory |
 | `HAVEN_ENV_FILE` | The layout env file (host paths) | `$HAVEN_APP_DIR/.env`; if absent, the fallback `HAVEN_ENV_FILE_FALLBACK` (default `/etc/haven/haven.env`) when it exists |
 | `HAVEN_STACK_ENV_FILE` | The stack env file handed to `docker compose --env-file` | the resolved `HAVEN_ENV_FILE` |
-| `HAVEN_DATA_DIR` | Durable data (`hermes_data/`, `webui_data/`, `ollama_data/`) | the repo directory |
+| `HAVEN_DATA_DIR` | Durable data (`webui_data/`, `ollama_data/`, and any retained `hermes_data/`) | the repo directory |
 | `HAVEN_LOG_DIR` | Logs (`install.log`, `backup.log`) | the repo directory |
 | `HAVEN_WORK_DIR` | Backup/restore scratch (`.backup-staging`, `.restore-work`, `.restore-test-*`) | the repo directory |
 
@@ -724,13 +718,13 @@ Transactional deployment runs immutable-image recovery preflight. see [ADR-0006]
 
 The script detects the state first and reports it before it acts:
 
-* an existing install (`/opt/haven` with `docker-compose.yml` and `hermes/docker-compose.hermes.yml`),
+* an existing install (`/opt/haven` with `docker-compose.yml`),
 * remnants only (no install, but data or unit files left behind), or
 * nothing at all, in which case it is a no-op and exits 0.
 
 It then removes (read from `scripts/uninstall.sh`; run `--dry-run` to see the exact plan on your host):
 
-* the stack's containers: for an existing install, `docker compose -p haven down --remove-orphans` over those two Compose files. For remnants it runs `docker rm -f` on `ollama`, `open-webui`, `haven-status`, `haven-docker-proxy`, `haven-proxy`, `hermes-agent` and the retired `haven-openhands`, and sweeps the legacy sandboxes named `oh-agent-server*`,
+* the stack's containers: for an existing install, `docker compose -p haven down --remove-orphans` over that Compose file. For remnants it runs `docker rm -f` on `ollama`, `open-webui`, `haven-status`, `haven-docker-proxy`, `haven-proxy`, `hermes-agent` and the retired `haven-openhands`, and sweeps the legacy sandboxes named `oh-agent-server*`,
 * the Docker networks `haven` and `haven-coder` (the latter no longer exists on a current host),
 * the `haven-*` systemd units: the listed system units are stopped and disabled first (the admin agent, Docker proxy, firewall, persona start and key units, the conversation prune, the deploy template and the backup units), then every `haven-*` file in `/etc/systemd/system` is deleted; it also disables the login user's backup, check and TLS-check user units,
 * the polkit rule `50-haven-deploy.rules`,
@@ -836,7 +830,7 @@ docker compose --env-file .env logs -f open-webui
 # Restart after config changes
 ./install.sh
 
-# Rotate the login passwords (auth gate + Open WebUI admin + Hermes dashboard)
+# Rotate the login passwords (auth gate + Open WebUI admin)
 ./scripts/reset-passwords.sh              # prompt twice, echo off
 ./scripts/reset-passwords.sh --generate   # random password, shown once
 

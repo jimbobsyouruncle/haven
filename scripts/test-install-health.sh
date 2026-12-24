@@ -13,8 +13,8 @@
 #   wait, so install.sh exits non-zero and never logs install_success.
 #
 # CASES:
-#   * a healthy hermes-agent -> install.sh exits 0 and logs install_success
-#   * an unhealthy hermes-agent -> install.sh exits 1 and logs install_failed
+#   * a healthy open-webui -> install.sh exits 0 and logs install_success
+#   * an unhealthy open-webui -> install.sh exits 1 and logs install_failed
 #     reason=healthcheck, with no install_success
 #   * the Hermes wait window is 300 s (raised from 120 s for a cold first start)
 #   * every log() line carries a UTC timestamp, and the run prints the
@@ -60,8 +60,8 @@ mkdir -p "$APP/scripts/lib" "$APP/deploy" "$BIN" "$BIN_ROOT" "$SYSD" "$WORK/data
          "$WORK/etc/haven"
 cp "$REPO/install.sh" "$APP/install.sh"
 cp "$REPO/scripts/lib/haven-env.sh" "$APP/scripts/lib/"
-[ -f "$REPO/scripts/lib/build-gate.sh" ] || { echo "FATAL: scripts/lib/build-gate.sh is missing; the build gate does not exist in this tree." >&2; exit 2; }
-cp "$REPO/scripts/lib/build-gate.sh" "$APP/scripts/lib/"
+[ -f "$REPO/scripts/lib/progress.sh" ] || { echo "FATAL: scripts/lib/progress.sh is missing" >&2; exit 2; }
+cp "$REPO/scripts/lib/progress.sh" "$APP/scripts/lib/"
 
 # install.sh sources scripts/lib/tls.sh and its TLS render step reads the
 # tracked templates, so the scratch app tree must carry them too.
@@ -81,8 +81,6 @@ mkdir -p "$APP/openhands" "$WORK/ws/.git/info"
 : > "$WORK/ws/.git/info/exclude"
 # The agent scripts are not under test here; stub them so the run is quiet.
 printf '#!/usr/bin/env bash\nexit 0\n' > "$APP/scripts/setup-agent-workspace.sh"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$APP/scripts/sync-agent-repos.sh"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$APP/scripts/check-hermes-nonroot.sh"
 chmod +x "$APP/scripts/"*.sh
 
 LAYOUT="$WORK/etc/haven/haven.env"
@@ -176,8 +174,8 @@ case "${1:-}" in
 esac
 exit 0
 EOF
-# curl: every endpoint is healthy except hermes-agent, which follows
-# HERMES_HEALTH ("ok" by default, anything else fails).
+# curl: every endpoint is healthy except open-webui, which follows
+# WEBUI_HEALTH ("ok" by default, anything else fails).
 cat > "$BIN/curl" <<'EOF'
 #!/usr/bin/env bash
 # Records every argv (so the TLS probe's --resolve can be asserted), and
@@ -192,7 +190,7 @@ for a in "$@"; do
   [[ "$a" == *"%{redirect_url}"* ]] && has_loc=1
 done
 case "$url" in
-  *8501*) [[ "${HERMES_HEALTH:-ok}" == "ok" ]] && exit 0 || exit 1 ;;
+  *3000/health*) [[ "${WEBUI_HEALTH:-ok}" == "ok" ]] && exit 0 || exit 1 ;;
   https://status.*/status/healthz)
     code="${FIX_STATUS_HTTPS_CODE:-200}"
     if [[ "$has_loc" == "1" ]]; then
@@ -288,7 +286,7 @@ SYSTEMCTL_ARGV="$WORK/systemctl-argv.log"
 SUDO_ARGV="$WORK/sudo-argv.log"
 CHOWN_ARGV="$WORK/chown-argv.log"
 
-# run_install hermes_health log [unit_dir] [install_argv_log] [path]
+# run_install webui_health log [unit_dir] [install_argv_log] [path]
 # The path argument picks the variant: ROOT_PATH for the privileged runs and
 # BIN_NOSYS for the no-systemctl run. The default is the unprivileged stubs.
 run_install() {
@@ -317,7 +315,7 @@ run_install() {
       FIX_STATUS_HTTPS_LOC="${FIX_STATUS_HTTPS_LOC:-}" \
       SYSTEMCTL_STATE="$WORK/sysstate" \
       SYSTEMCTL_UNIT_DIR="$unit_dir" \
-      HERMES_HEALTH="$health" \
+      WEBUI_HEALTH="$health" \
       LOCAL_DOMAIN=example.test OPENROUTER_API_KEY=stub RUNPOD_API_KEY=stub \
       RUNPOD_POD_ID=stub RUNPOD_HOST=stub PI_HOST=stub \
       PEER_HOSTNAMES="none" \
@@ -330,11 +328,11 @@ ROOT_PATH="$BIN_ROOT:$BIN:$PATH"
 INSTALL_LOG="$WORK/log/install.log"
 
 # ---------------------------------------------------------------------------
-echo "== the Hermes wait window is raised from 120 s to 300 s =="
-if grep -qE 'wait_for "hermes-agent".*300' "$REPO/install.sh"; then
-  ok "hermes-agent waits 300 s"
+echo "== the retired apps are not waited for =="
+if grep -qE 'wait_for "hermes-agent"' "$REPO/install.sh"; then
+  bad "install.sh still waits for the retired shared Hermes (#565)"
 else
-  bad "hermes-agent does not wait 300 s"
+  ok "install.sh no longer waits for the retired shared Hermes"
 fi
 if grep -qE 'wait_for "openhands"' "$REPO/install.sh"; then
   bad "install.sh still waits for the retired OpenHands app (ADR-0012)"
@@ -344,7 +342,7 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
-echo "== a healthy hermes-agent exits 0 and logs install_success =="
+echo "== a healthy open-webui exits 0 and logs install_success =="
 : > "$INSTALL_LOG"
 rc=0
 run_install ok "$WORK/healthy.log" || rc=$?
@@ -368,6 +366,36 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
+echo "== the retired shared Hermes data (#565) =="
+if [[ -e "$WORK/data/hermes_data" ]]; then
+  bad "a fresh install created hermes_data"
+else
+  ok "a fresh install creates no hermes_data"
+fi
+mkdir -p "$WORK/data/hermes_data/profiles/ciso"
+printf 'retained\n' > "$WORK/data/hermes_data/profiles/ciso/state.db"
+chmod 700 "$WORK/data/hermes_data/profiles"
+hermes_tree() { (cd "$WORK/data/hermes_data" && find . -printf '%p %y %m %u %g %s %T@\n' && find . -type f -exec sha256sum {} +) | LC_ALL=C sort; }
+HERMES_BEFORE="$(hermes_tree)"
+: > "$WORK/docker-compose.argv"
+rc=0
+run_install ok "$WORK/upgrade.log" || rc=$?
+check "an upgrade with retained hermes_data exits 0" "0" "$rc"
+check "the upgrade leaves hermes_data unchanged" "$HERMES_BEFORE" "$(hermes_tree)"
+if grep -qF -- '--remove-orphans' <<< "$(grep -E '^compose .* up ' "$WORK/docker-compose.argv")"; then
+  ok "compose up removes orphans, so the retired hermes-agent container goes"
+else
+  bad "compose up does not remove the retired hermes-agent container"
+fi
+if grep -qE '^compose .* down .*(-v|--volumes)' "$WORK/docker-compose.argv"; then
+  bad "the upgrade removed volumes"
+else
+  ok "the upgrade removes no volumes"
+fi
+rm -rf "$WORK/data/hermes_data"
+
+# ---------------------------------------------------------------------------
+echo
 echo "== the deploy log is timestamped and timed per phase =="
 if grep -q '^\[ \* \] ' "$WORK/healthy.log"; then
   ok "the healthy run printed log() lines"
@@ -386,25 +414,25 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
-echo "== an unhealthy hermes-agent exits non-zero and logs install_failed (D7) =="
+echo "== an unhealthy open-webui exits non-zero and logs install_failed (D7) =="
 : > "$INSTALL_LOG"
 rc=0
 run_install bad "$WORK/unhealthy.log" || rc=$?
-check "install.sh exits non-zero when hermes is unhealthy" "1" "$rc"
+check "install.sh exits non-zero when open-webui is unhealthy" "1" "$rc"
 if grep -q 'EVENT .*event=install_failed.*reason=healthcheck' "$INSTALL_LOG"; then
   ok "install_failed reason=healthcheck was logged"
 else
   bad "install_failed reason=healthcheck was not logged"
 fi
 if grep -q 'EVENT .*event=install_success' "$INSTALL_LOG"; then
-  bad "install_success was logged despite an unhealthy hermes"
+  bad "install_success was logged despite an unhealthy open-webui"
 else
-  ok "install_success was NOT logged for an unhealthy hermes"
+  ok "install_success was NOT logged for an unhealthy open-webui"
 fi
-if grep -q 'hermes-agent did not become healthy' "$WORK/unhealthy.log"; then
-  ok "the failed Hermes wait is reported"
+if grep -q 'open-webui did not become healthy' "$WORK/unhealthy.log"; then
+  ok "the failed Open WebUI wait is reported"
 else
-  bad "the failed Hermes wait was not reported"
+  bad "the failed Open WebUI wait was not reported"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1000,9 +1028,11 @@ COMPOSE_RET="$(grep -F 'compose' <<< "$DOCKER_RET" || true)"
 if grep -qF 'docker-compose.openhands.yml' <<< "$COMPOSE_RET"; then
   bad "a compose call still passes the retired OpenHands overlay"
 elif grep -qF 'hermes/docker-compose.hermes.yml' <<< "$COMPOSE_RET"; then
-  ok "compose runs with the Hermes overlay and without the retired OpenHands overlay"
+  bad "a compose call still passes the retired Hermes overlay (#565)"
+elif [[ -n "$COMPOSE_RET" ]]; then
+  ok "compose runs without the retired Hermes and OpenHands overlays"
 else
-  bad "no compose call with the Hermes overlay was recorded"
+  bad "no compose call was recorded"
 fi
 UP_RET="$(grep -F ' up ' <<< "$DOCKER_RET" || true)"
 if grep -qF -- '--remove-orphans' <<< "$UP_RET"; then

@@ -60,7 +60,7 @@ records this trust model and the accepted risk.
    state, backup coverage and **Last apply** result. Select the last apply
    result to open that job. Jobs are forgotten when the host admin agent
    restarts.
-5. **Shared Haven services** links Open WebUI, Hermes, Canvas, Status and the
+5. **Shared Haven services** links Open WebUI, Canvas, Status and the
    hub.
 
 ### Create a persona
@@ -300,13 +300,12 @@ app's configuration does not affect another's.
   rewrites nothing and does not reload. Open
   `https://research-<host>.<TLS_DOMAIN>`, for example `research-files`, and
   sign in to Haven. Then create FileBrowser's own account. The Hermes WebUI
-  has no login of its own and keeps its chat history in `persona/`, apart from
-  the shared Haven Hermes.
+  has no login of its own and keeps its chat history in `persona/`.
 - **Hermes first run in the browser:** open `https://research-hermes.<TLS_DOMAIN>`.
   The first-run wizard is skipped, because the WebUI refuses it from behind
   Caddy. Go to **Settings**, **Providers**, enter this persona's own API key,
-  then choose a model. The WebUI writes the key to `research_data/persona/.env`,
-  not to the shared Haven Hermes. A cloud provider needs `PERSONA_INTERNET=true`; `lan` or `tailscale` suit a model server on that network
+  then choose a model. The WebUI writes the key to `research_data/persona/.env`.
+  A cloud provider needs `PERSONA_INTERNET=true`; `lan` or `tailscale` suit a model server on that network
   (step 4). Never set `HERMES_WEBUI_ONBOARDING_OPEN` or
   `HERMES_WEBUI_TRUST_FORWARDED_FOR` to bring the wizard back: they would also
   open the embedded terminal and first-password setup to the browser, and the

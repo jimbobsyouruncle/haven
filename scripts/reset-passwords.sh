@@ -2,7 +2,7 @@
 # ---------------------------------------------------------------------------
 # FILE: scripts/reset-passwords.sh
 # PURPOSE (plain English):
-#   Set ONE new password on all three login surfaces of this stack. The owner
+#   Set ONE new password on both login surfaces of this stack. The owner
 #   runs it on the host; the deploy never calls it.
 #
 #     1. the `auth` forward-auth gate  -> HAVEN_AUTH_HASH in the STACK env
@@ -10,13 +10,9 @@
 #                                         inside the auth image itself
 #     2. the Open WebUI admin account  -> the app's own hash helper, against
 #                                         the EXISTING admin row, in-container
-#     3. the Hermes WebUI dashboard    -> dashboard.basic_auth.password_hash in
-#                                         the Hermes profile config.yaml, hashed
-#                                         by Hermes's own helper in-container
 #
 #   Every ENABLED STATE is preserved exactly as it was found: AUTH_ENABLED,
-#   WEBUI_AUTH, and whether the Hermes dashboard basic_auth block is configured
-#   at all. A surface that is not configured is SKIPPED, never enabled. Cookie
+#   WEBUI_AUTH. A surface that is not configured is SKIPPED, never enabled. Cookie
 #   secrets, session secrets, usernames and passkeys are never touched.
 #
 # PASSWORD INTAKE (stdin only -- never argv, never a subprocess environment):
@@ -30,23 +26,14 @@
 #   backup, a temp file or a log, and never enters a command line.
 #
 # ORDERING AND FAILURE:
-#   Legs run auth -> open-webui -> hermes. A failing leg never aborts the
-#   others. The exit status is non-zero if any leg failed. Re-running is safe.
+#   Legs run auth -> open-webui. A failing leg never aborts the other. The exit status is non-zero if any leg failed. Re-running is safe.
 #
 # BACKUPS: every file this script rewrites is copied first to
 #   <file>.bak.<UTC timestamp>.<pid> in the same directory, mode 0600.
 #
-# HERMES RESTART: a config edit takes effect only at the next WebUI start, and
-#   `docker restart hermes-agent` also restarts the gateway, which kills any
-#   kanban worker that is running. So it restarts ONLY on an explicit
-#   interactive yes, or with --restart-hermes. With --no-restart or no TTY it
-#   prints the exact command instead.
-#
 # USAGE:
 #   ./scripts/reset-passwords.sh                  # prompt twice
 #   ./scripts/reset-passwords.sh --generate       # random password, shown once
-#   ./scripts/reset-passwords.sh --no-restart     # never restart hermes-agent
-#   ./scripts/reset-passwords.sh --restart-hermes # restart it after the edit
 #
 # EXIT CODES:
 #   0  every leg applied, or was legitimately skipped
@@ -66,23 +53,17 @@ APP_DIR="$HAVEN_APP_DIR"
 # The STACK env file is the 0600 file that holds HAVEN_AUTH_HASH. The layout
 # file may be 0644 and is never written here. No path is hardcoded.
 ENV_FILE="$HAVEN_STACK_ENV_FILE"
-HERMES_CONFIG="${HAVEN_HERMES_DATA_DIR}/config.yaml"
 COMPOSE=(docker compose -p haven --env-file "$ENV_FILE" --project-directory "$APP_DIR"
-         -f "$APP_DIR/docker-compose.yml"
-         -f "$APP_DIR/hermes/docker-compose.hermes.yml")
+         -f "$APP_DIR/docker-compose.yml")
 
 AUTH_CONTAINER="haven-auth"
 WEBUI_CONTAINER="open-webui"
-HERMES_CONTAINER="hermes-agent"
 AUTH_HASH_KEY="HAVEN_AUTH_HASH"
 AUTH_HASH_BYTES=60
 MIN_GENERATED_LENGTH=24
 BCRYPT_MIN_ROUNDS=12
-HERMES_SKIP_MESSAGE="Hermes dashboard password not configured — skipped (not enabling)"
 
 GENERATE=0
-RESTART_HERMES=0
-NO_RESTART=0
 NEW_PASSWORD=""
 WORK_DIR=""
 
@@ -90,9 +71,6 @@ AUTH_STATE="not run"
 AUTH_DETAIL="-"
 WEBUI_STATE="not run"
 WEBUI_DETAIL="-"
-HERMES_STATE="not run"
-HERMES_DETAIL="-"
-HERMES_RESTARTED=0
 
 # Credential scrubbing on error paths: name the line, never the command, so no
 # value can reach stderr through a failed expansion.
@@ -101,21 +79,17 @@ trap 'printf "reset-passwords: unexpected failure at line %s\n" "$LINENO" >&2' E
 say()      { printf '%s\n' "$*"; }
 note()     { printf '[*] %s\n' "$*"; }
 ok()       { printf '[OK] %s\n' "$*"; }
-warn()     { printf '[!] %s\n' "$*" >&2; }
 fail_msg() { printf '[X] %s\n' "$*" >&2; }
 
 usage() {
   cat <<'EOF'
-Usage: scripts/reset-passwords.sh [--generate] [--restart-hermes | --no-restart]
+Usage: scripts/reset-passwords.sh [--generate]
 
-Sets ONE new password on the auth gate, the Open WebUI admin account and the
-Hermes WebUI dashboard, preserving every enabled state exactly as found.
+Sets ONE new password on the auth gate and the Open WebUI admin account,
+preserving every enabled state exactly as found.
 
   --generate        create a CSPRNG password (24 chars) and print it ONCE in
                     the final summary
-  --restart-hermes  restart hermes-agent after the config edit (this also
-                    restarts the gateway and kills running kanban workers)
-  --no-restart      never restart hermes-agent; print the command instead
   -h, --help        this text
 
 With no flag the password is prompted twice with echo off. When stdin is not a
@@ -165,7 +139,7 @@ read_password() {
   fi
 
   if [[ -t 0 ]]; then
-    printf 'New password (used for all three login surfaces): ' >&2
+    printf 'New password (used for both login surfaces): ' >&2
     if ! IFS= read -r -s first; then
       printf '\n' >&2
       fail_msg "could not read the password"
@@ -253,7 +227,7 @@ _env_rewrite_key() {
 # File metadata preservation
 #
 # A replacement file must carry the original's owner, group and mode, or a
-# root-run replacement leaves a caller-owned file the Hermes runtime user can
+# root-run replacement leaves a caller-owned file the service user can
 # no longer read. Read the original's metadata BEFORE the rename and apply it
 # to the replacement; fail closed when it cannot be read or applied.
 # ---------------------------------------------------------------------------
@@ -360,262 +334,6 @@ async def main():
 
 asyncio.run(main())
 PY
-}
-
-hermes_probe_program() {
-  cat <<'PY'
-# haven-reset-passwords: hermes-probe
-import sys
-
-import yaml
-
-try:
-    document = yaml.safe_load(sys.stdin.read())
-except Exception:
-    print("parse_error=1")
-    raise SystemExit(0)
-
-if not isinstance(document, dict):
-    document = {}
-dashboard = document.get("dashboard")
-if not isinstance(dashboard, dict):
-    dashboard = {}
-raw_block = dashboard.get("basic_auth")
-block = raw_block if isinstance(raw_block, dict) else {}
-
-
-def present(value):
-    if isinstance(value, str):
-        return 1 if value.strip() else 0
-    return 1 if value else 0
-
-
-print("parse_error=0")
-print("auth_present=%d" % (1 if isinstance(raw_block, dict) else 0))
-print("username=%d" % present(block.get("username")))
-print("password_hash=%d" % present(block.get("password_hash")))
-print("password=%d" % present(block.get("password")))
-print("secret=%d" % present(block.get("secret")))
-PY
-}
-
-hermes_hash_program() {
-  cat <<'PY'
-# haven-reset-passwords: hermes-hash
-import inspect
-import sys
-
-import plugins.dashboard_auth.basic as basic
-
-hasher = basic.hash_password
-password = sys.stdin.read()
-if password.endswith("\n"):
-    password = password[:-1]
-
-positional = [
-    p for p in inspect.signature(hasher).parameters.values()
-    if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-]
-if not positional:
-    sys.stderr.write("hash_password takes no positional parameter\n")
-    raise SystemExit(2)
-
-try:
-    value = hasher(password)
-except TypeError:
-    value = hasher(password=password)
-
-if isinstance(value, dict):
-    for key in ("password_hash", "hash", "value"):
-        if isinstance(value.get(key), str):
-            value = value[key]
-            break
-if isinstance(value, bytes):
-    value = value.decode("ascii", "replace")
-if not isinstance(value, str) or not value.strip():
-    sys.stderr.write("hash_password returned no hash\n")
-    raise SystemExit(2)
-sys.stdout.write(value.strip() + "\n")
-PY
-}
-
-hermes_verify_program() {
-  cat <<'PY'
-# haven-reset-passwords: hermes-verify
-import json
-import sys
-
-import yaml
-
-ALLOWED = {"dashboard.basic_auth.password_hash", "dashboard.basic_auth.password"}
-MISSING = "<<missing>>"
-
-
-def flatten(node, prefix=""):
-    flat = {}
-    if isinstance(node, dict):
-        for key, value in node.items():
-            path = "%s.%s" % (prefix, key) if prefix else str(key)
-            if isinstance(value, dict):
-                flat.update(flatten(value, path))
-            else:
-                flat[path] = value
-    else:
-        flat[prefix] = node
-    return flat
-
-
-payload = json.load(sys.stdin)
-before = flatten(yaml.safe_load(payload["old"]) or {})
-after = flatten(yaml.safe_load(payload["new"]) or {})
-
-changed = sorted(
-    path for path in set(before) | set(after)
-    if before.get(path, MISSING) != after.get(path, MISSING)
-)
-problems = [path for path in changed if path not in ALLOWED]
-
-print("changed=%s" % (",".join(changed) if changed else "(none)"))
-if not changed:
-    print("error=no key changed")
-    raise SystemExit(1)
-if problems:
-    print("error=unexpected key(s) changed: %s" % ",".join(problems))
-    raise SystemExit(1)
-if not after.get("dashboard.basic_auth.password_hash"):
-    print("error=password_hash is missing after the edit")
-    raise SystemExit(1)
-print("verdict=only the dashboard password keys changed")
-PY
-}
-
-hermes_roundtrip_program() {
-  cat <<'PY'
-# haven-reset-passwords: hermes-roundtrip
-import json
-import sys
-
-import yaml
-
-payload = json.load(sys.stdin)
-document = yaml.safe_load(payload["config"])
-if not isinstance(document, dict):
-    sys.stderr.write("config.yaml is not a mapping\n")
-    raise SystemExit(2)
-dashboard = document.get("dashboard")
-if not isinstance(dashboard, dict):
-    dashboard = {}
-block = dashboard.get("basic_auth")
-if not isinstance(block, dict):
-    sys.stderr.write("dashboard.basic_auth is not a mapping\n")
-    raise SystemExit(2)
-block["password_hash"] = payload["password_hash"]
-block.pop("password", None)
-dashboard["basic_auth"] = block
-document["dashboard"] = dashboard
-sys.stdout.write(yaml.safe_dump(document, sort_keys=False, allow_unicode=True))
-PY
-}
-
-# ---------------------------------------------------------------------------
-# Hermes config: targeted textual edit, then verification
-# ---------------------------------------------------------------------------
-# _hermes_textual_edit <config> <hash-file> <out>
-# Rewrites only the `password_hash:` member of dashboard.basic_auth (in place of
-# a plaintext `password:` member when there is one, else at the end of the
-# block) and removes that plaintext member. Every other byte is copied.
-# The hash arrives in a file, never in argv or the environment.
-# Returns 3 when no dashboard.basic_auth mapping was found.
-_hermes_textual_edit() {
-  local config="$1" hash_file="$2" out="$3"
-  awk '
-    function indent_of(s) { match(s, /^[ ]*/); return RLENGTH }
-    function emit(ind) { printf "%*spassword_hash: %s\n", ind, "", new_hash; replaced = 1 }
-    NR == FNR { new_hash = $0; next }
-    {
-      line = $0
-      if (line ~ /^[ ]*(#.*)?$/) { print line; next }
-      ind = indent_of(line)
-      if (ind == 0 && line ~ /^dashboard:[ ]*$/) {
-        in_dash = 1; in_auth = 0; auth_indent = -1; key_indent = 0
-        print line; next
-      }
-      if (in_dash && ind == 0) { in_dash = 0; in_auth = 0; auth_indent = -1 }
-      if (in_dash) {
-        if (!in_auth && auth_indent < 0 && line ~ /^[ ]*basic_auth:[ ]*$/) {
-          in_auth = 1; auth_indent = ind; key_indent = ind + 2
-          print line; next
-        }
-        if (in_auth) {
-          if (ind <= auth_indent) {
-            if (!replaced) emit(key_indent)
-            in_auth = 0; auth_indent = -1
-          } else {
-            key = line; sub(/^[ ]*/, "", key); sub(/:.*$/, "", key)
-            if (key_indent == 0) key_indent = ind
-            if (key == "password_hash" || key == "password") {
-              if (!replaced) emit(ind)
-              next
-            }
-          }
-        }
-      }
-      print line
-    }
-    END {
-      if (in_auth && !replaced) emit(key_indent)
-      exit (replaced ? 0 : 3)
-    }
-  ' "$hash_file" "$config" > "$out"
-}
-
-# _hermes_auth_members <file> -> one "key|original line" per basic_auth member
-_hermes_auth_members() {
-  awk '
-    function indent_of(s) { match(s, /^[ ]*/); return RLENGTH }
-    {
-      line = $0
-      if (line ~ /^[ ]*(#.*)?$/) next
-      ind = indent_of(line)
-      if (ind == 0 && line ~ /^dashboard:[ ]*$/) { in_dash = 1; in_auth = 0; auth_indent = -1; next }
-      if (in_dash && ind == 0) { in_dash = 0; in_auth = 0; auth_indent = -1 }
-      if (in_dash && !in_auth && auth_indent < 0 && line ~ /^[ ]*basic_auth:[ ]*$/) {
-        in_auth = 1; auth_indent = ind; next
-      }
-      if (in_auth) {
-        if (ind <= auth_indent) { in_auth = 0; auth_indent = -1; next }
-        key = line; sub(/^[ ]*/, "", key); sub(/:.*$/, "", key)
-        if (key == "username" || key == "password_hash" || key == "password" || key == "secret") {
-          print key "|" line
-        }
-      }
-    }
-  ' "$1"
-}
-
-# _hermes_candidate_is_safe <before> <after>
-# Returns 0 when the candidate carries only the dashboard password members:
-# username and secret lines byte-identical, no plaintext password left, and
-# exactly one password_hash line.
-_hermes_candidate_is_safe() {
-  local before="$1" after="$2"
-  local before_members="" after_members="" key="" count=""
-
-  before_members="$(_hermes_auth_members "$before")"
-  after_members="$(_hermes_auth_members "$after")"
-
-  for key in username secret; do
-    if [[ "$(printf '%s\n' "$before_members" | grep -E "^${key}\|" || true)" \
-        != "$(printf '%s\n' "$after_members" | grep -E "^${key}\|" || true)" ]]; then
-      return 1
-    fi
-  done
-
-  count="$(printf '%s\n' "$after_members" | grep -c '^password|' || true)"
-  [[ "$count" == "0" ]] || return 1
-  count="$(printf '%s\n' "$after_members" | grep -c '^password_hash|' || true)"
-  [[ "$count" == "1" ]] || return 1
-  return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -790,247 +508,6 @@ for row in json.load(sys.stdin):
 }
 
 # ---------------------------------------------------------------------------
-# Leg 3 -- the Hermes WebUI dashboard
-# ---------------------------------------------------------------------------
-hermes_probe() {
-  local cfg="$1" probe_out="" name="" value=""
-
-  HERMES_PARSE_ERROR=0
-  HERMES_AUTH_PRESENT=0
-  HERMES_HAS_USERNAME=0
-  HERMES_HAS_HASH=0
-  HERMES_HAS_PLAIN=0
-
-  if ! probe_out="$(docker exec -i "$HERMES_CONTAINER" python3 -c "$(hermes_probe_program)" < "$cfg" 2>/dev/null)"; then
-    return 1
-  fi
-  while IFS='=' read -r name value; do
-    case "$name" in
-      parse_error)   HERMES_PARSE_ERROR="${value:-0}" ;;
-      auth_present)  HERMES_AUTH_PRESENT="${value:-0}" ;;
-      username)      HERMES_HAS_USERNAME="${value:-0}" ;;
-      password_hash) HERMES_HAS_HASH="${value:-0}" ;;
-      password)      HERMES_HAS_PLAIN="${value:-0}" ;;
-    esac
-  done <<< "$probe_out"
-  return 0
-}
-
-hermes_apply_config() {
-  local cfg="$1"
-  local new_hash="" backup="" tmp="" candidate="" hash_file="" payload="" verify_out=""
-  local used_fallback=0
-
-  hash_file="${WORK_DIR}/hermes.hash"
-  candidate="${WORK_DIR}/config.candidate.yaml"
-  tmp="${cfg}.tmp.$$"
-
-  if ! hermes_probe "$cfg"; then
-    HERMES_STATE="failed"; HERMES_DETAIL="could not inspect config.yaml inside $HERMES_CONTAINER"
-    fail_msg "hermes: could not inspect config.yaml inside $HERMES_CONTAINER"
-    return 1
-  fi
-  if [[ "$HERMES_PARSE_ERROR" == "1" ]]; then
-    HERMES_STATE="failed"; HERMES_DETAIL="config.yaml does not parse; refusing to edit it"
-    fail_msg "hermes: config.yaml does not parse; refusing to edit it"
-    return 1
-  fi
-  if [[ "$HERMES_AUTH_PRESENT" != "1" || "$HERMES_HAS_USERNAME" != "1" ]] \
-     || { [[ "$HERMES_HAS_HASH" != "1" ]] && [[ "$HERMES_HAS_PLAIN" != "1" ]]; }; then
-    HERMES_STATE="skipped"
-    HERMES_DETAIL="$HERMES_SKIP_MESSAGE"
-    ok "hermes: $HERMES_SKIP_MESSAGE"
-    return 0
-  fi
-
-  note "hermes: hashing the password inside $HERMES_CONTAINER"
-  if ! new_hash="$(printf '%s' "$NEW_PASSWORD" | docker exec -i "$HERMES_CONTAINER" \
-      python3 -c "$(hermes_hash_program)" 2>/dev/null | tail -n 1)"; then
-    HERMES_STATE="failed"; HERMES_DETAIL="could not compute the dashboard hash in $HERMES_CONTAINER"
-    fail_msg "hermes: could not compute the dashboard hash in $HERMES_CONTAINER"
-    return 1
-  fi
-  new_hash="${new_hash%$'\r'}"
-  if [[ ! "$new_hash" =~ ^[^[:space:]]{16,}$ ]]; then
-    HERMES_STATE="failed"; HERMES_DETAIL="the dashboard hash helper returned no usable hash"
-    fail_msg "hermes: plugins.dashboard_auth.basic.hash_password returned no usable hash"
-    return 1
-  fi
-  printf '%s\n' "$new_hash" > "$hash_file"
-  chmod 0600 "$hash_file"
-
-  backup="${cfg}.bak.$(date -u +%Y%m%dT%H%M%SZ).$$"
-  if ! install -m 0600 -- "$cfg" "$backup"; then
-    HERMES_STATE="failed"; HERMES_DETAIL="could not write the config backup"
-    fail_msg "hermes: could not write the backup $backup"
-    return 1
-  fi
-
-  if ! _hermes_textual_edit "$cfg" "$hash_file" "$candidate"; then
-    used_fallback=1
-    warn "hermes: the targeted edit found no dashboard.basic_auth block; using a YAML round-trip"
-    if ! payload="$(python3 -c '
-import json
-import sys
-
-with open(sys.argv[1], "r", encoding="utf-8") as handle:
-    config = handle.read()
-with open(sys.argv[2], "r", encoding="utf-8") as handle:
-    password_hash = handle.read().strip()
-print(json.dumps({"config": config, "password_hash": password_hash}))
-' "$cfg" "$hash_file")"; then
-      rm -f -- "$hash_file"
-      HERMES_STATE="failed"; HERMES_DETAIL="could not build the YAML round-trip payload"
-      fail_msg "hermes: could not build the YAML round-trip payload"
-      return 1
-    fi
-    if ! payload="$(printf '%s' "$payload" | docker exec -i "$HERMES_CONTAINER" \
-        python3 -c "$(hermes_roundtrip_program)" 2>/dev/null)"; then
-      rm -f -- "$hash_file"
-      HERMES_STATE="failed"; HERMES_DETAIL="the YAML round-trip fallback failed"
-      fail_msg "hermes: the YAML round-trip fallback failed"
-      return 1
-    fi
-    printf '%s\n' "$payload" > "$candidate"
-  fi
-
-  if (( used_fallback == 0 )) && ! _hermes_candidate_is_safe "$cfg" "$candidate"; then
-    rm -f -- "$hash_file" "$candidate"
-    HERMES_STATE="failed"
-    HERMES_DETAIL="the candidate edit would change more than the dashboard password keys"
-    fail_msg "hermes: refusing an edit that changes more than the dashboard password keys"
-    return 1
-  fi
-
-  if cmp -s -- "$cfg" "$candidate"; then
-    rm -f -- "$hash_file" "$candidate"
-    HERMES_STATE="applied"
-    HERMES_DETAIL="config.yaml already holds this password hash; nothing changed"
-    ok "hermes: the dashboard hash already matches; nothing changed"
-    return 0
-  fi
-
-  if ! payload="$(python3 -c '
-import json
-import sys
-
-with open(sys.argv[1], "r", encoding="utf-8") as before:
-    old = before.read()
-with open(sys.argv[2], "r", encoding="utf-8") as after:
-    new = after.read()
-print(json.dumps({"old": old, "new": new}))
-' "$cfg" "$candidate")"; then
-    rm -f -- "$hash_file" "$candidate"
-    HERMES_STATE="failed"; HERMES_DETAIL="could not build the verification payload"
-    fail_msg "hermes: could not build the verification payload"
-    return 1
-  fi
-
-  if ! verify_out="$(printf '%s' "$payload" | docker exec -i "$HERMES_CONTAINER" \
-      python3 -c "$(hermes_verify_program)" 2>/dev/null)"; then
-    rm -f -- "$hash_file" "$candidate"
-    HERMES_STATE="failed"; HERMES_DETAIL="the in-container verification rejected the edit"
-    fail_msg "hermes: the in-container verification rejected the edit"
-    return 1
-  fi
-  note "hermes: $(printf '%s' "$verify_out" | tr '\n' ' ')"
-
-  if ! install -m 0600 -- "$candidate" "$tmp"; then
-    rm -f -- "$tmp" "$candidate" "$hash_file"
-    HERMES_STATE="failed"; HERMES_DETAIL="could not stage the rewritten config.yaml"
-    fail_msg "hermes: could not stage the rewritten config.yaml"
-    return 1
-  fi
-  if ! _preserve_owner_mode "$cfg" "$tmp"; then
-    rm -f -- "$tmp" "$candidate" "$hash_file"
-    HERMES_STATE="failed"; HERMES_DETAIL="could not preserve the ownership/mode of config.yaml"
-    fail_msg "hermes: could not preserve the ownership/mode of $cfg"
-    return 1
-  fi
-  if ! mv -f -- "$tmp" "$cfg"; then
-    rm -f -- "$tmp" "$candidate" "$hash_file"
-    HERMES_STATE="failed"; HERMES_DETAIL="could not replace config.yaml with the rewritten copy"
-    fail_msg "hermes: could not replace $cfg"
-    return 1
-  fi
-  rm -f -- "$candidate" "$hash_file"
-
-  HERMES_STATE="applied"
-  HERMES_DETAIL="password_hash replaced in config.yaml (backup $backup); it applies at the next WebUI start"
-  ok "hermes: dashboard password replaced; backup at $backup"
-  return 0
-}
-
-leg_hermes() {
-  local overrides=""
-
-  if ! overrides="$(docker exec "$HERMES_CONTAINER" sh -c \
-      'env | sed -n "s/^\(HERMES_DASHBOARD_BASIC_AUTH_[A-Z_]*\)=.*/\1/p"' 2>/dev/null)"; then
-    HERMES_STATE="failed"; HERMES_DETAIL="could not inspect the environment of $HERMES_CONTAINER"
-    fail_msg "hermes: could not inspect the environment of $HERMES_CONTAINER (is it running?)"
-    return 1
-  fi
-  if [[ -n "$overrides" ]]; then
-    HERMES_STATE="failed"
-    HERMES_DETAIL="$(printf '%s' "$overrides" | tr '\n' ' ')is set in the container environment, which overrides config.yaml; nothing was changed"
-    fail_msg "hermes: $(printf '%s' "$overrides" | tr '\n' ' ')is set in $HERMES_CONTAINER; a config edit would be overridden, so nothing was changed"
-    return 1
-  fi
-
-  if [[ ! -f "$HERMES_CONFIG" ]]; then
-    HERMES_STATE="skipped"
-    HERMES_DETAIL="$HERMES_SKIP_MESSAGE"
-    ok "hermes: $HERMES_SKIP_MESSAGE"
-    return 0
-  fi
-
-  hermes_apply_config "$HERMES_CONFIG"
-}
-
-hermes_restart() {
-  local answer=""
-
-  if (( RESTART_HERMES )); then
-    note "hermes: restarting $HERMES_CONTAINER (--restart-hermes)"
-    if ! docker restart "$HERMES_CONTAINER" >/dev/null 2>&1; then
-      fail_msg "hermes: restarting $HERMES_CONTAINER failed"
-      return 1
-    fi
-    HERMES_RESTARTED=1
-    return 0
-  fi
-
-  say ""
-  say "The new dashboard password takes effect at the next Hermes WebUI start."
-  say "Restarting $HERMES_CONTAINER also restarts the gateway, which kills any"
-  say "kanban worker that is running right now."
-  say "To apply it later:  docker restart $HERMES_CONTAINER"
-
-  if (( NO_RESTART )); then
-    note "hermes: not restarting (--no-restart)"
-    return 0
-  fi
-  if [[ ! -t 0 ]]; then
-    note "hermes: no terminal, so not restarting. Run the command above to apply it."
-    return 0
-  fi
-
-  printf 'Restart %s now, killing running kanban workers? [y/N] ' "$HERMES_CONTAINER" >&2
-  IFS= read -r answer < /dev/tty || answer=""
-  if [[ "$answer" =~ ^[Yy]$ ]]; then
-    note "hermes: restarting $HERMES_CONTAINER"
-    if ! docker restart "$HERMES_CONTAINER" >/dev/null 2>&1; then
-      fail_msg "hermes: restarting $HERMES_CONTAINER failed"
-      return 1
-    fi
-    HERMES_RESTARTED=1
-    return 0
-  fi
-  note "hermes: not restarted. Run the command above to apply the new password."
-  return 0
-}
-
-# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 summary_line() {
@@ -1043,18 +520,11 @@ main() {
   while (( $# )); do
     case "$1" in
       --generate)       GENERATE=1 ;;
-      --restart-hermes) RESTART_HERMES=1 ;;
-      --no-restart)     NO_RESTART=1 ;;
       -h|--help)        usage; exit 0 ;;
       *)                fail_msg "unknown argument: $1"; usage >&2; exit 2 ;;
     esac
     shift
   done
-
-  if (( RESTART_HERMES && NO_RESTART )); then
-    fail_msg "--restart-hermes and --no-restart contradict each other"
-    exit 2
-  fi
 
   need docker "each leg runs a command inside a stack container"
   need python3 "the password generator and the JSON helpers use it"
@@ -1069,32 +539,18 @@ main() {
   trap 'rm -rf -- "$WORK_DIR"' EXIT
 
   say ""
-  note "one new password will be set on the auth gate, Open WebUI and the Hermes dashboard"
+  note "one new password will be set on the auth gate and Open WebUI"
 
   leg_auth || true
   leg_webui || true
-  leg_hermes || true
-
-  if [[ "$HERMES_STATE" == "applied" ]]; then
-    # A requested restart that fails must not leave the leg looking applied:
-    # the config WAS written, so say so, but the leg failed and the exit is
-    # non-zero. With no restart requested this is unchanged.
-    if ! hermes_restart; then
-      HERMES_STATE="failed"; HERMES_DETAIL="config written, restart failed"
-    elif (( HERMES_RESTARTED )); then
-      HERMES_DETAIL="${HERMES_DETAIL}; restarted"
-    fi
-  fi
 
   [[ "$AUTH_STATE" != "failed" ]] || failures=$(( failures + 1 ))
   [[ "$WEBUI_STATE" != "failed" ]] || failures=$(( failures + 1 ))
-  [[ "$HERMES_STATE" != "failed" ]] || failures=$(( failures + 1 ))
 
   say ""
   say "== Summary =="
   summary_line "auth gate" "$AUTH_STATE" "$AUTH_DETAIL"
   summary_line "Open WebUI admin" "$WEBUI_STATE" "$WEBUI_DETAIL"
-  summary_line "Hermes dashboard" "$HERMES_STATE" "$HERMES_DETAIL"
 
   if (( GENERATE )); then
     say ""

@@ -106,13 +106,6 @@ http://status.{$LOCAL_DOMAIN} {
 	}
 }
 
-http://hermes.{$LOCAL_DOMAIN} {
-	import trusted_only
-	import secure_headers
-
-	reverse_proxy hermes:8501
-}
-
 http://{$LOCAL_DOMAIN} {
 	# Both snippets must be imported inside each handle: Caddy runs a matching
 	# handle before the site-level directives, so a site-level import alone
@@ -190,12 +183,6 @@ http://{$LOCAL_DOMAIN} {
 	redir https://{$TLS_DOMAIN}{uri} 308
 }
 
-http://hermes.{$LOCAL_DOMAIN} {
-	import trusted_only
-
-	redir https://hermes.{$TLS_DOMAIN}{uri} 308
-}
-
 http://status.{$LOCAL_DOMAIN} {
 	import trusted_only
 
@@ -215,7 +202,7 @@ http://status.{$LOCAL_DOMAIN} {
 }
 
 # #412 same-origin guard (ADR-0008). haven_auth is Domain=<TLS_DOMAIN>, so every
-# <persona>-<app> host and hermes.<TLS_DOMAIN> are same-site: a page on one can
+# <persona>-<app> hosts are same-site: a page on one can
 # make the signed-in owner's browser send requests to another. Refuse with 403
 # any request that changes state, or opens a stream, unless it is same-origin:
 #   - the method is not GET, HEAD or OPTIONS, or the request carries any
@@ -326,22 +313,6 @@ https://{$TLS_DOMAIN} {
 		#@on
 		import secure_headers
 		reverse_proxy open-webui:8080
-	}
-}
-
-https://hermes.{$TLS_DOMAIN} {
-	import trusted_only
-	import secure_headers
-	import hsts
-	import tls_dns
-
-	# #412: guard first, then login, then the app, whatever Caddy's directive order.
-	route {
-		import same_origin_guard
-		#@auth
-		import auth
-		#@on
-		reverse_proxy hermes:8501
 	}
 }
 

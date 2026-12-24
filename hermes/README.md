@@ -1,13 +1,16 @@
-# `hermes/` — Hermes Agent system orchestrator
+# `hermes/` — the Hermes Agent image
 
-Hermes Agent is a persistent memory and skill orchestration engine. It sits alongside Open
-WebUI, stores long-term user context and acquired skills in `hermes_data/`, and provides a
-framework for custom tool skills. It runs as its own container, `hermes-agent`, on the shared
-`haven` network. It does not call Agent Canvas.
+Hermes Agent is a persistent memory and skill orchestration engine. This directory holds its
+image source. Hermes runs **per persona**: `persona-apps/hermes/compose.yml` builds this image
+for each persona that declares the `hermes` app, in that persona's own project, network and
+storage. See [`../persona-apps/GUIDE.md`](../persona-apps/GUIDE.md).
+
+The single shared `hermes-agent` service is retired
+([ADR-0003](../docs/haven/adr/0003-ciso-persona.md), #565). No deploy deletes its old data in
+`hermes_data/`; the backup copies it while it exists.
 
 | File | Purpose |
 |---|---|
-| `docker-compose.hermes.yml` | Compose overlay adding the `hermes` service |
 | `Dockerfile` | Builds the image: a pinned Hermes Agent install plus the Hermes WebUI |
 | `patches/0001-kanban-prompt-body-chars.patch` | The one local patch the build applies to the pinned Hermes checkout |
 | `patches/webui/0001-haven-agent-guard.patch` | The local patch the build applies to the pinned WebUI checkout: every WebUI-built agent registers the declared `pre_tool_call` hooks for its profile (and refuses to start if one is not registered) and is capped to the effective `platform_toolsets.cli` (#401) |
@@ -32,22 +35,17 @@ must be callable by the runtime uid inside the container. It cannot be installed
 runtime uid has no root and the image cleans the apt lists — and `gh` is not in the Debian repos,
 so it is a pinned tarball layer, root-owned at `/usr/local/bin/gh`. The gate authenticates with a
 `GH_TOKEN` (or `GITHUB_TOKEN`) key supplied in the **assignee profile's `.env`**
-(`hermes_data/profiles/<profile>/.env`); that value is an owner-supplied secret entered through a
+(`<persona>_data/persona/profiles/<profile>/.env`); that value is an owner-supplied secret entered through a
 masked prompt and is never baked into the image or any tracked file. With no token the gate fails
 closed ("GitHub acceptance evidence unavailable"), which is the intended behaviour. Key names
 only are documented here; see [`../SECURITY.md`](../SECURITY.md#github-credential-separation) and
 [`../docs/TROUBLESHOOTING.md`](../docs/TROUBLESHOOTING.md).
 
-The service is defined only in the overlay. Compose must always run with both files —
-`docker-compose.yml` and `hermes/docker-compose.hermes.yml` — because a run that omits an
-overlay treats its service as an orphan and `--remove-orphans` deletes it. `install.sh` and
-`doctor.sh` pass the full set.
-
 ---
 
 ## Both code trees are pinned in the image, outside the data volume
 
-Neither the Hermes Agent code nor the WebUI code is stored in `hermes_data/`. The image
+Neither the Hermes Agent code nor the WebUI code is stored in the data volume. The image
 builds **two** pinned trees, both root-owned and outside every mount:
 
 | Tree | Path | Pin |
@@ -57,7 +55,7 @@ builds **two** pinned trees, both root-owned and outside every mount:
 
 This is deliberate:
 
-- `/root/.hermes` is the mount point for the `hermes_data` volume. Anything the image wrote
+- `/root/.hermes` is the mount point for the persona's data volume. Anything the image wrote
   there would be hidden the moment the volume is mounted, so the code must not live there.
   The image's `/root/.hermes` is empty: the build installs under `/opt` and deletes its
   throwaway home.
@@ -115,7 +113,7 @@ pins that generation by writing `<install_state_dir>/environments/<uuid>/.leases
 `HERMES_HOME=/root/.hermes`, so for the `/opt` install `installs/<install_key>` is
 `/root/.hermes/installs/ffad…` — the data volume.
 
-So the image sets `HERMES_HOME=/root/.hermes` (the `hermes_data` mount) explicitly, rather
+So the image sets `HERMES_HOME=/root/.hermes` (the persona's data mount) explicitly, rather
 than leaving it unset or inheriting a value. Setting `HERMES_HOME=/opt/hermes-agent` would
 move `.leases` (and the whole generation tree) into the read-only `/opt` tree and break the
 runtime uid; pinning it to the volume keeps the lease writable. The supported setting for
@@ -179,78 +177,15 @@ running code from the data volume" (issue #331).
   committed selection points. It **enforces by default**: a selection outside `/opt/hermes-agent`,
   or a resolver error, logs `haven dependency guard: refusing to start: …` and the container exits.
   `HAVEN_HERMES_DEPENDENCY_GUARD=warn` is the only value that lets it start anyway (it logs
-  `haven dependency guard: WARNING: …`); unset, empty or any other value enforces. The compose
-  overlay passes the variable through from the stack env file, defaulting to `enforce`. The build
+  `haven dependency guard: WARNING: …`); unset, empty or any other value enforces. The build
   runs the guard in `enforce` mode as the runtime uid, so a pin bump that breaks the resolver fails
   the build. Offline fixtures: `python3 hermes/test_dependency_guard.py`, also run by
   `scripts/check-repo-static.sh webui-pin`.
 
-#### REQUIRED before merging or deploying this image: quarantine data-volume code
-
-The guard and the switch prevent new runtime code; they do not remove existing code. On a host
-whose volume already holds a committed generation, the enforcing guard **stops Hermes from
-starting**. So every existing host must be quarantined **before** the change that introduced the
-guard (#331) merges, because owner merge deploys. Run this on the host as the owner. Set the three
-variables to the host's own values; they are not recorded here.
-
-```bash
-APP_DIR=/path/to/haven            # the installation directory
-ENV_FILE=/path/to/stack.env       # the stack env file install.sh hands to docker compose
-HAVEN_DATA_DIR=/path/to/data      # the data root that holds hermes_data/
-KEY="$(printf %s /opt/hermes-agent | sha256sum | cut -c1-16)"   # ffad2f5543956651
-STATE="$HAVEN_DATA_DIR/hermes_data/installs/$KEY"
-
-# 1. Verified backup (system mode; in user mode run ./backup/backup.sh then ./backup/backup.sh --check).
-sudo systemctl start haven-backup-capture.service
-systemctl show -p Result haven-backup-capture.service    # must print Result=success
-sudo systemctl start haven-backup-check.service
-systemctl show -p Result haven-backup-check.service      # must print Result=success
-
-# 2. Stop Hermes.
-docker stop hermes-agent
-
-# 3. Record the extras the volume selection carries -- NAMES ONLY, never other contents.
-#    No facts.json means nothing is committed on the volume: skip to step 5.
-sudo test -f "$STATE/facts.json" && sudo jq -r '.packages.venv.extras // [] | .[]' "$STATE/facts.json"
-
-# 4. Move the selection and its generations, together, OUT of hermes_data. Keep them for rollback.
-Q="$HAVEN_DATA_DIR/hermes-quarantine-331-$(date -u +%Y%m%dT%H%M%SZ)"
-sudo install -d -m 0700 "$Q"
-sudo mv "$STATE/facts.json" "$STATE/environments" "$Q/"
-
-# 5. Recreate Hermes from the current image (no rebuild), then check the guard and Doctor.
-cd "$APP_DIR"
-docker compose -p haven --env-file "$ENV_FILE" --project-directory "$APP_DIR" \
-  -f docker-compose.yml -f hermes/docker-compose.hermes.yml \
-  up -d --no-build --force-recreate hermes
-docker logs hermes-agent 2>&1 | grep 'haven dependency guard' || echo 'guard: no findings'
-./doctor.sh
-```
-
-Doctor must show `✓ Hermes WebUI (PID 1) mapped Python paths are under /opt/hermes-agent`.
-Confirm that chat history, settings and workspace are intact. Step 3 printing `all`, or nothing,
-needs no image change: `[all]` already ships in the image. Any other extra name it prints must be
-added to the image at a pin before merge. It must not be reinstalled at runtime.
-
-What to leave alone. `<key>` is the first 16 hex characters of the sha256 of the install path,
-so `ffad2f5543956651` is `/opt/hermes-agent`. Any other `installs/<key>/` belongs to another tree.
-For example, `8a4017c4cabfe15f` is the old `/root/.hermes/hermes-agent` copy kept for rollback.
-Nothing in the image reads those. `installs/<key>/pm-runtime/` (`selected.json`,
-`generations/<id>/`) is PM's own helper interpreter, which runs only as a child process and is
-never put on an import path. For `/opt` it is never consulted at all: `/opt/manifest.json` makes
-PM use the image's root-owned `/opt/pm-runtime`, and a broken `/opt/pm-runtime` raises an error
-rather than falling back to the volume. The guard therefore checks only `facts.json`, the
-`environments/` it selects, and those are all the quarantine moves.
-
-**Rollback of the quarantine:** `docker stop hermes-agent`, then
-`sudo mv "$Q/facts.json" "$Q/environments" "$STATE/"`, then the step-5 `up` command. With the
-enforcing image deployed, this only starts if the guard is also set to `warn`, as below.
-
-**Rollback: restore the guard to warn (env override, no rebuild).** If an enforcing guard stops
-Hermes on a host that cannot be quarantined yet, add `HAVEN_HERMES_DEPENDENCY_GUARD=warn` to
-`$ENV_FILE` and rerun the step-5 `up` command. The container then starts and logs a `WARNING`
-instead, so Hermes again runs data-volume code. Remove the line, and recreate the container, as
-soon as the quarantine is done.
+A persona whose volume holds a committed generation from before #331 does not start under the
+enforcing guard. Move `installs/<key>/facts.json` and `installs/<key>/environments` out of its
+`persona/` directory and recreate its container, where `<key>` is the first 16 hex characters of
+`printf %s /opt/hermes-agent | sha256sum`. Keep the moved files for rollback.
 
 ### Upgrading Hermes or the WebUI
 
@@ -278,23 +213,18 @@ An upgrade is a pull request that changes the pins and re-checks the patch:
 commit and the install tree is sealed (no `.git`). Update the pin instead.
 
 Runtime tool installs (browsers, extra packages) land under `$HERMES_HOME`, that is the
-`hermes_data` volume at `/root/.hermes`, not under the install dir. They are rebuildable
+persona's private directory at `/root/.hermes`, not under the install dir. They are rebuildable
 and are excluded from the backup.
 
-### The base image and the build gate
+### The base image and rebuilds
 
 The base image is pinned by digest, not by tag: `FROM python:3.11-slim@sha256:...`
 on line 1 of `hermes/Dockerfile`. A moved tag cannot change the image silently; a
 base bump is a reviewed line change.
 
-The image also carries `org.hybrid-ai.build-inputs-sha`, the sha256 of the
-Dockerfile, `patches/**`, the secret guard and `managed/` (#365), the three pinned ARGs and that
-base digest. A deploy
-recomputes the same sha and skips `docker compose build` when it matches, so an
-unchanged pin costs no rebuild. Change any of those inputs and the next deploy
-rebuilds. The gate never records a cause for a mismatch; treat a mismatch as
-"the inputs changed on disk" and diff them. Full detail:
-[`../docs/TROUBLESHOOTING.md`](../docs/TROUBLESHOOTING.md), "The build phase of a deploy".
+A persona reconcile runs `docker compose up --build`, so Docker's layer cache rebuilds the
+image when the Dockerfile, a patch, the secret guard, `managed/` or the base digest changes,
+and not otherwise.
 
 ---
 
@@ -305,9 +235,8 @@ rebuilds. The gate never records a cause for a mismatch; treat a mismatch as
 | *none (baked into the image)* | `/opt/hermes-agent` | **read-only to the runtime uid** | The pinned Hermes Agent code and its toolchain. Root-owned, outside every mount, so the runtime never writes here. The WebUI is pinned to it with `HERMES_WEBUI_AGENT_DIR`. |
 | *none (baked into the image)* | `/etc/hermes`, `/opt/haven/agent-hooks` | **read-only to the runtime uid** | The managed layer and the secret guard (ADR-0010 option B, #365). Root-owned, outside every mount. Changing either means rebuilding the image. |
 | *none (baked into the image)* | `/app` | **read-only to the runtime uid** | The pinned Hermes WebUI code (the container PID 1). Root-owned; byte-compiled at build. `.git` is removed, so it carries no checkout fingerprint. |
-| `${HAVEN_DATA_DIR}/hermes_data` | `/root/.hermes` | read-write | Persistent memory, SQLite state, FTS5 indexes and acquired skills. With the default layout this is `./hermes_data` under the deployment directory — see the gaps below. The image's own `/root/.hermes` is empty; the code is not stored here. |
-| `${HAVEN_DATA_DIR}/hermes_data/workspace` | `/root/workspace` | read-write | Persistent WebUI workspace; the same host folder the container also sees at `/root/.hermes/workspace`. |
-| `${AGENT_REPOS_DIR}` | `/agent-repos` | **read-only** | The agent repo reference tree: one read-only clone of every non-fork repo you own, each on its own default branch, built by `scripts/sync-agent-repos.sh`. Defaults to `${HOME}/hybrid-ai-repos` when unset. |
+| `<persona data>/persona` | `/root/.hermes` | read-write | The persona's memory, SQLite state, profiles and acquired skills. The image's own `/root/.hermes` is empty; the code is not stored here. |
+| `<persona data>/projects` | `/root/workspace` | read-write | The persona's workspace, shared with its FileBrowser app. |
 
 The deployment directory, `.env` and the log files are never mounted into Hermes.
 
@@ -316,166 +245,18 @@ containers.
 
 ---
 
-## The read-only agent repo reference tree (`/agent-repos`)
+## Network, port and processes
 
-Hermes reads repository code only from this tree. It gives a stable view of **all** your
-repositories, each on its default branch, mounted read-only at `/agent-repos`. (The legacy
-OpenHands clone mounts at `/workspace` and `/agent-repo` were removed with that retired
-runtime, [ADR-0012](../docs/haven/adr/0012-retire-legacy-openhands.md).)
+Each persona's Hermes joins only that persona's network and publishes no host port. The WebUI
+listens on `8501` behind the proxy at `https://<persona>-hermes.<TLS_DOMAIN>` after Haven
+login; the gateway API port `8642` is not reachable.
 
-`scripts/sync-agent-repos.sh` builds and maintains that tree under `AGENT_REPOS_DIR`
-(default `${HOME}/hybrid-ai-repos`):
-
-- It lists your repos through the public GitHub REST API
-  (`GET /users/<owner>/repos?type=owner&per_page=100`) and keeps only non-fork repos owned by
-  the account. **Forks are never copied.** No token is sent.
-- Private repos the unauthenticated API cannot see are named in an optional local manifest,
-  `agent-repos.local` (gitignored). Each line is `OWNER/NAME` to include, or `-OWNER/NAME` to
-  exclude; `#` comments and blank lines are ignored.
-- Missing repos are cloned on their default branch (`--single-branch`, no tags, no submodules,
-  git hooks disabled, LFS smudge skipped, symlinks disabled). Existing repos fast-forward only;
-  a dirty tree is skipped with a warning, never hard-reset. Before any fetch it refuses a clone
-  whose git config embeds a credential in a remote URL. A tree that already contains a symlink
-  is skipped as `skipped:symlinks` and left untouched.
-- It takes an `flock` so two runs cannot collide, and it is idempotent, reads no credentials,
-  and writes only under `AGENT_REPOS_DIR`.
-- It **refuses** a target that is, is inside, or contains any protected tree —
-  `HAVEN_APP_DIR`, `HAVEN_DATA_DIR`, `HAVEN_LOG_DIR`,
-  `HAVEN_WORK_DIR`, the directory the env file lives in, `OPENHANDS_WORKSPACE`
-  or `BACKUP_CONF_DIR` — so mounting it read-only cannot expose the env file, the
-  logs, or the backup credentials.
-
-### Inventory and verification
-
-Each run writes `${AGENT_REPOS_DIR}/INVENTORY.md` atomically. The file holds the run time
-(UTC), a totals line, and one row per repository:
-
-| Repository | Default branch | HEAD | Status | Last sync (UTC) |
-| --- | --- | --- | --- | --- |
-
-Status is exactly one of `cloned`, `updated`, `up-to-date`, `skipped:<reason>`, `error`, or
-`stale` (present on disk but no longer in the inventory; left in place, never deleted). No URL
-appears anywhere in the file.
-
-Two flags read the tree without changing it:
-
-```bash
-./scripts/sync-agent-repos.sh --dry-run   # list the planned action per repo; writes nothing
-./scripts/sync-agent-repos.sh --check     # offline; verify INVENTORY.md against the tree
-```
-
-`--dry-run` lists the API and manifest inventories and the action each repo would get (clone,
-update, or a skip reason). It does no clone, no fetch, and writes no file.
-
-`--check` uses no network. It reads `INVENTORY.md`, then confirms every listed directory exists
-and its HEAD still matches. Exit codes: `0` ok; `1` the inventory is older than
-`AGENT_REPOS_MAX_AGE_HOURS` (default 48) or a skipped row exists; `2` a directory is missing, a
-HEAD does not match, or the inventory is missing or unreadable. `doctor.sh` runs this check and
-warns (never fails) when it is not `0`.
-
-A normal run exits `0` when all is well, `1` when anything was skipped or is stale, and `2` on
-any error.
-
-`install.sh` runs it near the start of every deploy, before it loads `.env`, and its failure is
-a warning (not a stop). To refresh on a schedule, install a timer **by hand**. A daily systemd
-timer:
-
-```ini
-# ~/.config/systemd/user/sync-agent-repos.service
-[Unit]
-Description=Sync the Hermes agent repo reference tree
-
-[Service]
-Type=oneshot
-WorkingDirectory=%h/hybrid-ai
-ExecStart=%h/hybrid-ai/scripts/sync-agent-repos.sh
-```
-
-```ini
-# ~/.config/systemd/user/sync-agent-repos.timer
-[Unit]
-Description=Daily sync of the Hermes agent repo reference tree
-
-[Timer]
-OnCalendar=daily
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-```
-
-Enable it with `systemctl --user enable --now sync-agent-repos.timer` and, to run it with the
-user logged out, `sudo loginctl enable-linger "$USER"`. Or a crontab line:
-
-```cron
-17 4 * * * cd "$HOME/hybrid-ai" && ./scripts/sync-agent-repos.sh >> install.log 2>&1
-```
-
----
-
-## Networks
-
-| Network | Defined in | Members | Why |
-|---|---|---|---|
-| `hybrid-ai` (the compose default) | `docker-compose.yml` | every service | Normal service-to-service traffic. |
-
-Hermes joins only the shared stack network. The internal `coder-net` network, which existed
-only so Hermes could reach the legacy OpenHands API, was removed with that retired runtime
-(ADR-0012).
-
----
-
-## Ports
-
-| Variable | Default | Container port | Host bind | Reached by |
-|---|---|---|---|---|
-| `HERMES_PORT` | `8501` | `8501` | `127.0.0.1:8501` | the Pi only; the LAN and tailnet use Caddy |
-| (none) | | `8642` | not published | nothing on the host |
-
-The container listens on `0.0.0.0` (`--host 0.0.0.0`) on the container network; the host
-bind is loopback only and the gateway API port is not published. `HERMES_API_PORT` is no
-longer read by the overlay.
-
----
-
-## Processes
-
-| Process | Role | Started by |
-|---|---|---|
-| WebUI (`bootstrap.py`) | The container main process, PID 1: serves the Hermes WebUI. | The image `CMD` |
-| Hermes gateway / kanban dispatcher | A background process in the same container: drains the kanban queue. | The image `CMD` |
-
-Both are started by the **image `CMD`** in `hermes/Dockerfile`. The compose overlay no
-longer sets a `command:`, so the `CMD` is the single start command: it starts the gateway
-in the background, then `exec`s `bootstrap.py` as PID 1. The port is positional
-(`bootstrap.py` takes the port as an argument; it has no `--port` flag).
-
-Keeping the start command in one place is deliberate: an image `CMD` that production never
-ran (because compose overrode it) is exactly how the `--port` bug reached the Pi. The
-`validate` workflow and the `hermes-nonroot-smoke` job both assert against
-`hermes/Dockerfile`. The smoke job runs whenever a pull request touches `hermes/` or the
-workflow (and unconditionally on the weekly schedule and manual dispatch).
-
-The gateway runs as the **default** profile, pinned with `-p default`
-(`hermes -p default gateway run --replace`). This is load-bearing: a sticky named
-active profile stored in the bind-mounted `hermes_data/` (mounted at
-`/root/.hermes/active_profile`) would otherwise capture a bare `hermes gateway run`
-and be refused with `Profile '<name>' does not get a gateway of its own`. There is
-only one gateway per host, and it is owned by the default profile. Pinning
-`-p default` in the `CMD` makes the gateway start after every container
-create/recreate regardless of the sticky active profile.
-
-Check the gateway with `./doctor.sh`, or by hand with a read-only probe:
-
-```bash
-docker top hermes-agent        # look for a "gateway run" process
-```
-
-A crashed gateway is **not** restarted until the container restarts. Nothing supervises the
-background job, so a gateway that exits stays down while the WebUI keeps serving. Recreate the
-container to bring it back.
-
-The `--replace` flag keeps it to one gateway run instance across container restarts.
+The image `CMD` is the single start command: it starts the gateway in the background, pinned to
+the default profile (`hermes -p default gateway run --replace`), then `exec`s the WebUI
+(`bootstrap.py`) as PID 1. The pin matters: a sticky named profile in
+`/root/.hermes/active_profile` would otherwise capture a bare `hermes gateway run` and be
+refused. A gateway that exits stays down until the container is recreated. `./doctor.sh` checks
+each persona's gateway, guards and code paths.
 
 ---
 
@@ -487,101 +268,11 @@ process environment, or that harvest secrets through a shell reader, and it esca
 persistence/control-plane changes to a human. It fails closed — an unrecognised payload is a block
 (exit 2), never an allow. See [`../SECURITY.md`](../SECURITY.md) for the rule list.
 
-Nothing declared it before this change, so it never ran: the file was on the host untracked, mode
-0644, registered by no profile. Two things make it real.
-
-**1. `install.sh` STEP 9a-3 installs and declares it.** For EVERY profile directory present under
-`$HAVEN_HERMES_DATA_DIR/profiles`:
-
-```bash
-# place the guard executable (the runtime executes it; 0644 is dead weight)
-install -m 0755 hermes/agent-hooks/secret-guard.py \
-  "$HAVEN_HERMES_DATA_DIR/profiles/<profile>/agent-hooks/secret-guard.py"
-
-# declare it through the supported path -- there is no `hermes hooks add` verb
-hermes -p <profile> config get hooks.pre_tool_call --json     # read the current list
-hermes -p <profile> config set hooks.pre_tool_call '<full list>'   # append, then write back
-```
-
-Two transports are resolved once, before the profile loop:
-
-- **Host CLI.** A `hermes` binary on the host PATH is run directly with
-  `HERMES_HOME=$HAVEN_HERMES_DATA_DIR`, so it reads the bind-mounted tree.
-- **Container.** With no host CLI, `install.sh` uses `docker exec` into the running `hermes-agent`
-  container. It checks `docker inspect -f '{{.State.Running}}' hermes-agent` for `true`, then issues
-  the same two calls through the absolute in-container CLI path:
-
-  ```bash
-  docker exec hermes-agent /opt/hermes-agent/.hermes/bin/hermes -p <profile> config get hooks.pre_tool_call --json
-  docker exec hermes-agent /opt/hermes-agent/.hermes/bin/hermes -p <profile> config set hooks.pre_tool_call '<full list>'
-  ```
-
-  No host `HERMES_HOME` or `HAVEN_HERMES_DATA_DIR` is passed into the container: the container
-  already has `/root/.hermes` as its profile root, and that is the same bind mount. The guard file is
-  still written on the host at `profiles/<p>/agent-hooks/secret-guard.py`, which the container sees
-  through the mount.
-
-With neither transport the step warns and records `reason=hermes_missing`, and the rest of the deploy
-continues.
-
-**Fresh-boot ordering.** STEP 9a-3 runs before `docker compose up`, so on a bare device the container
-does not exist yet and only the skip is possible there. The skip sets an internal retry flag, and
-`install.sh` calls the same function once more immediately after `stack_started` (before STEP 9b), when
-the `hermes-agent` container is running. That retry is a no-op when the first call already had a
-transport, so a redeploy does not repeat the work.
-
-`hermes config set` on `hooks.pre_tool_call` REPLACES the list, so the step reads the current value
-first, no-ops when the guard is already declared, and otherwise appends its entry and writes the whole
-list back. The exact exit-1 diagnostic `Config key not set: hooks.pre_tool_call` is treated as
-an empty list; other CLI errors, invalid JSON and non-list values refuse the write. Raw CLI
-output is not logged. A peer hook is never dropped. The written shape:
-
-```yaml
-hooks:
-  pre_tool_call:
-    - command: /root/.hermes/profiles/<profile>/agent-hooks/secret-guard.py
-      matcher: '.*'
-      timeout: 10
-      fail_closed: true
-```
-
-The `command` is the CONTAINER path because that is what the runtime executes. `hermes_data` is
-bind-mounted at `/root/.hermes` (`hermes/docker-compose.hermes.yml`), so both transports address the
-same tree and `config.yaml` is never hand-edited.
-
-The step is idempotent by content over BOTH transports: a file whose bytes and mode already match is
-not rewritten, because the consent allowlist records the script's mtime and a needless rewrite would
-silently invalidate the owner's approval. A second run installs nothing, writes no config (it issues
-`config get` only) and leaves the tree byte-identical. Where it cannot run — no transport, no profiles
-directory, an unreadable or non-list `hooks.pre_tool_call` — it warns, records an event
-(`secret_guard_hook_<reason>`) and returns 0. It never calls `sudo` and never changes `install.sh`'s
-exit status. On a host with no profiles yet the step skips cleanly.
-
-**2. The owner grants consent, per profile.** A hook does not run until it is allowlisted. Consent
-lives in `~/.hermes/shell-hooks-allowlist.json`, one entry per (event, command) with the script's
-mtime. Check what is declared:
-
-```bash
-hermes -p <profile> hooks list
-```
-
-Then grant it by a deliberate act — either approve at the TTY prompt on the next run, or accept for one
-run only:
-
-```bash
-HERMES_ACCEPT_HOOKS=1 hermes -p <profile> ...      # one run; or pass --accept-hooks
-```
-
-An unconsented hook is SKIPPED, and the runtime logs a visible warning:
-
-```
-shell hook for <event> (<command>) not allowlisted - skipped. Use --accept-hooks / HERMES_ACCEPT_HOOKS=1 / hooks_auto_accept: true, or approve at the TTY prompt next run.
-```
-
-`hooks_auto_accept: true` is never set here. Silent blanket trust would defeat the consent model. After
-a grant, `hermes -p <profile> hooks test pre_tool_call` exercises it against a synthetic payload and
-`hermes -p <profile> hooks doctor` reports its state. Diagnosing a skipped hook is covered in
-[`../docs/TROUBLESHOOTING.md`](../docs/TROUBLESHOOTING.md).
+The image installs the guard root-owned and declares it for every profile, fail-closed, in the
+root-owned managed layer `/etc/hermes/config.yaml`
+([ADR-0010](../docs/haven/adr/0010-secret-guard-integrity.md), option B). No profile can remove
+or replace it, and nothing is installed or declared at deploy time. `./doctor.sh` verifies this
+in each running persona Hermes.
 
 ### Post-deployment security acceptance
 
@@ -596,7 +287,7 @@ profiles**, using the running container's configured non-root identity and pinne
    10 and `fail_closed: true`; confirm existing peer hooks survived. Do not publish config
    payloads or peer commands. A file on disk or a declaration alone is insufficient.
 3. Review the declared hooks and deliberately grant consent for each profile at the supported
-   TTY prompt (for example `docker exec -it hermes-agent <cli> -p <profile> ...`). A one-run
+   TTY prompt (for example `docker exec -it <container> <cli> -p <profile> ...`). A one-run
    acceptance flag is an explicit operator choice and does not prove persistent consent.
    Never add a global auto-accept setting or edit the allowlist to bypass consent. Check
    `hooks list` and `hooks doctor` for the installed version's consent status; stale script
@@ -629,12 +320,6 @@ Referenced by name only; values live in `.env`, which is gitignored.
 | Name | Read by | Purpose |
 |---|---|---|
 | `HAVEN_HERMES_HOME_DIR` | `backup/backup.sh`, `backup/restore.sh`, `scripts/lib/haven-env.sh` | The per-user Hermes home the system-mode backup captures. Default `$HOME/.hermes`; the host bootstrap sets it to `/var/lib/hybrid-ai/hermes-home`, created empty and owned by the `hybrid-ai` account. |
-| `AGENT_REPOS_DIR` | `docker-compose.hermes.yml`, `scripts/sync-agent-repos.sh` | Host path of the agent repo reference tree, mounted at `/agent-repos` read-only. Defaults to `${HOME}/hybrid-ai-repos` when unset. |
-| `AGENT_REPOS_OWNER` | `scripts/sync-agent-repos.sh` | Account whose owned, non-fork repos are inventoried. Blank means: derive it from the owner in this clone's git origin URL. |
-| `AGENT_REPOS_MANIFEST` | `scripts/sync-agent-repos.sh` | Optional local manifest of private repos. Blank means `./agent-repos.local`. |
-| `AGENT_REPOS_MAX_AGE_HOURS` | `scripts/sync-agent-repos.sh` | Freshness window, in hours, for `--check` (default 48). Older than this reports the tree stale. |
-| `HERMES_PORT` | `docker-compose.hermes.yml` | Host port for the WebUI. |
-| `HERMES_API_PORT` | `docker-compose.hermes.yml` | Host port for the API. |
 | `HERMES_COMMIT` | `hermes/Dockerfile` (build arg) | The pinned Hermes Agent commit the image installs from. Bump only with a re-checked patch and a new installer sha256. |
 | `HERMES_INSTALL_SHA256` | `hermes/Dockerfile` (build arg) | sha256 of the pinned installer script. The build fails on mismatch. |
 | `HERMES_INSTALL_DIR` | `hermes/Dockerfile` (build arg) | Where the pinned code installs. Default `/opt/hermes-agent`, outside every mount. |
@@ -644,26 +329,21 @@ Referenced by name only; values live in `.env`, which is gitignored.
 | `HERMES_WEBUI_SERVER_CWD` | image `ENV` | The server's working directory; a runtime-writable path (`/root/.hermes/webui`) in the data volume, since the agent dir is read-only to the runtime uid. |
 | `HERMES_WEBUI_DISABLE_LOCAL_VENV` | image `ENV` | `1` makes bootstrap fail closed instead of creating `/app/.venv` at runtime (a write into the read-only WebUI tree) when the pinned interpreter cannot import both the WebUI deps and the Agent. |
 | `HERMES_DISABLE_LAZY_INSTALLS` | image `ENV` | `1` stops Hermes' PM from installing optional extras at runtime into a dependency generation on the data volume, which boot would then load as code (#331). |
-| `HAVEN_HERMES_DEPENDENCY_GUARD` | `hermes/docker-compose.hermes.yml` → `hermes/dependency-guard.py` (image `CMD`) | Default `enforce`: Hermes refuses to start when the committed dependency selection is outside `/opt/hermes-agent`. `warn` is a rollback-only override that logs and starts. Any other value enforces. |
+| `HAVEN_HERMES_DEPENDENCY_GUARD` | `hermes/dependency-guard.py` (image `CMD`) | Default `enforce`: Hermes refuses to start when the committed dependency selection is outside `/opt/hermes-agent`. `warn` is a rollback-only override that logs and starts. Any other value enforces. |
 | `HERMES_HOME` | image `ENV` | Pins runtime dependency state (incl. the venv generation `.leases`) to the data volume `/root/.hermes`. Must never be `/opt/hermes-agent`, which is read-only to the runtime uid. |
-| `HAVEN_UID` | `docker-compose.hermes.yml`, `docker-compose.yml` (status `user:`), `hermes/Dockerfile`, `install.sh`, `doctor.sh` | Dedicated non-root uid. Drives the Hermes container uid, the status-container `user:`, and the OpenHands sandbox uid, so the whole stack runs as that account. Unset keeps today's behaviour: the login account's uid. Set by the account migration. |
-| `HAVEN_GID` | `docker-compose.hermes.yml`, `hermes/Dockerfile`, `install.sh` | Group id matching `HAVEN_UID`. Unset keeps the login account's gid. |
-| `HAVEN_DATA_DIR` | `docker-compose.yml`, `hermes/docker-compose.hermes.yml`, `scripts/lib/haven-env.sh` | Host data root. `hermes_data/`, `webui_data/` and `ollama_data/` live under it, names unchanged. The helper default is the repo directory; the compose bind source is fail-closed (`${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/hermes_data`), so compose refuses to parse unless the installer has exported it. |
-| `OPENROUTER_API_KEY` | container env, and each profile's own `.env` | Model provider for agent work. Each board-running profile (default, builder, reviewer) also needs `OPENROUTER_API_KEY` in its own profile `.env` under `hermes_data/` (e.g. `hermes_data/.env`, `hermes_data/profiles/builder/.env`, `hermes_data/profiles/reviewer/.env`); a profile without it stalls its board. |
-| `LOCAL_DOMAIN` | container env | Used for local subdomain routing. |
-| `HERMES_DATA_DIR` | `.env.example` only | Documented as the memory directory; the overlay now binds `${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/hermes_data`. |
+| `HAVEN_UID`, `HAVEN_GID` | `hermes/Dockerfile` (build args) | The non-root ids the image runs as. A persona build passes the persona's mapped ids. |
+| `OPENROUTER_API_KEY` | each persona profile's own `.env` | Model provider for that persona's agent work. |
 
 ---
 
 ## Credentials: `BUILDER_GITHUB_TOKEN`
 
 `BUILDER_GITHUB_TOKEN` is the GitHub credential the builder uses to push `ai/*` branches and
-open pull requests. It is supplied to the builder/Hermes agent by name through the builder
-agent environment only. It is not read from the deployment `.env` and not set by
-`docker-compose.hermes.yml`. Its value is never placed in the deployment `.env`, in
-`.env.example`, in an Agent Canvas workspace, on the command line (argv), in a URL, in a commit, or
-in any tracked file. It is separate from the read-only agent token (see
-[`../SECURITY.md`](../SECURITY.md#github-credential-separation)).
+open pull requests. It is supplied to the builder agent by name through the builder
+agent environment only. It is not read from the deployment `.env`. Its value is never placed in
+the deployment `.env`, in `.env.example`, in an Agent Canvas workspace, on the command line
+(argv), in a URL, in a commit, or in any tracked file. It is separate from the read-only agent
+token (see [`../SECURITY.md`](../SECURITY.md#github-credential-separation)).
 
 Create it as a fine-grained personal access token with:
 
@@ -682,74 +362,9 @@ are recorded in
 
 ---
 
-## Credentials: the WebUI dashboard login
-
-The Hermes WebUI dashboard can be gated with HTTP basic auth. When it is, the
-credential lives in the **default profile's** `config.yaml`,
-`dashboard.basic_auth`, as `username` plus `password_hash` (or a legacy
-plaintext `password`). Nothing in `.env` holds it, so it is not rotated with the
-stack secrets.
-
-Change it with [`../scripts/reset-passwords.sh`](../scripts/reset-passwords.sh)
-on the host. It computes the hash inside the running `hermes-agent` container
-with Hermes's own `plugins.dashboard_auth.basic.hash_password`, backs the config
-up at mode 0600, rewrites only the `password_hash` member, removes a sibling
-plaintext `password` member, and proves by parsing that only those two keys
-changed. `username` and `secret` stay byte-identical.
-
-The script preserves the enabled state: with no `basic_auth` block it changes
-nothing and reports `Hermes dashboard password not configured — skipped (not
-enabling)`. It also refuses when any `HERMES_DASHBOARD_BASIC_AUTH_*` variable is
-set in the container environment, because that overrides the file.
-
-A config edit takes effect at the next WebUI start, and `docker restart
-hermes-agent` also restarts the gateway, killing every running kanban worker.
-The script therefore prints `docker restart hermes-agent` instead of running it
-unless you confirm interactively or pass `--restart-hermes`.
-
----
-
-## Reaching OpenHands from Hermes (retired)
-
-The legacy OpenHands runtime is retired (ADR-0012): Hermes no longer reaches an OpenHands API,
-and no Hermes workflow depends on one. Agent Canvas is the coding path.
-
----
-
-## Pre-existing gaps (flagged, not fixed here)
-
-These are existing properties of the service, recorded so they are not mistaken for
-something this change introduced. They are addressed in a later phase.
-
-| Gap | Detail | Why it is not fixed here |
-|---|---|---|
-| Hermes ports bind all interfaces | **Fixed.** `8501` is published on `127.0.0.1` only and `8642` is not published. | Closed by #555. |
-| Hermes mounts the deployment directory read-write | `./hermes_data` is a subdirectory of the deployment directory, mounted read-write at `/root/.hermes`. | The memory store must be writable; relocating it is a later phase. |
-| Hermes runs as root | **Fixed in the image.** `hermes/Dockerfile` creates a dedicated `hermes` group/user and ends with `USER ${HAVEN_UID}:${HAVEN_GID}` (default `10001`); the compose overlay passes the ids through from `.env`, sets `user:`, and pins `no-new-privileges`. A host keeps the legacy uid 0 until the account migration sets `HAVEN_UID`. | Merging needs no admin action: unset keeps uid 0. |
-
----
-
-## Validation note
-
-The checks in this change ran without recreating containers (Docker was not running in the
-build sandbox and no `.env` exists there). The compose configuration was validated by parsing
-it, and `doctor.sh` was syntax-checked. The post-recreate checks — `docker network inspect
-coder-net` showing exactly two members, a write test against `/agent-repo` failing, a request
-from Hermes to `http://openhands:3000` succeeding, and `./doctor.sh` green — were **not**
-run here. Those network and clone checks no longer apply: `coder-net`, the clone mounts and
-the OpenHands API were retired (ADR-0012).
-
-The CLI-tooling and PM install-state change is also a build-only edit; the image was not built
-here. Verify after merge on the Pi: a plain dispatch prints no install-out-of-sync banner,
-`hermes pm doctor` exits `0`, the bundled `ffmpeg`, `node`, `npm` and `rg` resolve for Hermes
-children, `scripts/test-backup.sh` runs to completion, and
-`command -v sqlite3 jq rsync restic` all resolve inside the container.
-
----
-
 ## Related documentation
 
 - [`../docs/haven/adr/0012-retire-legacy-openhands.md`](../docs/haven/adr/0012-retire-legacy-openhands.md)
-  — the retirement of the legacy OpenHands runtime, its network and its clone mounts.
-- [`../SECURITY.md`](../SECURITY.md) — container networking and the read-only mount.
+  — the retirement of the legacy OpenHands runtime.
+- [`../SECURITY.md`](../SECURITY.md) — container isolation.
 - [`../README.md`](../README.md) — architecture, networks and ports.

@@ -294,10 +294,10 @@ fi
 
 # Exactly one managed region produces exactly one HTTPS site block.
 n_https="$(grep -c '^https://' "$WORK/on1/Caddyfile" || true)"
-if [[ "$n_https" == "4" ]]; then
-  pass "TLS-on Caddyfile has exactly 4 https:// sites"
+if [[ "$n_https" == "3" ]]; then
+  pass "TLS-on Caddyfile has exactly 3 https:// sites"
 else
-  fail "TLS-on Caddyfile has ${n_https} https:// sites (expected 4)"
+  fail "TLS-on Caddyfile has ${n_https} https:// sites (expected 3)"
 fi
 
 for snippet in '(trusted_only)' '(secure_headers)'; do
@@ -528,7 +528,7 @@ fi
 off_caddy="$WORK/off1/Caddyfile"
 on_caddy="$WORK/on1/Caddyfile"
 
-for site in "http://{\$LOCAL_DOMAIN}" "http://hermes.{\$LOCAL_DOMAIN}" "http://status.{\$LOCAL_DOMAIN}"; do
+for site in "http://{\$LOCAL_DOMAIN}" "http://status.{\$LOCAL_DOMAIN}"; do
   if [[ "$(grep -Fxc -- "${site} {" "$off_caddy")" == "1" ]]; then
     pass "TLS-off keeps the content site ${site}"
   else
@@ -561,7 +561,6 @@ check_redir() {  # SITE EXPECTED_LOCATION
   fi
 }
 check_redir "http://{\$LOCAL_DOMAIN}"        "https://{\$TLS_DOMAIN}{uri}"
-check_redir "http://hermes.{\$LOCAL_DOMAIN}" "https://hermes.{\$TLS_DOMAIN}{uri}"
 check_redir "http://status.{\$LOCAL_DOMAIN}" "https://status.{\$TLS_DOMAIN}{uri}"
 
 # No redirect may target a LOCAL_DOMAIN name: jarvis.lan has no certificate.

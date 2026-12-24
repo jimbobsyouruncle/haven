@@ -15,7 +15,6 @@ REPO = Path(__file__).resolve().parent.parent
 FILES = [
     "docker-compose.yml",
     "docker-compose.yml.tmpl",
-    "hermes/docker-compose.hermes.yml",
     "admin/docker-compose.admin.yml",
     "persona-apps/files/compose.yml",
     "persona-apps/hermes/compose.yml",
@@ -112,8 +111,6 @@ def main():
         return 1
     for rel in ("docker-compose.yml", "docker-compose.yml.tmpl"):
         assert ("127.0.0.1", "3000", "8080") in published(load(rel), "open-webui"), rel
-    hermes = published(load("hermes/docker-compose.hermes.yml"), "hermes")
-    assert hermes == [("127.0.0.1", "VAR", "8501")], hermes
     print("ok: only the proxy publishes off loopback")
     return 0
 

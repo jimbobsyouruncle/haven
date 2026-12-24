@@ -29,9 +29,7 @@
 #        (exit 1): a retry that fails identically twice gives up instead of
 #        stopping containers every 15 minutes.
 #
-#   The cold-copy fallback stops hermes-agent ONLY when BACKUP_ALLOW_AGENT_STOP=1
-#   is set in the environment; without it, stopping the agent is declined (the
-#   run is INCOMPLETE, never fatal) because it kills in-flight sessions.
+#   (The hermes-agent service this describes is retired, #565.)
 # ---------------------------------------------------------------------------
 [Unit]
 Description=haven encrypted backup to Cloudflare R2

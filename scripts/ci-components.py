@@ -17,7 +17,7 @@ OUTPUTS = ('full',) + COMPONENTS + SMOKE_OUTPUTS
 # Everything the smoke builds, runs or sources. test-ci-components.py follows
 # the scripts from sast-checks.yml and fails when one is missing here.
 SMOKE_IMAGE_INPUTS = re.compile(r"""
-    hermes/(?!docker-compose\.hermes\.yml$).+
+    hermes/.+
   | \.github/workflows/sast-checks\.yml
   | scripts/ci-components\.py
 """, re.X)
@@ -41,10 +41,10 @@ SMOKE_FREE = re.compile(r"""
   | \.github/dependabot\.yml
   | \.github/workflows/(?:agent-context|deploy|pr-update-train|validate|[a-z-]+-arm64)\.yml
   | scripts/test-.+
-  | scripts/(?:bootstrap|check-hermes-nonroot|canvas-runtime|sandbox-firewall|uninstall|userns-init)\.sh
+  | scripts/(?:bootstrap|canvas-runtime|sandbox-firewall|uninstall|userns-init)\.sh
   | scripts/persona-(?:reconcile|unlock-boot)\.sh
   | scripts/(?:deploy|prune|tls)-[a-z-]+\.(?:sh|py)
-  | scripts/lib/(?:admin-network|build-gate|canvas|git-reason|installer-env-render
+  | scripts/lib/(?:admin-network|canvas|git-reason|installer-env-render
       |secret-guard-integrity|tls|userns-setup)\.sh
 """, re.X)
 

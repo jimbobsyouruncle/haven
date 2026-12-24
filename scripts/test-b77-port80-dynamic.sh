@@ -229,11 +229,10 @@ if start_proxy "${NS}-on" "$SCRATCH/on/Caddyfile" && wait_ready "${NS}-on"; then
   check_redir "jarvis.example.com" "/app/"                   "https://jarvis.example.com/app/"
   check_redir "jarvis.example.com" "/some/app/path"          "https://jarvis.example.com/some/app/path"
   check_redir "jarvis.example.com" "/some/app/path?x=1&y=2"  "https://jarvis.example.com/some/app/path?x=1&y=2"
-  check_redir "hermes.jarvis.example.com" "/hub"             "https://hermes.jarvis.example.com/hub"
   check_redir "status.jarvis.example.com" "/status/healthz"  "https://status.jarvis.example.com/status/healthz"
 
   # (b) no port-80 application path may answer 200, for either local name.
-  for host in "jarvis.lan" "hermes.jarvis.lan" "status.jarvis.lan"; do
+  for host in "jarvis.lan" "status.jarvis.lan"; do
     for path in / /hub /app/ /health /openwebui; do
       code="$(http_probe "${NS}-on" "$host" "$path" | cut -f1)"
       if [[ "$code" == "200" ]]; then
