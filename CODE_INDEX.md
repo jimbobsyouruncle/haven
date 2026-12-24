@@ -803,7 +803,9 @@
 - check_no_tracked_secrets()
 
 ## scripts/ci-components.py
+- def smoke_steps(path, full)
 - def select(paths)
+- def select_path(path)
 - def main()
 
 ## scripts/ci-parity.sh

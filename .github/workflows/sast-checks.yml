@@ -173,6 +173,8 @@ jobs:
     outputs:
       hermes_image: ${{ steps.detect.outputs.hermes_image }}
       canvas_app: ${{ steps.detect.outputs.canvas_app }}
+      smoke_persona: ${{ steps.detect.outputs.smoke_persona }}
+      smoke_import: ${{ steps.detect.outputs.smoke_import }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -188,8 +190,12 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" != pull_request ]; then
-            echo "hermes_image=true" >> "$GITHUB_OUTPUT"
-            echo "canvas_app=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "hermes_image=true"
+              echo "canvas_app=true"
+              echo "smoke_persona=true"
+              echo "smoke_import=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # The Agent Canvas persona-app smoke (#564) runs when its definition,
@@ -201,14 +207,16 @@ jobs:
           else
             echo "canvas_app=false" >> "$GITHUB_OUTPUT"
           fi
-          # The same conservative mapping used by source validation includes
-          # full-suite fallback and exercises the smoke for CI/shared paths.
+          # The same mapping used by source validation. It runs the smoke for
+          # everything the smoke uses and for any path it does not recognise.
           python3 scripts/ci-components.py --base "$BASE_SHA" > /tmp/ci-components
-          if grep -qx 'hermes=true' /tmp/ci-components; then
+          if grep -qx 'hermes_smoke=true' /tmp/ci-components; then
             echo "hermes_image=true" >> "$GITHUB_OUTPUT"
           else
             echo "hermes_image=false" >> "$GITHUB_OUTPUT"
           fi
+          # Which of the smoke's two long persona steps the change can affect.
+          grep -E '^smoke_(persona|import)=(true|false)$' /tmp/ci-components >> "$GITHUB_OUTPUT"
 
   # Proves the Hermes image runs as a dedicated non-root uid. It builds the
   # image with HAVEN_UID=10001, runs it as 10001 with an empty data dir,
@@ -453,9 +461,12 @@ jobs:
           echo "HERMES_HOME is the data volume; dependency state (incl. .leases) stays off /opt."
 
       - name: Declared Hermes coexistence and recreation
+        # Both long steps are skipped only on an explicit `false`.
+        if: needs.changes.outputs.smoke_persona != 'false'
         run: sudo --preserve-env=GITHUB_ACTIONS bash scripts/test-persona-hermes.sh
 
       - name: A copied Hermes job fires once from the persona, not the source (#563)
+        if: needs.changes.outputs.smoke_import != 'false'
         # The pinned image just built above. Synthetic script-only job, no model,
         # key or network. Proves the gateway serves a named profile beside
         # default, and that the import leaves exactly one live copy.

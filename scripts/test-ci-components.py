@@ -28,7 +28,18 @@ class SelectionTests(unittest.TestCase):
             (['scripts/generate-agent-context.py', 'scripts/check-agent-context.sh',
               'scripts/test-check-agent-context.sh'], set()),
             (['openwebui/runpod_core.py'], {'inference', 'status', 'doctor'}),
-            (['hermes/agent-hooks/secret-guard.py'], {'hermes'}),
+            (['hermes/agent-hooks/secret-guard.py'], {'hermes', *COMPONENTS.SMOKE_OUTPUTS}),
+            (['admin/web/haven_admin_web.py', 'admin/agent/haven_admin_agent.py'], {'admin'}),
+            (['scripts/haven-secrets.py', 'scripts/test-haven-secrets.py'], {'secrets'}),
+            (['scripts/persona-archive.sh', 'persona-apps/canvas/compose.yml'], {'persona'}),
+            (['scripts/provision-persona.sh', 'persona-apps/GUIDE.md'],
+             {'persona', 'hermes_smoke', 'smoke_persona'}),
+            (['persona-apps/hermes/compose.yml'], {'persona', 'hermes_smoke', 'smoke_persona'}),
+            (['hermes/docker-compose.hermes.yml'], {'hermes'}),
+            (['persona-apps/GUIDE.md', 'hermes/README.md'], set()),
+            (['scripts/persona-import-hermes-profile.sh'], {'import'}),
+            (['scripts/persona-import-hermes-profile.py'], {'import', 'hermes_smoke', 'smoke_import'}),
+            (['scripts/userns-cutover.sh', 'scripts/test-rehearsal-userns.sh'], {'userns'}),
             (['auth/app.py', 'backup/restore.sh'], {'auth', 'proxy', 'backup', 'status', 'doctor'}),
         ]
         for paths, expected in cases:
@@ -45,9 +56,160 @@ class SelectionTests(unittest.TestCase):
                      'deploy/haven-deploy@.service', '.env.example',
                      'status/Caddyfile', 'status/Caddyfile.tmpl',
                      'new-module/app.py', 'docs/haven/identity/inventory.py',
+                     'admin/docker-compose.admin.yml', 'admin/agent/haven-admin-agent.service',
+                     'admin/agent/new-helper.py', 'scripts/persona-new-tool.sh',
+                     'scripts/persona-firewall.py', 'scripts/persona-keys.py',
+                     'scripts/persona-reconcile.sh', 'scripts/lib/userns-base.sh',
                      'scripts/test-new-contract.sh', 'odd\nname.py'):
             with self.subTest(path=path):
-                self.assertEqual(self.selected(path), set(('full',) + COMPONENTS.COMPONENTS))
+                self.assertEqual(self.selected(path) - set(COMPONENTS.SMOKE_OUTPUTS),
+                                 set(('full',) + COMPONENTS.COMPONENTS))
+
+    def test_hermes_smoke_runs_for_its_inputs_and_unknown_paths(self):
+        for path in ('hermes/Dockerfile', '.github/workflows/sast-checks.yml',
+                     'scripts/ci-components.py', 'scripts/persona-firewall.py',
+                     'scripts/lib/userns-base.sh', 'scripts/test-persona-hermes.sh',
+                     'new-module/app.py', 'scripts/new-tool.sh', 'scripts/lib/new.sh',
+                     '.github/workflows/new.yml', 'odd\nname.py'):
+            with self.subTest(path=path):
+                self.assertIn(COMPONENTS.SMOKE, self.selected(path))
+        for path in ('install.sh', 'docker-compose.yml', 'admin/web/haven_admin_web.py',
+                     'scripts/haven-secrets.py', 'scripts/test-install-health.sh',
+                     '.github/workflows/validate.yml', 'status/Caddyfile', 'README.md'):
+            with self.subTest(path=path):
+                self.assertNotIn(COMPONENTS.SMOKE, self.selected(path))
+        self.assertIn(COMPONENTS.SMOKE, self.selected('install.sh', 'hermes/Dockerfile'))
+        # The image, the workflow and anything unknown run the whole smoke.
+        for path in ('hermes/Dockerfile', '.github/workflows/sast-checks.yml', 'new-module/app.py'):
+            self.assertTrue(set(COMPONENTS.SMOKE_OUTPUTS) <= self.selected(path), path)
+
+    def test_change_detector_script(self):
+        # Runs the detector step itself in a scratch repository.
+        sast = (ROOT / '.github/workflows/sast-checks.yml').read_text()
+        body = sast.split('        id: detect\n        run: |\n', 1)[1].split('\n\n', 1)[0]
+        body = '\n'.join(line[10:] for line in body.splitlines())
+        keys = ('hermes_image', 'canvas_app', 'smoke_persona', 'smoke_import')
+
+        def detect(path, event='pull_request'):
+            with tempfile.TemporaryDirectory() as tmp:
+                def git(*args):
+                    return subprocess.check_output(
+                        ['git', '-C', tmp, '-c', 'user.name=fixture', '-c', 'commit.gpgsign=false',
+                         '-c', 'user.email=fixture@example.test', *args],
+                        stderr=subprocess.DEVNULL).decode().strip()
+                git('init', '-q')
+                scripts = Path(tmp) / 'scripts'
+                scripts.mkdir()
+                (scripts / 'ci-components.py').write_text((ROOT / 'scripts/ci-components.py').read_text())
+                git('add', '.')
+                git('commit', '-qm', 'base')
+                base = git('rev-parse', 'HEAD')
+                changed = Path(tmp) / path
+                changed.parent.mkdir(parents=True, exist_ok=True)
+                changed.write_text('changed')
+                git('add', '.')
+                git('commit', '-qm', 'change')
+                output = Path(tmp) / 'output'
+                script = body.replace('/tmp/', tmp + '/')
+                subprocess.run(['bash', '-euo', 'pipefail', '-c', script], cwd=tmp, check=True,
+                               capture_output=True,
+                               env=dict(os.environ, EVENT_NAME=event, BASE_SHA=base,
+                                        GITHUB_OUTPUT=str(output)))
+                values = dict(line.split('=', 1) for line in output.read_text().splitlines())
+            self.assertEqual(set(values), set(keys))
+            return tuple(values[key] == 'true' for key in keys)
+
+        self.assertEqual(detect('hermes/Dockerfile'), (True, False, True, True))
+        self.assertEqual(detect('scripts/persona-hermes.sh'), (True, True, True, False))
+        self.assertEqual(detect('scripts/persona-import-hermes-profile.py'), (True, False, False, True))
+        self.assertEqual(detect('admin/web/haven_admin_web.py'), (False, False, False, False))
+        self.assertEqual(detect('README.md'), (False, False, False, False))
+        self.assertEqual(detect('new-module/app.py'), (True, False, True, True))
+        self.assertEqual(detect('README.md', event='schedule'), (True, True, True, True))
+        self.assertIn("if: needs.changes.outputs.smoke_persona != 'false'", sast)
+        self.assertIn("if: needs.changes.outputs.smoke_import != 'false'", sast)
+
+    @staticmethod
+    def repository_references():
+        """Return a function listing the tracked files that some text names."""
+        files = [f for f in subprocess.check_output(
+            ['git', 'ls-files', '-z'], cwd=ROOT).decode().split('\0') if f]
+        names = {}
+        for path in files:
+            names.setdefault(path.rsplit('/', 1)[-1], []).append(path)
+        # A bare name counts when it is a file name used only once in the tree.
+        unique = {name: paths[0] for name, paths in names.items()
+                  if '.' in name and len(paths) == 1}
+
+        def references(text):
+            code = '\n'.join(line for line in text.splitlines()
+                             if not line.lstrip().startswith('#'))
+            found = {path for path in files if path in code}
+            words = set(re.findall(r'[\w@.-]+', code))
+            return found | {path for name, path in unique.items() if name in words}
+        return references
+
+    def test_hermes_smoke_inputs_cover_the_scripts_it_runs(self):
+        # Scripts named only in messages or docstrings of a smoke script. Systemd
+        # units are skipped too: haven-env.sh holds their names, not their files.
+        not_run = {
+            'scripts/persona-import-hermes-profile.sh',
+            'scripts/persona-archive.sh', 'scripts/persona-restore.sh', 'scripts/persona-routes.sh',
+        }
+        references = self.repository_references()
+        smoke = (ROOT / '.github/workflows/sast-checks.yml').read_text().split(
+            '  hermes-nonroot-smoke:\n', 1)[1].split('\n  canvas-persona-smoke:\n', 1)[0]
+        reached = {}
+        for step in re.split(r'^      - name: ', smoke, flags=re.M)[1:]:
+            condition = re.search(r'^        if: needs\.changes\.outputs\.(\w+)', step, re.M)
+            output = condition[1] if condition else COMPONENTS.SMOKE
+            todo, seen = references(step), reached.setdefault(output, set())
+            while todo:
+                path = todo.pop()
+                if path in seen or path in not_run or path.endswith(('.md', '.service', '.timer')):
+                    continue
+                seen.add(path)
+                if path.startswith('scripts/'):
+                    todo |= references((ROOT / path).read_text())
+        self.assertEqual(set(reached), set(COMPONENTS.SMOKE_OUTPUTS))
+        self.assertIn('scripts/lib/userns-base.sh', reached['smoke_persona'])
+        self.assertIn('scripts/persona-app-check.py', reached['smoke_persona'])
+        self.assertIn('scripts/persona-import-hermes-profile.py', reached['smoke_import'])
+        for output, paths in reached.items():
+            for path in sorted(paths):
+                with self.subTest(output=output, path=path):
+                    self.assertTrue({COMPONENTS.SMOKE, output} <= self.selected(path))
+
+    def test_narrow_components_select_every_test_that_names_the_file(self):
+        # A test that starts using an admin, secrets, persona, import or userns
+        # file must also run when that file changes.
+        narrow = {'admin', 'secrets', 'persona', 'import', 'userns'}
+        references = self.repository_references()
+        workflow = (ROOT / '.github/workflows/validate.yml').read_text()
+        checked = 0
+        for block in re.split(r'^      - name: ', workflow, flags=re.M)[1:]:
+            condition = re.search(r'^        if: (.+)$', block, re.M)
+            enabled = set(re.findall(r'outputs\.(\w+) ==', condition[1])) if condition else set()
+            if not enabled:
+                continue
+            todo, seen, used = references(block.split('        run:')[-1]), set(), set()
+            used |= todo
+            while todo:
+                path = todo.pop()
+                # Follow test scripts, including the ones a test runs.
+                if path in seen or not re.search(r'/test[-_][^/]+\.(py|sh)$', path):
+                    continue
+                seen.add(path)
+                found = references((ROOT / path).read_text())
+                used |= found
+                todo |= found
+            for path in sorted(used):
+                flags = self.selected(path)
+                if 'full' not in flags and flags & narrow:
+                    checked += 1
+                    with self.subTest(step=block.splitlines()[0], path=path):
+                        self.assertTrue(flags & enabled)
+        self.assertGreater(checked, 50)
 
     def test_cli_git_diff_deletion_rename_and_invalid_base(self):
         script = str(ROOT / 'scripts/ci-components.py')
@@ -204,6 +366,7 @@ class SelectionTests(unittest.TestCase):
         for line in workflow.splitlines():
             if line.strip().startswith('if:') and 'steps.components.outputs' in line:
                 self.assertIn("steps.components.outputs.full == 'true'", line)
+        self.assertIn("grep -qx 'hermes_smoke=true'", sast)
         for component in COMPONENTS.COMPONENTS:
             self.assertIn(f"steps.components.outputs.{component} == 'true'", workflow)
 
@@ -227,7 +390,7 @@ class SelectionTests(unittest.TestCase):
                                      CHANGED_ONLY=changed_only, BASE_SHA='invalid',
                                      GITHUB_OUTPUT=str(output)),
                             capture_output=True, text=True, check=True)
-                        expected = {f'{key}=true' for key in ('full',) + COMPONENTS.COMPONENTS}
+                        expected = {f'{key}=true' for key in COMPONENTS.OUTPUTS}
                         self.assertEqual(set(result.stdout.splitlines()), expected)
                         self.assertEqual(set(output.read_text().splitlines()), expected)
 
