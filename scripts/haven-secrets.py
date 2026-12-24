@@ -28,6 +28,10 @@ Commands (run as root; every mutating one takes the persona apply lock):
   reminder-set NAME USE YYYY-MM-DD | reminder-remove NAME
                   A tracked key: a name, where it is used and a renew-by date.
                   Never a value; text shaped like a key is refused (#571).
+  refresh-expiry [--stale]
+                  Ask OpenRouter for each held key's own expiry (GET /key on the one
+                  fixed host) and record the date, "never expires" or "lookup failed".
+                  --stale skips keys looked up recently (#592).
   list [--json]   Names, states and dates only. Never a value.
 
 Exit codes: 0 done, 1 refused, 2 a provider or host step failed (state restored),
@@ -123,6 +127,9 @@ STATE_TEXT = {'active': 'active', 'disabled': 'disabled', 'deleting': 'deleting'
 RESULT_TEXT = {text: text for text in (
     'ok', 'enabled', 'disabled', 'delete pending', 'failed: the app did not come back',
     'stopped: value changed outside Haven')}
+
+
+EXPIRY_TEXT = {'date': 'date recorded', 'never': 'never expires', 'failed': 'failed', 'unreachable': 'failed'}
 
 
 def count(value):
@@ -602,9 +609,10 @@ class Host:
 class ProviderError(Exception):
     """A provider call failed. The message never carries a value, URL or response body."""
 
-    def __init__(self, message, missing=False):
+    def __init__(self, message, missing=False, unreachable=False):
         super().__init__(message)
         self.missing = missing
+        self.unreachable = unreachable
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -634,7 +642,7 @@ class OpenRouter:
         except urllib.error.HTTPError as exc:
             raise ProviderError(f'OpenRouter answered HTTP {exc.code}.', missing=exc.code == 404) from None
         except (urllib.error.URLError, OSError, ValueError):
-            raise ProviderError('OpenRouter could not be reached.') from None
+            raise ProviderError('OpenRouter could not be reached.', unreachable=True) from None
         try:
             return json.loads(raw) if raw else {}
         except ValueError:
@@ -665,6 +673,31 @@ class OpenRouter:
         data = answer.get('data') if isinstance(answer, dict) else None
         if not isinstance(data, dict) or data.get('is_provisioning_key') is True:
             raise ProviderError('OpenRouter did not accept the new key.')
+
+    def key_expiry(self, value):
+        """The key's own expiry as YYYY-MM-DD (UTC), or None when OpenRouter says it never expires.
+
+        A missing field or an unreadable time is an error, never a guess.
+        """
+        answer = self._call('GET', '/key', value)
+        data = answer.get('data') if isinstance(answer, dict) else None
+        if not isinstance(data, dict) or 'expires_at' not in data:
+            raise ProviderError('OpenRouter did not report an expiry date.')
+        stamp = data['expires_at']
+        if stamp is None:
+            return None
+        try:
+            if not isinstance(stamp, str) or len(stamp) > 40:
+                raise ValueError
+            when = datetime.datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=datetime.timezone.utc)
+            day = when.astimezone(datetime.timezone.utc).date().isoformat()
+        except ValueError:
+            raise ProviderError('OpenRouter sent an unreadable expiry date.') from None
+        if not REMINDER_DATE.fullmatch(day):
+            raise ProviderError('OpenRouter sent an unreadable expiry date.')
+        return day
 
     def set_disabled(self, management, ident, disabled):
         self._call('PATCH', f'/keys/{self._ident(ident)}', management, {'disabled': bool(disabled)})
@@ -820,6 +853,8 @@ class Manager:
         entry.update({'value': new['value'], 'ident': new['ident'], 'limit': pending['limit'],
                       'state': 'active', 'rotated': int(self.clock()), 'result': 'ok',
                       'result_at': int(self.clock()), 'created': entry.get('created', int(self.clock()))})
+        entry.pop('expiry', None)      # the next lookup reads the new key's own date
+        entry.pop('expiry_at', None)
         self.store.put('secret', secret, entry)
         self.checkpoint('stored')
         pending['step'] = 'committed'
@@ -965,7 +1000,10 @@ class Manager:
                 'stored': data.get('stored') if isinstance(data.get('stored'), int) else None,
                 'interval_days': interval, 'hour': data.get('hour', DEFAULT_HOUR), 'auto': auto,
                 'next': rotated + interval * 86400 if managed and auto and isinstance(rotated, int) else None,
-                'result': RESULT_TEXT.get(data.get('result')), 'pending': name in pending})
+                'result': RESULT_TEXT.get(data.get('result')), 'pending': name in pending,
+                'expiry': data.get('expiry') if data.get('expiry') in ('date', 'never', 'failed') else None,
+                'expires': data.get('expires') if isinstance(data.get('expires'), str)
+                and REMINDER_DATE.fullmatch(data['expires']) else None})
         reminders = []
         for name in self.store.names('reminder'):
             data = self.store.get('reminder', name)
@@ -973,6 +1011,48 @@ class Manager:
                               'source': 'provider' if data.get('source') == 'provider' else 'owner',
                               'refreshed': data.get('refreshed', data.get('set'))})
         return {'secrets': rows, 'reminders': reminders}
+
+    # -- expiry lookup (#592)
+    def look_up_expiry(self, name):
+        """Record a held key's own expiry. A failed lookup keeps the old date and says so. Returns a fixed word."""
+        entry = self.store.get('secret', name)
+        if not entry or not isinstance(entry.get('value'), str):
+            return 'skipped'
+        unreachable = False
+        try:
+            day = self.provider.key_expiry(entry['value'])
+            state = 'date' if day else 'never'
+            entry['expires'] = day
+        except ProviderError as exc:
+            day, state, unreachable = entry.get('expires'), 'failed', exc.unreachable
+        entry['expiry'], entry['expiry_at'] = state, int(self.clock())
+        self.store.put('secret', name, entry)
+        if name == MANAGEMENT['openrouter'] and state != 'failed':
+            # The Keys to renew table reads this reminder. An owner's own date is replaced only by a real one.
+            reminder = self.store.get('reminder', name)
+            if state == 'date':
+                self.store.put('reminder', name, {'use': 'OpenRouter management key', 'date': day, 'set': int(self.clock()),
+                                                  'source': 'provider', 'refreshed': int(self.clock())})
+            elif reminder and reminder.get('source') == 'provider':
+                self.store.delete('reminder', name)
+        return 'unreachable' if unreachable else state
+
+    def refresh_expiry(self, stale_only=False):
+        """Look up every held OpenRouter key's expiry, the management key first. Stops when OpenRouter is unreachable."""
+        pending = self.store.names('pending')
+        for name in sorted(self.store.names('secret'), key=lambda n: (n != MANAGEMENT['openrouter'], n)):
+            if not SECRET_NAME.fullmatch(name) or name in pending:
+                continue
+            entry = self.store.get('secret', name) or {}
+            if entry.get('state', 'stored') not in ('active', 'stored'):
+                continue
+            wait = 3600 if entry.get('expiry') == 'failed' else 86400
+            checked = entry.get('expiry_at')
+            if stale_only and isinstance(checked, int) and 0 <= self.clock() - checked < wait:
+                continue
+            if self.look_up_expiry(name) == 'unreachable':
+                break
+        return 'expiry looked up'
 
     def disable(self, persona, enable=False):
         self.check_persona(persona)
@@ -1082,6 +1162,8 @@ def parse(argv):
             options['take_over'] = True
         elif arg == '--json':
             options['json'] = True
+        elif arg == '--stale':
+            options['stale'] = True
         elif arg in ('--fd', '--limit', '--interval-days', '--hour', '--auto'):
             i += 1
             if i >= len(rest):
@@ -1109,7 +1191,7 @@ def parse(argv):
             positional.append(arg)
         i += 1
     shapes = {'set-management': 1, 'create': 1, 'rotate': 1, 'disable': 1, 'enable': 1, 'delete': 1,
-              'recover': (0, 1), 'list': 0, 'policy': 1, 'reminder-set': 3, 'reminder-remove': 1}
+              'recover': (0, 1), 'list': 0, 'refresh-expiry': 0, 'policy': 1, 'reminder-set': 3, 'reminder-remove': 1}
     if command not in shapes:
         raise Refusal('Unknown command.')
     allowed = shapes[command] if isinstance(shapes[command], tuple) else (shapes[command],)
@@ -1123,6 +1205,8 @@ def parse(argv):
         raise Refusal('That option does not apply to this command.')
     if command == 'policy' and not options['policy']:
         raise Refusal('Give at least one setting to change.')
+    if options.get('stale') and command != 'refresh-expiry':
+        raise Refusal('--stale applies to refresh-expiry only.')
     if options['take_over'] and command not in ('create', 'rotate'):
         raise Refusal('--take-over applies to create and rotate only.')
     return command, positional, options
@@ -1159,6 +1243,12 @@ def run_command(argv, manager_factory=make_manager, stdin=None):
             raise Failed(f'The provider did not accept the management key. {exc}') from None
         manager.store.put('secret', MANAGEMENT[positional[0]], {'value': value, 'stored': int(time.time())})
         say('The OpenRouter management key was tested and stored.')
+        try:
+            with apply_lock():
+                found = manager.look_up_expiry(MANAGEMENT[positional[0]])
+            say('Expiry lookup: ' + EXPIRY_TEXT.get(found, 'failed') + '.')
+        except Busy:
+            say('Expiry lookup: left for the next refresh.')
         return OK
     with apply_lock():
         manager = manager_factory()
@@ -1168,6 +1258,10 @@ def run_command(argv, manager_factory=make_manager, stdin=None):
                                    if n.startswith('openrouter-persona-')]
             for persona in names:
                 say(f'{persona}: {manager.recover(persona) or "nothing pending"}')
+            return OK
+        if command == 'refresh-expiry':
+            manager.refresh_expiry(stale_only=options.get('stale', False))
+            say('Expiry dates refreshed.')
             return OK
         if command == 'reminder-set':
             say(manager.set_reminder(*positional))

@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -61,6 +62,7 @@ class FakeProvider:
         self.keys, self.counter = {}, 0
         self.fail = {}
         self.fail_delete = set()
+        self.expiry_calls, self.expiry_shape, self.management_expiry = [], False, None
         self.load()
 
     def load(self):
@@ -106,6 +108,19 @@ class FakeProvider:
         self._maybe('test')
         if not self.accepts(value):
             raise hs.ProviderError('OpenRouter answered HTTP 401.')
+
+    def key_expiry(self, value):
+        self.expiry_calls.append(value)
+        self._maybe('expiry')
+        if self.expiry_shape:
+            raise hs.ProviderError('OpenRouter did not report an expiry date.')
+        if value == MANAGEMENT:
+            return self.management_expiry
+        self.load()
+        for key in self.keys.values():
+            if key['value'] == value:
+                return (key.get('expires') or '')[:10] or None
+        raise hs.ProviderError('OpenRouter answered HTTP 401.')
 
     def set_disabled(self, management, ident, disabled):
         self.load()
@@ -1135,11 +1150,135 @@ class ProviderRequests(unittest.TestCase):
             self.provider._call = lambda method, path, bearer, body=None: json.loads(pages.pop(0))
             self.assertEqual(self.provider.find_by_label(MANAGEMENT, 'b'), ['bbbbbbbb22', 'cccccccc33'])
 
-        cases = (create_sends_only_a_key_management_request_to_the_fixed_host, errors_carry_the_status_and_never_the_body, unexpected_answers_and_identifiers_are_refused, a_redirect_is_never_followed, find_by_label_pages,)
+        def expiry_lookup_reads_the_keys_own_date_over_the_fixed_host():
+            self.answer(body=b'{"data": {"expires_at": "2027-03-01T23:30:00-05:00"}}')
+            self.assertEqual(self.provider.key_expiry(MANAGEMENT), '2027-03-02')
+            request, = self.requests
+            self.assertEqual((request.full_url, request.get_method(), request.data), ('https://openrouter.ai/api/v1/key', 'GET', None))
+            self.assertEqual(request.get_header('Authorization'), 'Bearer ' + MANAGEMENT)
+            self.assertNotIn(MANAGEMENT, request.full_url)
+            self.answer(body=b'{"data": {"expires_at": null}}')
+            self.assertIsNone(self.provider.key_expiry(MANAGEMENT))
+            self.answer(body=b'{"data": {"expires_at": "2027-03-01T00:00:00Z"}}')
+            self.assertEqual(self.provider.key_expiry(MANAGEMENT), '2027-03-01')
+            for body in (b'{"data": {}}', b'{"data": {"expires_at": "soon"}}', b'{"data": {"expires_at": 5}}',
+                         b'{"data": {"expires_at": "1999-01-01T00:00:00Z"}}', b'[]', b'{"data": 3}', b'<html>'):
+                with self.subTest(body=body):
+                    self.answer(body=body)
+                    with self.assertRaises(hs.ProviderError):
+                        self.provider.key_expiry(MANAGEMENT)
+            self.answer(status=401, body=f'denied {MANAGEMENT}'.encode())
+            with self.assertRaises(hs.ProviderError) as caught:
+                self.provider.key_expiry(MANAGEMENT)
+            self.assertNotIn(MANAGEMENT, str(caught.exception))
+
+        cases = (expiry_lookup_reads_the_keys_own_date_over_the_fixed_host, create_sends_only_a_key_management_request_to_the_fixed_host, errors_carry_the_status_and_never_the_body, unexpected_answers_and_identifiers_are_refused, a_redirect_is_never_followed, find_by_label_pages,)
         for case in cases:
             with self.subTest(case=case.__name__):
                 self.setUp()
                 case()
+
+
+class ExpiryLookup(RotationBase):
+    """#592: the key's own expiry is looked up, recorded and shown without a manual date."""
+
+    def run_tool(self, *argv):
+        with captured() as (out, err), mock.patch.object(hs, 'apply_lock', contextlib.nullcontext):
+            code = hs.main(list(argv), lambda: self.tree.manager())
+        return code, out.getvalue() + err.getvalue()
+
+    def entry(self, name='openrouter-management'):
+        return self.tree.store().get('secret', name)
+
+    def test_expiry_lookup(self):
+        """Each case runs on fresh fixtures; a failure names its case."""
+        def a_pasted_management_key_gets_its_date_and_feeds_keys_to_renew():
+            self.provider.management_expiry = '2027-05-01'
+            with mock.patch.object(hs, 'read_value', return_value=MANAGEMENT):
+                code, text = self.run_tool('set-management', 'openrouter')
+            self.assertEqual(code, 0, text)
+            self.assertIn('date recorded', text)
+            self.assertEqual(self.provider.expiry_calls, [MANAGEMENT])
+            row = self.tree.manager().listing()['secrets'][0]
+            self.assertEqual((row['expiry'], row['expires']), ('date', '2027-05-01'))
+            reminder, = self.tree.manager().listing()['reminders']
+            self.assertEqual((reminder['name'], reminder['date'], reminder['source']),
+                             ('openrouter-management', '2027-05-01', 'provider'))
+
+        def a_null_date_means_never_expires_and_drops_only_a_provider_date():
+            manager = self.tree.manager()
+            manager.set_reminder('openrouter-management', 'Management key', '2027-03-01')
+            self.assertEqual(manager.look_up_expiry('openrouter-management'), 'never')
+            self.assertEqual(self.entry()['expiry'], 'never')
+            self.assertEqual(manager.listing()['reminders'][0]['source'], 'owner', 'the owner date stays')
+            self.provider.management_expiry = '2027-05-01'
+            manager.look_up_expiry('openrouter-management')
+            self.provider.management_expiry = None
+            manager.look_up_expiry('openrouter-management')
+            self.assertEqual(manager.store.names('reminder'), [], 'a stale provider date is removed')
+
+        def a_failed_lookup_keeps_the_old_date_and_says_so():
+            manager = self.tree.manager()
+            self.provider.management_expiry = '2027-05-01'
+            manager.look_up_expiry('openrouter-management')
+            for mode in ('fail', 'shape'):
+                self.provider.fail['expiry'] = mode == 'fail'
+                self.provider.expiry_shape = mode == 'shape'
+                self.assertEqual(manager.look_up_expiry('openrouter-management'), 'failed')
+                row = manager.listing()['secrets'][0]
+                self.assertEqual((row['expiry'], row['expires']), ('failed', '2027-05-01'))
+                self.assertEqual(manager.listing()['reminders'][0]['date'], '2027-05-01')
+            self.assertEqual(self.entry()['value'], MANAGEMENT)
+
+        def persona_keys_record_their_creation_date_and_refresh_skips_recent_lookups():
+            self.create()
+            persona = 'openrouter-persona-alpha'
+            manager = self.tree.manager()
+            code, text = self.run_tool('refresh-expiry')
+            self.assertEqual(code, 0, text)
+            self.assertEqual(self.entry(persona)['expiry'], 'date')
+            self.assertRegex(self.entry(persona)['expires'], r'^20[0-9]{2}-[0-9]{2}-[0-9]{2}$')
+            self.provider.expiry_calls.clear()
+            self.assertEqual(self.run_tool('refresh-expiry', '--stale')[0], 0)
+            self.assertEqual(self.provider.expiry_calls, [], 'looked up within a day')
+            manager.clock = lambda: time.time() + 2 * 86400
+            manager.refresh_expiry(stale_only=True)
+            self.assertEqual(len(self.provider.expiry_calls), 2)
+            self.assertEqual(self.provider.expiry_calls[0], MANAGEMENT, 'the management key goes first')
+            # A rotation clears the old key's date; unreachable stops the pass; other states are skipped.
+            self.tree.manager().rotate('alpha')
+            self.assertIsNone(self.entry(persona).get('expiry'))
+            self.provider.expiry_calls.clear()
+            self.provider.fail['expiry'] = True
+            self.tree.manager().refresh_expiry()
+            self.assertEqual(self.provider.expiry_calls, [MANAGEMENT, self.entry(persona)['value']])
+            self.tree.manager().disable('alpha')
+            self.provider.expiry_calls.clear()
+            self.tree.manager().refresh_expiry()
+            self.assertEqual(self.provider.expiry_calls, [MANAGEMENT])
+
+        def no_key_reaches_any_output_argument_or_record():
+            self.create()
+            self.provider.management_expiry = '2027-05-01'
+            code, text = self.run_tool('refresh-expiry')
+            listing = json.dumps(self.tree.manager().listing())
+            for value in self.provider_values():
+                self.assertNotIn(value, text + listing)
+                self.assertNotIn(value.encode(), self.tree.tree_text())
+            self.assertEqual(self.run_tool('refresh-expiry', 'extra')[0], 1)
+            self.assertEqual(self.run_tool('list', '--stale')[0], 1)
+            self.assertEqual(self.run_tool('refresh-expiry', '--json')[0], 1)
+
+        cases = (a_pasted_management_key_gets_its_date_and_feeds_keys_to_renew, a_null_date_means_never_expires_and_drops_only_a_provider_date,
+                 a_failed_lookup_keeps_the_old_date_and_says_so, persona_keys_record_their_creation_date_and_refresh_skips_recent_lookups,
+                 no_key_reaches_any_output_argument_or_record)
+        for case in cases:
+            with self.subTest(case=case.__name__):
+                self.setUp()
+                case()
+
+    def provider_values(self):
+        return [MANAGEMENT] + [k['value'] for k in self.provider.keys.values()]
 
 
 class _Response(io.BytesIO):
@@ -1360,7 +1499,7 @@ class Processes(unittest.TestCase):
                          ('alpha', 30, 4, False, None))
         self.assertEqual([r['name'] for r in data['reminders']], ['openrouter-management', 'tailscale-key'])
         self.assertTrue(all(set(row) <= {'name', 'kind', 'provider', 'persona', 'state', 'limit', 'rotated', 'stored',
-                                         'interval_days', 'hour', 'auto', 'next', 'result', 'pending'} for row in data['secrets']))
+                                         'interval_days', 'hour', 'auto', 'next', 'result', 'pending', 'expiry', 'expires'} for row in data['secrets']))
         self.assertEqual(self.run_driver('reminder-remove', 'tailscale-key').returncode, 0)
         self.assertEqual(self.tree.store().names('reminder'), ['openrouter-management'])
 

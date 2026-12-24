@@ -3432,6 +3432,18 @@ class ConsoleTests(unittest.TestCase):
         # No date set is a warning, never OK. A failed agent read says so on both pages.
         self.secrets_reply(keys_to_renew=[{"name": "nodate", "use": "k", "date": None, "state": "no_date", "days": None, "stale": False}])
         self.assertIn('class="badge warn">No date set<', self.get("/status")[2])
+        # #592: a looked-up "never expires" is OK with no date warning; a failed lookup says so; an unknown note is dropped.
+        self.secrets_reply(keys_to_renew=[
+            {"name": "openrouter-management", "use": "Key", "date": None, "state": "ok", "days": None, "stale": False, "note": "never expires"},
+            {"name": "thirty", "use": "Later", "date": "2027-01-20", "state": "ok", "days": 28, "stale": False, "note": "date lookup failed"},
+            {"name": "other", "use": "Other", "date": None, "state": "ok", "days": None, "stale": False, "note": HOSTILE}])
+        section = self.get("/status")[2]
+        section = section[section.index('id="s-renew"'):]
+        self.assertIn("Key; never expires", section)
+        self.assertIn("2027-01-20; 28 days left; date lookup failed", section)
+        self.assertNotIn("no date set</span></li><li class=\"renew\"><strong>openrouter", section)
+        self.assertNotIn("Key; no date set", section)
+        self.assertNotIn(HOSTILE, section)
         self.agent.replies["secrets_list"] = {"ok": False, "error": "failed", "message": "The secret list could not be read."}
         status, _, page = self.get("/secrets")
         self.assertEqual(status, 409)
