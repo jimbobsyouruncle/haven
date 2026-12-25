@@ -481,7 +481,7 @@ class EnvTests(unittest.TestCase):
         def unknown_destination_is_refused():
             with self.assertRaises(hs.Refusal):
                 hs.EnvFile('alpha', hs.Identity(UID, GID, self.tree.data), destination='stack-env')
-            self.assertEqual(list(hs.DESTINATIONS), ['openrouter-persona'])
+            self.assertEqual(list(hs.DESTINATIONS), ['openrouter-persona', 'github-persona'])
             self.assertEqual(hs.DESTINATIONS['openrouter-persona']['variable'], 'OPENROUTER_API_KEY')
 
         cases = (only_the_managed_line_changes, a_missing_line_or_file_is_added_and_removed_cleanly, a_changed_value_is_not_overwritten, a_symlinked_env_file_is_refused, a_hard_linked_env_file_is_refused, a_wrongly_owned_env_file_is_refused, a_fifo_is_refused_without_blocking, a_linked_path_component_is_refused, unsafe_data_directories_are_refused, ambiguous_lines_are_refused_and_unchanged, a_commented_line_is_not_the_variable, a_value_that_could_inject_a_line_is_refused, unknown_destination_is_refused,)
@@ -1429,6 +1429,110 @@ class RunPodKey(RotationBase):
         os.chmod(self.path, GROUP_WRITABLE_FILE)
         self.assertIn('only root can write', self.install())
         self.assertEqual(self.restarts, [])
+
+
+class GitHubToken(RotationBase):
+    """set-github (#572): a fake GitHub; nothing leaves the machine."""
+
+    OLD = 'github_pat_OLDCANARY_' + 'a1' * 20
+    NEW = 'github_pat_NEWCANARY_' + 'b2' * 20
+
+    def setUp(self):
+        super().setUp()
+        test = self
+        self.refuse, self.revoke_fails, self.revoked, self.up = None, False, [], True
+        self.tree.host.running = lambda persona, app: test.up
+
+        class Fake:
+            expires = '2027-03-24'
+
+            def check(self, value, repositories):
+                if test.refuse:
+                    raise hs.ProviderError(test.refuse)
+                return self.expires
+
+            def revoke(self, value):
+                if test.revoke_fails:
+                    raise hs.ProviderError('GitHub could not be reached.')
+                test.revoked.append(value)
+
+        self.github = Fake()
+
+    def install(self, value, persona='alpha', **kwargs):
+        with captured() as (out, err):
+            try:
+                result = hs.set_github(self.tree.manager(), persona, value, 'code', ['o/r'], self.github, **kwargs)
+            except (hs.Refusal, hs.Failed, hs.ExternalChange) as exc:
+                result = exc
+        self.assertNotIn('CANARY', out.getvalue() + err.getvalue() + str(result))
+        return result
+
+    def token(self, persona='alpha'):
+        return env_value(self.tree.env(persona), 'GH_TOKEN')
+
+    def test_install_renew_and_revoke_only_what_haven_held(self):
+        with open(self.tree.env('alpha'), 'a') as handle:
+            handle.write('GH_TOKEN=ghp_handmade\n')
+        self.assertEqual(self.install(self.OLD), {'held': False, 'foreign': True, 'revoked': True})
+        self.assertEqual((self.token(), self.revoked), (self.OLD, []))
+        self.assertIn('OTHER_KEY=keep-me', open(self.tree.env('alpha')).read())
+        self.assertIsNone(self.token('beta'))
+        self.assertEqual(self.tree.host.restarts, [('alpha', 'hermes')])
+        self.revoke_fails = True
+        self.assertFalse(self.install(self.NEW)['revoked'])
+        self.assertIn(('warn', 'github-persona-alpha: the previous token is not revoked yet'),
+                      self.tree.manager().health())
+        self.revoke_fails = False
+        self.assertTrue(hs.revoke_old(self.tree.manager(), 'github-persona-alpha', self.github))
+        self.assertEqual(self.revoked, [self.OLD])
+        row = [r for r in self.tree.manager().listing()['secrets'] if r['kind'] == 'github'][0]
+        self.assertEqual((row['expires'], row['preset'], row['repos']), ('2027-03-24', 'code', ['o/r']))
+        self.assertNotIn('CANARY', json.dumps(self.tree.manager().listing()))
+
+    def test_refusals_change_nothing_and_a_dead_app_gets_the_old_value_back(self):
+        self.refuse = 'The token cannot reach o/r.'
+        self.assertIn('nothing was changed', str(self.install(self.NEW)))
+        self.refuse = None
+        with open(self.tree.env('alpha'), 'a') as handle:
+            handle.write('GH_TOKEN=ghp_handmade\n')
+        self.up = False
+        self.assertIn('put back', str(self.install(self.NEW)))
+        self.assertEqual((self.token(), self.revoked), ('ghp_handmade', []))
+        self.assertIsNone(self.tree.store().get('secret', 'github-persona-alpha'))
+        self.assertIsNone(hs.GITHUB_VALUE.fullmatch('ghp_' + 'a1' * 20))
+
+    def test_outside_changes_need_take_over_and_shared_tokens_are_not_revoked(self):
+        self.install(self.OLD)
+        self.install(self.OLD, persona='beta')
+        path = self.tree.env('alpha')
+        text = open(path).read().replace(self.OLD, 'ghp_changedoutside')
+        with open(path, 'w') as handle:
+            handle.write(text)
+        self.assertIsInstance(self.install(self.NEW), hs.ExternalChange)
+        self.assertTrue(self.install(self.NEW, take_over=True)['revoked'])
+        self.assertEqual((self.token(), self.revoked), (self.NEW, []))   # beta still uses the old one
+        with captured():
+            self.assertEqual(self.tree.manager().delete_github('beta', self.github), 'deleted')
+        self.assertEqual(self.revoked, [self.OLD])
+        self.assertIsNone(self.tree.store().get('secret', 'github-persona-beta'))
+
+    def test_no_expiry_shows_as_no_date(self):
+        self.github.expires = None
+        self.install(self.NEW)
+        self.assertIn(('warn', 'github-persona-alpha: no expiry date is set'), self.tree.manager().health())
+
+    def test_the_client_refuses_an_unreachable_repository(self):
+        client = hs.GitHub()
+
+        def call(path, bearer=None, body=None):
+            if path == '/repos/o/hidden':
+                raise hs.ProviderError('GitHub answered HTTP 404.')
+            return {'GitHub-Authentication-Token-Expiration': '2027-03-24 00:00:00 UTC'}
+
+        client._call = call
+        self.assertEqual(client.check(self.NEW, ['o/r']), '2027-03-24')
+        with self.assertRaisesRegex(hs.ProviderError, 'cannot reach o/hidden'):
+            client.check(self.NEW, ['o/r', 'o/hidden'])
 
 
 class _Response(io.BytesIO):

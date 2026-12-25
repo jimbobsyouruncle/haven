@@ -102,15 +102,26 @@ FORMS = {
     # Secret manager (ADR-0014, #571). The pasted value is posted in the body only, typed twice, and
     # sent to the agent once. The answer is a page that never holds it. There is no reveal.
     "/secret-set": ("secret_set", frozenset({"csrf", "secret", "value", "again"})),
+    "/github-token": ("github_token_set", frozenset({"csrf", "persona", "preset", "repos", "value", "again", "take_over"})),
     "/secret-rotate": ("secret_rotate", frozenset({"csrf", "persona", "mode", "take_over"})),
     "/secret-policy": ("secret_policy_set", frozenset({"csrf", "persona", "interval_days", "hour", "limit", "auto"})),
     "/key-reminder": ("key_reminder_set", frozenset({"csrf", "name", "use", "date"})),
     "/key-reminder-remove": ("key_reminder_set", frozenset({"csrf", "name"})),
 }
-SECRET_PATHS = ("/secret-set", "/secret-rotate", "/secret-policy", "/key-reminder", "/key-reminder-remove")
+SECRET_PATHS = ("/github-token", "/secret-set", "/secret-rotate", "/secret-policy", "/key-reminder", "/key-reminder-remove")
 OPENROUTER_KEY = re.compile(r"sk-or-[A-Za-z0-9_-]{16,200}")
 MANAGEMENT_SECRET = "openrouter-management"
 RUNPOD_SECRET = "runpod-api"
+GITHUB_TOKEN = re.compile(r"github_pat_[A-Za-z0-9_]{30,240}")  # fine-grained only
+REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.\.?$)[A-Za-z0-9._-]{1,100}")
+GITHUB_KEY_NAME = re.compile(r"github-persona-[a-z][a-z0-9-]{0,25}")
+GITHUB_NEW_TOKEN = "https://github.com/settings/personal-access-tokens/new"
+# #572: GitHub's template URL fills in name, expiry and permissions; it cannot choose repositories.
+# No preset asks for administration, workflows or secrets.
+GITHUB_PRESETS = {
+    "read": ("Read only", (("contents", "read"), ("issues", "read"), ("pull_requests", "read"))),
+    "code": ("Code", (("contents", "write"), ("issues", "write"), ("pull_requests", "write"))),
+}
 RUNPOD_KEY = re.compile(r"(?!sk-|github_pat_|gh[pousr]_)[A-Za-z0-9_-]{32,200}")
 REMINDER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 REMINDER_USE = re.compile(r"[A-Za-z0-9 .,()/-]{1,80}")
@@ -124,7 +135,7 @@ RENEW_STATES = {"expired": ("Expired", "bad"), "renew_now": ("Renew now", "bad")
                 "ok": ("OK", "ok"), "no_date": ("No date set", "warn")}
 RENEW_REASONS = ("rotation failed", "rotation overdue")
 RENEW_NOTES = ("never expires", "date lookup failed")
-RENEW_LINK = re.compile(r"https://openrouter\.ai/settings/[a-z-]{1,40}")
+RENEW_LINK = re.compile(r"https://openrouter\.ai/settings/[a-z-]{1,40}|https://github\.com/settings/personal-access-tokens/new")
 # Bulk forms (#478), posted only from the /bulk confirmation page. The persona field repeats; archive
 # also sends one "typed.<persona>" field per persona. No password re-entry (owner decision, #492).
 FORMS["/bulk-disable"] = ("disable_persona", frozenset({"csrf", "persona", "confirm"}))
@@ -217,6 +228,7 @@ STEP_LABELS = {
     "key_disable": "Disable the persona's key at the provider",
     "key_enable": "Enable the persona's key at the provider",
     "key_delete": "Delete the persona's key at the provider",
+    "token_delete": "Revoke the persona's GitHub token",
 }
 # The owner-only restore and backup removal steps.
 # Shown wherever an app that needs a model provider meets internet off (#386, #564).
@@ -483,7 +495,24 @@ def build_request(path, fields, catalog, current=None):
         request["archive"] = valid_archive(one(fields, "archive"))
     if path in CREDENTIAL_PATHS:
         request["app"] = "files"
-    if "value" in allowed:
+    if op == "github_token_set":
+        typed = one(fields, "value")
+        if typed != one(fields, "again"):
+            raise FormError("The two entries do not match.")
+        if not GITHUB_TOKEN.fullmatch(typed):
+            raise FormError("That is not a fine-grained GitHub token. Classic tokens are refused.")
+        preset = one(fields, "preset")
+        if preset not in GITHUB_PRESETS:
+            raise FormError("Choose the read or the code preset.")
+        repos = [r for r in re.split(r"[\s,]+", one(fields, "repos")) if r]
+        if not 0 < len(repos) <= 10 or not all(REPOSITORY.fullmatch(r) for r in repos):
+            raise FormError("Name 1 to 10 repositories as owner/name.")
+        request["preset"], request["repos"], request["value"] = preset, repos, typed
+        if fields.get("take_over"):
+            if one(fields, "take_over") != "yes":
+                raise FormError("The form could not be read.")
+            request["take_over"] = True
+    elif "value" in allowed:
         # The pasted management key. Typed twice, shape-checked, never echoed, never in a URL.
         typed = one(fields, "value")
         if typed != one(fields, "again"):
@@ -2030,6 +2059,10 @@ def _runpod_owns(name, item):
     return name == RUNPOD_SECRET
 
 
+def _github_owns(name, item):
+    return bool(GITHUB_KEY_NAME.fullmatch(name))
+
+
 def _tracked_owns(name, item):
     # A reminder is the only kind of key with an owner-given date and no Haven-held value.
     return isinstance(item, dict) and item.get("date") is not None
@@ -2060,7 +2093,8 @@ def renew_rows(items):
         if not isinstance(item, dict) or item.get("state") not in RENEW_STATES:
             continue
         name = item.get("name")
-        if not isinstance(name, str) or not (REMINDER_NAME.fullmatch(name) or PERSONA_KEY_NAME.fullmatch(name)):
+        if not isinstance(name, str) or not (REMINDER_NAME.fullmatch(name) or PERSONA_KEY_NAME.fullmatch(name)
+                                             or GITHUB_KEY_NAME.fullmatch(name)):
             continue
         label, tone = RENEW_STATES[item["state"]]
         use = item.get("use") if isinstance(item.get("use"), str) and len(item["use"]) <= 100 else ""
@@ -2192,6 +2226,50 @@ def render_runpod_section(result, csrf):
             '<button type="submit">Test and install</button></form>')
 
 
+GITHUB_NOTICE = ("The token was tested, installed and the persona's Hermes restarted. A token Haven held before is "
+                 "revoked; delete any hand-made one at GitHub yourself.")
+
+
+def github_link(preset):
+    query = [("name", f"haven-{preset}"), ("expires_in", "90")] + list(GITHUB_PRESETS[preset][1])
+    return f"{GITHUB_NEW_TOKEN}?{urllib.parse.urlencode(query)}"
+
+
+def render_github_section(result, csrf):
+    rows = []
+    for i in result.get("secrets") or []:
+        if not (isinstance(i, dict) and i.get("kind") == "github" and isinstance(i.get("persona"), str)
+                and PERSONA_NAME.fullmatch(i["persona"])):
+            continue
+        repos = ", ".join(r for r in i.get("repos") or [] if isinstance(r, str) and REPOSITORY.fullmatch(r))
+        preset = GITHUB_PRESETS.get(i.get("preset"), ("unknown",))[0]
+        date = i.get("expires")
+        date = date if isinstance(date, str) and REMINDER_DATE.fullmatch(date) else "no date set"
+        waiting = " " + badge("old token not revoked", "warn") if i.get("pending") is True else ""
+        rows.append(f'<li><strong>{e(i["persona"])}</strong><span class="meta">Requested: {e(preset)}; expires: '
+                    f'{e(date)}; repositories: {e(repos)}</span>{waiting}</li>')
+    links = " or ".join(f'<a href="{e(github_link(k))}" target="_blank" rel="noopener noreferrer">{e(v[0].lower())}</a>'
+                        for k, v in GITHUB_PRESETS.items())
+    options = "".join(f'<option value="{e(k)}">{e(v[0])}</option>' for k, v in GITHUB_PRESETS.items())
+    return ((f'<ul class="rows">{"".join(rows)}</ul>' if rows else '<p class="empty">No persona has a token Haven installed.</p>')
+            + f'<form method="post" action="/github-token" class="panel" autocomplete="off">{hidden("csrf", csrf)}'
+            f'<p><strong>Install a GitHub token</strong></p><p class="hint">Make one at GitHub: {links}. GitHub cannot '
+            'preselect repositories, so choose "Only select repositories" there and pick the ones you name below.</p>'
+            '<label for="gp">Persona</label><input id="gp" name="persona" required maxlength="26" pattern="[a-z][a-z0-9\\-]*">'
+            f'<label for="gs">Preset you chose</label><select id="gs" name="preset">{options}</select>'
+            '<label for="gr">Repositories (owner/name, separated by spaces)</label>'
+            '<input id="gr" name="repos" required maxlength="600" autocapitalize="none" spellcheck="false">'
+            '<label for="gt">Paste the token</label><input id="gt" name="value" type="password" required maxlength="260" '
+            'autocomplete="new-password" autocapitalize="none" spellcheck="false">'
+            '<label for="gt2">Paste it again</label><input id="gt2" name="again" type="password" required maxlength="260" '
+            'autocomplete="new-password" autocapitalize="none" spellcheck="false">'
+            '<label class="check"><input type="checkbox" name="take_over" value="yes"> Replace a value that was changed '
+            'outside Haven</label><p class="hint">The token must sign in and reach each named repository. A public '
+            'repository is reachable by any token, so check the selection at GitHub. GitHub does not report a token\'s '
+            'permissions, so the preset is shown as requested. Installing restarts that persona\'s Hermes.</p>'
+            '<button type="submit">Test and install</button></form>')
+
+
 def render_tracked_section(result, csrf):
     """Tracked keys: a name, a use and a date only. Haven holds no value."""
     reminder = (f'<form method="post" action="/key-reminder" class="panel" autocomplete="off">{hidden("csrf", csrf)}'
@@ -2234,6 +2312,10 @@ SECTIONS = (
      "help": "A key you make at the provider and paste here. Haven tests and installs it.",
      "used": "Open WebUI's RunPod function (RUNPOD_API_KEY in the stack env file).",
      "rotation": "Haven cannot make RunPod keys. Make a new one, paste it, then delete the old one."},
+    {"id": "github", "title": "GitHub tokens", "owns": _github_owns, "always": True, "render": render_github_section,
+     "help": "One fine-grained token per persona, made at GitHub and pasted here.",
+     "used": "The persona's Hermes env file (GH_TOKEN).",
+     "rotation": "Make a new token (do not regenerate the old one) and paste it; Haven revokes the old one."},
     {"id": "tracked", "title": "Tracked keys", "owns": _tracked_owns, "always": True, "render": render_tracked_section,
      "help": "Keys Haven does not hold: only a name, a use and a renew-by date.",
      "used": "Wherever you use them; Haven shows when to renew.",
@@ -3038,9 +3120,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path in SECRET_PATHS and path != "/secret-rotate":
                 if not isinstance(result, dict) or not (result.get("stored") is True or result.get("done") is True):
                     return self.secrets_page(error="The admin agent sent an invalid response.", status=502)
-                stored = (RUNPOD_NOTICE if request.get("secret") == RUNPOD_SECRET else
+                stored = (GITHUB_NOTICE if path == "/github-token" else RUNPOD_NOTICE if request.get("secret") == RUNPOD_SECRET else
                           "The management key was tested and stored. It cannot be shown again.")
-                notice = {"/secret-set": stored,
+                notice = {"/secret-set": stored, "/github-token": stored,
                           "/secret-policy": "The schedule was saved. A new limit applies at the next rotation.",
                           "/key-reminder": "The reminder was saved.",
                           "/key-reminder-remove": "The reminder was removed."}[path]

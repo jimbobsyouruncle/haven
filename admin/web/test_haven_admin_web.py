@@ -38,7 +38,7 @@ JOB = "0123456789abcdef0123456789abcdef"
 WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disable_persona", "enable_persona",
           "archive_persona", "restore_persona", "doctor", "app_credential_reveal", "app_credential_reset",
           "app_credential_set", "enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext",
-          "delete_persona", "backup_run", "secret_set", "secret_rotate", "secret_policy_set", "key_reminder_set"}
+          "delete_persona", "backup_run", "secret_set", "github_token_set", "secret_rotate", "secret_policy_set", "key_reminder_set"}
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
     "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
@@ -3551,6 +3551,25 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("still uses the key saved there", body)
         self.assertNotIn("PASTED", body)
         self.assertEqual([(r["secret"], r["value"]) for r in self.writes()], [("runpod-api", runpod)])
+        # GitHub (#572): fine-grained only, named repositories, fixed presets without risky permissions.
+        self.agent.replies["github_token_set"] = {"ok": True, "result": {"stored": True}}
+        self.agent.requests.clear()
+        token = "github_pat_PASTEDCANARY_" + "a1" * 20
+        form = [("persona", "alpha"), ("preset", "code"), ("repos", "o/r, o/s"), ("value", token), ("again", token)]
+        classic = "ghp_" + "a1" * 20
+        for wrong in ([("value", classic), ("again", classic)], [("preset", "admin")], [("repos", "o/..")], [("repos", "")]):
+            changed = dict(form, **dict(wrong))
+            status, _, body = self.post("/github-token", list(changed.items()))
+            self.assertEqual(status, 400, wrong)
+            self.assertNotIn("a1a1", body)
+        self.assertEqual(self.writes(), [])
+        status, _, body = self.post("/github-token", form)
+        self.assertEqual(status, 200)
+        self.assertNotIn("PASTED", body)
+        self.assertEqual([(r["op"], r["repos"], r["value"]) for r in self.writes()], [("github_token_set", ["o/r", "o/s"], token)])
+        for permissions in ("administration", "workflows", "secrets="):
+            self.assertNotIn(permissions, "".join(re.findall(r'href="(https://github[^"]*)"', body)))
+        self.assertEqual(len(re.findall(r'href="https://github\.com/settings/personal-access-tokens/new\?', body)), 2)
         # Policy: blank fields are left out, bounds are enforced here and again by the agent, auto is on/off only.
         self.agent.requests.clear()
         status, _, body = self.post("/secret-policy", [("persona", "alpha"), ("interval_days", "30"), ("hour", ""), ("limit", "25"), ("auto", "off")])
@@ -3591,7 +3610,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("Create the persona&#x27;s key", body)
         # No script, form or link posts the value anywhere but /secret-set.
         _, _, page = self.get("/secrets")
-        self.assertEqual(re.findall(r'<form[^>]*action="([^"]+)"[^>]*>(?:(?!</form>).)*name="value"', page, re.S), ["/secret-set", "/secret-set"])
+        self.assertEqual(re.findall(r'<form[^>]*action="([^"]+)"[^>]*>(?:(?!</form>).)*name="value"', page, re.S), ["/secret-set", "/secret-set", "/github-token"])
         self.assertEqual(page.count("<script"), 1)   # only the console's own script file
 
 

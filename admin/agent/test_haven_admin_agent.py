@@ -2863,6 +2863,18 @@ class AgentTests(unittest.TestCase):
         self.assertEqual((call["argv"], call["stdin"]), (["set-runpod"], runpod + "\n"))
         self.assertFalse(any(runpod in value for value in call["argv"] + call["env"]))
         self.assertNotIn("CANARY", (self.cfg.audit_log).read_text())
+        # GitHub (#572): the fixed set-github command; classic tokens never reach the tool.
+        token = "github_pat_PASTEDCANARY_" + "a1" * 20
+        ok = {"op": "github_token_set", "persona": "alpha", "preset": "read", "repos": ["o/r"], "value": token}
+        for change in ({"value": "ghp_" + "a1" * 20}, {"preset": "admin"}, {"repos": []}, {"repos": ["o/r;x"]},
+                       {"repos": ["--fd"]}, {"persona": "../x"}):
+            self.assertFalse(self.call(**dict(ok, **change))["ok"], change)
+        self.assertEqual(self.call(**ok), {"ok": True, "result": {"stored": True}})
+        call = self.tool_calls()[-1]
+        self.assertEqual((call["argv"], call["stdin"]),
+                         (["set-github", "alpha", "--preset", "read", "--repo", "o/r"], token + "\n"))
+        self.assertFalse(any(token in value for value in call["argv"] + call["env"]))
+        self.assertNotIn("CANARY", (self.cfg.audit_log).read_text())
         # A refused paste is reported without the value or the tool's own words.
         (self.scripts / "rc-set-management").write_text("2")
         response = self.call(op="secret_set", secret="openrouter-management", value=self.CANARY)
