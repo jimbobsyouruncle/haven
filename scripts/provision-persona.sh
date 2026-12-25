@@ -25,15 +25,17 @@ if [[ "$persona" == --declaration ]]; then
     NR == 1 && /^PERSONA_ID=[a-z][a-z0-9-]*$/ { id = $2; next }
     NR == 2 && /^PERSONA_APPS=([a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*)?$/ { apps = $2; next }
     NR == 3 && /^PERSONA_INTERNET=(true|false|lan|tailscale)$/ { internet = $2; next }
+    (NR == 3 || NR == 4) && !last && /^PERSONA_CAPABILITIES=[a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*$/ { capabilities = $2; last = NR; next }
     { exit 1 }
     END {
-      if (NR < 2 || id == "") exit 1
-      printf "%s:%s:%s\n", id, apps, internet
+      if (NR < 2 || id == "" || (last && NR != last)) exit 1
+      printf "%s:%s:%s:%s\n", id, apps, internet, capabilities
     }
-  ')" || die "Expected PERSONA_ID and PERSONA_APPS, with optional PERSONA_INTERNET=true, false, lan or tailscale."
-  IFS=: read -r persona apps internet <<< "$declaration"
+  ')" || die "Expected PERSONA_ID and PERSONA_APPS, with optional PERSONA_INTERNET=true, false, lan or tailscale, and optional PERSONA_CAPABILITIES."
+  IFS=: read -r persona apps internet capabilities <<< "$declaration"
   printf -v declaration_input 'PERSONA_ID=%s\nPERSONA_APPS=%s' "$persona" "$apps"
   if [[ -n "$internet" ]]; then declaration_input+=$'\n'"PERSONA_INTERNET=$internet"; fi
+  if [[ -n "$capabilities" ]]; then declaration_input+=$'\n'"PERSONA_CAPABILITIES=$capabilities"; fi
   [[ "$persona" != canvas ]] || die "Use the existing setup path for Canvas."
 fi
 persona_valid_name "$persona" || die "Use a non-reserved lowercase persona name."
@@ -53,6 +55,20 @@ if [[ "$1" == --declaration ]]; then
   if [[ -z "$apps" ]]; then
     printf 'persona=%s disabled\n' "$persona"
     exit 0
+  fi
+  # Capabilities are built into that persona's Hermes image (#602). A disabled
+  # persona keeps its selection unchecked; an enabled one must name catalog
+  # entries, so a removed id stops here, before any container is replaced.
+  if [[ -n "$capabilities" ]]; then
+    [[ -v 'seen_app[hermes]' ]] || die "Capabilities need the hermes app."
+    declare -A seen_capability=()
+    IFS=, read -r -a selected <<< "$capabilities"
+    for capability in "${selected[@]}"; do
+      [[ ! -v 'seen_capability[$capability]' ]] || die "Name each capability once: $capability."
+      seen_capability[$capability]=1
+      python3 -IB "$script_dir/../hermes/capabilities/catalog.py" config /dev/null "$capability" >/dev/null ||
+        die "Capability $capability is not in the catalog. Edit PERSONA_CAPABILITIES for $persona."
+    done
   fi
 fi
 

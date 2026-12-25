@@ -69,6 +69,7 @@ if [[ "\$args" == *" config --format json "* ]]; then
 fi
 if [[ "\$args" == *" ps "* ]]; then printf 'abc123\n'; exit; fi
 printf 'docker %s\n' "\$*" >> "\$log"
+if [[ "\$args" == *" up "* ]]; then printf 'capabilities=%s\n' "\${PERSONA_CAPABILITIES-unset}" >> "\$log"; fi
 EOF
 cat > "$scratch/bin/compose-config.py" <<'EOF'
 import json, os, re, sys
@@ -181,6 +182,24 @@ rm -f "$root/scripts/firewall-fail-once"
 
 check "disabling an app removes only its container" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes\n'
 check "the disabled app is removed as an orphan" grep -q -- 'up --build --detach --remove-orphans hermes$' "$log"
+
+# #603: the capability selection reaches this persona's build and survives every
+# network command.
+selected='PERSONA_ID=alpha\nPERSONA_APPS=hermes,notes\nPERSONA_INTERNET=false\nPERSONA_CAPABILITIES=finance-calc,owl-retirement\n'
+check "a capability selection reconciles" launch reconcile "$selected"
+check "the selection reaches the build" grep -qx 'capabilities=finance-calc,owl-retirement' "$log"
+check "only this persona's project is rebuilt" test "$(calls 'haven-persona-')" = "$(calls 'haven-persona-alpha')"
+check "only the Hermes build reads the selection" \
+  test "$(grep -l PERSONA_CAPABILITIES "$root"/persona-apps/*/compose.yml)" = "$root/persona-apps/hermes/compose.yml"
+for verb in internet-on:true internet-off:false lan-only:lan tailscale-only:tailscale; do
+  check "${verb%:*} rewrites the declaration" launch "${verb%:*}" "$selected"
+  check "${verb%:*} keeps the selection" test "$(cat "$scratch/out")" = \
+    "$(printf 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,notes\nPERSONA_INTERNET=%s\nPERSONA_CAPABILITIES=finance-calc,owl-retirement' "${verb#*:}")"
+done
+check "removing the selection reconciles" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,notes\n'
+check "removing it builds without capabilities" grep -qx 'capabilities=' "$log"
+check "a declaration without the line stays three lines" launch lan-only 'PERSONA_ID=alpha\nPERSONA_APPS=hermes\n'
+check "no empty capability line is written" test "$(grep -c CAPABILITIES "$scratch/out" || true)" = 0
 
 check "FileBrowser keeps its reserved route" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,files\n'
 check "the firewall reserves the address from the persona UID" grep -qx 'firewall haven-persona-alpha true 995 2:8080 4:8501' "$log"
