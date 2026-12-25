@@ -1,5 +1,5 @@
 diff --git a/api/agent_runtime.py b/api/agent_runtime.py
-index 65c929c3..f4078627 100644
+index 65c929c..f407862 100644
 --- a/api/agent_runtime.py
 +++ b/api/agent_runtime.py
 @@ -440,9 +440,12 @@ def require_ai_agent_class():
@@ -18,10 +18,10 @@ index 65c929c3..f4078627 100644
  def get_ai_agent_class():
 diff --git a/api/haven_agent_guard.py b/api/haven_agent_guard.py
 new file mode 100644
-index 00000000..d317f591
+index 0000000..e941441
 --- /dev/null
 +++ b/api/haven_agent_guard.py
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,128 @@
 +"""Haven: apply the agent's declared tool policy to every WebUI-built agent.
 +
 +Haven-local patch (hermes/patches/webui/). The gateway and the CLI register
@@ -109,10 +109,27 @@ index 00000000..d317f591
 +    return kept
 +
 +
++def _with_capabilities(toolsets: list, allowed: list) -> list:
++    """Add the image's managed MCP servers that the profile allows.
++
++    The WebUI reads a profile's raw config.yaml, so its requested list never
++    names a server declared only in the managed layer (Haven capabilities).
++    An empty list stays empty, and nothing outside ``allowed`` is added.
++    """
++    from hermes_cli import managed_scope  # noqa: PLC0415
++
++    servers = (managed_scope.load_managed_config() or {}).get("mcp_servers")
++    if not toolsets or not isinstance(servers, dict):
++        return toolsets
++    return toolsets + [name for name in sorted(servers) if name in allowed and name not in toolsets]
++
++
 +def _prepare(kwargs: dict) -> None:
 +    cfg = _effective_config()
 +    _register_declared_hooks(cfg)
-+    kwargs["enabled_toolsets"] = _cap_toolsets(kwargs.get("enabled_toolsets"), _allowed_toolsets(cfg))
++    allowed = _allowed_toolsets(cfg)
++    kwargs["enabled_toolsets"] = _with_capabilities(
++        _cap_toolsets(kwargs.get("enabled_toolsets"), allowed), allowed)
 +
 +
 +def install(agent_class):

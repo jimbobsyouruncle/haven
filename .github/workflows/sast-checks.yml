@@ -243,6 +243,11 @@ jobs:
             --build-arg HAVEN_GID=10001 \
             -t hermes-nonroot-smoke hermes
 
+      # #602: both Finance capabilities install on ARM64, work from inside with
+      # no network, and stay under the secret guard.
+      - name: Check the Hermes capabilities
+        run: bash scripts/test-hermes-capabilities.sh hermes-nonroot-smoke
+
       - name: Run as 10001 and check uid, WebUI and liveness
         run: |
           set -euo pipefail

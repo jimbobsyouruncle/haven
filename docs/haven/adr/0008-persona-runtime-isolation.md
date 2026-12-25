@@ -264,6 +264,22 @@ Consequences:
 - **Review.** This is an ADR and authentication change, so the owner merges it.
   Canvas stays optional per persona, and the standalone service remains until #566.
 
+## Amendment 2026-12-24 — Hermes capabilities (#602, epic #601)
+
+A capability is a local MCP server that a Hermes image can carry. The catalog is
+[`hermes/capabilities/`](../../../hermes/capabilities/README.md): one pinned package per entry, a lock file
+with hashes, and a fixed command. A new entry or a new pin is third-party code in the image, so the
+owner reviews and merges it.
+
+A selected capability is installed at build time in its own root-owned environment, and the image
+declares it in the managed Hermes layer, so every profile sees it and none can change its command.
+Nothing is downloaded at start. An image with no selection is unchanged.
+
+A capability runs as the persona's own user, inside the persona's Hermes container. It can read the
+persona's files and uses the persona's network setting; it is not a further isolation boundary. Hermes
+starts it without the environment's API keys. The `pre_tool_call` secret guard covers its tool calls as
+it does any other tool.
+
 ## Implementation status (2026-12-22, #556)
 
 Facts only; no decision above changes. Evidence links are the issues and merged

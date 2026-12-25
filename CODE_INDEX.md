@@ -564,6 +564,15 @@
 - def fail_closed(reason)
 - def main()
 
+## hermes/capabilities/catalog.py
+- class Invalid(Exception)
+- def entry(ident, root)
+- def all_ids(root)
+- def selection(words, root)
+- def managed_config(base, ids, root)
+- def install(words, root)
+- def main(argv)
+
 ## hermes/dependency-guard.py
 - def _inside(path, root)
 - def find_problem(install_dir)
@@ -963,6 +972,10 @@
 - def rotate_due(manager_factory)
 - def run_command(argv, manager_factory, stdin, runpod_factory)
 - def main(argv, manager_factory, stdin)
+
+## scripts/hermes-capabilities-probe.py
+- def check(condition, text)
+- def call(name, args)
 
 ## scripts/lib/admin-network.sh
 - admin_network_pinned_subnet()
@@ -1604,6 +1617,8 @@
 - class RunPodKey(RotationBase)
 - class _Response(BytesIO)
 - class Processes(TestCase)
+
+## scripts/test-hermes-capabilities.sh
 
 ## scripts/test-install-auth-env-leak.sh
 

@@ -63,3 +63,14 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+  # Hermes capability lock files (ADR-0008, #602). Each bump is third-party
+  # code in the image: read the diff, and the wheel where no source is linked.
+  - package-ecosystem: "pip"
+    directories:
+      - "/hermes/capabilities/finance-calc"
+      - "/hermes/capabilities/owl-retirement"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
