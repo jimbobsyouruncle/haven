@@ -319,7 +319,43 @@ def reviewed_apps(cfg):
     return apps
 
 
+CAPABILITY_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
+MAX_CAPABILITIES = 10
+
+
+def reviewed_capabilities(cfg):
+    """{id: entry} from the reviewed catalog (hermes/capabilities/, #602). Only labels and words, never a command."""
+    root = cfg.app_dir / "hermes/capabilities"
+    found = {}
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return found
+    for name in names:
+        if not CAPABILITY_ID.fullmatch(name):
+            continue
+        try:
+            data = json.loads((root / name / "capability.json").read_bytes()[:4096])
+        except (OSError, ValueError):
+            continue
+        words = [data.get(k) for k in ("label", "description", "subject")] if isinstance(data, dict) else []
+        if (len(words) == 3 and all(isinstance(w, str) and 0 < len(w) <= 200 and w.isprintable() for w in words)
+                and data.get("network") in ("none", "internet")):
+            found[name] = {"id": name, "label": words[0], "description": words[1], "subject": words[2],
+                           "network": data["network"]}
+        if len(found) == MAX_CAPABILITIES:
+            break
+    return found
+
+
 def make_validators(cfg):
+    def capabilities(value):
+        catalog = reviewed_capabilities(cfg)
+        if not (isinstance(value, list) and len(value) <= MAX_CAPABILITIES
+                and all(isinstance(c, str) and c in catalog for c in value) and len(set(value)) == len(value)):
+            raise Refused("invalid_field", "Choose each capability once, from the reviewed catalog.")
+        return value
+
     def apps(value):
         if not isinstance(value, list) or not 1 <= len(value) <= MAX_APPS:
             raise Refused("invalid_field", f"Give 1 to {MAX_APPS} apps.")
@@ -450,7 +486,7 @@ def make_validators(cfg):
             raise Refused("invalid_field", "Use a real date as YYYY-MM-DD.") from None
         return value
 
-    return {"secret": secret, "value": secret_value, "preset": preset, "repos": repos, "mode": mode, "take_over": flag, "auto": flag,
+    return {"capabilities": capabilities, "secret": secret, "value": secret_value, "preset": preset, "repos": repos, "mode": mode, "take_over": flag, "auto": flag,
             "interval_days": bounded(*INT_FIELDS["interval_days"]), "hour": bounded(*INT_FIELDS["hour"]),
             "limit": bounded(*INT_FIELDS["limit"]), "name": reminder_name, "use": reminder_use,
             "date": reminder_date, "sha": sha, "phrase": phrase, "password": password, "confirm_archive": confirm_archive, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
@@ -467,15 +503,15 @@ OPERATIONS = {
     "catalog": ("read", frozenset(), frozenset()),
     "status": ("read", frozenset({"persona"}), frozenset({"persona"})),
     "job": ("read", frozenset({"id"}), frozenset({"id"})),
-    "create_persona": ("write", frozenset({"persona", "apps", "internet"}),
+    "create_persona": ("write", frozenset({"persona", "apps", "internet", "capabilities"}),
                        frozenset({"persona", "apps", "internet"})),
-    "set_apps": ("write", frozenset({"persona", "apps"}), frozenset({"persona", "apps"})),
+    "set_apps": ("write", frozenset({"persona", "apps", "capabilities"}), frozenset({"persona", "apps"})),
     "set_internet": ("write", frozenset({"persona", "internet"}), frozenset({"persona", "internet"})),
     # Disable empties PERSONA_APPS as the CLI guide does: containers stop,
     # storage, identity and network stay. Enable restores an app list.
     # With `personas` (#478) the same op takes a bounded list instead of `persona`; see BULK_OPS.
     "disable_persona": ("write", frozenset({"persona", "personas"}), frozenset()),
-    "enable_persona": ("write", frozenset({"persona", "apps"}), frozenset({"persona", "apps"})),
+    "enable_persona": ("write", frozenset({"persona", "apps", "capabilities"}), frozenset({"persona", "apps"})),
     # ADR-0009 reads. doctor runs doctor.sh --no-cloud as a job, one at a time.
     "doctor": ("doctor", frozenset(), frozenset()),
     "deploy_status": ("read", frozenset(), frozenset()),
@@ -1644,7 +1680,8 @@ class Agent:
         if op == "list_archives":
             return {"archives": list_archives(self.cfg)}
         if op == "catalog":
-            return {"apps": list(reviewed_apps(self.cfg).values())}
+            return {"apps": list(reviewed_apps(self.cfg).values()),
+                    "capabilities": list(reviewed_capabilities(self.cfg).values())}
         if op == "deploy_status":
             return deploy_status(self.cfg)
         if op == "backup_status":
@@ -1961,6 +1998,13 @@ class Agent:
                 apps = args["apps"] if op in ("set_apps", "enable_persona") else parsed["apps"]
             internet = args["internet"] if op == "set_internet" else \
                 (parsed["network"] if parsed["network"] in ("lan", "tailscale") else parsed["internet"])
+        # #604: an explicit selection replaces the saved one; dropping Hermes clears it; otherwise it is kept.
+        if "capabilities" in args:
+            capabilities = args["capabilities"]
+            if capabilities and "hermes" not in apps:
+                raise Refused("invalid_field", "Capabilities need the hermes app.")
+        elif apps and "hermes" not in apps:
+            capabilities = []
         stage = stage_declaration(cfg, persona, apps, internet, mode, capabilities)
         steps = [
             ("provision", [str(cfg.scripts / "provision-persona.sh"), "--declaration"], True),

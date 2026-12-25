@@ -3633,5 +3633,50 @@ class ConfigTests(unittest.TestCase):
 
 
 
+class CapabilityTests(ConsoleTests):
+    """#604: the grouped dropdown beside Hermes, the saved selection and the finance starter."""
+
+    # Reuse the fixture only, not the parent's tests.
+    vars().update({n: None for n in dir(ConsoleTests) if n.startswith("test_")})
+
+    CAPABILITIES = [
+        {"id": "finance-calc", "label": "Finance calculator", "description": "Calculators.", "subject": "Finance",
+         "network": "none"},
+        {"id": "owl-retirement", "label": "Retirement planner (Owl)", "description": "Planning.",
+         "subject": "Finance", "network": "none"},
+    ]
+
+    def setUp(self):
+        super().setUp()
+        apps = CATALOG["apps"] + [{"app": "hermes", "browser_route": True}] * all(
+            a["app"] != "hermes" for a in CATALOG["apps"])
+        self.agent.replies["catalog"] = {"ok": True, "result": {"apps": apps, "capabilities": self.CAPABILITIES}}
+
+    def test_capabilities_render_grouped_and_the_finance_starter_preselects(self):
+        self.personas()
+        body = self.get("/create")[2]
+        self.assertIn("<summary data-capability-count>Capabilities: none selected</summary>", body)
+        self.assertIn("<legend>Finance</legend>", body)
+        for item in self.CAPABILITIES:
+            self.assertIn(item["label"], body)
+        body = self.get("/create?with=finance")[2]
+        self.assertIn("Capabilities: 2 selected", body)
+        for name in ("hermes", "files"):
+            self.assertRegex(body, f'name="apps" value="{name}" checked')
+
+    def test_the_selection_is_validated_and_cleared_without_hermes(self):
+        self.personas(persona("alpha", apps=("hermes", "files")))
+        self.agent.replies["set_apps"] = {"ok": True, "result": {"job": JOB}}
+        base = [("persona", "alpha"), ("apps", "hermes"), ("apps", "files")]
+        self.assertEqual(self.post("/apps", base + [("capabilities", "finance-calc")])[0], 303)
+        self.assertEqual(self.post("/apps", [("persona", "alpha"), ("apps", "files"),
+                                             ("capabilities", "finance-calc")])[0], 303)
+        self.assertEqual([r["capabilities"] for r in self.writes()], [["finance-calc"], []])
+        self.agent.requests.clear()
+        for bad in ([("capabilities", "nope")], [("capabilities", "finance-calc")] * 2):
+            self.assertEqual(self.post("/apps", base + bad)[0], 400)
+        self.assertEqual(self.writes(), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

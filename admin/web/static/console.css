@@ -107,3 +107,7 @@ button.danger{line-height:inherit}
 border-radius:50%;display:inline-flex;align-items:center;justify-content:center}
 .step-icon .icon{width:1rem;height:1rem}
 a.button.danger::before,button.danger::before{content:"\26A0\FE0E"}
+/* #604: capabilities belong to Hermes, so the dropdown is there only while Hermes is checked. */
+.check:has(input[value="hermes"]:not(:checked)) + .capabilities{display:none}
+.capabilities{margin-left:1.75rem}
+.capabilities>summary::before{content:"\25B8";margin-right:.4rem}.capabilities[open]>summary::before{content:"\25BE"}
