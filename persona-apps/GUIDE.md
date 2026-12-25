@@ -499,6 +499,39 @@ its `/28` first. Hermes' data in `persona/` is kept. Then run
 deployment, after the upgrade recreates Hermes once with the new setting.
 Hermes' data in `persona/` is kept.
 
+### Finance planner persona
+
+A persona's Hermes can carry extra tools ("capabilities", ADR-0008). Two exist:
+
+| Id | What it adds | Network |
+| --- | --- | --- |
+| `finance-calc` | Financial calculator tools | None |
+| `owl-retirement` | Owl retirement planning tools | None |
+
+Both are third-party code built into that persona's Hermes image. Their answers are
+not financial advice; check the numbers.
+
+Add one line to the persona's declaration, after `PERSONA_INTERNET` if it is there,
+then provision and reconcile it as in steps 1 and 2:
+
+```
+PERSONA_CAPABILITIES=finance-calc,owl-retirement
+```
+
+Only that persona's Hermes is rebuilt and restarted, which ends whatever it is doing.
+To see what was built in:
+
+```bash
+sudo docker exec haven-persona-<persona>-hermes-1 cat /opt/haven/capabilities/selected
+```
+
+To remove a capability, edit or delete the line and reconcile again. The persona's
+data is kept. If an update removes an id from the catalog, provisioning names it and
+leaves the running container alone until you edit the line.
+
+**Before rolling Haven back** to a version without capabilities, delete the line from
+every declaration and reconcile: older code refuses a fourth line.
+
 ### 6. Add another persona
 
 Repeat steps 1 to 5 with a different name. No Haven code changes are needed.

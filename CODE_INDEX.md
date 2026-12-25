@@ -63,7 +63,7 @@
 - def parse_request(cfg, raw)
 - def declarations_dir(cfg, persona)
 - def read_declaration(cfg, persona)
-- def stage_declaration(cfg, persona, apps, internet, mode)
+- def stage_declaration(cfg, persona, apps, internet, mode, capabilities)
 - def run(cfg, argv, stdin_path, timeout, env, pass_fds, stdin_data)
 - def list_archives(cfg)
 - def _private_dir(cfg, name, parent_fd, create)
