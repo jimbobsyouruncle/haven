@@ -1,0 +1,7 @@
+{
+  "label": "Retirement planner (Owl)",
+  "subject": "Finance",
+  "description": "Roth conversions, Social Security timing, withdrawals and Monte Carlo retirement planning.",
+  "network": "none",
+  "command": ["owlcli", "serve"]
+}

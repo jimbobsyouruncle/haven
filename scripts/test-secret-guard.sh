@@ -245,6 +245,7 @@ BIN="$WORK/bin"
 mkdir -p "$APP/hermes/agent-hooks" "$APP/hermes/managed" "$CFG" "$BIN"
 cp "$GUARD" "$APP/hermes/agent-hooks/secret-guard.py"
 cp "$MCFG" "$MENV" "$APP/hermes/managed/"
+cp -r "$REPO/hermes/capabilities" "$APP/hermes/capabilities"
 
 reset_ctr() {
   local p
@@ -428,6 +429,37 @@ reset_ctr; : > "$CFG/alpha.fail"
 check "(D4) WARN, never PASS, when a profile cannot be read" "WARN Secret guard check incomplete: alpha: config_get_failed" "$(doc)"
 reset_ctr; : > "$WORK/layer.fail"
 check "(D5) WARN, never PASS, when the layer cannot be read" "WARN Secret guard check incomplete: layer_unreadable" "$(doc)"
+
+# --- Capabilities (#602): the expected managed config follows the image's list.
+echo
+echo "== capabilities =="
+CAT="$REPO/hermes/capabilities/catalog.py"
+check "(C1) every catalog entry is valid" "0" "$(python3 -I -B "$CAT" check >/dev/null 2>&1; echo $?)"
+check "(C2) no selection leaves the managed config byte-identical" "0" \
+  "$(python3 -I -B "$CAT" config "$MCFG" | cmp -s - "$MCFG"; echo $?)"
+check "(C3) an unknown id is refused" "1" "$(python3 -I -B "$CAT" config "$MCFG" nope >/dev/null 2>&1; echo $?)"
+mkdir -p "$WORK/catalog/extra"; : > "$WORK/catalog/extra/requirements.txt"
+printf '{"label":"x","subject":"Finance","description":"x","network":"none","command":["x"],"env":{}}' \
+  > "$WORK/catalog/extra/capability.json"
+check "(C4) an unknown field is refused" "1" "$(python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import catalog
+try: catalog.entry("extra", sys.argv[2])
+except catalog.Invalid: sys.exit(1)' "$REPO/hermes/capabilities" "$WORK/catalog"; echo $?)"
+with_capabilities() {  # IDS...: a fixture image built with these selected
+  reset_ctr
+  mkdir -p "$CTR/opt/haven/capabilities"
+  printf '%s\n' "$*" > "$CTR/opt/haven/capabilities/selected"
+  python3 -I -B "$CAT" config "$MCFG" "$@" > "$CTR/etc/hermes/config.yaml"
+}
+with_capabilities finance-calc owl-retirement
+check "(C5) a selected image passes with its combined managed config" "ok -" "$(integ | head -1)"
+printf 'mcp_servers: {}\n' >> "$CTR/etc/hermes/config.yaml"
+check "(C6) an edited combined config is drift" "drift - managed_config_hash" "$(integ | head -1)"
+with_capabilities finance-calc
+cp "$MCFG" "$CTR/etc/hermes/config.yaml"
+check "(C7) a list the config does not match is drift" "drift - managed_config_hash" "$(integ | head -1)"
+reset_ctr
+mkdir -p "$CTR/opt/haven/capabilities"; printf '../x;id\n' > "$CTR/opt/haven/capabilities/selected"
+check "(C8) a list that is not ids is drift" "drift - capabilities_invalid" "$(integ | head -1)"
 
 if [[ -d "$CTR" ]]; then chmod -R u+w "${CTR:?}"; fi
 

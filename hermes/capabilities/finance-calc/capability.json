@@ -1,0 +1,7 @@
+{
+  "label": "Finance calculator",
+  "subject": "Finance",
+  "description": "Federal tax estimate, self-employment tax, payroll, loans and depreciation (tax years 2024 to 2026).",
+  "network": "none",
+  "command": ["finance-calc-mcp"]
+}

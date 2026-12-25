@@ -430,6 +430,18 @@ RUN chmod 0644 /usr/local/lib/haven/hermes-dependency-guard.py /usr/local/lib/ha
  && test "$(stat -c '%u' /usr/local/lib/haven/hermes-dependency-guard.py)" = "0" \
  && test "$(stat -c '%u' /usr/local/lib/haven/hermes-verify-pinned-extras.py)" = "0"
 
+# --- Optional capabilities (ADR-0008, #602) ----------------------------------
+# Reviewed local MCP servers from capabilities/. Empty by default, so an image
+# without a selection gets no extra package and an unchanged managed config.
+# Each selected id gets its own root-owned virtual environment under
+# /opt/haven/capabilities/<id>, installed from a lock file with hashes, and an
+# mcp_servers entry in /etc/hermes/config.yaml. An unknown id fails the build.
+ARG HAVEN_CAPABILITIES=""
+COPY capabilities /usr/local/lib/haven/capabilities
+RUN if [ -n "${HAVEN_CAPABILITIES}" ]; then \
+      /usr/local/bin/python3 -I -B /usr/local/lib/haven/capabilities/catalog.py install "${HAVEN_CAPABILITIES}"; \
+    fi
+
 EXPOSE 8501 8642
 
 USER ${HAVEN_UID}:${HAVEN_GID}

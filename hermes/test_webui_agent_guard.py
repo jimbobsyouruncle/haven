@@ -44,6 +44,7 @@ class _Stubs:
     def __init__(self):
         self.cfg = {}
         self.platform_tools = {"browser", "file", "memory", "terminal"}
+        self.managed = {}
         self.toolset_members = {
             "browser": {"browser_navigate"}, "file": {"read_file"}, "memory": {"memory"},
             "terminal": {"terminal"}, "safe-composite": {"memory", "browser_navigate"},
@@ -77,11 +78,15 @@ class _Stubs:
         tools_config = types.ModuleType("hermes_cli.tools_config")
         tools_config._get_platform_tools = lambda cfg, platform: set(stubs.platform_tools)
         hermes_cli = types.ModuleType("hermes_cli")
+        managed_scope = types.ModuleType("hermes_cli.managed_scope")
+        managed_scope.load_managed_config = lambda: stubs.managed
+        hermes_cli.managed_scope = managed_scope
         toolsets = types.ModuleType("toolsets")
         toolsets.resolve_toolset = lambda name: sorted(stubs.toolset_members.get(name, ()))
         self.modules = {
             "agent": agent, "agent.shell_hooks": shell, "hermes_cli": hermes_cli,
-            "hermes_cli.config": config, "hermes_cli.tools_config": tools_config, "toolsets": toolsets,
+            "hermes_cli.config": config, "hermes_cli.managed_scope": managed_scope,
+            "hermes_cli.tools_config": tools_config, "toolsets": toolsets,
         }
 
 
@@ -133,6 +138,12 @@ class HavenAgentGuardTest(unittest.TestCase):
         self.assertEqual(agent.enabled_toolsets, ["safe-composite"])
 
     def test_explicit_empty_list_stays_empty(self):
+        self.assertEqual(self.Agent(enabled_toolsets=[]).enabled_toolsets, [])
+
+    def test_managed_capability_servers_are_added_within_the_allowed_set(self):
+        self.stubs.managed = {"mcp_servers": {"finance-calc": {}, "blocked": {}}}
+        self.stubs.platform_tools = {"memory", "finance-calc"}
+        self.assertEqual(self.Agent(enabled_toolsets=["memory"]).enabled_toolsets, ["memory", "finance-calc"])
         self.assertEqual(self.Agent(enabled_toolsets=[]).enabled_toolsets, [])
 
     def test_declared_and_consented_guard_registers(self):
