@@ -245,7 +245,7 @@ BIN="$WORK/bin"
 mkdir -p "$APP/hermes/agent-hooks" "$APP/hermes/managed" "$CFG" "$BIN"
 cp "$GUARD" "$APP/hermes/agent-hooks/secret-guard.py"
 cp "$MCFG" "$MENV" "$APP/hermes/managed/"
-cp -r "$REPO/hermes/capabilities" "$APP/hermes/capabilities"
+cp -R "$REPO/hermes/capabilities" "$APP/hermes/capabilities"
 
 reset_ctr() {
   local p

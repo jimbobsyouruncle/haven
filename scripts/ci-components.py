@@ -19,6 +19,7 @@ OUTPUTS = ('full',) + COMPONENTS + SMOKE_OUTPUTS
 SMOKE_IMAGE_INPUTS = re.compile(r"""
     hermes/.+
   | scripts/(?:test-hermes-capabilities\.sh|hermes-capabilities-probe\.py)
+  | scripts/lib/secret-guard-integrity\.sh
   | \.github/workflows/sast-checks\.yml
   | scripts/ci-components\.py
 """, re.X)
