@@ -16,7 +16,8 @@ fi
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 apps_dir="$(cd -- "$script_dir/../persona-apps" && pwd)"
-identity="$("$script_dir/provision-persona.sh" --declaration --check)"
+declaration="$(cat)"
+identity="$("$script_dir/provision-persona.sh" --declaration --check <<< "$declaration")"
 docker_cli=(docker --host unix:///var/run/docker.sock)
 # The one validated mapped-ID offset (ADR-0013, #532). Rendered secret files are
 # owned by uid + base, so the app check needs it (#587).
@@ -53,6 +54,8 @@ gid="${BASH_REMATCH[3]}"
 apps="${BASH_REMATCH[4]}"
 internet="${BASH_REMATCH[6]:-true}"
 data_dir="${BASH_REMATCH[7]}/${persona}_data"
+# The provisioner has validated the whole declaration, this line included.
+capabilities="$(sed -n 's/^PERSONA_CAPABILITIES=//p' <<< "$declaration")"
 network="haven-persona-$persona"
 IFS=, read -r -a services <<< "$apps"
 restart_app=''
@@ -65,11 +68,18 @@ if [[ "$1" == restart ]]; then
 fi
 
 case "$1" in
-  internet-on) printf 'PERSONA_ID=%s\nPERSONA_APPS=%s\nPERSONA_INTERNET=true\n' "$persona" "$apps"; exit ;;
-  internet-off) printf 'PERSONA_ID=%s\nPERSONA_APPS=%s\nPERSONA_INTERNET=false\n' "$persona" "$apps"; exit ;;
-  lan-only) printf 'PERSONA_ID=%s\nPERSONA_APPS=%s\nPERSONA_INTERNET=lan\n' "$persona" "$apps"; exit ;;
-  tailscale-only) printf 'PERSONA_ID=%s\nPERSONA_APPS=%s\nPERSONA_INTERNET=tailscale\n' "$persona" "$apps"; exit ;;
+  internet-on) setting=true ;;
+  internet-off) setting=false ;;
+  lan-only) setting=lan ;;
+  tailscale-only) setting=tailscale ;;
+  *) setting='' ;;
 esac
+if [[ -n "$setting" ]]; then
+  # Rewrite only the network setting; keep the capability selection.
+  printf 'PERSONA_ID=%s\nPERSONA_APPS=%s\nPERSONA_INTERNET=%s\n' "$persona" "$apps" "$setting"
+  if [[ -n "$capabilities" ]]; then printf 'PERSONA_CAPABILITIES=%s\n' "$capabilities"; fi
+  exit
+fi
 
 local_env=(env -i PATH="$PATH")
 # Only enabled apps with a reviewed persona-apps/<app>/route get an ingress
@@ -112,6 +122,8 @@ flock -x "$lock"
 compose=(
   PERSONA_UID="$uid" PERSONA_GID="$gid" PERSONA_DATA_DIR="$data_dir" PERSONA_NETWORK="$network"
   "${route_env[@]}" "${secret_env[@]}"
+  # Read by the Hermes build only.
+  PERSONA_CAPABILITIES="$capabilities"
   # Interpolate only verified persona values. The legacy stack env holds credentials.
   COMPOSE_DISABLE_ENV_FILE=1
   "${docker_cli[@]}" compose

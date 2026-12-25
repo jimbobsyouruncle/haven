@@ -178,6 +178,28 @@ wait "$second"
 declare_persona() {
   printf 'PERSONA_ID=%s\nPERSONA_APPS=%s\n' "$1" "$2" | provision --declaration "${@:3}"
 }
+# #603: capability selection. Unknown, repeated, misplaced and hermes-less
+# selections are refused; a disabled persona keeps its line unchecked.
+capability() { # <apps> <lines after PERSONA_APPS> [flags]
+  printf 'PERSONA_ID=capable\nPERSONA_APPS=%s\n%b' "$1" "$2" | provision --declaration "${@:3}"
+}
+capability hermes 'PERSONA_INTERNET=false\nPERSONA_CAPABILITIES=finance-calc,owl-retirement\n' >/dev/null
+capability hermes 'PERSONA_CAPABILITIES=finance-calc\n' --check >/dev/null
+capability hermes '' --check >/dev/null
+capability '' 'PERSONA_CAPABILITIES=retired-long-ago\n' | grep -qx 'persona=capable disabled'
+for bad in 'PERSONA_CAPABILITIES=retired-long-ago' 'PERSONA_CAPABILITIES=finance-calc,finance-calc' \
+    'PERSONA_CAPABILITIES=' 'PERSONA_CAPABILITIES=finance-calc\nPERSONA_INTERNET=true' \
+    'PERSONA_CAPABILITIES=finance-calc\nPERSONA_CAPABILITIES=owl-retirement'; do
+  if capability hermes "$bad\n" --check > "$scratch/error" 2>&1; then
+    echo "Unexpected success for capability selection: $bad" >&2; exit 1
+  fi
+done
+if capability files 'PERSONA_CAPABILITIES=finance-calc\n' > "$scratch/error" 2>&1; then
+  echo 'Unexpected success for capabilities without hermes.' >&2; exit 1
+fi
+grep -qF 'need the hermes app' "$scratch/error"
+capability hermes 'PERSONA_CAPABILITIES=retired-long-ago\n' --check > "$scratch/error" 2>&1 || true
+grep -qF 'retired-long-ago' "$scratch/error"
 
 [[ "$(declare_persona dormant '')" == 'persona=dormant disabled' ]]
 [[ ! -e "$data/dormant_data" ]]

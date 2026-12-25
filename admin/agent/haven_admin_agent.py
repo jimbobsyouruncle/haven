@@ -106,7 +106,8 @@ FILEBROWSER = "/home/filebrowser/filebrowser"
 DECLARATION = re.compile(
     r"PERSONA_ID=([a-z][a-z0-9-]*)\n"
     r"PERSONA_APPS=((?:[a-z][a-z0-9-]*(?:,[a-z][a-z0-9-]*)*)?)"
-    r"(?:\nPERSONA_INTERNET=(true|false|lan|tailscale))?\n?"
+    r"(?:\nPERSONA_INTERNET=(true|false|lan|tailscale))?"
+    r"(?:\nPERSONA_CAPABILITIES=([a-z][a-z0-9-]*(?:,[a-z][a-z0-9-]*)*))?\n?"
 )
 IDENTITY = re.compile(
     r"persona=([a-z][a-z0-9-]*) uid=([1-9][0-9][0-9]) gid=[1-9][0-9][0-9]"
@@ -634,13 +635,15 @@ def read_declaration(cfg, persona):
     # "internet" stays true only for the Internet setting; "network" names the setting.
     network = {"true": "internet", "false": "off"}.get(word, word)
     return data, stat.S_IMODE(st.st_mode), {"persona": persona, "apps": apps,
-                                            "internet": word == "true", "network": network}
+                                            "internet": word == "true", "network": network,
+                                            "capabilities": [c for c in (match.group(4) or "").split(",") if c]}
 
 
-def stage_declaration(cfg, persona, apps, internet, mode):
+def stage_declaration(cfg, persona, apps, internet, mode, capabilities=()):
     """Write a staged declaration beside the live file. Its name never ends in .env."""
     content = (f"PERSONA_ID={persona}\nPERSONA_APPS={','.join(apps)}\n"
-               f"PERSONA_INTERNET={internet if internet in ('lan', 'tailscale') else 'true' if internet else 'false'}\n").encode()
+               f"PERSONA_INTERNET={internet if internet in ('lan', 'tailscale') else 'true' if internet else 'false'}\n"
+               + (f"PERSONA_CAPABILITIES={','.join(capabilities)}\n" if capabilities else "")).encode()
     fd, path = tempfile.mkstemp(prefix=f".{persona}.", suffix=".stage", dir=cfg.declarations)
     try:
         if os.geteuid() == 0:
@@ -1868,10 +1871,12 @@ class Agent:
                 raise Refused("unavailable", "Persona encryption is not turned on for this host. Finish the host "
                                              "steps on the Encryption page, then create the persona.")
             apps, internet, mode = args["apps"], args["internet"], 0o600
+            capabilities = []
         else:
             if current is None:
                 raise Refused("not_found", "No declaration for that persona.")
             _, mode, parsed = current
+            capabilities = parsed["capabilities"]
             if op == "disable_persona" and not parsed["apps"]:
                 raise Refused("conflict", "That persona is already disabled.")
             if op == "enable_persona" and parsed["apps"]:
@@ -1882,7 +1887,7 @@ class Agent:
                 apps = args["apps"] if op in ("set_apps", "enable_persona") else parsed["apps"]
             internet = args["internet"] if op == "set_internet" else \
                 (parsed["network"] if parsed["network"] in ("lan", "tailscale") else parsed["internet"])
-        stage = stage_declaration(cfg, persona, apps, internet, mode)
+        stage = stage_declaration(cfg, persona, apps, internet, mode, capabilities)
         steps = [
             ("provision", [str(cfg.scripts / "provision-persona.sh"), "--declaration"], True),
             ("reconcile", [str(cfg.scripts / "persona-hermes.sh"), "reconcile"], True),
