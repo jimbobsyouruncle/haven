@@ -3539,6 +3539,18 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertIn("did not accept", body)
         self.assertNotIn("PASTED", body)
+        # RunPod (#572): its own shape, and never plain success: Open WebUI may keep a saved key.
+        self.agent.replies["secret_set"] = {"ok": True, "result": {"stored": True}}
+        self.agent.requests.clear()
+        runpod = "rpa_PASTEDCANARY0123456789ABCDEFGHIJKL"
+        for wrong in (self.PASTED, "ghp_" + "a1" * 20, "rpa_short"):
+            self.assertEqual(self.post("/secret-set", [("secret", "runpod-api"), ("value", wrong), ("again", wrong)])[0], 400)
+        self.assertEqual(self.writes(), [])
+        status, _, body = self.post("/secret-set", [("secret", "runpod-api"), ("value", runpod), ("again", runpod)])
+        self.assertEqual(status, 200)
+        self.assertIn("still uses the key saved there", body)
+        self.assertNotIn("PASTED", body)
+        self.assertEqual([(r["secret"], r["value"]) for r in self.writes()], [("runpod-api", runpod)])
         # Policy: blank fields are left out, bounds are enforced here and again by the agent, auto is on/off only.
         self.agent.requests.clear()
         status, _, body = self.post("/secret-policy", [("persona", "alpha"), ("interval_days", "30"), ("hour", ""), ("limit", "25"), ("auto", "off")])
@@ -3579,7 +3591,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("Create the persona&#x27;s key", body)
         # No script, form or link posts the value anywhere but /secret-set.
         _, _, page = self.get("/secrets")
-        self.assertEqual(re.findall(r'<form[^>]*action="([^"]+)"[^>]*>(?:(?!</form>).)*name="value"', page, re.S), ["/secret-set"])
+        self.assertEqual(re.findall(r'<form[^>]*action="([^"]+)"[^>]*>(?:(?!</form>).)*name="value"', page, re.S), ["/secret-set", "/secret-set"])
         self.assertEqual(page.count("<script"), 1)   # only the console's own script file
 
 
