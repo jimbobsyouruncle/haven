@@ -110,6 +110,8 @@ FORMS = {
 SECRET_PATHS = ("/secret-set", "/secret-rotate", "/secret-policy", "/key-reminder", "/key-reminder-remove")
 OPENROUTER_KEY = re.compile(r"sk-or-[A-Za-z0-9_-]{16,200}")
 MANAGEMENT_SECRET = "openrouter-management"
+RUNPOD_SECRET = "runpod-api"
+RUNPOD_KEY = re.compile(r"(?!sk-|github_pat_|gh[pousr]_)[A-Za-z0-9_-]{32,200}")
 REMINDER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 REMINDER_USE = re.compile(r"[A-Za-z0-9 .,()/-]{1,80}")
 REMINDER_DATE = re.compile(r"20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])")
@@ -486,11 +488,13 @@ def build_request(path, fields, catalog, current=None):
         typed = one(fields, "value")
         if typed != one(fields, "again"):
             raise FormError("The two entries do not match.")
-        if not OPENROUTER_KEY.fullmatch(typed):
-            raise FormError("That is not an OpenRouter key.")
-        if one(fields, "secret") != MANAGEMENT_SECRET:
+        name = one(fields, "secret")
+        if name not in (MANAGEMENT_SECRET, RUNPOD_SECRET):
             raise FormError("Unknown secret.")
-        request["secret"], request["value"] = MANAGEMENT_SECRET, typed
+        pattern, label = (RUNPOD_KEY, "a RunPod") if name == RUNPOD_SECRET else (OPENROUTER_KEY, "an OpenRouter")
+        if not pattern.fullmatch(typed):
+            raise FormError(f"That is not {label} key.")
+        request["secret"], request["value"] = name, typed
     if "mode" in allowed:
         mode = one(fields, "mode")
         if mode not in ("rotate", "create"):
@@ -2022,6 +2026,10 @@ def _hermes_owns(name, item):
     return name == MANAGEMENT_SECRET or bool(PERSONA_KEY_NAME.fullmatch(name))
 
 
+def _runpod_owns(name, item):
+    return name == RUNPOD_SECRET
+
+
 def _tracked_owns(name, item):
     # A reminder is the only kind of key with an owner-given date and no Haven-held value.
     return isinstance(item, dict) and item.get("date") is not None
@@ -2161,6 +2169,29 @@ def render_hermes_section(result, csrf):
             'until the new one is tested and in use. No value is ever shown here.</p>' + manage)
 
 
+# #572: Haven cannot read Open WebUI's saved settings, so it never reports plain success.
+RUNPOD_NOTICE = ("The key was tested and installed, and Open WebUI was restarted. Check one more thing: if the RunPod "
+                 "function's settings (valves) were ever saved, Open WebUI still uses the key saved there. Clear "
+                 "RUNPOD_API_KEY in those settings, send one message, then delete the old key at RunPod.")
+
+
+def render_runpod_section(result, csrf):
+    stored = any(isinstance(i, dict) and i.get("name") == RUNPOD_SECRET for i in result.get("secrets") or [])
+    return (f'<form method="post" action="/secret-set" class="panel" autocomplete="off">{hidden("csrf", csrf)}'
+            f'{hidden("secret", RUNPOD_SECRET)}'
+            f'<p><strong>RunPod API key</strong> {badge("installed here" if stored else "not installed here", "ok" if stored else "muted")}</p>'
+            '<label for="rk">Paste a RunPod key</label>'
+            '<input id="rk" name="value" type="password" required maxlength="200" autocomplete="new-password" '
+            'autocapitalize="none" spellcheck="false">'
+            '<label for="rk2">Paste it again</label>'
+            '<input id="rk2" name="again" type="password" required maxlength="200" autocomplete="new-password" '
+            'autocapitalize="none" spellcheck="false">'
+            '<p class="hint">It is tested against your pod, written to the stack env file, and Open WebUI is restarted. '
+            'If Open WebUI does not come back, the old key is put back. This console cannot show it again.</p>'
+            f'<p class="hint">{e(RUNPOD_NOTICE.split(": ", 1)[1])}</p>'
+            '<button type="submit">Test and install</button></form>')
+
+
 def render_tracked_section(result, csrf):
     """Tracked keys: a name, a use and a date only. Haven holds no value."""
     reminder = (f'<form method="post" action="/key-reminder" class="panel" autocomplete="off">{hidden("csrf", csrf)}'
@@ -2199,6 +2230,10 @@ SECTIONS = (
      "help": "The OpenRouter keys behind each persona's Hermes.",
      "used": "Each persona's Hermes env file (OPENROUTER_API_KEY).",
      "rotation": "Rotating a persona key makes a new one, tests it, and restarts only that persona's Hermes."},
+    {"id": "runpod", "title": "Pasted keys (RunPod)", "owns": _runpod_owns, "always": True, "render": render_runpod_section,
+     "help": "A key you make at the provider and paste here. Haven tests and installs it.",
+     "used": "Open WebUI's RunPod function (RUNPOD_API_KEY in the stack env file).",
+     "rotation": "Haven cannot make RunPod keys. Make a new one, paste it, then delete the old one."},
     {"id": "tracked", "title": "Tracked keys", "owns": _tracked_owns, "always": True, "render": render_tracked_section,
      "help": "Keys Haven does not hold: only a name, a use and a renew-by date.",
      "used": "Wherever you use them; Haven shows when to renew.",
@@ -3003,7 +3038,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path in SECRET_PATHS and path != "/secret-rotate":
                 if not isinstance(result, dict) or not (result.get("stored") is True or result.get("done") is True):
                     return self.secrets_page(error="The admin agent sent an invalid response.", status=502)
-                notice = {"/secret-set": "The management key was tested and stored. It cannot be shown again.",
+                stored = (RUNPOD_NOTICE if request.get("secret") == RUNPOD_SECRET else
+                          "The management key was tested and stored. It cannot be shown again.")
+                notice = {"/secret-set": stored,
                           "/secret-policy": "The schedule was saved. A new limit applies at the next rotation.",
                           "/key-reminder": "The reminder was saved.",
                           "/key-reminder-remove": "The reminder was removed."}[path]

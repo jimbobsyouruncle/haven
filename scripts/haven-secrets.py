@@ -7,6 +7,10 @@ Commands (run as root; every mutating one takes the persona apply lock):
                   The value is read from a hidden prompt on the terminal, from
                   --fd N, or from standard input when that is not a terminal.
                   Never from an argument.
+  set-runpod      Test a pasted RunPod API key, write it as RUNPOD_API_KEY in the
+                  stack env file and recreate Open WebUI, the one service that uses
+                  it. If Open WebUI does not come back, the old value is put back.
+                  The value is read as for set-management.
   create PERSONA [--limit USD] [--take-over]
                   Create the persona's own OpenRouter key with a monthly limit and
                   install it as OPENROUTER_API_KEY in the persona's Hermes env file.
@@ -113,11 +117,16 @@ REMINDER_DATE = re.compile(r'(20[2-9][0-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[
 KEY_SHAPED = re.compile(r'(?i)\b(sk-|github_pat_|gh[pousr]_|xox[a-z]-|tskey-|akia|bearer|-----begin)|'
                         r'(?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{20,}')
 MIN_INTERVAL, MAX_INTERVAL = 7, 365
-SECRET_NAME = re.compile(r'openrouter-(management|persona-[a-z][a-z0-9-]{0,25})')
+SECRET_NAME = re.compile(r'openrouter-(management|persona-[a-z][a-z0-9-]{0,25})|runpod-api')
 PERSONA_NAME = re.compile(r'[a-z][a-z0-9-]{0,25}')
 RESERVED = {'backup', 'deploy', 'hermes', 'ollama', 'webui'}
 KEY_VALUE = re.compile(r'sk-or-[A-Za-z0-9_-]{16,200}')
 IDENT = re.compile(r'[A-Za-z0-9]{8,128}')
+RUNPOD_SECRET = 'runpod-api'
+RUNPOD_VARIABLE = 'RUNPOD_API_KEY'
+# Another provider's key is refused by its prefix, so it is never sent to RunPod.
+RUNPOD_VALUE = re.compile(r'(?!sk-|github_pat_|gh[pousr]_)[A-Za-z0-9_-]{32,200}')
+POD_ID = re.compile(r'[a-z0-9]{8,64}')
 
 DEFAULT_LIMIT = 10          # USD a month, for a persona's key
 MIN_LIMIT, MAX_LIMIT = 1, 500
@@ -525,11 +534,78 @@ class EnvFile:
             os.close(dfd)
 
 
+# --- Stack env file (#572) ---------------------------------------------------------
+
+class StackEnv(EnvFile):
+    """RUNPOD_API_KEY in the root-owned stack env file. Every other line is kept."""
+
+    def __init__(self, path, owner=None):
+        self.variable = RUNPOD_VARIABLE
+        self.line = re.compile(rb'(?:export[ \t]+)?' + RUNPOD_VARIABLE.encode() + rb'[ \t]*=')
+        self.path = path
+        self.owner = ROOT_UID if owner is None else owner
+
+    def _load(self):
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError:
+            raise Refusal('The stack env file is missing or not a plain file.') from None
+        with os.fdopen(fd, 'rb') as handle:
+            info = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != self.owner
+                    or info.st_mode & 0o022 or info.st_size > MAX_ENV):
+                raise Refusal('The stack env file must be a root-owned regular file that only root can write.')
+            return handle.read(MAX_ENV + 1), info
+
+    def read_value(self):
+        value = self._find(self._load()[0])[2]
+        SCRUB.add(value)
+        return value or None
+
+    def replace(self, value, expect):
+        """Set the variable (None removes it) if it still holds expect. Atomic, same mode and owner."""
+        data, info = self._load()
+        lines, index, current = self._find(data)
+        if (current or None) != expect:
+            raise ExternalChange()
+        if value is None:
+            if index is not None:
+                del lines[index]
+        else:
+            new = self.variable.encode() + b'=' + value.encode('ascii')
+            if index is not None:
+                lines[index] = new
+            elif lines and lines[-1] == b'':
+                lines[-1:] = [new, b'']
+            else:
+                lines += [new, b'']
+        tmp = f'{self.path}.haven-{os.getpid()}-{os.urandom(4).hex()}.tmp'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            with os.fdopen(fd, 'wb') as handle:
+                os.fchown(handle.fileno(), info.st_uid, info.st_gid)
+                os.fchmod(handle.fileno(), stat.S_IMODE(info.st_mode))
+                handle.write(b'\n'.join(lines))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.rename(tmp, self.path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+    def pod_id(self):
+        found = re.findall(rb'(?m)^RUNPOD_POD_ID=["\']?([^"\'\r\n]*)', self._load()[0])
+        value = found[-1].decode('ascii', 'replace') if found else ''
+        return value if POD_ID.fullmatch(value) else None
+
+
 # --- Host (launcher, firewall identity) -----------------------------------------------
 
 LAUNCHER = os.path.join(HERE, 'persona-hermes.sh')
 PROVISION = os.path.join(HERE, 'provision-persona.sh')
 USERNS_LIB = os.path.join(HERE, 'lib', 'userns-base.sh')
+HAVEN_ENV_LIB = os.path.join(HERE, 'lib', 'haven-env.sh')
 DOCKER = ['docker', '--host', 'unix:///var/run/docker.sock']
 IDENTITY = re.compile(r'persona=([a-z][a-z0-9-]*) uid=([1-9][0-9][0-9]) gid=([1-9][0-9][0-9])'
                       r'(?: apps=[a-z][a-z0-9,-]*)?(?: internet=(?:true|false|lan|tailscale))? data_dir=(/.+)')
@@ -553,6 +629,25 @@ class Host:
         except (OSError, subprocess.TimeoutExpired):
             raise Failed('A host command could not run.') from None
         return result
+
+    def stack_env(self):
+        result = self.run(['bash', '-c', 'source "$1" >/dev/null && printf %s "$HAVEN_STACK_ENV_FILE"', '_', HAVEN_ENV_LIB])
+        path = result.stdout.decode('utf-8', 'replace')
+        if result.returncode != 0 or not path.startswith('/'):
+            raise Refusal('The stack env file could not be found.')
+        return StackEnv(path)
+
+    def restart_webui(self):
+        """Recreate only Open WebUI, so it reads the stack env file again, and check it stays up."""
+        script = ('set -euo pipefail; source "$1" >/dev/null; docker compose -p haven --env-file "$HAVEN_STACK_ENV_FILE" '
+                  '--project-directory "$HAVEN_APP_DIR" -f "$HAVEN_APP_DIR/docker-compose.yml" up -d --no-deps open-webui')
+        if self.run(['bash', '-c', script, '_', HAVEN_ENV_LIB], timeout=600).returncode != 0:
+            raise Failed('Open WebUI could not be recreated.')
+        time.sleep(self.settle)
+        state = self.run(DOCKER + ['inspect', '--format', '{{.State.Running}} {{.State.Restarting}}', 'open-webui'],
+                         timeout=60)
+        if state.stdout.decode('ascii', 'replace').split() != ['true', 'false']:
+            raise Failed('Open WebUI did not stay up.')
 
     def identity(self, persona):
         result = self.run(['bash', PROVISION, persona, '--check'])
@@ -729,7 +824,57 @@ class OpenRouter:
         return found
 
 
+class RunPod:
+    """One read-only query against the one fixed host, the same one doctor.sh makes."""
+
+    URL = 'https://api.runpod.io/graphql'
+
+    def __init__(self):
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect(),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+
+    def test_key(self, value, pod):
+        query = 'query { pod(input: {podId: "%s"}) { id } }' % pod
+        request = urllib.request.Request(
+            self.URL, data=json.dumps({'query': query}).encode('utf-8'), method='POST',
+            headers={'Authorization': 'Bearer ' + value, 'Content-Type': 'application/json',
+                     'User-Agent': 'haven-secrets'})
+        try:
+            with self.opener.open(request, timeout=20) as response:
+                answer = json.loads(response.read(1024 * 1024))
+        except urllib.error.HTTPError as exc:
+            raise ProviderError(f'RunPod answered HTTP {exc.code}.') from None
+        except (urllib.error.URLError, OSError, ValueError):
+            raise ProviderError('RunPod could not be reached or sent an unreadable answer.') from None
+        data = answer.get('data') if isinstance(answer, dict) else None
+        if not isinstance(data, dict) or not isinstance(data.get('pod'), dict):
+            raise ProviderError('RunPod did not accept the key for the configured pod.')
+
+
 PROVIDERS = {'openrouter': OpenRouter}
+
+
+def set_runpod(manager, value, provider):
+    """Test, write, recreate Open WebUI; put the old value back if it does not come back. Under the lock."""
+    env = manager.host.stack_env()
+    pod = env.pod_id()
+    if not pod:
+        raise Refusal('RUNPOD_POD_ID is not set in the stack env file, so the key cannot be tested.')
+    try:
+        provider.test_key(value, pod)
+    except ProviderError as exc:
+        raise Failed(f'The key was not accepted; nothing was changed. {exc}') from None
+    old = env.read_value()
+    env.replace(value, expect=old)
+    try:
+        manager.host.restart_webui()
+    except Failed as exc:
+        env.replace(old, expect=value)
+        with contextlib.suppress(Failed):
+            manager.host.restart_webui()
+        raise Failed(f'{exc} The old key was put back.') from None
+    manager.store.put('secret', RUNPOD_SECRET, {'value': value, 'stored': int(manager.clock())})
 
 
 # --- Rotation --------------------------------------------------------------------------------
@@ -996,6 +1141,11 @@ class Manager:
         rows = []
         for name in self.store.names('secret'):
             data = self.store.get('secret', name)
+            if name == RUNPOD_SECRET:
+                rows.append({'name': name, 'kind': 'pasted', 'provider': 'runpod', 'persona': None, 'state': 'stored',
+                             'stored': data.get('stored') if isinstance(data.get('stored'), int) else None,
+                             'result': None, 'pending': False, 'expiry': None, 'expires': None})
+                continue
             managed = name.startswith('openrouter-persona-')
             interval = data.get('interval_days', INTERVAL_DAYS)
             auto = data.get('auto', True) is not False
@@ -1024,7 +1174,7 @@ class Manager:
     def look_up_expiry(self, name):
         """Record a held key's own expiry. A failed lookup keeps the old date and says so. Returns a fixed word."""
         entry = self.store.get('secret', name)
-        if not entry or not isinstance(entry.get('value'), str):
+        if not name.startswith('openrouter-') or not entry or not isinstance(entry.get('value'), str):
             return 'skipped'
         unreachable = False
         try:
@@ -1049,7 +1199,8 @@ class Manager:
         """Look up every held OpenRouter key's expiry, the management key first. Stops when OpenRouter is unreachable."""
         pending = self.store.names('pending')
         for name in sorted(self.store.names('secret'), key=lambda n: (n != MANAGEMENT['openrouter'], n)):
-            if not SECRET_NAME.fullmatch(name) or name in pending:
+            # Only OpenRouter's own keys are ever sent to OpenRouter.
+            if not SECRET_NAME.fullmatch(name) or not name.startswith('openrouter-') or name in pending:
                 continue
             entry = self.store.get('secret', name) or {}
             if entry.get('state', 'stored') not in ('active', 'stored'):
@@ -1109,9 +1260,12 @@ class Manager:
             elif days <= 30:
                 found.append(('warn', f'{name}: {what} expires {date}'))
 
-        management = None
+        management, pasted = None, []
         for row in data['secrets']:
             name = row['name']
+            if row['kind'] == 'pasted':
+                pasted.append(name)
+                continue
             if row['persona'] is None:
                 management = row
                 continue
@@ -1136,6 +1290,9 @@ class Manager:
                 found.append(('warn', f'{name}: no expiry or replace-by date is recorded'))
             if management['expiry'] == 'failed':
                 found.append(('warn', f'{name}: the expiry date lookup failed'))
+        for name in pasted:
+            if name not in reminders:
+                found.append(('warn', f'{name}: no replace-by date is recorded'))
         for name, reminder in sorted(reminders.items()):
             date_row(name, reminder['date'], 'the key')
         if not found and data['secrets']:
@@ -1189,7 +1346,7 @@ class Manager:
 
 # --- Input, locks, commands ----------------------------------------------------------------------
 
-def read_value(fd=None, stdin=None):
+def read_value(fd=None, stdin=None, pattern=KEY_VALUE, what='OpenRouter management key'):
     """Read a value from fd N, standard input (if not a terminal) or a hidden prompt."""
     if fd is not None:
         chunks = []
@@ -1199,15 +1356,15 @@ def read_value(fd=None, stdin=None):
     else:
         stream = stdin or sys.stdin
         if stream.isatty():
-            raw = getpass.getpass('OpenRouter management key (hidden): ').encode('utf-8', 'replace')
+            raw = getpass.getpass(f'{what} (hidden): ').encode('utf-8', 'replace')
         else:
             raw = stream.buffer.read(4097)
     if len(raw) > 4096:
         raise Refusal('The value is too long.')
     text = raw.decode('ascii', 'replace').rstrip('\r\n')
     SCRUB.add(text)
-    if not KEY_VALUE.fullmatch(text):
-        raise Refusal('The value is not an OpenRouter key.')
+    if not pattern.fullmatch(text):
+        raise Refusal(f'The value is not in the form of the {what}.')
     return text
 
 
@@ -1280,14 +1437,14 @@ def parse(argv):
         i += 1
     shapes = {'set-management': 1, 'create': 1, 'rotate': 1, 'disable': 1, 'enable': 1, 'delete': 1,
               'recover': (0, 1), 'list': 0, 'refresh-expiry': 0, 'policy': 1, 'reminder-set': 3, 'reminder-remove': 1,
-              'rotate-due': 0, 'health': 0}
+              'rotate-due': 0, 'health': 0, 'set-runpod': 0}
     if command not in shapes:
         raise Refusal('Unknown command.')
     allowed = shapes[command] if isinstance(shapes[command], tuple) else (shapes[command],)
     if len(positional) not in allowed:
         raise Refusal('Wrong number of arguments.')
-    if options['fd'] is not None and command != 'set-management':
-        raise Refusal('--fd applies to set-management only.')
+    if options['fd'] is not None and command not in ('set-management', 'set-runpod'):
+        raise Refusal('--fd applies to set-management and set-runpod only.')
     if options['limit'] != DEFAULT_LIMIT and command not in ('create', 'policy'):
         raise Refusal('--limit applies to create and policy only.')
     if (options['json'] and command != 'list') or (options['policy'].keys() - {'limit'} and command != 'policy'):
@@ -1344,10 +1501,17 @@ def rotate_due(manager_factory):
     return FAILED if failed else BUSY if busy else OK
 
 
-def run_command(argv, manager_factory=make_manager, stdin=None):
+def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=RunPod):
     command, positional, options = parse(argv)
     if os.geteuid() != 0 and not TEST_MODE:
         raise Refusal('Run as root.')
+    if command == 'set-runpod':
+        value = read_value(options['fd'], stdin, RUNPOD_VALUE, 'RunPod API key')
+        with apply_lock():
+            set_runpod(manager_factory(), value, runpod_factory())
+        say('The RunPod key was tested, installed and Open WebUI restarted. Open WebUI may still use a key saved in '
+            'the RunPod function settings: clear RUNPOD_API_KEY there. Then delete the old key at RunPod.')
+        return OK
     if command == 'rotate-due':
         return rotate_due(manager_factory)
     if command == 'health':
