@@ -70,6 +70,9 @@ JOB_ID = re.compile(r"[0-9a-f]{32}")
 # text that crosses the socket, and a pasted value is passed to the tool on standard input only.
 OPENROUTER_KEY = re.compile(r"sk-or-[A-Za-z0-9_-]{16,200}")
 MANAGEMENT_SECRET = "openrouter-management"
+RUNPOD_SECRET = "runpod-api"
+# Another provider's key is refused by its prefix, so it is never sent to RunPod. The tool checks again.
+RUNPOD_KEY = re.compile(r"(?!sk-|github_pat_|gh[pousr]_)[A-Za-z0-9_-]{32,200}")
 REMINDER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 REMINDER_USE = re.compile(r"[A-Za-z0-9 .,()/-]{1,80}")
 REMINDER_DATE = re.compile(r"(20[2-9][0-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])")
@@ -77,13 +80,15 @@ REMINDER_DATE = re.compile(r"(20[2-9][0-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[
 KEY_SHAPED = re.compile(r"(?i)\b(sk-|github_pat_|gh[pousr]_|xox[a-z]-|tskey-|akia|bearer|-----begin)|"
                         r"(?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{20,}")
 SECRETS_TIMEOUT = 120
+RUNPOD_TIMEOUT = 280  # recreates Open WebUI, twice if it puts the old key back; under the console's 300 s wait
 KEY_STEPS = {"key_create": "create", "key_disable": "disable", "key_enable": "enable", "key_delete": "delete"}
 # A key step that fails never fails the persona change (ADR-0014): the job is reported as completed.
 SOFT_STEPS = frozenset(KEY_STEPS)
 LOCK_STEPS = SOFT_STEPS | {"rotate", "create"}
 STALE_SECONDS = 3 * 86400
 OVERDUE_GRACE = 2 * 86400  # a due key waits for its quiet hour (#572)
-RENEW_LINKS = {MANAGEMENT_SECRET: "https://openrouter.ai/settings/management-keys"}
+RENEW_LINKS = {MANAGEMENT_SECRET: "https://openrouter.ai/settings/management-keys",
+               RUNPOD_SECRET: "https://console.runpod.io/user/settings"}
 INT_FIELDS = {"interval_days": (7, 365), "hour": (0, 23), "limit": (1, 500)}
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 # Archive directory names, as persona-archive.sh creates them (#445): <persona>-<UTC time>.
@@ -388,14 +393,14 @@ def make_validators(cfg):
         return archive(value)
 
     def secret(value):
-        if value != MANAGEMENT_SECRET:
+        if value not in (MANAGEMENT_SECRET, RUNPOD_SECRET):
             raise Refused("invalid_field", "Unknown secret.")
         return value
 
     def secret_value(value):
         # Never echoes the value. A pasted value is checked for shape here and again by the tool.
-        if not isinstance(value, str) or not OPENROUTER_KEY.fullmatch(value):
-            raise Refused("invalid_field", "That is not an OpenRouter key.")
+        if not isinstance(value, str) or not (OPENROUTER_KEY.fullmatch(value) or RUNPOD_KEY.fullmatch(value)):
+            raise Refused("invalid_field", "That is not a key this form accepts.")
         return value
 
     def mode(value):
@@ -591,6 +596,8 @@ def parse_request(cfg, raw):
         raise Refused("invalid_field", "A typed name does not match its persona.")
     if "confirm_archives" in args and args["confirm_archives"] != args["archives"]:
         raise Refused("invalid_field", "A typed name does not match its archive.")
+    if op == "secret_set" and not (RUNPOD_KEY if args["secret"] == RUNPOD_SECRET else OPENROUTER_KEY).fullmatch(args["value"]):
+        raise Refused("invalid_field", "That is not a key this form accepts.")
     return op, kind, args, client
 
 
@@ -1451,6 +1458,10 @@ def read_secrets(cfg, now=None):
     secrets_out, renew = [], []
     managed = set()
     for item in data["secrets"][:200]:
+        if isinstance(item, dict) and item.get("kind") == "pasted":
+            secrets_out.append({"name": RUNPOD_SECRET, "kind": "pasted", "provider": "RunPod", "persona": None,
+                                "use": "Open WebUI (RUNPOD_API_KEY)", "state": "stored"})
+            continue
         if not isinstance(item, dict) or item.get("kind") not in ("management", "persona"):
             continue
         persona = item.get("persona")
@@ -1484,6 +1495,9 @@ def read_secrets(cfg, now=None):
             state = "ok"
         renew.append({"name": MANAGEMENT_SECRET, "use": "OpenRouter management key", "date": date, "state": state,
                       "days": days, "stale": stale, "reason": None, "note": note, "link": RENEW_LINKS[MANAGEMENT_SECRET]})
+    if any(r["kind"] == "pasted" for r in secrets_out) and RUNPOD_SECRET not in dates:
+        renew.append({"name": RUNPOD_SECRET, "use": "RunPod API key", "date": None, "state": "no_date", "days": None,
+                      "stale": False, "reason": None, "link": RENEW_LINKS[RUNPOD_SECRET]})
     for item in tracked:
         if item["name"] in dates:
             state, days = renew_state(item["date"], now)
@@ -1630,6 +1644,15 @@ class Agent:
         """Run the fixed tool command for a settings change or a pasted value. Returns no value, ever."""
         cfg = self.cfg
         if op == "secret_set":
+            runpod = args["secret"] == RUNPOD_SECRET
+            if runpod:
+                rc, _ = run(cfg, tool_argv(cfg, "set-runpod"), timeout=RUNPOD_TIMEOUT,
+                            stdin_data=args["value"].encode("ascii") + b"\n")
+                if rc == 0:
+                    return {"stored": True}
+                raise Refused("busy" if rc == 75 else "failed",
+                              "A persona change is running. Try again." if rc == 75 else
+                              "The RunPod key was not installed. The previous key is unchanged.")
             # The value travels on a pipe to the tool. It is not in argv, the environment, a file or a job.
             rc, _ = run(cfg, tool_argv(cfg, "set-management", "openrouter"), timeout=SECRETS_TIMEOUT,
                         stdin_data=args["value"].encode("ascii") + b"\n")

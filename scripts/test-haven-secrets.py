@@ -1358,6 +1358,79 @@ class Timer(RotationBase):
         self.assertIn('trying again', err.getvalue())
 
 
+class RunPodKey(RotationBase):
+    """set-runpod (#572): a fake RunPod, a scratch stack env file and no Docker."""
+
+    NEW = 'rpa_NEWCANARY0123456789ABCDEFGHIJKLMNOP'
+    OLD = 'rpa_OLDCANARY0123456789ABCDEFGHIJKLMNOP'
+
+    def setUp(self):
+        super().setUp()
+        self.path = os.path.join(self.tree.base, 'stack.env')
+        with open(self.path, 'w') as handle:
+            handle.write(f'A=1\nRUNPOD_POD_ID=abcd1234efgh\nRUNPOD_API_KEY={self.OLD}\nB=2\n')
+        os.chmod(self.path, 0o600)
+        self.restarts, self.down, self.refuse, self.tested = [], 0, False, []
+        test = self
+
+        def restart_webui():
+            test.restarts.append(env_value(test.path, 'RUNPOD_API_KEY'))
+            if len(test.restarts) <= test.down:
+                raise hs.Failed('Open WebUI did not stay up.')
+
+        class Fake:
+            def test_key(self, value, pod):
+                test.tested.append((value, pod))
+                if test.refuse:
+                    raise hs.ProviderError('RunPod answered HTTP 401.')
+
+        self.tree.host.stack_env = lambda: hs.StackEnv(self.path, owner=UID)
+        self.tree.host.restart_webui = restart_webui
+        self.provider = Fake
+
+    def install(self, value=None):
+        with captured() as (out, err):
+            try:
+                hs.set_runpod(self.tree.manager(), value or self.NEW, self.provider())
+                failure = None
+            except (hs.Refusal, hs.Failed) as exc:
+                failure = str(exc)
+        self.assertNotIn('CANARY', out.getvalue() + err.getvalue() + str(failure))
+        return failure
+
+    def test_a_tested_key_replaces_only_its_line_and_restarts_open_webui(self):
+        self.assertIsNone(self.install())
+        self.assertEqual(open(self.path).read(),
+                         f'A=1\nRUNPOD_POD_ID=abcd1234efgh\nRUNPOD_API_KEY={self.NEW}\nB=2\n')
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        self.assertEqual((self.tested, self.restarts), ([(self.NEW, 'abcd1234efgh')], [self.NEW]))
+        rows = self.tree.manager().listing()['secrets']
+        self.assertIn(('runpod-api', 'pasted'), [(r['name'], r['kind']) for r in rows])
+        self.assertIn(('warn', 'runpod-api: no replace-by date is recorded'), self.tree.manager().health())
+
+    def test_a_refused_key_changes_nothing_and_a_dead_webui_gets_the_old_key_back(self):
+        before = open(self.path).read()
+        self.refuse = True
+        self.assertIn('nothing was changed', self.install())
+        self.refuse, self.down = False, 1
+        self.assertIn('old key was put back', self.install())
+        self.assertEqual(open(self.path).read(), before)
+        self.assertEqual(self.restarts, [self.NEW, self.OLD])
+
+    def test_the_runpod_key_is_never_sent_to_openrouter(self):
+        self.assertIsNone(self.install())
+        self.tree.manager().refresh_expiry()
+        self.assertEqual(self.tree.manager().look_up_expiry('runpod-api'), 'skipped')
+        self.assertNotIn(self.NEW, self.tree.provider.expiry_calls)
+
+    def test_other_providers_keys_and_unsafe_files_are_refused(self):
+        for value in (MANAGEMENT, 'github_pat_' + 'a1' * 30, 'ghp_' + 'a1' * 20, 'short'):
+            self.assertIsNone(hs.RUNPOD_VALUE.fullmatch(value), value[:6])
+        os.chmod(self.path, GROUP_WRITABLE_FILE)
+        self.assertIn('only root can write', self.install())
+        self.assertEqual(self.restarts, [])
+
+
 class _Response(io.BytesIO):
     def __enter__(self):
         return self
