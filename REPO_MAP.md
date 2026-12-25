@@ -185,6 +185,22 @@
 ## hermes/agent-hooks
 
 - hermes/agent-hooks/secret-guard.py - pre_tool_call guard: treat the model as adversarial.
+## hermes/capabilities
+
+- hermes/capabilities/README.md - Hermes capabilities
+- hermes/capabilities/catalog.py - The reviewed capability catalog (ADR-0008, #602). Standard library only.
+## hermes/capabilities/finance-calc
+
+- hermes/capabilities/finance-calc/capability.json
+- hermes/capabilities/finance-calc/requirements.in
+- hermes/capabilities/finance-calc/requirements.txt
+## hermes/capabilities/owl-retirement
+
+- hermes/capabilities/owl-retirement/build-requirements.in
+- hermes/capabilities/owl-retirement/build-requirements.txt
+- hermes/capabilities/owl-retirement/capability.json
+- hermes/capabilities/owl-retirement/requirements.in
+- hermes/capabilities/owl-retirement/requirements.txt
 ## hermes/managed
 
 - hermes/managed/config.yaml - Haven managed Hermes layer (ADR-0010 option B, issue #365).
@@ -258,6 +274,7 @@
 - scripts/deploy-trigger.sh
 - scripts/generate-agent-context.py - Generate Haven's architectural maps with the pinned shared generator.
 - scripts/haven-secrets.py - Root-only secret store and OpenRouter key rotation for personas (ADR-0014, #570).
+- scripts/hermes-capabilities-probe.py - Runs inside a Hermes image built with both Finance capabilities (#602).
 - scripts/no-masked-literals-baseline.txt
 - scripts/persona-app-check.py - Check enabled persona app definitions against Haven's persona boundary.
 - scripts/persona-archive.sh - Archive a disabled persona as root (ADR-0009 archive_persona, issue #402).
@@ -321,6 +338,7 @@
 - scripts/test-git-reason.sh - FILE: scripts/test-git-reason.sh
 - scripts/test-haven-env.sh - FILE: scripts/test-haven-env.sh
 - scripts/test-haven-secrets.py - Offline tests for scripts/haven-secrets.py (ADR-0014, #570).
+- scripts/test-hermes-capabilities.sh - CI only, on the disposable ARM64 runner, after the Hermes smoke build (#602).
 - scripts/test-install-auth-env-leak.sh - FILE: scripts/test-install-auth-env-leak.sh
 - scripts/test-install-health.sh - FILE: scripts/test-install-health.sh
 - scripts/test-install-tailscale-migration.sh - FILE: scripts/test-install-tailscale-migration.sh

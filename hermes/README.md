@@ -13,8 +13,9 @@ The single shared `hermes-agent` service is retired
 |---|---|
 | `Dockerfile` | Builds the image: a pinned Hermes Agent install plus the Hermes WebUI |
 | `patches/0001-kanban-prompt-body-chars.patch` | The one local patch the build applies to the pinned Hermes checkout |
-| `patches/webui/0001-haven-agent-guard.patch` | The local patch the build applies to the pinned WebUI checkout: every WebUI-built agent registers the declared `pre_tool_call` hooks for its profile (and refuses to start if one is not registered) and is capped to the effective `platform_toolsets.cli` (#401) |
+| `patches/webui/0001-haven-agent-guard.patch` | The local patch the build applies to the pinned WebUI checkout: every WebUI-built agent registers the declared `pre_tool_call` hooks for its profile (and refuses to start if one is not registered) and is capped to the effective `platform_toolsets.cli` (#401). It adds the image's capability servers the profile allows, because the WebUI does not read the managed layer for its tool list (#602) |
 | `test_webui_agent_guard.py` | Offline fixtures for that patch, read from the patch itself |
+| `capabilities/` | Reviewed local MCP servers a Hermes image can carry, none by default (#602, [capabilities/README.md](capabilities/README.md)) |
 | `patches/0002-haven-managed-scope-dir.patch` | Fixes the Hermes managed configuration directory at `/etc/hermes`; no environment variable selects or disables it (#365). Applied to every copy of the Hermes source in the image |
 | `agent-hooks/secret-guard.py` | The `pre_tool_call` secret guard. The image installs it root-owned `0555` at `/opt/haven/agent-hooks/secret-guard.py` (#365) |
 | `managed/config.yaml` | The root-owned managed layer, installed at `/etc/hermes/config.yaml`: declares the guard for every profile, fail-closed, and pins hook consent (ADR-0010 option B) |

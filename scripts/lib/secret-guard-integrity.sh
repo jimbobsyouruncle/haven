@@ -43,6 +43,7 @@
 #   Layer drift reasons (each is a FAIL):
 #     <part>_missing|_symlink|_type|_owner|_mode   for etc_dir, managed_config,
 #                       managed_env, haven_dir, hooks_dir and guard
+#     capabilities_invalid  the image's capability list is not a list of ids
 #     <part>_hash       guard, managed_config or managed_env differs from the
 #                       tracked file
 #     dir_override      an environment variable moved or disabled /etc/hermes
@@ -177,6 +178,19 @@ _sg_layer() {
                  "${app%/}/hermes/managed/config.yaml"
                  "${app%/}/hermes/managed/managed.env")
   local -a hdst=("$SECRET_GUARD_IMAGE_PATH" /etc/hermes/config.yaml /etc/hermes/.env)
+  # #602: the root-owned list of capabilities built into the image, if any.
+  local selected
+  # shellcheck disable=SC2016 # expanded by the container's sh, not here
+  if ! selected="$(_sg_exec /bin/sh -c 'if [ -e "$1" ]; then cat -- "$1"; fi' sh \
+      /opt/haven/capabilities/selected 2>/dev/null)"; then
+    printf 'unverified - layer_unreadable\n'
+    return 0
+  fi
+  if [[ -n "$selected" && ! "$selected" =~ ^[a-z0-9\ -]+$ ]]; then
+    reasons+=("capabilities_invalid")
+    selected=""
+  fi
+
   for i in "${!hparts[@]}"; do
     if [[ ! -f "${hsrc[$i]}" ]]; then
       printf 'unverified - source_missing\n'
@@ -187,7 +201,15 @@ _sg_layer() {
     case " ${reasons[*]} " in
       *" ${hparts[$i]}_missing "*|*" ${hparts[$i]}_symlink "*|*" ${hparts[$i]}_type "*) continue ;;
     esac
-    want="$(sha256sum -- "${hsrc[$i]}" 2>/dev/null | cut -d' ' -f1)" || want=""
+    if [[ "${hparts[$i]}" == managed_config && -n "$selected" ]]; then
+      # #602: the image adds its selected capabilities to the managed config.
+      # The same script that built it says what that file must now be.
+      # shellcheck disable=SC2086 # ids are separate words
+      want="$(set -o pipefail; python3 -I -B "${app%/}/hermes/capabilities/catalog.py" config "${hsrc[$i]}" $selected \
+        2>/dev/null | sha256sum | cut -d' ' -f1)" || want=""
+    else
+      want="$(sha256sum -- "${hsrc[$i]}" 2>/dev/null | cut -d' ' -f1)" || want=""
+    fi
     have="$(_sg_exec /usr/bin/sha256sum -- "${hdst[$i]}" 2>/dev/null | cut -d' ' -f1)" || have=""
     if [[ -z "$have" ]]; then
       printf 'unverified - layer_unreadable\n'
