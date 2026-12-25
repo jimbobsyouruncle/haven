@@ -186,7 +186,8 @@ capability() { # <apps> <lines after PERSONA_APPS> [flags]
 capability hermes 'PERSONA_INTERNET=false\nPERSONA_CAPABILITIES=finance-calc,owl-retirement\n' >/dev/null
 capability hermes 'PERSONA_CAPABILITIES=finance-calc\n' --check >/dev/null
 capability hermes '' --check >/dev/null
-capability '' 'PERSONA_CAPABILITIES=retired-long-ago\n' | grep -qx 'persona=capable disabled'
+result="$(capability '' 'PERSONA_CAPABILITIES=retired-long-ago\n')"
+[[ "$result" == 'persona=capable disabled' ]]
 for bad in 'PERSONA_CAPABILITIES=retired-long-ago' 'PERSONA_CAPABILITIES=finance-calc,finance-calc' \
     'PERSONA_CAPABILITIES=' 'PERSONA_CAPABILITIES=finance-calc\nPERSONA_INTERNET=true' \
     'PERSONA_CAPABILITIES=finance-calc\nPERSONA_CAPABILITIES=owl-retirement'; do
