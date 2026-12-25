@@ -11,6 +11,11 @@ Commands (run as root; every mutating one takes the persona apply lock):
                   stack env file and recreate Open WebUI, the one service that uses
                   it. If Open WebUI does not come back, the old value is put back.
                   The value is read as for set-management.
+  set-github PERSONA --preset read|code --repo OWNER/NAME [--repo ...] [--take-over]
+                  Test a pasted fine-grained GitHub token against the named
+                  repositories, write it as GH_TOKEN in the persona's env file,
+                  restart its Hermes and revoke the token Haven held before. The
+                  preset is recorded as requested; GitHub does not report it back.
   create PERSONA [--limit USD] [--take-over]
                   Create the persona's own OpenRouter key with a monthly limit and
                   install it as OPENROUTER_API_KEY in the persona's Hermes env file.
@@ -109,6 +114,11 @@ DESTINATIONS = {
         'variable': 'OPENROUTER_API_KEY',
         'app': 'hermes',
     },
+    'github-persona': {
+        'file': ('persona', '.env'),
+        'variable': 'GH_TOKEN',
+        'app': 'hermes',
+    },
 }
 REMINDER_NAME = re.compile(r'[a-z][a-z0-9-]{0,31}')
 REMINDER_USE = re.compile(r'[A-Za-z0-9 .,()/-]{1,80}')
@@ -117,7 +127,7 @@ REMINDER_DATE = re.compile(r'(20[2-9][0-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[
 KEY_SHAPED = re.compile(r'(?i)\b(sk-|github_pat_|gh[pousr]_|xox[a-z]-|tskey-|akia|bearer|-----begin)|'
                         r'(?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{20,}')
 MIN_INTERVAL, MAX_INTERVAL = 7, 365
-SECRET_NAME = re.compile(r'openrouter-(management|persona-[a-z][a-z0-9-]{0,25})|runpod-api')
+SECRET_NAME = re.compile(r'openrouter-(management|persona-[a-z][a-z0-9-]{0,25})|runpod-api|github-persona-[a-z][a-z0-9-]{0,25}')
 PERSONA_NAME = re.compile(r'[a-z][a-z0-9-]{0,25}')
 RESERVED = {'backup', 'deploy', 'hermes', 'ollama', 'webui'}
 KEY_VALUE = re.compile(r'sk-or-[A-Za-z0-9_-]{16,200}')
@@ -127,6 +137,11 @@ RUNPOD_VARIABLE = 'RUNPOD_API_KEY'
 # Another provider's key is refused by its prefix, so it is never sent to RunPod.
 RUNPOD_VALUE = re.compile(r'(?!sk-|github_pat_|gh[pousr]_)[A-Za-z0-9_-]{32,200}')
 POD_ID = re.compile(r'[a-z0-9]{8,64}')
+# Fine-grained tokens only: a classic ghp_ token never matches.
+GITHUB_VALUE = re.compile(r'github_pat_[A-Za-z0-9_]{30,240}')
+REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.\.?$)[A-Za-z0-9._-]{1,100}')
+MAX_REPOS = 10
+PRESETS = ('read', 'code')
 
 DEFAULT_LIMIT = 10          # USD a month, for a persona's key
 MIN_LIMIT, MAX_LIMIT = 1, 500
@@ -401,6 +416,7 @@ class EnvFile:
             raise Refusal('Unknown destination.')
         table = DESTINATIONS[destination]
         self.variable = table['variable']
+        self.pattern = GITHUB_VALUE if destination == 'github-persona' else KEY_VALUE
         self.parts = table['file']
         self.persona = persona
         self.identity = identity
@@ -487,13 +503,21 @@ class EnvFile:
         SCRUB.add(value)
         return value or None
 
+    def restore(self, value, expect):
+        """Put back a value read from this file earlier, whatever its form."""
+        pattern, self.pattern = self.pattern, re.compile(r'[\x21-\x7e]+')
+        try:
+            self.replace(value, expect)
+        finally:
+            self.pattern = pattern
+
     def replace(self, value, expect):
         """Set the variable to value (None removes it) if it still holds expect.
 
         Every other line is kept byte for byte. The file is replaced atomically with
         the persona's owner and mode 0600.
         """
-        if value is not None and not KEY_VALUE.fullmatch(value):
+        if value is not None and not self.pattern.fullmatch(value):
             raise Refusal('The new key is not in the expected form.')
         dfd = self._open_dir()
         try:
@@ -852,7 +876,121 @@ class RunPod:
             raise ProviderError('RunPod did not accept the key for the configured pod.')
 
 
+class GitHub:
+    """Fixed calls to the one fixed host: sign-in, repository reach and credential revocation."""
+
+    BASE = 'https://api.github.com'
+
+    def __init__(self):
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect(),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+
+    def _call(self, path, bearer=None, body=None):
+        headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'haven-secrets',
+                   'X-GitHub-Api-Version': '2022-11-28'}
+        if bearer:
+            headers['Authorization'] = 'Bearer ' + bearer
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode('utf-8')
+            headers['Content-Type'] = 'application/json'
+        request = urllib.request.Request(self.BASE + path, data=data, headers=headers,
+                                         method='GET' if data is None else 'POST')
+        try:
+            with self.opener.open(request, timeout=20) as response:
+                response.read(1024 * 1024)
+                return response.headers
+        except urllib.error.HTTPError as exc:
+            raise ProviderError(f'GitHub answered HTTP {exc.code}.', missing=exc.code == 404) from None
+        except (urllib.error.URLError, OSError, ValueError):
+            raise ProviderError('GitHub could not be reached.', unreachable=True) from None
+
+    def check(self, value, repositories):
+        """The token's expiry date (None if it has none) after it signs in and reaches every repository."""
+        headers = self._call('/user', value)
+        for repository in repositories:
+            try:
+                self._call('/repos/' + repository, value)
+            except ProviderError as exc:
+                raise ProviderError(f'The token cannot reach {repository}. {exc}') from None
+        day = (headers.get('GitHub-Authentication-Token-Expiration') or '')[:10]
+        return day if REMINDER_DATE.fullmatch(day) and valid_date(day) else None
+
+    def revoke(self, value):
+        self._call('/credentials/revoke', body={'credentials': [value]})
+
+
 PROVIDERS = {'openrouter': OpenRouter}
+
+
+def github_secret(persona):
+    return f'github-persona-{persona}'
+
+
+def revoke_old(manager, name, github):
+    """Revoke superseded tokens Haven held, unless another persona's record still uses one. True if none is left."""
+    entry = manager.store.get('secret', name)
+    if not entry or not entry.get('revoke'):
+        return True
+    in_use = set()
+    for other in manager.store.names('secret'):
+        if other.startswith('github-persona-'):
+            in_use.add((manager.store.get('secret', other) or {}).get('value'))
+    left = []
+    for token in entry['revoke']:
+        if token in in_use:
+            continue
+        SCRUB.add(token)
+        try:
+            github.revoke(token)
+        except ProviderError:
+            left.append(token)
+    entry['revoke'] = left
+    if left or entry.get('value'):
+        manager.store.put('secret', name, entry)
+    else:
+        manager.store.delete('secret', name)      # a deleted persona's record, fully revoked
+    return not left
+
+
+def set_github(manager, persona, value, preset, repositories, github, take_over=False):
+    """Test, install, restart, revoke the old one. Under the persona apply lock."""
+    manager.check_persona(persona)
+    if preset not in PRESETS:
+        raise Refusal('Choose the read or the code preset.')
+    repositories = sorted(set(repositories))
+    if not 0 < len(repositories) <= MAX_REPOS or not all(REPOSITORY.fullmatch(r) for r in repositories):
+        raise Refusal(f'Name 1 to {MAX_REPOS} repositories as owner/name.')
+    name = github_secret(persona)
+    env = EnvFile(persona, manager.host.identity(persona), 'github-persona')
+    entry = manager.store.get('secret', name) or {}
+    held, current = entry.get('value'), env.read_value()
+    if held and current and current not in (held, value) and not take_over:
+        raise ExternalChange()
+    try:
+        expires = github.check(value, repositories)
+    except ProviderError as exc:
+        raise Refusal(f'The token was not accepted; nothing was changed. {exc}') from None
+    app = DESTINATIONS['github-persona']['app']
+    env.replace(value, expect=current)
+    ok = False
+    try:
+        manager.host.restart(persona, app)
+        ok = manager.host.running(persona, app)
+    except (Failed, Refusal):
+        ok = False
+    if not ok:
+        env.restore(current, expect=value) if current is not None else env.replace(None, expect=value)
+        with contextlib.suppress(Failed, Refusal):
+            manager.host.restart(persona, app)
+        raise Failed('Hermes did not come back with the new token. The old value was put back.')
+    old = [t for t in entry.get('revoke', []) + [held] if t and t != value]
+    manager.store.put('secret', name, {
+        'value': value, 'stored': int(manager.clock()), 'preset': preset, 'repos': repositories,
+        'expiry': 'date' if expires else 'never', 'expires': expires, 'revoke': sorted(set(old))})
+    revoked = revoke_old(manager, name, github)
+    return {'held': bool(held), 'foreign': bool(current) and current != held, 'revoked': revoked}
 
 
 def set_runpod(manager, value, provider):
@@ -1146,6 +1284,13 @@ class Manager:
                              'stored': data.get('stored') if isinstance(data.get('stored'), int) else None,
                              'result': None, 'pending': False, 'expiry': None, 'expires': None})
                 continue
+            if name.startswith('github-persona-'):
+                rows.append({'name': name, 'kind': 'github', 'provider': 'github', 'persona': name[len('github-persona-'):],
+                             'state': 'stored', 'preset': data.get('preset'), 'repos': data.get('repos') or [],
+                             'stored': data.get('stored') if isinstance(data.get('stored'), int) else None,
+                             'result': None, 'pending': bool(data.get('revoke')),
+                             'expiry': data.get('expiry'), 'expires': data.get('expires')})
+                continue
             managed = name.startswith('openrouter-persona-')
             interval = data.get('interval_days', INTERVAL_DAYS)
             auto = data.get('auto', True) is not False
@@ -1263,6 +1408,14 @@ class Manager:
         management, pasted = None, []
         for row in data['secrets']:
             name = row['name']
+            if row['kind'] == 'github':
+                if row['expires']:
+                    date_row(name, row['expires'], 'the token')
+                else:
+                    found.append(('warn', f'{name}: no expiry date is set'))
+                if row['pending']:
+                    found.append(('warn', f'{name}: the previous token is not revoked yet'))
+                continue
             if row['kind'] == 'pasted':
                 pasted.append(name)
                 continue
@@ -1323,6 +1476,20 @@ class Manager:
         entry['result_at'] = int(self.clock())
         self.store.put('secret', secret, entry)
         return 'enabled' if enable else 'disabled'
+
+    def delete_github(self, persona, github):
+        """Revoke and forget a deleted persona's GitHub token."""
+        self.check_persona(persona)
+        name = github_secret(persona)
+        entry = self.store.get('secret', name)
+        if not entry:
+            return 'nothing to delete'
+        entry['revoke'] = sorted(set(entry.get('revoke', []) + [t for t in [entry.get('value')] if t]))
+        entry['value'] = None
+        self.store.put('secret', name, entry)
+        if not revoke_old(self, name, github):
+            raise Failed('GitHub did not revoke the token; Haven tries again each hour.', retry=True)
+        return 'deleted'
 
     def delete(self, persona):
         self.check_persona(persona)
@@ -1398,7 +1565,8 @@ def parse(argv):
     if not argv:
         raise Refusal('Usage: haven-secrets.py COMMAND ... (see the module help).')
     command, rest = argv[0], argv[1:]
-    options = {'fd': None, 'limit': DEFAULT_LIMIT, 'take_over': False, 'json': False, 'policy': {}}
+    options = {'fd': None, 'limit': DEFAULT_LIMIT, 'take_over': False, 'json': False, 'policy': {},
+               'preset': None, 'repos': []}
     positional = []
     i = 0
     while i < len(rest):
@@ -1409,6 +1577,14 @@ def parse(argv):
             options['json'] = True
         elif arg == '--stale':
             options['stale'] = True
+        elif arg in ('--preset', '--repo'):
+            i += 1
+            if i >= len(rest):
+                raise Refusal('A flag is missing its value.')
+            if arg == '--preset':
+                options['preset'] = rest[i]
+            else:
+                options['repos'].append(rest[i])
         elif arg in ('--fd', '--limit', '--interval-days', '--hour', '--auto'):
             i += 1
             if i >= len(rest):
@@ -1437,14 +1613,17 @@ def parse(argv):
         i += 1
     shapes = {'set-management': 1, 'create': 1, 'rotate': 1, 'disable': 1, 'enable': 1, 'delete': 1,
               'recover': (0, 1), 'list': 0, 'refresh-expiry': 0, 'policy': 1, 'reminder-set': 3, 'reminder-remove': 1,
-              'rotate-due': 0, 'health': 0, 'set-runpod': 0}
+              'rotate-due': 0, 'health': 0, 'set-runpod': 0,
+              'set-github': 1, 'delete-github': 1}
     if command not in shapes:
         raise Refusal('Unknown command.')
     allowed = shapes[command] if isinstance(shapes[command], tuple) else (shapes[command],)
     if len(positional) not in allowed:
         raise Refusal('Wrong number of arguments.')
-    if options['fd'] is not None and command not in ('set-management', 'set-runpod'):
-        raise Refusal('--fd applies to set-management and set-runpod only.')
+    if options['fd'] is not None and command not in ('set-management', 'set-runpod', 'set-github'):
+        raise Refusal('--fd applies to set-management, set-runpod and set-github only.')
+    if (options['preset'] or options['repos']) and command != 'set-github':
+        raise Refusal('--preset and --repo apply to set-github only.')
     if options['limit'] != DEFAULT_LIMIT and command not in ('create', 'policy'):
         raise Refusal('--limit applies to create and policy only.')
     if (options['json'] and command != 'list') or (options['policy'].keys() - {'limit'} and command != 'policy'):
@@ -1453,8 +1632,8 @@ def parse(argv):
         raise Refusal('Give at least one setting to change.')
     if options.get('stale') and command != 'refresh-expiry':
         raise Refusal('--stale applies to refresh-expiry only.')
-    if options['take_over'] and command not in ('create', 'rotate'):
-        raise Refusal('--take-over applies to create and rotate only.')
+    if options['take_over'] and command not in ('create', 'rotate', 'set-github'):
+        raise Refusal('--take-over applies to create, rotate and set-github only.')
     return command, positional, options
 
 
@@ -1478,6 +1657,15 @@ def rotate_due(manager_factory):
     except Exception as exc:  # noqa: BLE001 - a date lookup never stops the rotations
         say(f'expiry refresh: unexpected {type(exc).__name__}.', sys.stderr)
     for name in names:
+        if name.startswith('github-persona-'):
+            try:
+                with apply_lock():
+                    revoke_old(manager_factory(), name, GitHub())
+            except Busy:
+                busy = True
+            except Exception as exc:  # noqa: BLE001 - a revocation retry never stops the rotations
+                say(f'{name}: unexpected {type(exc).__name__}.', sys.stderr)
+            continue
         if not name.startswith('openrouter-persona-'):
             continue
         persona = name[len('openrouter-persona-'):]
@@ -1501,7 +1689,7 @@ def rotate_due(manager_factory):
     return FAILED if failed else BUSY if busy else OK
 
 
-def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=RunPod):
+def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=RunPod, github_factory=GitHub):
     command, positional, options = parse(argv)
     if os.geteuid() != 0 and not TEST_MODE:
         raise Refusal('Run as root.')
@@ -1511,6 +1699,21 @@ def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=R
             set_runpod(manager_factory(), value, runpod_factory())
         say('The RunPod key was tested, installed and Open WebUI restarted. Open WebUI may still use a key saved in '
             'the RunPod function settings: clear RUNPOD_API_KEY there. Then delete the old key at RunPod.')
+        return OK
+    if command == 'set-github':
+        value = read_value(options['fd'], stdin, GITHUB_VALUE, 'fine-grained GitHub token')
+        with apply_lock():
+            done = set_github(manager_factory(), positional[0], value, options['preset'], options['repos'],
+                              github_factory(), options['take_over'])
+        say(f'{positional[0]}: the token was tested, installed and Hermes restarted.')
+        if done['foreign']:
+            say('The token that was there before was not held by Haven: delete it at GitHub yourself.')
+        if not done['revoked']:
+            say('The previous token is not revoked yet; Haven tries again each hour.')
+        return OK
+    if command == 'delete-github':
+        with apply_lock():
+            say(f'{positional[0]}: {manager_factory().delete_github(positional[0], github_factory())}.')
         return OK
     if command == 'rotate-due':
         return rotate_due(manager_factory)

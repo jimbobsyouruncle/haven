@@ -12,7 +12,8 @@ are merged ([#570](https://github.com/jimbobsyouruncle/haven/issues/570),
 [#571](https://github.com/jimbobsyouruncle/haven/issues/571), both closed). Of part 3, the timer and the doctor
 checks are source ([#572](https://github.com/jimbobsyouruncle/haven/issues/572)) and not verified on the host
 until its owner check. The pasted RunPod key (`set-runpod` and its console form) is source and not verified on
-the host; pasted GitHub tokens and part 4 (Cloudflare) are not implemented. *History: until the owner's merge this line read
+the host. Pasted GitHub tokens (`set-github` and its console form) are source and not verified on the host;
+part 4 (Cloudflare) is not implemented. *History: until the owner's merge this line read
 "Proposed, 2026-12-22 ... Nothing is implemented, deployed or verified."*
 **Amends:** [ADR-0002](0002-persona-credentials.md), which left automatic rotation and credential
 migration unapproved, and [ADR-0009](0009-web-admin-console.md), whose operation allowlist grows.
@@ -79,6 +80,10 @@ Haven makes the manual step short instead of automatic:
    come back, as in [Rotation](#rotation).
 4. It then revokes the old token through GitHub's credential revocation API. A hand-entered token that
    Haven never held is left for the owner to delete, and the console says so.
+
+Reach is checked by reading each named repository. A public repository answers any token, so for public
+repositories the check does not prove the selection; the console says so. A deleted persona's token is
+revoked with it. A superseded token is not revoked while another persona still holds it.
 
 Each persona has its own token. The expiry date comes from the `GitHub-Authentication-Token-Expiration`
 response header, so the token appears under **Keys to renew** without the owner typing a date. GitHub does

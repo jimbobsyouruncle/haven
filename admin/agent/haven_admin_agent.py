@@ -71,6 +71,9 @@ JOB_ID = re.compile(r"[0-9a-f]{32}")
 OPENROUTER_KEY = re.compile(r"sk-or-[A-Za-z0-9_-]{16,200}")
 MANAGEMENT_SECRET = "openrouter-management"
 RUNPOD_SECRET = "runpod-api"
+GITHUB_TOKEN = re.compile(r"github_pat_[A-Za-z0-9_]{30,240}")  # fine-grained only
+REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.\.?$)[A-Za-z0-9._-]{1,100}")
+GITHUB_PRESETS = ("read", "code")
 # Another provider's key is refused by its prefix, so it is never sent to RunPod. The tool checks again.
 RUNPOD_KEY = re.compile(r"(?!sk-|github_pat_|gh[pousr]_)[A-Za-z0-9_-]{32,200}")
 REMINDER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
@@ -81,12 +84,13 @@ KEY_SHAPED = re.compile(r"(?i)\b(sk-|github_pat_|gh[pousr]_|xox[a-z]-|tskey-|aki
                         r"(?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{20,}")
 SECRETS_TIMEOUT = 120
 RUNPOD_TIMEOUT = 280  # recreates Open WebUI, twice if it puts the old key back; under the console's 300 s wait
-KEY_STEPS = {"key_create": "create", "key_disable": "disable", "key_enable": "enable", "key_delete": "delete"}
+KEY_STEPS = {"token_delete": "delete-github", "key_create": "create", "key_disable": "disable", "key_enable": "enable", "key_delete": "delete"}
 # A key step that fails never fails the persona change (ADR-0014): the job is reported as completed.
 SOFT_STEPS = frozenset(KEY_STEPS)
 LOCK_STEPS = SOFT_STEPS | {"rotate", "create"}
 STALE_SECONDS = 3 * 86400
 OVERDUE_GRACE = 2 * 86400  # a due key waits for its quiet hour (#572)
+GITHUB_NEW_TOKEN = "https://github.com/settings/personal-access-tokens/new"
 RENEW_LINKS = {MANAGEMENT_SECRET: "https://openrouter.ai/settings/management-keys",
                RUNPOD_SECRET: "https://console.runpod.io/user/settings"}
 INT_FIELDS = {"interval_days": (7, 365), "hour": (0, 23), "limit": (1, 500)}
@@ -399,8 +403,19 @@ def make_validators(cfg):
 
     def secret_value(value):
         # Never echoes the value. A pasted value is checked for shape here and again by the tool.
-        if not isinstance(value, str) or not (OPENROUTER_KEY.fullmatch(value) or RUNPOD_KEY.fullmatch(value)):
+        if not isinstance(value, str) or not any(p.fullmatch(value) for p in (OPENROUTER_KEY, RUNPOD_KEY, GITHUB_TOKEN)):
             raise Refused("invalid_field", "That is not a key this form accepts.")
+        return value
+
+    def preset(value):
+        if value not in GITHUB_PRESETS:
+            raise Refused("invalid_field", "Choose the read or the code preset.")
+        return value
+
+    def repos(value):
+        if not (isinstance(value, list) and 0 < len(value) <= 10
+                and all(isinstance(r, str) and REPOSITORY.fullmatch(r) for r in value)):
+            raise Refused("invalid_field", "Name 1 to 10 repositories as owner/name.")
         return value
 
     def mode(value):
@@ -434,7 +449,7 @@ def make_validators(cfg):
             raise Refused("invalid_field", "Use a real date as YYYY-MM-DD.") from None
         return value
 
-    return {"secret": secret, "value": secret_value, "mode": mode, "take_over": flag, "auto": flag,
+    return {"secret": secret, "value": secret_value, "preset": preset, "repos": repos, "mode": mode, "take_over": flag, "auto": flag,
             "interval_days": bounded(*INT_FIELDS["interval_days"]), "hour": bounded(*INT_FIELDS["hour"]),
             "limit": bounded(*INT_FIELDS["limit"]), "name": reminder_name, "use": reminder_use,
             "date": reminder_date, "sha": sha, "phrase": phrase, "password": password, "confirm_archive": confirm_archive, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
@@ -506,6 +521,8 @@ OPERATIONS = {
     # is a job. secret_policy_set and key_reminder_set change settings within fixed bounds.
     "secrets_list": ("read", frozenset(), frozenset()),
     "secret_set": ("secrets", frozenset({"secret", "value"}), frozenset({"secret", "value"})),
+    "github_token_set": ("secrets", frozenset({"persona", "preset", "repos", "value", "take_over"}),
+                         frozenset({"persona", "preset", "repos", "value"})),
     "secret_rotate": ("write", frozenset({"persona", "mode", "take_over"}), frozenset({"persona", "mode"})),
     "secret_policy_set": ("secrets", frozenset({"persona", "interval_days", "hour", "limit", "auto"}),
                           frozenset({"persona"})),
@@ -598,6 +615,8 @@ def parse_request(cfg, raw):
         raise Refused("invalid_field", "A typed name does not match its archive.")
     if op == "secret_set" and not (RUNPOD_KEY if args["secret"] == RUNPOD_SECRET else OPENROUTER_KEY).fullmatch(args["value"]):
         raise Refused("invalid_field", "That is not a key this form accepts.")
+    if op == "github_token_set" and not GITHUB_TOKEN.fullmatch(args["value"]):
+        raise Refused("invalid_field", "That is not a fine-grained GitHub token. Classic tokens are refused.")
     return op, kind, args, client
 
 
@@ -1458,6 +1477,24 @@ def read_secrets(cfg, now=None):
     secrets_out, renew = [], []
     managed = set()
     for item in data["secrets"][:200]:
+        if isinstance(item, dict) and item.get("kind") == "github":
+            persona = item.get("persona")
+            if not (isinstance(persona, str) and PERSONA_NAME.fullmatch(persona)):
+                continue
+            date = item.get("expires")
+            try:
+                date = date if isinstance(date, str) and REMINDER_DATE.fullmatch(date) else None
+                state, days = renew_state(date, now)
+            except ValueError:
+                date, state, days = None, "no_date", None
+            name, use = f"github-persona-{persona}", f"{persona}: Hermes (GH_TOKEN)"
+            repos = [r for r in item.get("repos") or [] if isinstance(r, str) and REPOSITORY.fullmatch(r)][:10]
+            secrets_out.append({"name": name, "kind": "github", "provider": "GitHub", "persona": persona, "use": use,
+                                "state": "stored", "preset": item.get("preset") if item.get("preset") in GITHUB_PRESETS
+                                else None, "repos": repos, "expires": date, "pending": item.get("pending") is True})
+            renew.append({"name": name, "use": use, "date": date, "state": state, "days": days, "stale": False,
+                          "reason": None, "link": GITHUB_NEW_TOKEN})
+            continue
         if isinstance(item, dict) and item.get("kind") == "pasted":
             secrets_out.append({"name": RUNPOD_SECRET, "kind": "pasted", "provider": "RunPod", "persona": None,
                                 "use": "Open WebUI (RUNPOD_API_KEY)", "state": "stored"})
@@ -1660,6 +1697,20 @@ class Agent:
                 return {"stored": True}
             raise Refused("failed", "OpenRouter did not accept that key. Nothing was stored." if rc == 2 else
                           "The key could not be stored.")
+        if op == "github_token_set":
+            argv = tool_argv(cfg, "set-github", args["persona"], "--preset", args["preset"])
+            for repository in args["repos"]:
+                argv += ["--repo", repository]
+            if args.get("take_over"):
+                argv.append("--take-over")
+            rc, _ = run(cfg, argv, timeout=RUNPOD_TIMEOUT, stdin_data=args["value"].encode("ascii") + b"\n")
+            if rc == 0:
+                return {"stored": True}
+            message = {75: "A persona change is running. Try again.",
+                       1: "The token was refused: it must sign in and reach every named repository. Nothing was changed.",
+                       3: "GH_TOKEN was changed outside Haven. Nothing was replaced; tick take over to replace it."}
+            raise Refused("busy" if rc == 75 else "failed",
+                          message.get(rc, "The token was not installed. The previous value was put back."))
         if op == "secret_policy_set":
             persona = args["persona"]
             argv = tool_argv(cfg, "policy", persona)
@@ -1947,6 +1998,8 @@ class Agent:
             keys = [key_step(cfg, "key_delete", owner)] if (
                 not others and read_declaration(cfg, owner) is None
                 and store_has(cfg, f"openrouter-persona-{owner}")) else []
+            if not others and read_declaration(cfg, owner) is None and store_has(cfg, f"github-persona-{owner}"):
+                keys.append(key_step(cfg, "token_delete", owner))
             return {"steps": [("delete", [script, "--archive", archive], False)] + keys, "stage": None,
                     "live": None, "persona": owner, "timeout": DELETE_TIMEOUT}
         persona = args["persona"]
@@ -1955,6 +2008,8 @@ class Agent:
             raise Refused("not_found", "No declaration for that persona.")
         delete = ("delete", [script, "--persona", persona], False)
         keys = [key_step(cfg, "key_delete", persona)] if store_has(cfg, f"openrouter-persona-{persona}") else []
+        if store_has(cfg, f"github-persona-{persona}"):
+            keys.append(key_step(cfg, "token_delete", persona))
         if not current[2]["apps"]:
             return {"steps": [delete] + keys, "stage": None, "live": None, "timeout": DELETE_TIMEOUT}
         group = self.plan("disable_persona", {"persona": persona})
