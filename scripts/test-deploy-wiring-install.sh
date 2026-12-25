@@ -925,7 +925,6 @@ haven-backup-forget.service backup/backup.sh
 haven-backup-restore-test.service backup/restore.sh
 haven-backup-upload.service backup/backup.sh
 haven-backup.service backup/backup.sh
-haven-canvas.service scripts/canvas-runtime.sh
 haven-check.service backup/backup.sh
 haven-deploy@.service scripts/deploy-instance.sh
 haven-docker-prune.service scripts/prune-docker-cache.sh

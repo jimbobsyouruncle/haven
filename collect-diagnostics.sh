@@ -164,8 +164,8 @@ ABOUT THIS FILE
 ---------------
 This is a diagnostic bundle for a self-hosted AI stack: Open WebUI + Ollama
 running in Docker on a Raspberry Pi, which reaches an on-demand vLLM server
-on a rented RunPod GPU over a Tailscale private network. Agent Canvas provides
-coding; the legacy OpenHands container is retired.
+on a rented RunPod GPU over a Tailscale private network. Coding runs in persona
+apps such as Agent Canvas; the legacy OpenHands container is retired.
 
 Secrets have been replaced with <REDACTED:...> markers. Where a value was a
 credential, only its NAME and LENGTH are reported.

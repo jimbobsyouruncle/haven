@@ -264,6 +264,16 @@ Consequences:
 - **Review.** This is an ADR and authentication change, so the owner merges it.
   Canvas stays optional per persona, and the standalone service remains until #566.
 
+## Amendment 2026-12-25 — Canvas runs only as a persona app (#566)
+
+The standalone Canvas, its supervisor, its two networks and its firewall policy
+are removed. This supersedes the statements above and elsewhere that the
+standalone service is unchanged or remains. A deploy removes the installed unit,
+container, networks and `haven-canvas` rules; persona rules are not changed.
+`canvas_data` and its settings key are retained and backed up until the owner
+deletes them, and older snapshots stay restorable. The persona name `canvas` and
+its UID/GID stay reserved.
+
 ## Amendment 2026-12-24 — Hermes capabilities (#602, epic #601)
 
 A capability is a local MCP server that a Hermes image can carry. The catalog is

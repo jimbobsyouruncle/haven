@@ -16,9 +16,6 @@
 ## .github/workflows/caddy-arm64.yml
 - build
 
-## .github/workflows/canvas-arm64.yml
-- canvas
-
 ## .github/workflows/deploy.yml
 - validate
 - deploy
@@ -406,8 +403,7 @@
 - is_running()
 - trusted_run_dir()
 - ensure_run_dir()
-- hold_canvas()
-- release_canvas()
+- attest_canvas_cold()
 - pause_personas()
 - resume_personas()
 - cmd_pause()
@@ -497,6 +493,7 @@
 - verify_databases()
 - check_persona_reservations()
 - check_canvas_copy()
+- canvas_restore_ids()
 - hermes_backup_path()
 - restore_home_dir()
 - restore_hermes_ownership()
@@ -626,9 +623,7 @@
 - admin_identity_check()
 - admin_identity_resolve()
 - ensure_admin_identity()
-- canvas_hold_for_deploy()
-- canvas_before_render()
-- canvas_stop_for_start()
+- canvas_retire()
 - install_firewall_unit()
 - install_persona_boot_units()
 - install_deploy_unit()
@@ -647,10 +642,6 @@
 - install_backup_scheduler()
 - setup_backups()
 - run_backup()
-
-## openhands/scripts/test-canvas-offline.sh
-
-## openhands/scripts/test-canvas-personas.sh
 
 ## openwebui/build_pipe.py
 - def build()
@@ -774,23 +765,17 @@
 - run_install()
 - run_cutoff()
 
-## scripts/canvas-firewall.py
+## scripts/bridge_firewall.py
 - def command(*args, data)
-- def network(name, bridge, *, internal, allowed)
-- def topology()
 - def public_uplink()
-- def policy(uplink, blocked, *, ipv6)
 - def rules(family, table)
-- def verify(listing, hooks, chains)
-- def install(family, table, listing, hooks, chains)
-- def main(mode)
 
-## scripts/canvas-runtime.sh
-- fail()
-- stop_canvas()
-- enabled()
-- firewall()
-- check_hold()
+## scripts/canvas-retire.py
+- def names(*args)
+- def stop()
+- def strip_rules(family, table)
+- def clean()
+- def main(argv)
 
 ## scripts/check-agent-context.sh
 - (no symbols)
@@ -1003,9 +988,6 @@
 - admin_network_pinned_addrs()
 - admin_network_reconcile()
 - admin_network_verify()
-
-## scripts/lib/canvas.sh
-- canvas_check_identity()
 
 ## scripts/lib/git-reason.sh
 - git_reason()
@@ -1530,14 +1512,6 @@
 - die()
 - workspace_git()
 
-## scripts/setup-persona.sh
-- die()
-- exists()
-- protected_path()
-- bcrypt_valid()
-- canvas_password_hash()
-- lock_deployment()
-
 ## scripts/test-auth-render.sh
 
 ## scripts/test-b77-port80-dynamic.sh
@@ -1556,14 +1530,13 @@
 
 ## scripts/test-bootstrap.sh
 
-## scripts/test-canvas-deploy-order.sh
-
-## scripts/test-canvas-firewall.py
-- class CanvasFirewallTests(TestCase)
-
 ## scripts/test-canvas-persona-smoke.sh
 
-## scripts/test-canvas-recovery.sh
+## scripts/test-canvas-retire.py
+- class Host()
+- class Retirement(TestCase)
+- class Doctor(TestCase)
+- class Kernel(TestCase)
 
 ## scripts/test-check-agent-context.sh
 

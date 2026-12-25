@@ -202,7 +202,7 @@ jobs:
           # the persona contract it is checked against, its test or this
           # workflow change. Git errors fail the step before any output.
           git diff --name-only -z "$BASE_SHA" HEAD > /tmp/changed-paths
-          if tr '\0' '\n' < /tmp/changed-paths | grep -Eq '^(persona-apps/canvas/|scripts/(persona-app-check\.py|persona-firewall\.py|persona-hermes\.sh|test-canvas-persona-smoke\.sh)$|\.github/workflows/sast-checks\.yml$)'; then
+          if tr '\0' '\n' < /tmp/changed-paths | grep -Eq '^(persona-apps/canvas/|scripts/(bridge_firewall\.py|persona-app-check\.py|persona-firewall\.py|persona-hermes\.sh|test-canvas-persona-smoke\.sh)$|\.github/workflows/sast-checks\.yml$)'; then
             echo "canvas_app=true" >> "$GITHUB_OUTPUT"
           else
             echo "canvas_app=false" >> "$GITHUB_OUTPUT"

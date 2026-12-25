@@ -385,9 +385,6 @@ services:
   #
   # Port 3000 is published on open-webui on 127.0.0.1 only, for the health
   # checks in install.sh and doctor.sh and for an SSH tunnel if the proxy is down.
-  #
-  # Agent Canvas is not proxied here; it has its own ingress
-  # (openhands/canvas-ingress.caddyfile).
   # -------------------------------------------------------------------------
   proxy:
     image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0

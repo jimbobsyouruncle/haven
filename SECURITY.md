@@ -115,7 +115,7 @@ Accepted, with rationale:
 | `curl \| sh` installs Tailscale | Vendor-recommended install path | Prefer a custom image (option C in `runpod/README.md`), which removes runtime fetching |
 | Provider can inspect pod memory | Inherent to rented compute | Keep sensitive work on the local model |
 | Shared data on the Pi is not encrypted at rest | Per-persona encryption covers persona data only (ADR-0011). Open WebUI chats and other shared directories are out of scope for the default setup | Enable LUKS if the physical device is a concern |
-| Locally built images are tagged, not digest-pinned | The third-party images in `docker-compose.yml` (Ollama, Open WebUI, Caddy, Agent Canvas) carry a version and a digest. The images Haven builds itself (`haven-status`, `haven-caddy`, `haven-auth`, Hermes) are tagged locally and built from digest-pinned bases (`hermes/Dockerfile`, `status/Dockerfile`, `caddy/Dockerfile`) | None needed beyond the pinned bases |
+| Locally built images are tagged, not digest-pinned | The third-party images in `docker-compose.yml` (Ollama, Open WebUI, Caddy) carry a version and a digest. The images Haven builds itself (`haven-status`, `haven-caddy`, `haven-auth`, Hermes) are tagged locally and built from digest-pinned bases (`hermes/Dockerfile`, `status/Dockerfile`, `caddy/Dockerfile`) | None needed beyond the pinned bases |
 
 ---
 

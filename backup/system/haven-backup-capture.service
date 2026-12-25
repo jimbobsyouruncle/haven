@@ -14,7 +14,7 @@
 #     * docker socket paths  -- made inaccessible, so it cannot drive Docker.
 #   A root helper (backup-containers.sh, run via the leading "+" on the Exec
 #   lines below, which alone lifts the sandbox for one fixed command) pauses the
-#   legacy containers, holds Canvas stopped through its supervisor, and collects host facts.
+#   legacy containers, pauses persona containers, and collects host facts.
 #   A second root helper (backup-staging.sh prepare) creates the staging
 #   directory as an fscrypt directory under a throwaway key (#561); the root
 #   cleanup unit (OnFailure= below) crypto-erases it after a failed capture.
@@ -83,7 +83,7 @@ Environment=BACKUP_LOG=/var/log/haven-backup/backup.log
 
 # Give up rather than run forever.
 TimeoutStartSec=4h
-# Allow the Canvas supervisor's verified startup to finish during cleanup.
+# Allow slow container resumes to finish during cleanup.
 TimeoutStopSec=7min
 
 # --- The privilege split ---------------------------------------------------

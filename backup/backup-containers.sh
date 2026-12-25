@@ -25,8 +25,8 @@
 #
 # WHAT IT WILL NOT DO:
 #   * It pauses legacy containers and running declared persona containers
-#     (Compose projects named haven-persona-*). Canvas alone uses a cold copy,
-#     with stop/start delegated to its firewall-verified systemd supervisor.
+#     (Compose projects named haven-persona-*). Data left by the retired
+#     standalone Canvas is copied cold, once no container of it is running.
 #   * It takes NO path and NO container name from its arguments. The only
 #     argument it accepts is the verb above; the container list is the fixed
 #     APP_CONTAINERS set below.
@@ -54,7 +54,6 @@ source "${SCRIPT_DIR}/../scripts/lib/haven-env.sh"
 # writable by the service account and must never be used for root output.
 CONTROL_RUN_DIR=/run/haven-backup-control
 CONTROL_GROUP=haven-backup
-CANVAS_UNIT=haven-canvas.service
 umask 027
 
 # The FIXED list of containers that write durable state. It is the same
@@ -92,47 +91,13 @@ ensure_run_dir() {
   chmod 2750 -- "$CONTROL_RUN_DIR"
 }
 
-# The supervisor refuses new writers while this root-owned hold exists.
-# Publish the owner atomically so backup cleanup cannot release a restore hold.
-hold_canvas() {
-  local purpose="$1" active writers pending
-  pending="$(mktemp "$CONTROL_RUN_DIR/.canvas-hold.XXXXXXXX")" || return 1
-  if ! { printf '%s\n' "$purpose" > "$pending" &&
-         ln -T -- "$pending" "$CONTROL_RUN_DIR/canvas-hold"; }; then
-    rm -f -- "$pending"
-    return 1
-  fi
-  rm -f -- "$pending"
-  active="$(systemctl show -p ActiveState --value "$CANVAS_UNIT")" || return 1
-  case "$active" in
-    active|activating|reloading|deactivating)
-      if [[ "$purpose" == backup && ( "$active" == active || "$active" == activating ) &&
-            "$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_ENABLED)" == on ]] &&
-        systemctl is-enabled --quiet "$CANVAS_UNIT"; then
-        : > "$CONTROL_RUN_DIR/canvas-resume" || return 1
-      fi
-      systemctl stop "$CANVAS_UNIT" || return 1 ;;
-    inactive|failed) ;;
-    *) return 1 ;;
-  esac
+# The standalone Canvas is retired (#566); only its data may remain. Attest a
+# cold copy when no container of it is running, as before its removal.
+attest_canvas_cold() {
+  local writers
   writers="$(docker ps --filter 'name=^/haven-canvas$' --format '{{.Names}}')" || return 1
   [[ -z "$writers" ]] || return 1
-  if [[ "$purpose" == backup ]]; then
-    : > "$CONTROL_RUN_DIR/canvas-ready"
-  fi
-}
-
-release_canvas() {
-  local purpose="$1" resume=0 hold="$CONTROL_RUN_DIR/canvas-hold"
-  trusted_run_dir && [[ -f "$hold" && ! -L "$hold" && "$(< "$hold")" == "$purpose" ]] || return 0
-  if [[ "$purpose" == backup && -f "$CONTROL_RUN_DIR/canvas-resume" ]]; then
-    resume=1
-  fi
-  rm -f -- "$CONTROL_RUN_DIR/canvas-ready" "$CONTROL_RUN_DIR/canvas-resume" "$hold" || return 1
-  if (( resume )) && [[ "$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_ENABLED)" == on ]] &&
-    systemctl is-enabled --quiet "$CANVAS_UNIT"; then
-    systemctl start "$CANVAS_UNIT"
-  fi
+  : > "$CONTROL_RUN_DIR/canvas-ready"
 }
 
 # Persona projects are found by their Compose label, never from an argument.
@@ -181,9 +146,9 @@ resume_personas() {
 # attempted, including when systemd interrupts an in-flight Docker command.
 cmd_pause() {
   ensure_run_dir
-  if [[ "$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_ENABLED)" == on ||
-        -e "$HAVEN_DATA_DIR/canvas_data" || -L "$HAVEN_DATA_DIR/canvas_data" ]]; then
-    hold_canvas backup || log "Could not confirm Canvas is stopped for capture."
+  rm -f -- "$CONTROL_RUN_DIR/canvas-ready"
+  if [[ -e "$HAVEN_DATA_DIR/canvas_data" || -L "$HAVEN_DATA_DIR/canvas_data" ]]; then
+    attest_canvas_cold || log "Could not confirm Canvas is stopped for capture."
   fi
   local paused_file="${CONTROL_RUN_DIR}/paused" c
   if [[ ! -L "$paused_file" && -f "$paused_file" && -s "$paused_file" ]]; then
@@ -247,7 +212,7 @@ cmd_unpause() {
     rm -rf -- "${CONTROL_RUN_DIR}/host-info"
   fi
   resume_personas || cleanup_rc=1
-  release_canvas backup || cleanup_rc=1
+  if trusted_run_dir; then rm -f -- "$CONTROL_RUN_DIR/canvas-ready" || cleanup_rc=1; fi
   return "$cleanup_rc"
 }
 
@@ -299,7 +264,5 @@ case "$1" in
   pause)     cmd_pause ;;
   unpause)   cmd_unpause ;;
   host-info) cmd_host_info ;;
-  canvas-restore-hold) ensure_run_dir; hold_canvas "restore:$PPID" ;;
-  canvas-restore-release) release_canvas "restore:$PPID" ;;
   *)         printf 'usage: %s pause|unpause|host-info\n' "${0##*/}" >&2; exit 2 ;;
 esac

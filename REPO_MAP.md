@@ -30,7 +30,6 @@
 
 - .github/workflows/agent-context.yml
 - .github/workflows/caddy-arm64.yml
-- .github/workflows/canvas-arm64.yml
 - .github/workflows/deploy.yml
 - .github/workflows/ollama-arm64.yml
 - .github/workflows/open-webui-arm64.yml
@@ -98,7 +97,6 @@
 - deploy/50-haven-deploy.rules
 - deploy/IDENTITY-MIGRATION.md - Coordinated Haven identity cutover
 - deploy/README.md - Deploy Haven on Jarvis
-- deploy/haven-canvas.service
 - deploy/haven-deploy@.service
 - deploy/haven-docker-prune.service
 - deploy/haven-docker-prune.timer
@@ -215,13 +213,7 @@
 ## openhands
 
 - openhands/AGENTS.md - Agent Canvas Maintenance Agent Instructions
-- openhands/README.md - openhands/ — Agent Canvas runbook and retired-service notes
-- openhands/canvas-ingress.caddyfile
-## openhands/scripts
-
-- openhands/scripts/test-canvas-offline.sh - Exercise the pinned ARM64 Canvas bundle with synthetic data and no host access.
-- openhands/scripts/test-canvas-personas.mjs
-- openhands/scripts/test-canvas-personas.sh - Qualify the persona launcher boundary with two offline, disposable Canvas runtimes.
+- openhands/README.md - openhands/ — retired-service notes
 ## openwebui
 
 - openwebui/README.md - openwebui/ — the bridge to the cloud GPU
@@ -257,8 +249,8 @@
 ## scripts
 
 - scripts/bootstrap.sh
-- scripts/canvas-firewall.py - Install and verify Haven's Canvas-only rules without touching legacy rules.
-- scripts/canvas-runtime.sh - This is the sole normal start path for the Canvas Compose profile.
+- scripts/bridge_firewall.py - Bridge-firewall primitives: the rule reader and public uplink selection.
+- scripts/canvas-retire.py - Remove the standalone Canvas that earlier Haven releases installed (#566).
 - scripts/check-agent-context.sh - Check that the checked-in agent context maps are fresh.
 - scripts/check-git-remotes.sh - FILE: scripts/check-git-remotes.sh
 - scripts/check-no-ip-literals.sh - Report environment-specific IPv4 literals in tracked code (WARN MODE).
@@ -297,7 +289,6 @@
 - scripts/reset-passwords.sh - FILE: scripts/reset-passwords.sh
 - scripts/sandbox-firewall.sh
 - scripts/setup-agent-workspace.sh - FILE: scripts/setup-agent-workspace.sh
-- scripts/setup-persona.sh - Prepare application configuration for a dedicated Haven persona.
 - scripts/test-auth-render.sh - FILE: scripts/test-auth-render.sh
 - scripts/test-b77-port80-dynamic.sh - B77 dynamic proof: with TLS on, port 80 is redirect-only.
 - scripts/test-backup-containers.sh - FILE: scripts/test-backup-containers.sh
@@ -307,10 +298,8 @@
 - scripts/test-backup-system-units.sh - FILE: scripts/test-backup-system-units.sh
 - scripts/test-backup.sh - shellcheck disable=SC2317,SC2329 # helpers and the EXIT trap are called indirectly
 - scripts/test-bootstrap.sh - FILE: scripts/test-bootstrap.sh
-- scripts/test-canvas-deploy-order.sh - FILE: scripts/test-canvas-deploy-order.sh
-- scripts/test-canvas-firewall.py - Run only in a disposable network namespace (sudo unshare --net).
 - scripts/test-canvas-persona-smoke.sh - #564: run the pinned Agent Canvas image under the persona app contract on a
-- scripts/test-canvas-recovery.sh - Exercise the service manager on a disposable CI runner with no Docker or network.
+- scripts/test-canvas-retire.py - Tests for scripts/canvas-retire.py (#566).
 - scripts/test-check-agent-context.sh - Fixture test for scripts/check-agent-context.sh.
 - scripts/test-check-git-remotes.sh
 - scripts/test-check-no-ip-literals.sh - Fixture test for scripts/check-no-ip-literals.sh.
@@ -393,7 +382,6 @@
 ## scripts/lib
 
 - scripts/lib/admin-network.sh - FILE: scripts/lib/admin-network.sh
-- scripts/lib/canvas.sh - Shared by installer preflight and the boot supervisor.
 - scripts/lib/git-reason.sh - FILE: scripts/lib/git-reason.sh
 - scripts/lib/haven-env.sh - FILE: scripts/lib/haven-env.sh
 - scripts/lib/hybrid-ai-env.sh - Transitional import for installed legacy callers; no independent defaults.

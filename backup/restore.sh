@@ -367,15 +367,25 @@ check_canvas_copy() {
   fi
 }
 
+# The standalone Canvas is retired (#566): restoring only puts its files back.
+# Nothing runs them. The ids come from the stack settings, else the snapshot.
+canvas_restore_ids() {
+  local root="$1" ids
+  ids="$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_UID):$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_GID)"
+  if [[ "$ids" == : ]]; then
+    ids="$(sed -n 's/^canvas_owner[[:space:]]*:[[:space:]]*//p' "$root/MANIFEST.txt")"
+  fi
+  [[ "$ids" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || return 1
+  printf '%s\n' "$ids"
+}
+
 restore_canvas() (
-  local live="$HAVEN_DATA_DIR/canvas_data" prepared="" safety="" part
-  local helper="$HAVEN_LIB_DIR/../../backup/backup-containers.sh"
+  local live="$HAVEN_DATA_DIR/canvas_data" prepared="" safety="" part writers
   trap '
     if [[ -n "$safety" && -d "$safety/previous" && ! -e "$live" && ! -L "$live" ]]; then
       mv -T -- "$safety/previous" "$live" || warn "Canvas safety copy needs manual recovery."
     fi
     if [[ -n "$prepared" ]]; then rm -rf -- "$prepared"; fi
-    bash "$helper" canvas-restore-release || warn "Canvas restore hold needs manual release."
   ' EXIT
   trap 'exit 129' HUP
   trap 'exit 130' INT
@@ -388,17 +398,22 @@ restore_canvas() (
       "$prepared/$part/" >/dev/null 2>&1 || die "Canvas restore preparation failed."
   done
   install -m 0600 -- "$STAGED_ROOT/env/canvas-state-key" "$prepared/settings-key.recovered"
-  bash "$helper" canvas-restore-hold || die "Could not stop and hold Canvas for restore."
-  canvas_check_identity "$live" "${CANVAS_IDS%:*}" "${CANVAS_IDS#*:}" "${USERNS_BASE:-0}" ||
-    die "Canvas destination changed after restore preflight."
-  safety="$(mktemp -d "$HAVEN_DATA_DIR/canvas_data.pre-restore.XXXXXXXX")"
-  mv -T -- "$live" "$safety/previous"
+  writers="$(docker ps --filter 'name=^/haven-canvas$' --format '{{.Names}}')" ||
+    die "Could not confirm no Canvas container is running."
+  [[ -z "$writers" ]] || die "Stop the haven-canvas container before restoring its data."
+  if [[ -e "$live" || -L "$live" ]]; then
+    [[ -d "$live" && ! -L "$live" ]] || die "Canvas destination is not a private directory."
+    safety="$(mktemp -d "$HAVEN_DATA_DIR/canvas_data.pre-restore.XXXXXXXX")"
+    mv -T -- "$live" "$safety/previous"
+  fi
   mv -T -- "$prepared" "$live"
   prepared=""
-  bash "$helper" canvas-restore-release || die "Could not release the Canvas restore hold."
   event "canvas_restore" "status=complete"
-  ok "Canvas restored; previous state kept under $(basename "$safety")."
-  log "Canvas stays stopped. Reconcile CANVAS_STATE_KEY with the protected settings-key.recovered file before starting it."
+  ok "Canvas data restored${safety:+; previous state kept under $(basename "$safety")}."
+  log "No service uses it. Its settings key is in canvas_data/settings-key.recovered."
+  if [[ -z "$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_UID)" ]]; then
+    warn "Add CANVAS_UID=${CANVAS_IDS%:*} and CANVAS_GID=${CANVAS_IDS#*:} to the stack settings so backups keep capturing this data."
+  fi
 )
 
 # ---------------------------------------------------------------------------
@@ -550,12 +565,9 @@ STAGED_ROOT="$(dirname "$STAGED")"
 check_persona_reservations "$STAGED_ROOT"
 check_canvas_copy "$STAGED_ROOT"
 if (( CANVAS_SNAPSHOT )); then
-  (( EUID == 0 )) || die "Restoring Canvas requires root and the provisioned Canvas identity."
-  # shellcheck source=scripts/lib/canvas.sh
-  source "${HAVEN_LIB_DIR}/canvas.sh"
-  CANVAS_IDS="$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_UID):$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_GID)"
-  canvas_check_identity "$HAVEN_DATA_DIR/canvas_data" "${CANVAS_IDS%:*}" "${CANVAS_IDS#*:}" "$USERNS_BASE" ||
-    die "Provision the dedicated Canvas identity and private destination before restore."
+  (( EUID == 0 )) || die "Restoring Canvas data requires root."
+  CANVAS_IDS="$(canvas_restore_ids "$STAGED_ROOT")" ||
+    die "Neither the stack settings nor the snapshot records the Canvas ids."
 fi
 
 # Repo-relative layout (databases/webui_data/... or databases/hermes_data/...)

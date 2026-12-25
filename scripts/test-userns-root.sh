@@ -46,22 +46,4 @@ check "mapped: a symlinked directory is refused" refused \
 tls_prepare_token_mount 0
 check "rollback: a symlink is not followed" yes "$([[ -e "$tmp/victim/keep" ]] && echo yes || echo no)"
 
-# --- the Canvas tree (canvas_check_identity) ---------------------------------
-# shellcheck source=scripts/lib/canvas.sh
-source "$here/lib/canvas.sh"
-id() { echo 23456; }
-getent() { echo haven-canvas:x:23456:23456; }
-state="$tmp/canvas_data"
-install -d -m 0700 "$state" "$state/persona" "$state/projects"
-canvas() { # BASE...
-  if canvas_check_identity "$state" 23456 23456 "$@"; then echo accepted; else echo refused; fi
-}
-chown 23456:23456 "$state/persona" "$state/projects"
-check "Canvas rootful owner, no offset" accepted "$(canvas)"
-check "Canvas rootful owner, offset 0" accepted "$(canvas 0)"
-check "Canvas rootful owner under an offset" refused "$(canvas 196608)"
-chown 220064:220064 "$state/persona" "$state/projects"
-check "Canvas mapped owner under its offset" accepted "$(canvas 196608)"
-check "Canvas mapped owner, no offset" refused "$(canvas)"
-check "Canvas malformed offset" refused "$(canvas 1x)"
 exit "$fail"

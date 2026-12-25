@@ -30,7 +30,7 @@ Your RunPod prompts travel over an encrypted private network. The cloud server k
   LAN and the tailnet: port 80 always, plus port 443 when TLS is on. Nothing is
   published to the internet unless you forward it yourself.
 - Push to `main` and your Pi updates itself, without ever touching your data.
-- Streamlined local DNS: `yourdomain.com` for chat, `status.` for health, and `<persona>-<app>.` for persona apps. Agent Canvas is not on these hostnames; it has its own authenticated ingress ([openhands/README.md](openhands/README.md)).
+- Streamlined local DNS: `yourdomain.com` for chat, `status.` for health, and `<persona>-<app>.` for persona apps. Agent Canvas is one of those persona apps ([persona guide](persona-apps/GUIDE.md#agent-canvas-first-use)).
 - Nightly (03:15) encrypted backups to Cloudflare R2 covering chats, documents, vectors, memories, connections, pipes, and settings — a failed disk is an inconvenience, not a catastrophe. The Haven recovery targets are [not yet met](#inference-and-recovery-current-and-target-guarantees).
 
 ---
@@ -95,8 +95,6 @@ The Compose files and the host scripts define several Docker networks. Container
 | `haven` | `docker-compose.yml` (the Compose default, `name: haven`) | Ollama, Open WebUI, status, auth, the proxy | Normal service-to-service traffic. Not isolated from the host |
 | `haven-admin` | `admin/docker-compose.admin.yml` (`internal`, `172.28.250.0/28`) | Caddy (`.2`), the admin console (`.3`), the status service (`.4`) | The console's only peers. No route off the host |
 | `haven-persona-proxy` | `docker-compose.yml.tmpl`, TLS render (`10.231.32.0/29`) | Caddy only | Caddy's way into persona apps; the persona firewall matches its interface |
-| `haven-canvas-ingress` | `docker-compose.yml.tmpl`, Canvas region (`internal`, `172.31.253.0/29`) | Caddy and Agent Canvas | Canvas's authenticated ingress |
-| `haven-canvas-egress` | created by `install.sh`, `external` in Compose | Agent Canvas | Canvas's outbound path, under the Canvas firewall |
 | `haven-persona-<name>` | created per persona by the persona scripts (`scripts/persona-firewall.py`), outside Compose | that persona's apps | One bridge per persona; the firewall denies cross-persona traffic |
 
 The internal `coder-net` (`haven-coder`) network, which existed only so Hermes could reach the legacy OpenHands API, was removed with that retired runtime ([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)).
@@ -193,7 +191,7 @@ A **persona** is an isolated assistant workspace: its own reserved Unix identity
 
 ## Retired: legacy OpenHands runtime
 
-The legacy OpenHands 1.10 service is retired ([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)); Agent Canvas is the coding path ([openhands/README.md](openhands/README.md)). It is no longer deployed, and new backups no longer capture its state. Its workspace clone, conversations and state directory stay on the host as retained data; deleting them needs a separate owner approval (not given). `haven-prune.timer`, the old conversation quarantine sweep, is no longer installed, and `install.sh` stops and disables one that is still installed; `scripts/prune-conversations.sh` stays in the tree, unscheduled. `./doctor.sh` still warns about the size of the conversations directory ([troubleshooting](docs/TROUBLESHOOTING.md#the-disk-keeps-filling-with-conversation-directories)).
+The legacy OpenHands 1.10 service is retired ([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)); Agent Canvas, run as a persona app, is the coding path ([persona guide](persona-apps/GUIDE.md#agent-canvas-first-use)). It is no longer deployed, and new backups no longer capture its state. Its workspace clone, conversations and state directory stay on the host as retained data; deleting them needs a separate owner approval (not given). `haven-prune.timer`, the old conversation quarantine sweep, is no longer installed, and `install.sh` stops and disables one that is still installed; `scripts/prune-conversations.sh` stays in the tree, unscheduled. `./doctor.sh` still warns about the size of the conversations directory ([troubleshooting](docs/TROUBLESHOOTING.md#the-disk-keeps-filling-with-conversation-directories)).
 
 `haven-docker-prune.timer` is a separate, current job: it caps the Docker build cache daily at 04:35 so repeated rebuilds of the large stack images cannot fill the disk. It removes build cache only, never images, containers, volumes or bind-mounted data, and is set with `HAVEN_BUILD_CACHE_CAP` (default `15GB`).
 
@@ -434,7 +432,7 @@ Follow [`runpod/README.md`](runpod/README.md). At the end you will have a pod ID
 ./install.sh
 ```
 
-It prompts for your local domain, OpenRouter API key, RunPod API key, and pod ID. It will generate your `.env` and start the stack — Ollama, Open WebUI, the status proxy, and Agent Canvas.
+It prompts for your local domain, OpenRouter API key, RunPod API key, and pod ID. It will generate your `.env` and start the stack — Ollama, Open WebUI, and the status proxy.
 
 The installer only *looks* for the GPU pod on your tailnet (a read-only `tailscale status`). It does **not** start the paid pod, and neither does the CI deploy, which runs `./install.sh --non-interactive` after an owner merge with application changes. The pod starts on demand when you pick the cloud model in Open WebUI. To make the installer start an offline pod too, set `RUNPOD_AUTO_WAKE=1` (or `true`) in `.env`, or run `./install.sh --wake-runpod` for a single run. The default is `RUNPOD_AUTO_WAKE=0`.
 
@@ -464,7 +462,7 @@ Open `http://yourhostname.com/hub` in a browser to see everything at once, or fr
 ./doctor.sh
 ```
 
-Everything should report healthy. Open Agent Canvas through its ingress to verify workspace isolation.
+Everything should report healthy. Agent Canvas is added per persona from the admin console.
 
 #### What `./doctor.sh` fails on, and what it only warns about
 
@@ -537,7 +535,7 @@ Put that in a password manager. Rehearse a restore before you need one:
 | `caddy/` | Dockerfile for the Caddy image with the ACME DNS provider modules (Cloudflare, RFC 2136) used for TLS | Commented inline; see [`status/README.md`](status/README.md) |
 | `persona-apps/` | Reviewed app catalog for personas (Hermes, FileBrowser, a sample web app) | [`persona-apps/README.md`](persona-apps/README.md), [`persona-apps/GUIDE.md`](persona-apps/GUIDE.md) |
 | `docs/` | Troubleshooting, architecture, decision register, ADRs and migration gates | [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md), [`docs/haven/`](docs/haven/DECISIONS.md) |
-| `openhands/` | Agent Canvas ingress, tests and runbook (legacy OpenHands retired) | [openhands/README.md](openhands/README.md) |
+| `openhands/` | Notes on the retired OpenHands service and standalone Canvas | [openhands/README.md](openhands/README.md) |
 | `backup/` | Encrypted backups to Cloudflare R2 | [`backup/README.md`](backup/README.md) |
 | `deploy/` | Headless deploy pieces (**active after bootstrap**) | [`deploy/README.md`](deploy/README.md) |
 | `webui_data/` | **Your data.** Chats, documents, vectors | Created at runtime, never committed |
@@ -743,7 +741,7 @@ only: no file content is ever read or printed.
 
 ### What it does not do
 
-Read from the script, not run on a host: it does not name the persona containers (Compose projects `haven-persona-<name>`) or the networks `haven-persona-<name>`, `haven-persona-proxy`, `haven-admin`, `haven-canvas-ingress` and `haven-canvas-egress`, and it does not name the `haven-admin` or `haven-canvas` containers. Whether `down --remove-orphans` on project `haven` also removes the console and Canvas containers is not shown by the script and is untested here. It does not undo `userns-remap` (`/etc/docker/daemon.json`, the `haven-remap` account, its `/etc/subuid` and `/etc/subgid` lines), and it does not lock persona keys or crypto-erase anything beforehand. Persona apps and networks may therefore survive a software-only uninstall; disable, archive or delete each persona in the console first. These are script gaps; the script was not changed here ([#556](https://github.com/jimbobsyouruncle/haven/issues/556)).
+Read from the script, not run on a host: it does not name the persona containers (Compose projects `haven-persona-<name>`) or the networks `haven-persona-<name>`, `haven-persona-proxy`, `haven-admin`, and it does not name the `haven-admin` container. Whether `down --remove-orphans` on project `haven` also removes the console container is not shown by the script and is untested here. It does not undo `userns-remap` (`/etc/docker/daemon.json`, the `haven-remap` account, its `/etc/subuid` and `/etc/subgid` lines), and it does not lock persona keys or crypto-erase anything beforehand. Persona apps and networks may therefore survive a software-only uninstall; disable, archive or delete each persona in the console first. These are script gaps; the script was not changed here ([#556](https://github.com/jimbobsyouruncle/haven/issues/556)).
 
 ### What it keeps
 

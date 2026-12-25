@@ -775,21 +775,14 @@ if [[ "${LEGACY_SB:-0}" != 0 ]]; then
 fi
 unset LEGACY_OH LEGACY_SB
 
-if grep -Fq '  canvas:' "$APP_DIR/docker-compose.yml"; then
-  CANVAS_UNIT_STATE="$(systemctl show -p ActiveState --value haven-canvas.service 2>/dev/null || true)"
-  CANVAS_STATE="$(docker inspect -f '{{.State.Status}}:{{if .State.Health}}{{.State.Health.Status}}{{end}}' haven-canvas 2>/dev/null || true)"
-  case "$CANVAS_UNIT_STATE:$CANVAS_STATE" in
-    active:running:healthy) pass "Canvas Agent Server health probe passed" ;;
-    activating:*) fail "Canvas is unavailable while starting or retrying" "Check journalctl -u haven-canvas.service -o short-monotonic, then rerun /opt/haven/doctor.sh." ;;
-    *) fail "Canvas is unavailable" "Check haven-canvas.service and the Canvas supervisor journal." ;;
-  esac
-  if [[ $EUID == 0 ]]; then
-    if bash "$APP_DIR/scripts/sandbox-firewall.sh" canvas-check; then
-      pass "Canvas firewall policy matches the active bridge topology"
-    else
-      fail "Canvas firewall policy failed verification" "Check haven-canvas.service before restarting Canvas."
-    fi
-  fi
+# The standalone Canvas is retired (#566). Its data is kept until the owner
+# deletes it, and backups include it while it exists.
+if [[ -e /etc/systemd/system/haven-canvas.service ||
+      -n "$(docker ps -a --filter 'name=^/haven-canvas$' --format '{{.Names}}' 2>/dev/null)" ]]; then
+  warn "The retired standalone Canvas is still installed" \
+       "Run the deploy, or ./install.sh as root, to remove it. Its data stays in place."
+elif [[ -d "$HAVEN_DATA_DIR/canvas_data" ]]; then
+  pass "Retired standalone Canvas removed; canvas_data is kept until you delete it"
 fi
 
 # --- haven-admin console (ADR-0009, #378) ------------------------------------

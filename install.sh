@@ -671,30 +671,6 @@ tls_prepare_token_mount "$USERNS_BASE_VALUE"
 # the control that replaces it (docs/tls-acme-design.md section 4.7). No-op
 # unless TLS is on AND AUTH_ENABLED=on.
 tls_auth_fail_closed
-case "${CANVAS_ENABLED:-off}" in
-  off) ;;
-  on)
-    # shellcheck source=scripts/lib/canvas.sh
-    source "${SCRIPT_DIR}/scripts/lib/canvas.sh"
-    [[ "$APP_DIR" == /opt/haven && $EUID == 0 ]] ||
-      die "Canvas requires Haven's canonical system installation."
-    if ! tls_is_on || ! tls_auth_is_on; then
-      die "Canvas requires TLS and Haven authentication."
-    fi
-    canvas_check_identity "$HAVEN_DATA_DIR/canvas_data" "${CANVAS_UID:-}" "${CANVAS_GID:-}" "$USERNS_BASE_VALUE" ||
-      die "Provision the dedicated haven-canvas account and its private canvas_data directory."
-    [[ "$CANVAS_UID" != "${HAVEN_UID:-}" && "$CANVAS_GID" != "${HAVEN_GID:-}" &&
-       "${CANVAS_SESSION_KEY:-}" =~ ^[a-f0-9]{64}$ ]] ||
-      die "Canvas requires its own UID/GID and a 32-byte hex Agent Server key."
-    if [[ -z "${CANVAS_STATE_KEY:-}" ]]; then
-      CANVAS_STATE_KEY="$(openssl rand -base64 32)" || die "Could not generate Canvas settings key."
-    fi
-    [[ "$CANVAS_STATE_KEY" =~ ^[A-Za-z0-9+/]{43}=$ ]] ||
-      die "CANVAS_STATE_KEY must be a base64-encoded 32-byte settings key."
-    TLS_HOSTS+=",canvas.$TLS_DOMAIN"
-    ;;
-  *) die "CANVAS_ENABLED must be on or off." ;;
-esac
 if tls_is_on; then
   event "tls_enabled" "domain=${TLS_DOMAIN}" "validation=${TLS_VALIDATION}" \
     "ca=$(tls_ca_label "${TLS_CA_URL}")"
@@ -1222,13 +1198,12 @@ OPENHANDS_WORKSPACE=${OPENHANDS_WORKSPACE}
 AGENT_REPOS_DIR=${AGENT_REPOS_DIR}
 OPENHANDS_STATE_DIR=${OPENHANDS_STATE_DIR}
 
-# --- Agent Canvas public Developer persona -----------------------------------
-CANVAS_ENABLED=${CANVAS_ENABLED:-off}
+# --- Retired standalone Canvas (#566) ----------------------------------------
+# Kept while canvas_data exists: the ids stay reserved and the key decrypts the
+# saved settings. Nothing runs them; Canvas runs only as a persona app.
 CANVAS_UID=${CANVAS_UID:-}
 CANVAS_GID=${CANVAS_GID:-}
-CANVAS_SESSION_KEY=${CANVAS_SESSION_KEY:-}
 CANVAS_STATE_KEY=${CANVAS_STATE_KEY:-}
-CANVAS_PASSWORD_HASH=$(tls_compose_escape "${CANVAS_PASSWORD_HASH:-}")
 
 # --- haven-admin web console (ADR-0009, #378) --------------------------------
 # The dedicated haven-admin account, validated by install.sh on every run (not
@@ -1338,58 +1313,16 @@ ok ".env written (0600)."
 # A TLS DNS-01 render is validated with the DNS-capable proxy image, which this
 # step therefore builds first (idempotent cache hit on a re-run). The image
 # would otherwise not exist yet: STEP 9 `compose up` builds it.
-#
-# Canvas and the render. The supervisor rereads the rendered docker-compose.yml
-# and Caddyfile on every start, so a start between this render and STEP 9
-# `compose up` would run Canvas from a render whose proxy and networks are not
-# up yet. A deploy that turns Canvas off stops and disables it here. A deploy
-# that keeps it on leaves the running supervisor and its gates alone through
-# pull and build, and installs a runtime drop-in whose ExecCondition skips every
-# new start of the unit: a Restart= retry, a backup resume or a docker.service
-# pull-in. canvas_stop_for_start stops Canvas and lifts the hold just before
-# `compose up`, and STEP 9b starts it again as before. If the deploy dies in
-# between, the hold stays in /run: Canvas keeps serving the previous deployment
-# and is not started from the incomplete render until the next deploy or a
-# reboot. If the hold cannot be written, Canvas is stopped here as before.
-CANVAS_UNIT=haven-canvas.service
-CANVAS_DEPLOY_HOLD="/run/systemd/system/${CANVAS_UNIT}.d/50-haven-deploy-hold.conf"
-CANVAS_DEPLOY_HELD=0
 
-canvas_hold_for_deploy() {
-  mkdir -p -- "${CANVAS_DEPLOY_HOLD%/*}" &&
-    printf '%s\n' '# Written by install.sh for the length of one deploy.' '[Service]' \
-      "ExecCondition=/bin/sh -c 'echo \"Canvas start deferred until the Haven deploy starts the stack.\" >&2; exit 1'" \
-      > "${CANVAS_DEPLOY_HOLD}.tmp" &&
-    chmod 0644 -- "${CANVAS_DEPLOY_HOLD}.tmp" &&
-    mv -f -- "${CANVAS_DEPLOY_HOLD}.tmp" "$CANVAS_DEPLOY_HOLD" &&
-    systemctl daemon-reload && return 0
-  rm -f -- "${CANVAS_DEPLOY_HOLD}.tmp" "$CANVAS_DEPLOY_HOLD"
-  systemctl daemon-reload || true
-  return 1
+# The standalone Canvas of earlier releases is retired (#566). Stop it before
+# the render: its unit would otherwise start from files this release removed.
+canvas_retire() {
+  [[ "$APP_DIR" == /opt/haven && $EUID == 0 ]] && (( ! NO_START )) || return 0
+  python3 -IB "$APP_DIR/scripts/canvas-retire.py" "$1" ||
+    die "Could not remove the retired standalone Canvas."
 }
+canvas_retire stop
 
-canvas_before_render() {
-  if [[ "${CANVAS_ENABLED:-off}" == off ]]; then
-    systemctl stop "$CANVAS_UNIT" || die "Could not stop the Canvas supervisor before rendering."
-    systemctl disable "$CANVAS_UNIT" || die "Could not disable Canvas at boot."
-  elif canvas_hold_for_deploy; then
-    CANVAS_DEPLOY_HELD=1
-    log "Canvas keeps running through pull and build; new starts wait for the stack."
-  else
-    warn "Could not defer Canvas starts; stopping Canvas for the whole deploy."
-    systemctl stop "$CANVAS_UNIT" || die "Could not stop the Canvas supervisor before rendering."
-  fi
-}
-
-canvas_stop_for_start() {
-  systemctl stop "$CANVAS_UNIT" || return 1
-  rm -f -- "$CANVAS_DEPLOY_HOLD" && systemctl daemon-reload
-}
-
-if [[ "$APP_DIR" == /opt/haven && $EUID == 0 ]] && (( ! NO_START )) &&
-   systemctl cat "$CANVAS_UNIT" >/dev/null 2>&1; then
-  canvas_before_render
-fi
 tls_render_and_install
 
 # Keep an owner's legacy TAILSCALE_IP value byte-for-byte. STEP 2b refused to
@@ -2110,20 +2043,8 @@ else
   log "haven-admin console: not deployed (needs TLS, AUTH_ENABLED=on and the haven-admin identity)."
   event "admin_console_disabled"
 fi
-# Only the firewall supervisor explicitly enables the Canvas profile.
+# No profile is enabled here, whatever the caller's shell exports.
 export COMPOSE_PROFILES=''
-
-if [[ "${CANVAS_ENABLED:-off}" == on ]]; then
-  if ! docker network inspect haven-canvas-egress >/dev/null 2>&1; then
-    docker network create --driver bridge --ipv6=false \
-      --opt com.docker.network.bridge.name=haven-canvas-eg \
-      --opt com.docker.network.bridge.enable_icc=false \
-      --label dev.haven.canvas=egress haven-canvas-egress >/dev/null ||
-      die "Could not create the dedicated Canvas egress bridge."
-  fi
-  "${COMPOSE[@]}" --profile canvas pull canvas ||
-    die "Could not pull the qualified Canvas image."
-fi
 
 export COMPOSE_HTTP_TIMEOUT=600
 export DOCKER_CLIENT_TIMEOUT=600
@@ -2188,14 +2109,6 @@ fi
 # from this shell before the start; the env file itself carries them intact.
 # The fail-closed empty-value check already ran in STEP 5 (tls_auth_fail_closed).
 unset HAVEN_AUTH_HASH HAVEN_AUTH_USER
-unset CANVAS_PASSWORD_HASH
-
-# Canvas ran through pull and build (STEP 8b). Stop it through its supervisor
-# only now, before the firewall apply and `compose up` recreate the proxy and
-# networks it depends on. A failure here leaves the start hold in place.
-if (( CANVAS_DEPLOY_HELD )); then
-  canvas_stop_for_start || die "Could not stop the Canvas supervisor before starting the stack."
-fi
 
 HAVEN_CADDY_CONFIG_HASH="$(sha256sum "$APP_DIR/status/Caddyfile")" ||
   die "Could not hash the validated Caddy configuration."
@@ -2222,6 +2135,8 @@ if ! "${COMPOSE[@]}" up "${UP_ARGS[@]}"; then
 fi
 PHASE_UP=$(( SECONDS - _phase_mark )); _phase_mark=$SECONDS
 event "stack_started"
+# The proxy has left the Canvas networks, so they and their rules can go.
+canvas_retire clean
 # Compose leaves an unchanged running container (Caddy) off a network that was
 # recreated, so confirm every pinned member is attached, reattaching once (#484).
 if (( ${ADMIN_OVERLAY_ACTIVE:-0} )); then
@@ -2297,20 +2212,6 @@ case "$FIREWALL_RC" in
     warn "scripts/sandbox-firewall.sh exited ${FIREWALL_RC}; sandbox ports may still be reachable. Re-run it by hand as root."
     ;;
 esac
-
-if [[ "${CANVAS_ENABLED:-off}" == on ]]; then
-  unit_dir="${HAVEN_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
-  if ! { install -m 0644 "$APP_DIR/deploy/haven-canvas.service" "$unit_dir/haven-canvas.service.tmp" &&
-         mv -f "$unit_dir/haven-canvas.service.tmp" "$unit_dir/haven-canvas.service" &&
-         systemctl daemon-reload &&
-         systemctl enable haven-canvas.service; }; then
-    die "Could not install the Canvas supervisor."
-  fi
-  if ! systemctl start haven-canvas.service; then
-    systemctl stop haven-canvas.service || die "Could not cancel Canvas recovery after a failed startup gate."
-    die "Canvas did not pass its firewall/startup gate. Check haven-canvas.service."
-  fi
-fi
 
 # ---------------------------------------------------------------------------
 # STEP 10. Verify service health and check local DNS resolution
@@ -2420,14 +2321,6 @@ case "$tls_state" in
           warn "Status reverse proxy initializing..."
           [[ "${HAVEN_DESIRED_DEPLOY:-0}" != 1 ]] || HEALTH_FAILED=1
         }
-    fi
-    if [[ "${CANVAS_ENABLED:-off}" == on ]]; then
-      canvas_host="canvas.$TLS_DOMAIN"
-      if ! wait_for_https "Canvas login gate" "https://$canvas_host/canvas" \
-        "$canvas_host" "${tls_probe_ip:-127.0.0.1}" 60 "$TLS_DOMAIN" 302; then
-        systemctl stop haven-canvas.service
-        HEALTH_FAILED=1
-      fi
     fi
     unset tls_status_host tls_probe_ip
     ;;

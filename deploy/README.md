@@ -112,7 +112,7 @@ sudo ./scripts/provision-persona.sh --declaration --check < research.env
 Set `PERSONA_APPS=` to disable provisioning through the declaration. A disabled
 declaration check validates its syntax and reports it disabled. The account,
 reserved IDs, and data remain in place for re-enabling.
-Existing Canvas and Hermes use their current setup and deployment paths.
+Canvas and Hermes run as persona apps and follow the persona deployment path.
 
 ### Running a declared Hermes instance
 

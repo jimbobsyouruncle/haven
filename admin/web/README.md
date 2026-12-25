@@ -167,7 +167,7 @@ style attribute is used.
   is the agent's newest in-memory job, so it is empty after an agent restart. One agent `list`
   call a page.
 - **Hub (#477).** `GET /hub` lists every service the owner can open: a **Shared services**
-  section (Open WebUI, Hermes, Canvas, and a Status tile that opens the console's own Status
+  section (Open WebUI, and a Status tile that opens the console's own Status
   page) and one section per persona from the agent's `list`: each routed app as a link tile
   with its container state. A disabled persona shows "disabled, no apps running" and a link to
   its page. Entries with an error or an invalid name are skipped, not echoed. With no personas
