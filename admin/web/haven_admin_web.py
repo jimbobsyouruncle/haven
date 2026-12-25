@@ -63,10 +63,10 @@ ARCHIVE_GUIDE = "https://github.com/jimbobsyouruncle/haven/blob/main/persona-app
 
 # path -> (agent operation, form fields)
 FORMS = {
-    "/create": ("create_persona", frozenset({"csrf", "persona", "apps", "internet"})),
-    "/apps": ("set_apps", frozenset({"csrf", "persona", "apps"})),
+    "/create": ("create_persona", frozenset({"csrf", "persona", "apps", "internet", "capabilities"})),
+    "/apps": ("set_apps", frozenset({"csrf", "persona", "apps", "capabilities"})),
     "/internet": ("set_internet", frozenset({"csrf", "persona", "internet"})),
-    "/enable": ("enable_persona", frozenset({"csrf", "persona", "apps"})),
+    "/enable": ("enable_persona", frozenset({"csrf", "persona", "apps", "capabilities"})),
     "/disable": ("disable_persona", frozenset({"csrf", "persona", "confirm"})),
     # One app at a time: the console derives the new app list from the
     # persona's current one and sends set_apps.
@@ -237,7 +237,11 @@ STEP_LABELS = {
 MODEL_APPS = {"hermes": "Hermes", "canvas": "Canvas"}
 # One-click starting points for the create page: /create?with=<name>. An app name
 # preselects that app; a starter below preselects its apps (all must be in the catalog).
-STARTERS = {"developer": ("canvas", "files")}
+STARTERS = {"developer": ("canvas", "files"), "finance": ("hermes", "files")}
+# A starter may also preselect every capability of one subject (#604).
+STARTER_SUBJECTS = {"finance": "Finance"}
+CAPABILITY_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
+MAX_CAPABILITIES = 10
 
 
 # The four network settings (#567): form value -> (agent value, label). A persona has one.
@@ -319,9 +323,16 @@ def call_agent(path, request, timeout=AGENT_TIMEOUT):
     return response.get("result")
 
 
+class Catalog(dict):
+    """{app: browser_route}, carrying the reviewed Hermes capabilities beside it (#604)."""
+
+    capabilities = {}
+
+
 def catalog_apps(result):
     """{app: browser_route} from the agent's catalog, names checked again."""
-    apps = {}
+    apps = Catalog()
+    apps.capabilities = catalog_capabilities(result)
     for item in (result or {}).get("apps", []) if isinstance(result, dict) else []:
         if isinstance(item, dict) and isinstance(item.get("app"), str) and APP_NAME.fullmatch(item["app"]):
             apps[item["app"]] = bool(item.get("browser_route"))
@@ -332,7 +343,18 @@ def catalog_apps(result):
 # Form validation: the agent's own rules, applied before any write request.
 # --------------------------------------------------------------------------
 
-def parse_form(body, max_fields=MAX_APPS + 8):
+def catalog_capabilities(result):
+    """{id: entry} from the agent's catalog, every field checked again."""
+    found = {}
+    for item in (result or {}).get("capabilities", []) if isinstance(result, dict) else []:
+        if (isinstance(item, dict) and isinstance(item.get("id"), str) and CAPABILITY_ID.fullmatch(item["id"])
+                and all(isinstance(item.get(k), str) and len(item[k]) <= 200 for k in ("label", "description", "subject"))
+                and item.get("network") in ("none", "internet")):
+            found[item["id"]] = item
+    return dict(list(found.items())[:MAX_CAPABILITIES])
+
+
+def parse_form(body, max_fields=MAX_APPS + MAX_CAPABILITIES + 8):
     """Return {name: [values]} from an urlencoded body, or raise FormError."""
     try:
         pairs = urllib.parse.parse_qsl(body.decode("ascii"), keep_blank_values=True, strict_parsing=bool(body),
@@ -591,6 +613,15 @@ def build_request(path, fields, catalog, current=None):
         request["apps"] = changed_apps(path, one(fields, "app"), catalog, current or [])
     if "apps" in allowed:
         request["apps"] = valid_apps(fields.get("apps", []), catalog)
+    capabilities = getattr(catalog, "capabilities", {})
+    if "capabilities" in allowed and capabilities:
+        chosen = fields.get("capabilities", [])
+        if any(c not in capabilities for c in chosen) or len(set(chosen)) != len(chosen):
+            raise FormError("Choose capabilities from the reviewed catalog.")
+        # Unchecking Hermes clears the selection.
+        request["capabilities"] = chosen if "hermes" in request["apps"] else []
+    elif fields.get("capabilities"):
+        raise FormError("Choose capabilities from the reviewed catalog.")
     if "internet" in allowed:
         request["internet"] = valid_internet(one(fields, "internet"))
     return request
@@ -727,15 +758,28 @@ def app_tiles(entry, domain):
     return tiles, routed
 
 
+def saved_capabilities(entry):
+    return [c for c in entry.get("capabilities") or [] if isinstance(c, str) and CAPABILITY_ID.fullmatch(c)]
+
+
+def capability_names(entry, catalog):
+    """The labels of a persona's saved capabilities; an id the catalog no longer has is shown as is."""
+    known = getattr(catalog, "capabilities", {})
+    return [known[c]["label"] if c in known else c for c in saved_capabilities(entry)]
+
+
 def persona_body(entry, domain, catalog=None, csrf=None):
     """One persona's app tiles, notes and change forms (the persona page body)."""
     tiles, routed = app_tiles(entry, domain)
+    enabled = capability_names(entry, catalog)
     notes = [f'<li><strong>{e(app)}</strong>: no browser route. It runs in the background for this persona.</li>'
              for app in entry.get("apps") or [] if app not in routed]
     if "files" in (entry.get("apps") or []):
         notes.append("<li><strong>files</strong>: sign in as <code>admin</code>. Show or reset its password "
                      "below, after you confirm your own password. FileBrowser puts the password back to the "
                      "recorded one when it restarts, so changing it inside FileBrowser does not last.</li>")
+    if enabled:
+        notes.append(f"<li><strong>Hermes capabilities</strong>: {e(', '.join(enabled))}.</li>")
     if not entry.get("apps"):
         notes.append("<li>This persona is disabled: it has no apps.</li>")
     elif entry.get("identity") != "verified":
@@ -752,7 +796,30 @@ def hidden(name, value):
     return f'<input type="hidden" name="{e(name)}" value="{e(value)}">'
 
 
-def app_choices(catalog, checked):
+def capability_picker(capabilities, selected):
+    """The dropdown beside Hermes: a <details> with checkboxes grouped by subject. Works without JavaScript."""
+    if not capabilities:
+        return ""
+    chosen = [c for c in selected if c in capabilities]
+    groups = []
+    for subject in sorted({c["subject"] for c in capabilities.values()}):
+        boxes = "".join(
+            f'<label class="check"><input type="checkbox" name="capabilities" value="{e(key)}"'
+            f'{" checked" if key in chosen else ""}> {e(item["label"])} <span class="meta">{e(item["description"])}'
+            f'{" Needs Internet." if item["network"] == "internet" else ""}</span></label>'
+            for key, item in sorted(capabilities.items()) if item["subject"] == subject)
+        groups.append(f"<fieldset><legend>{e(subject)}</legend>{boxes}</fieldset>")
+    gone = [c for c in selected if c not in capabilities]
+    dropped = (f'<p class="hint warn">No longer in the catalog, removed on apply: {e(", ".join(gone))}.</p>'
+               if gone else "")
+    summary = f"{len(chosen)} selected" if chosen else "none selected"
+    return (f'<details class="capabilities"><summary data-capability-count>Capabilities: {e(summary)}</summary>'
+            f'{"".join(groups)}<p class="hint">Only for Hermes; unchecking Hermes clears this selection. Changing it '
+            "rebuilds and restarts that persona's Hermes. The first build with the Owl retirement planner downloads "
+            f'several hundred MB.</p>{dropped}</details>')
+
+
+def app_choices(catalog, checked, selected=()):
     items = []
     for app in sorted(catalog):
         mark = " checked" if app in checked else ""
@@ -760,6 +827,8 @@ def app_choices(catalog, checked):
         model = " data-model-app" if app in MODEL_APPS else ""
         items.append(f'<label class="check"><input type="checkbox" name="apps" value="{e(app)}"{mark}{model}> '
                      f'{e(app)} <span class="meta">{e(note)}</span></label>')
+        if app == "hermes":
+            items.append(capability_picker(getattr(catalog, "capabilities", {}), selected))
     return "".join(items)
 
 
@@ -790,11 +859,11 @@ def danger_link(path, name, label):
             f"{e(label)}</a>")
 
 
-def enable_form(name, catalog, csrf):
+def enable_form(name, catalog, csrf, selected=()):
     """Re-enable a disabled persona with the apps the owner picks."""
     return (f'<div class="card"><h3>Re-enable {e(name)}</h3>'
             f'<form method="post" action="/enable" class="panel" data-need-app>{hidden("csrf", csrf)}'
-            f'{hidden("persona", name)}<fieldset><legend>Apps to start</legend>{app_choices(catalog, ())}</fieldset>'
+            f'{hidden("persona", name)}<fieldset><legend>Apps to start</legend>{app_choices(catalog, (), selected)}</fieldset>'
             '<p class="hint">This persona is disabled. Its data, <code>projects</code> files, identity and '
             'network were kept, and its apps reuse them.</p>'
             '<button type="submit">Re-enable persona</button></form></div>'
@@ -895,16 +964,20 @@ def edit_forms(entry, catalog, csrf):
     if not catalog:
         return '<p class="empty">The reviewed app catalog is not available, so changes are off.</p>'
     if not entry.get("apps"):
-        return enable_form(name, catalog, csrf)
+        return enable_form(name, catalog, csrf, saved_capabilities(entry))
     apps = [app for app in entry.get("apps") or [] if isinstance(app, str)]
     unknown = [app for app in apps if app not in catalog]
     internet = network_of(entry)
     warn = internet_note(apps)
     dropped = (f'<p class="hint">Not in the reviewed catalog, removed on apply: {e(", ".join(unknown))}.</p>'
                if unknown else "")
+    selected = saved_capabilities(entry)
+    known = getattr(catalog, "capabilities", {})
+    if internet != "on" and any(known.get(c, {}).get("network") == "internet" for c in selected):
+        dropped += '<p class="hint warn">A selected capability needs Internet, which this persona does not have.</p>'
     return (f'<div class="card"><h3>Change {e(name)}</h3>'
             f'<form method="post" action="/apps" class="panel" data-need-app>{hidden("csrf", csrf)}'
-            f'{hidden("persona", name)}<fieldset><legend>Apps</legend>{app_choices(catalog, apps)}</fieldset>'
+            f'{hidden("persona", name)}<fieldset><legend>Apps</legend>{app_choices(catalog, apps, selected)}</fieldset>'
             f'{dropped}<p class="hint">Persona data is never deleted.</p>'
             '<button type="submit">Apply apps</button></form>'
             f'<form method="post" action="/internet" class="panel">{hidden("csrf", csrf)}{hidden("persona", name)}'
@@ -1016,6 +1089,9 @@ def create_form(personas, catalog, csrf, preselect=None):
         chosen = STARTERS[preselect]
     else:
         chosen = ()
+    known = getattr(catalog, "capabilities", {})
+    preselected = [key for key, item in sorted(known.items())
+                   if chosen and item["subject"] == STARTER_SUBJECTS.get(preselect)]
     model_on = any(app in MODEL_APPS for app in chosen)
     model_apps = [app for app in MODEL_APPS if app in catalog]
     start = ""
@@ -1025,6 +1101,10 @@ def create_form(personas, catalog, csrf, preselect=None):
     if all(app in catalog for app in STARTERS["developer"]):
         start += ('<p class="hint"><a href="/create?with=developer">Start as a developer</a> '
                   '(Canvas and files; internet defaults to on).</p>')
+    if (all(app in catalog for app in STARTERS["finance"])
+            and any(item["subject"] == STARTER_SUBJECTS["finance"] for item in known.values())):
+        start += ('<p class="hint"><a href="/create?with=finance">Start as a finance planner</a> '
+                  '(Hermes, files and both Finance capabilities; internet defaults to on).</p>')
     rule = "1 to 26 lowercase letters, digits or hyphens, starting with a letter."
     return (f'<form method="post" action="/create" class="card" data-create data-need-app '
             f'data-reserved="{e(" ".join(RESERVED_PERSONAS))}" data-taken="{e(taken)}">{hidden("csrf", csrf)}'
@@ -1032,7 +1112,7 @@ def create_form(personas, catalog, csrf, preselect=None):
             '<input id="new-persona" name="persona" required maxlength="26" pattern="[a-z][a-z0-9\\-]{0,25}" '
             'autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="new-persona-hint">'
             f'<p id="new-persona-hint" class="hint" aria-live="polite" data-rule="{e(rule)}">{e(rule)}</p>'
-            f'<fieldset><legend>Apps</legend>{app_choices(catalog, chosen)}</fieldset>{start}'
+            f'<fieldset><legend>Apps</legend>{app_choices(catalog, chosen, preselected)}</fieldset>{start}'
             '<fieldset><legend>Network</legend>'
             + net_radios("on" if model_on else "off")
             + (internet_note(chosen) if model_on else internet_note(model_apps, hidden=True))

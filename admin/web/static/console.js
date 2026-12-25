@@ -49,6 +49,24 @@ document.querySelectorAll("form[data-create]").forEach(function (form) {
   });
 });
 
+// Capabilities (#604): unchecking Hermes clears them, and the closed dropdown counts them.
+document.querySelectorAll("details.capabilities").forEach(function (details) {
+  var form = details.closest("form");
+  var hermes = form.querySelector("input[name=apps][value=hermes]");
+  var boxes = details.querySelectorAll("input[name=capabilities]");
+  var label = details.querySelector("[data-capability-count]");
+  function count() {
+    var n = Array.prototype.filter.call(boxes, function (b) { return b.checked; }).length;
+    label.textContent = "Capabilities: " + (n ? n + " selected" : "none selected");
+  }
+  boxes.forEach(function (b) { b.addEventListener("change", count); });
+  if (hermes) {
+    hermes.addEventListener("change", function () {
+      if (!hermes.checked) { boxes.forEach(function (b) { b.checked = false; }); count(); }
+    });
+  }
+});
+
 // At least one app: a persona with none is disabled, which is a separate step.
 document.querySelectorAll("form[data-need-app]").forEach(function (form) {
   var boxes = form.querySelectorAll("input[name=apps]");

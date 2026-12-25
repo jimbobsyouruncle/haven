@@ -70,6 +70,7 @@ fi
 if [[ "\$args" == *" ps "* ]]; then printf 'abc123\n'; exit; fi
 printf 'docker %s\n' "\$*" >> "\$log"
 if [[ "\$args" == *" up "* ]]; then printf 'capabilities=%s\n' "\${PERSONA_CAPABILITIES-unset}" >> "\$log"; fi
+if [[ "\$args" == *" up "* && -e "$scratch/build-fails" ]]; then exit 1; fi
 EOF
 cat > "$scratch/bin/compose-config.py" <<'EOF'
 import json, os, re, sys
@@ -200,6 +201,12 @@ check "removing the selection reconciles" launch reconcile 'PERSONA_ID=alpha\nPE
 check "removing it builds without capabilities" grep -qx 'capabilities=' "$log"
 check "a declaration without the line stays three lines" launch lan-only 'PERSONA_ID=alpha\nPERSONA_APPS=hermes\n'
 check "no empty capability line is written" test "$(grep -c CAPABILITIES "$scratch/out" || true)" = 0
+
+# #604: a failed build leaves the running containers alone.
+touch "$scratch/build-fails"
+if launch reconcile "$selected"; then check "a failed build is reported" false; fi
+check "a failed build stops and removes nothing" test "$(calls ' down\| stop \| rm ')" = 0
+rm -- "$scratch/build-fails"
 
 check "FileBrowser keeps its reserved route" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,files\n'
 check "the firewall reserves the address from the persona UID" grep -qx 'firewall haven-persona-alpha true 995 2:8080 4:8501' "$log"

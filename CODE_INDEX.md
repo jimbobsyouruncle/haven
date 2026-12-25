@@ -59,6 +59,7 @@
 - def config_from_environment()
 - def valid_persona(value)
 - def reviewed_apps(cfg)
+- def reviewed_capabilities(cfg)
 - def make_validators(cfg)
 - def parse_request(cfg, raw)
 - def declarations_dir(cfg, persona)
@@ -141,6 +142,7 @@
 - class AgentTests(TestCase)
 - class MappedPeerTests(TestCase)
 - class UnitTests(TestCase)
+- class CapabilityTests(AgentTests)
 
 ## admin/docker-compose.admin.yml
 - haven-admin
@@ -155,7 +157,9 @@
   - def __init__(message, status)
 - class FormError(Exception)
 - def call_agent(path, request, timeout)
+- class Catalog(dict)
 - def catalog_apps(result)
+- def catalog_capabilities(result)
 - def parse_form(body, max_fields)
 - def one(fields, name)
 - def valid_persona(value)
@@ -181,13 +185,16 @@
 - def persona_names(personas)
 - def persona_href(name)
 - def app_tiles(entry, domain)
+- def saved_capabilities(entry)
+- def capability_names(entry, catalog)
 - def persona_body(entry, domain, catalog, csrf)
 - def hidden(name, value)
-- def app_choices(catalog, checked)
+- def capability_picker(capabilities, selected)
+- def app_choices(catalog, checked, selected)
 - def query_link(path, **params)
 - def app_actions(name, apps, catalog, csrf)
 - def danger_link(path, name, label)
-- def enable_form(name, catalog, csrf)
+- def enable_form(name, catalog, csrf, selected)
 - def archive_panel(name, running)
 - def delete_panel(name)
 - def danger_zone(actions, name)
@@ -329,6 +336,7 @@
 - class FakeStatus(ThreadingHTTPServer)
 - class ConsoleTests(TestCase)
 - class ConfigTests(TestCase)
+- class CapabilityTests(ConsoleTests)
 
 ## auth/Dockerfile
 - FROM python

@@ -3177,5 +3177,49 @@ class UnitTests(unittest.TestCase):
                 agent.prepare(cfg)
 
 
+class CapabilityTests(AgentTests):
+    """#604: the agent serves the catalog, accepts only its ids and keeps a saved selection."""
+
+    # Reuse the fixture only, not the parent's tests.
+    vars().update({n: None for n in dir(AgentTests) if n.startswith("test_")})
+
+    def setUp(self):
+        super().setUp()
+        for ident in ("finance-calc", "owl-retirement"):
+            folder = self.cfg.app_dir / "hermes/capabilities" / ident
+            folder.mkdir(parents=True)
+            (folder / "capability.json").write_text(json.dumps(
+                {"label": ident, "description": "d", "subject": "Finance", "network": "none", "command": ["x"]}))
+
+    def test_catalog_ids_validation_and_keeping_the_selection(self):
+        listed = agent.reviewed_capabilities(self.cfg)
+        self.assertEqual(sorted(listed), ["finance-calc", "owl-retirement"])
+        self.assertNotIn("command", listed["finance-calc"])
+        check = agent.make_validators(self.cfg)["capabilities"]
+        self.assertEqual(check(["finance-calc"]), ["finance-calc"])
+        for bad in (["nope"], ["finance-calc", "finance-calc"], "finance-calc", ["../x"], [1]):
+            with self.assertRaises(agent.Refused):
+                check(bad)
+
+    def test_other_changes_keep_the_selection_and_dropping_hermes_clears_it(self):
+        saved = "PERSONA_CAPABILITIES=finance-calc\n"
+        head = "PERSONA_ID=alpha\n"
+        for request, expected in (
+                ({"op": "set_internet", "internet": False}, "PERSONA_APPS=hermes,files\nPERSONA_INTERNET=false\n" + saved),
+                ({"op": "set_apps", "apps": ["hermes"]}, "PERSONA_APPS=hermes\nPERSONA_INTERNET=true\n" + saved),
+                ({"op": "disable_persona"}, "PERSONA_APPS=\nPERSONA_INTERNET=true\n" + saved),
+                ({"op": "set_apps", "apps": ["files"]}, "PERSONA_APPS=files\nPERSONA_INTERNET=true\n"),
+                ({"op": "set_apps", "apps": ["hermes"], "capabilities": []},
+                 "PERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")):
+            with self.subTest(request=request):
+                path = self.declare("alpha", head + "PERSONA_APPS=hermes,files\nPERSONA_INTERNET=true\n" + saved)
+                response = self.call(persona="alpha", **request)
+                self.assertTrue(response["ok"], response)
+                self.wait_job(response["result"]["job"])
+                self.assertEqual(path.read_text(), head + expected)
+        response = self.call(op="set_apps", persona="alpha", apps=["files"], capabilities=["finance-calc"])
+        self.assertEqual(response["error"], "invalid_field")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
