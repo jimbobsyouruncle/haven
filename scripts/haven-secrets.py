@@ -641,7 +641,7 @@ class Host:
         """Recreate only Open WebUI, so it reads the stack env file again, and check it stays up."""
         script = ('set -euo pipefail; source "$1" >/dev/null; docker compose -p haven --env-file "$HAVEN_STACK_ENV_FILE" '
                   '--project-directory "$HAVEN_APP_DIR" -f "$HAVEN_APP_DIR/docker-compose.yml" up -d --no-deps open-webui')
-        if self.run(['bash', '-c', script, '_', HAVEN_ENV_LIB], timeout=600).returncode != 0:
+        if self.run(['bash', '-c', script, '_', HAVEN_ENV_LIB], timeout=120).returncode != 0:
             raise Failed('Open WebUI could not be recreated.')
         time.sleep(self.settle)
         state = self.run(DOCKER + ['inspect', '--format', '{{.State.Running}} {{.State.Restarting}}', 'open-webui'],

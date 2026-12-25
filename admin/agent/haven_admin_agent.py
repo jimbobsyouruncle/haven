@@ -80,7 +80,7 @@ REMINDER_DATE = re.compile(r"(20[2-9][0-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[
 KEY_SHAPED = re.compile(r"(?i)\b(sk-|github_pat_|gh[pousr]_|xox[a-z]-|tskey-|akia|bearer|-----begin)|"
                         r"(?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{20,}")
 SECRETS_TIMEOUT = 120
-RUNPOD_TIMEOUT = 700  # recreates Open WebUI, and again when it puts the old key back
+RUNPOD_TIMEOUT = 280  # recreates Open WebUI, twice if it puts the old key back; under the console's 300 s wait
 KEY_STEPS = {"key_create": "create", "key_disable": "disable", "key_enable": "enable", "key_delete": "delete"}
 # A key step that fails never fails the persona change (ADR-0014): the job is reported as completed.
 SOFT_STEPS = frozenset(KEY_STEPS)
