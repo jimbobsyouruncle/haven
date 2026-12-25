@@ -2853,6 +2853,16 @@ class AgentTests(unittest.TestCase):
         self.assertEqual((call["argv"], call["stdin"]), (["set-management", "openrouter"], self.CANARY + "\n"))
         self.assertFalse([name for name in call["env"] if "OPENROUTER" in name or "SECRET" in name or "VALUE" in name])
         self.assertFalse(any(self.CANARY in value for value in call["argv"] + call["env"]))
+        # RunPod (#572): the fixed set-runpod command, and each form takes only its own provider's shape.
+        runpod = "rpa_PASTEDCANARY0123456789ABCDEFGHIJKL"
+        for secret, value in (("runpod-api", self.CANARY), ("openrouter-management", runpod)):
+            self.assertEqual(self.call(op="secret_set", secret=secret, value=value)["error"], "invalid_field")
+        response = self.call(op="secret_set", secret="runpod-api", value=runpod)
+        self.assertEqual(response, {"ok": True, "result": {"stored": True}})
+        call = self.tool_calls()[-1]
+        self.assertEqual((call["argv"], call["stdin"]), (["set-runpod"], runpod + "\n"))
+        self.assertFalse(any(runpod in value for value in call["argv"] + call["env"]))
+        self.assertNotIn("CANARY", (self.cfg.audit_log).read_text())
         # A refused paste is reported without the value or the tool's own words.
         (self.scripts / "rc-set-management").write_text("2")
         response = self.call(op="secret_set", secret="openrouter-management", value=self.CANARY)
@@ -2861,7 +2871,7 @@ class AgentTests(unittest.TestCase):
         audit = (self.cfg.audit_log).read_text()
         self.assertNotIn("CANARY", audit)
         self.assertNotIn("PASTED", audit)
-        lines = [json.loads(line) for line in audit.splitlines() if "secret_set" in line]
+        lines = [json.loads(line) for line in audit.splitlines() if "secret_set" in line and "runpod" not in line]
         self.assertEqual([(l["args"], l["result"]) for l in lines],
                          [({"secret": "openrouter-management"}, "accepted"), ({"secret": "openrouter-management"}, "ok"),
                           ({"secret": "openrouter-management"}, "accepted"), ({"secret": "openrouter-management"}, "failed")])

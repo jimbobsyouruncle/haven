@@ -11,7 +11,8 @@ rotation with rollback) and 2 (the agent operations, Secrets page, persona lifec
 are merged ([#570](https://github.com/jimbobsyouruncle/haven/issues/570),
 [#571](https://github.com/jimbobsyouruncle/haven/issues/571), both closed). Of part 3, the timer and the doctor
 checks are source ([#572](https://github.com/jimbobsyouruncle/haven/issues/572)) and not verified on the host
-until its owner check; pasted keys and part 4 (Cloudflare) are not implemented. *History: until the owner's merge this line read
+until its owner check. The pasted RunPod key (`set-runpod` and its console form) is source and not verified on
+the host; pasted GitHub tokens and part 4 (Cloudflare) are not implemented. *History: until the owner's merge this line read
 "Proposed, 2026-12-22 ... Nothing is implemented, deployed or verified."*
 **Amends:** [ADR-0002](0002-persona-credentials.md), which left automatic rotation and credential
 migration unapproved, and [ADR-0009](0009-web-admin-console.md), whose operation allowlist grows.
@@ -54,6 +55,14 @@ gets its own key automatically.
   Tracked keys, and Other for a key no section owns. A section is one entry in `SECTIONS` in the console, so the next
   kind of secret adds an entry, not a page. The owner can paste a value, rotate now and set the schedule.
   **There is no reveal**: a stored value is never sent back to the console.
+
+### RunPod key
+
+The owner makes the key at RunPod and pastes it. The tool tests it with the same read-only pod query
+`doctor.sh` uses, writes `RUNPOD_API_KEY` in the stack env file, recreates only Open WebUI and puts the old
+value back if it does not stay up. Open WebUI's RunPod function takes the environment value only as a
+default, so saved function settings win. Haven does not read those settings; the console therefore says to
+clear the saved key instead of reporting plain success. The owner deletes the old key at RunPod.
 
 ### GitHub fine-grained tokens
 
