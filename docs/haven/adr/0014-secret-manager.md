@@ -6,12 +6,12 @@
 files, restart the affected container when needed, and build the secret manager into the admin console
 instead of adding a vault product or a key broker. The same day the owner chose OpenRouter **and**
 Cloudflare as the providers Haven manages, with their management keys on the Pi, and asked for a Status
-page section on manual keys nearing expiry. **Implementation:** part 1 (store, tool, OpenRouter provider,
-launcher restart and rotation with rollback) is source in that pull request. It is not deployed or
-verified until the owner check on Jarvis. Part 2 (the five agent operations, the Secrets page, the persona lifecycle hooks, the Keys to renew
-section and Manage this key) is source in the [#571](https://github.com/jimbobsyouruncle/haven/issues/571)
-pull request and is not deployed or verified until its owner check on Jarvis. Parts 3 and 4 (timer, doctor,
-pasted keys, Cloudflare) are not implemented. *History: until the owner's merge this line read
+page section on manual keys nearing expiry. **Implementation:** parts 1 (store, tool, OpenRouter provider, launcher restart,
+rotation with rollback) and 2 (the agent operations, Secrets page, persona lifecycle hooks, Keys to renew)
+are merged ([#570](https://github.com/jimbobsyouruncle/haven/issues/570),
+[#571](https://github.com/jimbobsyouruncle/haven/issues/571), both closed). Of part 3, the timer and the doctor
+checks are source ([#572](https://github.com/jimbobsyouruncle/haven/issues/572)) and not verified on the host
+until its owner check; pasted keys and part 4 (Cloudflare) are not implemented. *History: until the owner's merge this line read
 "Proposed, 2026-12-22 ... Nothing is implemented, deployed or verified."*
 **Amends:** [ADR-0002](0002-persona-credentials.md), which left automatic rotation and credential
 migration unapproved, and [ADR-0009](0009-web-admin-console.md), whose operation allowlist grows.
@@ -164,6 +164,8 @@ checks in the table above in place of steps 4 and 5.
 An interrupted run is finished or undone from the pending record on the next run. The old key works
 until step 6. The default schedule is every 90 days at a quiet hour, settable per secret, with an off
 switch. The restart ends whatever the agent is doing, so the hour must avoid its scheduled jobs.
+The timer runs hourly, because each key has its own hour (UTC). A due key is tried in that hour or the
+two after it, at most once a day, so a held lock is retried an hour later.
 Doctor warns about a failed or overdue rotation and about a key close to expiry.
 
 A narrow restart subcommand is added to the persona launcher. ADR-0009 lists `restart_app`, but the

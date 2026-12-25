@@ -107,6 +107,8 @@
 - deploy/haven-persona-start.service
 - deploy/haven-prune.service
 - deploy/haven-prune.timer
+- deploy/haven-secrets.service
+- deploy/haven-secrets.timer
 - deploy/haven-tls-check.service
 - deploy/haven-tls-check.timer
 ## deploy/logrotate

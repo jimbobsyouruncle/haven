@@ -1281,6 +1281,83 @@ class ExpiryLookup(RotationBase):
         return [MANAGEMENT] + [k['value'] for k in self.provider.keys.values()]
 
 
+class Timer(RotationBase):
+    """rotate-due and health (#572), with the fake provider and host."""
+
+    DAY = 86400
+
+    def created(self, persona='alpha', **policy):
+        manager = self.tree.manager()
+        manager.rotate(persona, create=True)
+        if policy:
+            manager.set_policy(persona, policy)
+        return self.tree.store().get('secret', f'openrouter-persona-{persona}')
+
+    def at(self, days, hour, rotated, checkpoint=None):
+        """A manager whose clock is `days` after the rotation, at `hour` UTC."""
+        when = (rotated // self.DAY + days) * self.DAY + hour * 3600 + 300
+        manager = self.tree.manager(checkpoint=checkpoint)
+        manager.clock = lambda: when
+        return manager
+
+    def test_a_key_rotates_only_when_due_in_its_hour_and_once_a_day(self):
+        entry = self.created(hour=3, interval_days=7)
+        rotated, old = entry['rotated'], entry['value']
+        for days, hour in ((6, 3), (8, 2), (8, 6), (8, 14)):
+            self.assertIsNone(self.at(days, hour, rotated).rotate_if_due('alpha'), (days, hour))
+        self.assertEqual(env_value(self.tree.env('alpha')), old)
+        self.assertEqual(self.at(8, 4, rotated).rotate_if_due('alpha'), 'key rotated')
+        self.assertNotEqual(env_value(self.tree.env('alpha')), old)
+
+    def test_off_disabled_and_unmanaged_keys_are_left_alone(self):
+        rotated = self.created(auto=False, interval_days=7)['rotated']
+        self.assertIsNone(self.at(30, 3, rotated).rotate_if_due('alpha'))
+        self.assertIsNone(self.at(30, 3, rotated).rotate_if_due('beta'))
+        self.tree.manager().set_policy('alpha', {'auto': True})
+        self.tree.manager().disable('alpha')
+        self.assertIsNone(self.at(30, 3, rotated).rotate_if_due('alpha'))
+
+    def test_a_failed_rotation_is_recorded_tried_once_a_day_and_reported(self):
+        entry = self.created(interval_days=7)
+        rotated = entry['rotated']
+        self.tree.provider.fail['create'] = True
+        with self.assertRaises(hs.Failed):
+            self.at(8, 3, rotated).rotate_if_due('alpha')
+        self.assertIsNone(self.at(8, 4, rotated).rotate_if_due('alpha'))
+        self.assertEqual(env_value(self.tree.env('alpha')), entry['value'])
+        rows = self.at(11, 12, rotated).health()
+        self.assertIn(('fail', 'openrouter-persona-alpha: last rotation failed: rotation did not finish'), rows)
+        self.assertIn(('fail', 'openrouter-persona-alpha: rotation is overdue'), rows)
+        self.assertNotIn('sk-or-', str(rows))
+
+    def test_health_reports_dates_and_passes_when_all_is_well(self):
+        self.created()
+        manager = self.tree.manager()
+        self.assertEqual(manager.health(), [('warn', 'openrouter-management: no expiry or replace-by date is recorded')])
+        today = hs.datetime.datetime.fromtimestamp(manager.clock(), hs.datetime.timezone.utc).date()
+        for days, level in ((-1, 'fail'), (5, 'fail'), (20, 'warn'), (200, 'pass')):
+            manager.set_reminder('openrouter-management', 'management key', (today + hs.datetime.timedelta(days)).isoformat())
+            self.assertEqual([row[0] for row in manager.health()], [level], days)
+
+    def test_a_held_lock_is_skipped_and_exits_busy(self):
+        self.created()
+        original = hs.apply_lock
+
+        @contextlib.contextmanager
+        def held():
+            raise hs.Busy()
+            yield
+
+        hs.apply_lock = held
+        try:
+            with captured() as (_, err):
+                code = hs.rotate_due(self.tree.manager)
+        finally:
+            hs.apply_lock = original
+        self.assertEqual(code, hs.BUSY)
+        self.assertIn('trying again', err.getvalue())
+
+
 class _Response(io.BytesIO):
     def __enter__(self):
         return self

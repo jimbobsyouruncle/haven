@@ -82,6 +82,7 @@ KEY_STEPS = {"key_create": "create", "key_disable": "disable", "key_enable": "en
 SOFT_STEPS = frozenset(KEY_STEPS)
 LOCK_STEPS = SOFT_STEPS | {"rotate", "create"}
 STALE_SECONDS = 3 * 86400
+OVERDUE_GRACE = 2 * 86400  # a due key waits for its quiet hour (#572)
 RENEW_LINKS = {MANAGEMENT_SECRET: "https://openrouter.ai/settings/management-keys"}
 INT_FIELDS = {"interval_days": (7, 365), "hour": (0, 23), "limit": (1, 500)}
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
@@ -1468,7 +1469,7 @@ def read_secrets(cfg, now=None):
         if persona is not None:
             managed.add(persona)
             failed = bool(result) and result.startswith(("failed", "stopped"))
-            overdue = row["auto"] and row["next"] is not None and row["next"] < now and row["state"] == "active"
+            overdue = row["auto"] and row["next"] is not None and row["next"] + OVERDUE_GRACE < now and row["state"] == "active"
             if failed or overdue:
                 renew.append({"name": name, "use": row["use"], "date": None, "state": "renew_now", "days": None,
                               "stale": False, "reason": "rotation failed" if failed else "rotation overdue",

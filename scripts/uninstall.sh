@@ -330,6 +330,8 @@ SYSTEM_UNITS=(
   haven-persona-keys.service
   haven-prune.service
   haven-prune.timer
+  haven-secrets.service
+  haven-secrets.timer
   haven-deploy@.service
   haven-backup-capture.service
   haven-backup-capture.timer
