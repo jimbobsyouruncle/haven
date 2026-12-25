@@ -2933,7 +2933,8 @@ class AgentTests(unittest.TestCase):
             "secrets": [{"kind": "management", "persona": None, "state": "stored", "stored": now, "value": "LEAKME-extra-field"},
                         persona,
                         dict(persona, persona="beta", result="failed: the app did not come back"),
-                        dict(persona, persona="gamma", next=now - day),
+                        dict(persona, persona="gamma", next=now - 3 * day),
+                        dict(persona, persona="epsilon", next=now - day),  # waiting for its quiet hour (#572)
                         dict(persona, persona="delta", auto=False, next=None)],
             "reminders": [{"name": "openrouter-management", "use": "Management", "date": at(40), "set": now, "source": "owner"},
                           {"name": "expired-key", "use": "Old", "date": at(-1), "set": now},

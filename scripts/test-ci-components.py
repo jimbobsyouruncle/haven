@@ -30,7 +30,7 @@ class SelectionTests(unittest.TestCase):
             (['openwebui/runpod_core.py'], {'inference', 'status', 'doctor'}),
             (['hermes/agent-hooks/secret-guard.py'], {'hermes', *COMPONENTS.SMOKE_OUTPUTS}),
             (['admin/web/haven_admin_web.py', 'admin/agent/haven_admin_agent.py'], {'admin'}),
-            (['scripts/haven-secrets.py', 'scripts/test-haven-secrets.py'], {'secrets'}),
+            (['scripts/haven-secrets.py', 'scripts/test-haven-secrets.py'], {'secrets', 'admin'}),
             (['scripts/persona-archive.sh', 'persona-apps/canvas/compose.yml'], {'persona'}),
             (['scripts/provision-persona.sh', 'persona-apps/GUIDE.md'],
              {'persona', 'hermes_smoke', 'smoke_persona'}),

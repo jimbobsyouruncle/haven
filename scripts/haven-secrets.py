@@ -32,6 +32,11 @@ Commands (run as root; every mutating one takes the persona apply lock):
                   Ask OpenRouter for each held key's own expiry (GET /key on the one
                   fixed host) and record the date, "never expires" or "lookup failed".
                   --stale skips keys looked up recently (#592).
+  rotate-due      What haven-secrets.timer runs every hour: finish interrupted
+                  rotations, refresh stale expiry dates, then rotate each key that is
+                  due and in its quiet hour. One rotation at a time; a held persona
+                  lock is skipped and tried again at the next run.
+  health          One "pass|warn|fail<TAB>text" line per finding, for doctor.sh.
   list [--json]   Names, states and dates only. Never a value.
 
 Exit codes: 0 done, 1 refused, 2 a provider or host step failed (state restored),
@@ -119,13 +124,16 @@ MIN_LIMIT, MAX_LIMIT = 1, 500
 DEFAULT_HOUR = 3            # quiet hour (UTC) for automatic rotation
 INTERVAL_DAYS = 90          # ADR-0014 default rotation interval
 EXPIRY_MARGIN_DAYS = 30     # expiry is the next planned rotation plus this
+QUIET_HOURS = 3             # a due key is tried in its quiet hour and the two after it
+RETRY_AFTER = 20 * 3600     # one automatic attempt a day
+OVERDUE_GRACE = 2 * 86400   # a due key waits for its quiet hour; later than this is overdue
 
 OK, REFUSED, FAILED, EXTERNAL, RETRY, BUSY = 0, 1, 2, 3, 4, 75
 
 # `list` prints only these fixed words and whole numbers, never a stored string.
 STATE_TEXT = {'active': 'active', 'disabled': 'disabled', 'deleting': 'deleting'}
 RESULT_TEXT = {text: text for text in (
-    'ok', 'enabled', 'disabled', 'delete pending', 'failed: the app did not come back',
+    'ok', 'enabled', 'disabled', 'delete pending', 'failed: the app did not come back', 'failed: rotation did not finish',
     'stopped: value changed outside Haven')}
 
 
@@ -1054,6 +1062,86 @@ class Manager:
                 break
         return 'expiry looked up'
 
+    # -- the timer (#572)
+    def due(self, entry):
+        """True if the timer should try this key now: due, in its quiet hour and not tried today."""
+        now, rotated = self.clock(), entry.get('rotated')
+        if entry.get('state') != 'active' or entry.get('auto', True) is False or not isinstance(rotated, int):
+            return False
+        if now < rotated + entry.get('interval_days', INTERVAL_DAYS) * 86400:
+            return False
+        hour = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).hour
+        if (hour - entry.get('hour', DEFAULT_HOUR)) % 24 >= QUIET_HOURS:
+            return False
+        attempted = entry.get('attempted')
+        return not isinstance(attempted, int) or not 0 <= now - attempted < RETRY_AFTER
+
+    def rotate_if_due(self, persona):
+        """Finish an interrupted rotation, then rotate if due. Returns a text or None. Call under the lock."""
+        secret = persona_secret(persona)
+        recovered = self.recover(persona)
+        entry = self.store.get('secret', secret)
+        if not entry or not self.due(entry):
+            return recovered
+        entry['attempted'] = int(self.clock())
+        self.store.put('secret', secret, entry)
+        self.limit = entry.get('limit', DEFAULT_LIMIT)
+        try:
+            return 'key ' + self.rotate(persona)
+        except ExternalChange:
+            raise
+        except Exception:
+            latest = self.store.get('secret', secret) or {}
+            if latest.get('result') != 'failed: the app did not come back':
+                self.record_result(persona, 'failed: rotation did not finish')
+            raise
+
+    def health(self):
+        """(level, text) rows for doctor.sh: fixed words, names and dates. Never a value."""
+        data, now = self.listing(), self.clock()
+        today = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date()
+        found = []
+
+        def date_row(name, date, what):
+            days = (datetime.date.fromisoformat(date) - today).days
+            if days <= 7:
+                found.append(('fail', f'{name}: {what} {"expired" if days < 0 else "expires"} {date}'))
+            elif days <= 30:
+                found.append(('warn', f'{name}: {what} expires {date}'))
+
+        management = None
+        for row in data['secrets']:
+            name = row['name']
+            if row['persona'] is None:
+                management = row
+                continue
+            if row['state'] != 'active':
+                continue
+            if (row['result'] or '').startswith(('failed', 'stopped')):
+                found.append(('fail', f'{name}: last rotation {row["result"]}'))
+            if row['next'] is not None and row['next'] + OVERDUE_GRACE < now:
+                found.append(('fail', f'{name}: rotation is overdue'))
+            if row['pending']:
+                found.append(('warn', f'{name}: a rotation is waiting to finish'))
+            if row['expiry'] == 'failed':
+                found.append(('warn', f'{name}: the expiry date lookup failed'))
+            # With automatic rotation on, a key is replaced 30 days before it expires.
+            if row['expires'] and (not row['auto'] or (datetime.date.fromisoformat(row['expires']) - today).days <= 7):
+                date_row(name, row['expires'], 'the key')
+        reminders = {r['name']: r for r in data['reminders']
+                     if isinstance(r['date'], str) and REMINDER_DATE.fullmatch(r['date']) and valid_date(r['date'])}
+        if management:
+            name = management['name']
+            if name not in reminders and management['expiry'] != 'never':
+                found.append(('warn', f'{name}: no expiry or replace-by date is recorded'))
+            if management['expiry'] == 'failed':
+                found.append(('warn', f'{name}: the expiry date lookup failed'))
+        for name, reminder in sorted(reminders.items()):
+            date_row(name, reminder['date'], 'the key')
+        if not found and data['secrets']:
+            found.append(('pass', 'No key needs renewal and no rotation has failed'))
+        return found
+
     def disable(self, persona, enable=False):
         self.check_persona(persona)
         secret = persona_secret(persona)
@@ -1191,7 +1279,8 @@ def parse(argv):
             positional.append(arg)
         i += 1
     shapes = {'set-management': 1, 'create': 1, 'rotate': 1, 'disable': 1, 'enable': 1, 'delete': 1,
-              'recover': (0, 1), 'list': 0, 'refresh-expiry': 0, 'policy': 1, 'reminder-set': 3, 'reminder-remove': 1}
+              'recover': (0, 1), 'list': 0, 'refresh-expiry': 0, 'policy': 1, 'reminder-set': 3, 'reminder-remove': 1,
+              'rotate-due': 0, 'health': 0}
     if command not in shapes:
         raise Refusal('Unknown command.')
     allowed = shapes[command] if isinstance(shapes[command], tuple) else (shapes[command],)
@@ -1217,10 +1306,54 @@ def make_manager(provider=None, host=None, store=None, checkpoint=None):
     return Manager(store or Store(), provider, host or Host(), checkpoint=checkpoint)
 
 
+def rotate_due(manager_factory):
+    """One timer run. The lock is taken per key, so the console is never held for the whole run."""
+    manager = manager_factory()
+    names = manager.store.names('secret')
+    if not names:
+        return OK
+    failed = busy = False
+    try:
+        with apply_lock():
+            manager.refresh_expiry(stale_only=True)
+    except Busy:
+        busy = True
+    except Exception as exc:  # noqa: BLE001 - a date lookup never stops the rotations
+        say(f'expiry refresh: unexpected {type(exc).__name__}.', sys.stderr)
+    for name in names:
+        if not name.startswith('openrouter-persona-'):
+            continue
+        persona = name[len('openrouter-persona-'):]
+        try:
+            with apply_lock():
+                result = manager_factory().rotate_if_due(persona)
+            if result:
+                say(f'{persona}: {result}.')
+        except Busy:
+            busy = True
+            say(f'{persona}: a persona change is running; trying again at the next run.', sys.stderr)
+        except ExternalChange:
+            failed = True
+            say(f'{persona}: the key was changed outside Haven; nothing was replaced.', sys.stderr)
+        except (Refusal, Failed, ProviderError) as exc:
+            failed = True
+            say(f'{persona}: {exc}', sys.stderr)
+        except Exception as exc:  # noqa: BLE001 - never a traceback, and the other keys still run
+            failed = True
+            say(f'{persona}: unexpected {type(exc).__name__}.', sys.stderr)
+    return FAILED if failed else BUSY if busy else OK
+
+
 def run_command(argv, manager_factory=make_manager, stdin=None):
     command, positional, options = parse(argv)
     if os.geteuid() != 0 and not TEST_MODE:
         raise Refusal('Run as root.')
+    if command == 'rotate-due':
+        return rotate_due(manager_factory)
+    if command == 'health':
+        for level, text in manager_factory().health():
+            say(f'{level}\t{text}')
+        return OK
     if command == 'list' and options['json']:
         say(json.dumps(manager_factory().listing(), sort_keys=True, separators=(',', ':')))
         return OK
