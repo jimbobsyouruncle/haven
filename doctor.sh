@@ -1141,6 +1141,37 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Keys and rotation (ADR-0014, #572). The secret tool decides; it prints only
+# fixed words, names and dates. Read-only: no provider call and no rotation.
+# ---------------------------------------------------------------------------
+doctor_secrets() {
+  local store=/etc/haven/secrets out level text
+  if [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]]; then store="${HAVEN_SECRETS_DIR:-$store}"; fi
+  [[ -d "$store" ]] || return 0
+  section "Keys and rotation"
+  if (( EUID != 0 )) && [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" != 1 ]]; then
+    warn "Key rotation and expiry not checked: reading the secret store needs root" "Run sudo ./doctor.sh."
+    return 0
+  fi
+  if ! out="$(python3 -IB "${APP_DIR}/scripts/haven-secrets.py" health 2>/dev/null)"; then
+    warn "Key rotation and expiry could not be checked" "Run sudo python3 -IB ${APP_DIR}/scripts/haven-secrets.py health."
+    return 0
+  fi
+  while IFS=$'\t' read -r level text; do
+    case "$level" in
+      pass) pass "$text" ;;
+      warn) warn "$text" "See the Secrets page in the admin console." ;;
+      fail) fail "$text" "Open the Secrets page. For a failed rotation see journalctl -u haven-secrets.service." ;;
+    esac
+  done <<<"$out"
+  if command -v systemctl >/dev/null 2>&1 && ! systemctl is-active --quiet haven-secrets.timer; then
+    warn "haven-secrets.timer is not active, so keys are not rotated on a schedule" "Re-run ./install.sh as root."
+  fi
+  return 0
+}
+doctor_secrets
+
+# ---------------------------------------------------------------------------
 # 6. Network
 # ---------------------------------------------------------------------------
 section "Tailscale"

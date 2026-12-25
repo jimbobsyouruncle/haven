@@ -1809,6 +1809,36 @@ install_prune_scheduler() {
   return 0
 }
 
+# The secret manager's hourly schedule (ADR-0014, #572): due key rotations and
+# expiry refresh. Fail-safe like the prune units: never sudo, never dies.
+install_secrets_timer() {
+  local unit unit_dir="${HAVEN_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
+  if [[ "$(id -u)" != "0" ]] || ! command -v systemctl >/dev/null 2>&1; then
+    warn "The key rotation timer needs root and systemctl. Re-run ./install.sh as root."
+    event "secrets_timer_failed" "reason=not_root_or_no_systemctl"
+    return 0
+  fi
+  for unit in haven-secrets.service haven-secrets.timer; do
+    if ! install -m 0644 "${APP_DIR}/deploy/${unit}" "${unit_dir}/${unit}.tmp" ||
+       ! mv -f "${unit_dir}/${unit}.tmp" "${unit_dir}/${unit}"; then
+      rm -f "${unit_dir}/${unit}.tmp"
+      warn "Could not install ${unit}; keys are not rotated on a schedule."
+      event "secrets_timer_failed" "reason=copy_failed" "unit=${unit}"
+      return 0
+    fi
+  done
+  if ! systemctl daemon-reload ||
+     ! systemctl enable haven-secrets.timer >/dev/null 2>&1 ||
+     ! systemctl start haven-secrets.timer >/dev/null 2>&1; then
+    warn "Could not enable haven-secrets.timer; keys are not rotated on a schedule."
+    event "secrets_timer_failed" "reason=enable"
+    return 0
+  fi
+  ok "Installed and enabled haven-secrets.timer (hourly check for due key rotations)."
+  event "secrets_timer_installed"
+  return 0
+}
+
 # Stop and disable the retired conversation prune timer (ADR-0012) where an
 # earlier deploy installed it, so it can no longer move or delete retained
 # OpenHands conversations. The unit files stay on disk. Like the scheduler
@@ -2044,6 +2074,7 @@ install_persona_boot_units || true
 install_deploy_unit || true
 install_deploy_polkit_rule || true
 install_prune_scheduler || true
+install_secrets_timer || true
 retire_conversation_prune || true
 install_admin_agent || true
 install_docker_proxy || true

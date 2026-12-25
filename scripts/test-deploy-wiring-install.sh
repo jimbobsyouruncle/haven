@@ -120,6 +120,7 @@ cp "$REPO/scripts/lib/admin-network.sh" "$APP/scripts/lib/"
 cp "$REPO/status/Caddyfile.tmpl" "$APP/status/Caddyfile.tmpl"
 cp "$REPO/docker-compose.yml.tmpl" "$APP/docker-compose.yml.tmpl"
 cp "$UNIT_SRC" "$RULE_SRC" "$APP/deploy/"
+cp "$REPO/deploy/haven-secrets.service" "$REPO/deploy/haven-secrets.timer" "$APP/deploy/"
 mkdir -p "$APP/admin/agent"
 cp "$REPO/admin/agent/haven-admin-agent.service" "$APP/admin/agent/"
 mkdir -p "$APP/status"; cp "$REPO/status/haven-docker-proxy.service" "$APP/status/"
@@ -932,6 +933,7 @@ haven-docker-proxy.service status/docker_proxy.py
 haven-firewall.service scripts/sandbox-firewall.sh
 haven-persona-keys.service scripts/persona-unlock-boot.sh
 haven-persona-start.service scripts/persona-reconcile.sh
+haven-secrets.service scripts/haven-secrets.py
 haven-tls-check.service scripts/tls-audit.sh
 haven-tls-check.service scripts/tls-check.sh
 '
