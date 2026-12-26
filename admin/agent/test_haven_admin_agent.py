@@ -2822,6 +2822,9 @@ class AgentTests(unittest.TestCase):
             {"op": "secret_rotate", "persona": "x", "mode": "rotate", "take_over": "yes"},
             {"op": "secret_rotate", "persona": "hermes", "mode": "rotate"},
             {"op": "secret_rotate", "persona": "x", "mode": "rotate", "value": self.CANARY},
+            {"op": "secret_rotate", "persona": "x", "mode": "rotate", "target": "files"},
+            {"op": "secret_rotate", "persona": "x", "mode": "rotate", "target": ["canvas"]},
+            {"op": "secret_policy_set", "persona": "x", "target": "canvas"},
             {"op": "secret_policy_set", "persona": "x"},
             {"op": "secret_policy_set", "persona": "x", "interval_days": 6}, {"op": "secret_policy_set", "persona": "x", "interval_days": 366},
             {"op": "secret_policy_set", "persona": "x", "hour": 24}, {"op": "secret_policy_set", "persona": "x", "hour": -1},
@@ -3097,6 +3100,73 @@ class AgentTests(unittest.TestCase):
         (self.cfg.secrets_dir / "openrouter-management.secret").unlink()
         job = self.wait_job(self.call(op="create_persona", persona="nomgmt", apps=["hermes"], internet=True)["result"]["job"])
         self.assertNotIn("key_create", [s["name"] for s in job["steps"]])
+
+
+    def test_the_canvas_key_is_listed_and_changed_apart_from_the_hermes_key(self):
+        """#600: a persona with both apps has two keys; each request names the one it is for."""
+        now = int(time.time())
+        row = {"persona": "alpha", "state": "active", "limit": 10, "rotated": now, "next": now + 86400, "interval_days": 90,
+               "hour": 3, "auto": True, "result": "ok", "pending": False, "value": "LEAKME", "connection": "LEAKME"}
+        self.secret_tool(secrets=[dict(row, kind="persona"), dict(row, kind="canvas", result="failed: rotation did not finish"),
+                                  dict(row, kind="canvas", persona="../x"), dict(row, kind="canvas", persona=None)], reminders=[])
+        for name, apps in (("alpha", "hermes,canvas"), ("dev", "canvas"), ("herm", "hermes"), ("plain", "files")):
+            self.declare(name, f"PERSONA_ID={name}\nPERSONA_APPS={apps}\nPERSONA_INTERNET=true\n", mode=0o600)
+        result = self.call(op="secrets_list")["result"]
+        self.assertEqual([(r["name"], r["use"]) for r in result["secrets"]], [
+            ("openrouter-persona-alpha", "alpha: Hermes (OPENROUTER_API_KEY)"),
+            ("openrouter-canvas-alpha", "alpha: Canvas (Haven OpenRouter connection)")])
+        self.assertEqual((result["unmanaged"], result["unmanaged_canvas"]), (["herm"], ["dev"]))
+        self.assertEqual([(r["name"], r["reason"]) for r in result["keys_to_renew"]], [("openrouter-canvas-alpha", "rotation failed")])
+        self.assertNotIn("LEAKME", json.dumps(result))
+        tool = lambda: [c["argv"] for c in self.tool_calls() if c["argv"][0] not in ("list", "refresh-expiry")]   # noqa: E731
+        for persona, mode, code in (("herm", "create", "conflict"), ("dev", "rotate", "conflict")):
+            self.assertEqual(self.call(op="secret_rotate", persona=persona, mode=mode, target="canvas")["error"], code)
+        self.assertEqual(tool(), [])
+        job = self.wait_job(self.call(op="secret_rotate", persona="dev", mode="create", target="canvas")["result"]["job"])
+        self.assertEqual((job["state"], [s["name"] for s in job["steps"]]), ("succeeded", ["canvas_create"]))
+        self.assertEqual(self.tool_calls()[-1]["lock"], str(self.cfg.lock_path))
+        (self.cfg.secrets_dir / "openrouter-canvas-alpha.secret").write_text("x")
+        # Hermes has no record here, so a request without a target is not the Canvas key's.
+        self.assertEqual(self.call(op="secret_rotate", persona="alpha", mode="rotate")["error"], "conflict")
+        self.wait_job(self.call(op="secret_rotate", persona="alpha", mode="rotate", target="canvas", take_over=True)["result"]["job"])
+        self.call(op="secret_policy_set", persona="alpha", target="canvas", hour=5)
+        self.assertEqual(tool(), [["create", "dev", "--app", "canvas"], ["rotate", "alpha", "--app", "canvas", "--take-over"],
+                                  ["policy", "alpha", "--app", "canvas", "--hour", "5"]])
+
+    def test_the_canvas_key_follows_the_persona_and_the_app(self):
+        self.secret_tool()
+        tool = lambda: [c["argv"] for c in self.tool_calls()]   # noqa: E731
+
+        def steps(**request):
+            mark = len(tool())
+            job = self.wait_job(self.call(**request)["result"]["job"])
+            self.assertEqual(job["state"], "succeeded", job)
+            return tool()[mark:]
+        flag = ["--app", "canvas"]
+        self.assertEqual(steps(op="create_persona", persona="both", apps=["hermes", "canvas"], internet=True),
+                         [["create", "both"], ["create", "both"] + flag])
+        self.assertEqual(steps(op="create_persona", persona="dev", apps=["canvas", "files"], internet=True), [["create", "dev"] + flag])
+        self.assertEqual(steps(op="create_persona", persona="offline", apps=["canvas"], internet=False), [])
+        # Adding Canvas to a persona that never had a key makes none: the Secrets page offers it.
+        self.assertEqual(steps(op="create_persona", persona="later", apps=["files"], internet=True), [])
+        self.assertEqual(steps(op="set_apps", persona="later", apps=["files", "canvas"]), [])
+        (self.cfg.secrets_dir / "openrouter-canvas-dev.secret").write_text("x")
+        self.assertEqual(steps(op="set_apps", persona="dev", apps=["canvas"]), [])
+        self.assertEqual(steps(op="set_apps", persona="dev", apps=["files"]), [["disable", "dev"] + flag])
+        self.assertEqual(steps(op="set_apps", persona="dev", apps=["files", "canvas"]), [["enable", "dev"] + flag])
+        self.assertEqual(steps(op="disable_persona", persona="dev"), [])
+        self.assertEqual(steps(op="enable_persona", persona="dev", apps=["files"]), [["disable", "dev"] + flag])
+        self.assertEqual(steps(op="archive_persona", persona="dev", confirm="dev"), [["disable", "dev"] + flag])
+        (self.decl / "dev.env").unlink()
+        self.make_archive("dev-20261219T120000Z")
+        (self.scripts / "list.out").write_text("")
+        self.assertEqual(steps(op="restore_persona", archive="dev-20261219T120000Z"), [["enable", "dev"] + flag])
+        # A first key Canvas never confirmed has only a pending record; deleting the persona still deletes it.
+        (self.cfg.secrets_dir / "openrouter-canvas-later.pending").write_text("x")
+        self.assertEqual(steps(op="delete_persona", persona="later", confirm="later"), [["delete", "later"] + flag])
+        (self.cfg.secrets_dir / "openrouter-persona-both.secret").write_text("x")
+        (self.cfg.secrets_dir / "openrouter-canvas-both.secret").write_text("x")
+        self.assertEqual(steps(op="delete_persona", persona="both", confirm="both"), [["delete", "both"], ["delete", "both"] + flag])
 
 
 class MappedPeerTests(unittest.TestCase):

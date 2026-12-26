@@ -202,7 +202,7 @@ jobs:
           # the persona contract it is checked against, its test or this
           # workflow change. Git errors fail the step before any output.
           git diff --name-only -z "$BASE_SHA" HEAD > /tmp/changed-paths
-          if tr '\0' '\n' < /tmp/changed-paths | grep -Eq '^(persona-apps/canvas/|scripts/(bridge_firewall\.py|persona-app-check\.py|persona-firewall\.py|persona-hermes\.sh|test-canvas-persona-smoke\.sh)$|\.github/workflows/sast-checks\.yml$)'; then
+          if tr '\0' '\n' < /tmp/changed-paths | grep -Eq '^(persona-apps/canvas/|scripts/(bridge_firewall\.py|persona-app-check\.py|persona-firewall\.py|persona-hermes\.sh|haven-secrets\.py|test-canvas-key\.py|test-haven-secrets\.py|test-canvas-persona-smoke\.sh)$|\.github/workflows/sast-checks\.yml$)'; then
             echo "canvas_app=true" >> "$GITHUB_OUTPUT"
           else
             echo "canvas_app=false" >> "$GITHUB_OUTPUT"
@@ -504,6 +504,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the secret store's crypto package
+        run: |
+          sudo -n apt-get update
+          sudo -n apt-get install -y python3-cryptography
       - name: Run the pinned Canvas image under the persona contract
         run: sudo --preserve-env=GITHUB_ACTIONS bash scripts/test-canvas-persona-smoke.sh
 

@@ -84,10 +84,13 @@ KEY_SHAPED = re.compile(r"(?i)\b(sk-|github_pat_|gh[pousr]_|xox[a-z]-|tskey-|aki
                         r"(?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{20,}")
 SECRETS_TIMEOUT = 120
 RUNPOD_TIMEOUT = 280  # recreates Open WebUI, twice if it puts the old key back; under the console's 300 s wait
-KEY_STEPS = {"token_delete": "delete-github", "key_create": "create", "key_disable": "disable", "key_enable": "enable", "key_delete": "delete"}
+KEY_STEPS = {"token_delete": "delete-github", "key_create": "create", "key_disable": "disable", "key_enable": "enable", "key_delete": "delete",
+             "canvas_key_create": "create", "canvas_key_disable": "disable", "canvas_key_enable": "enable", "canvas_key_delete": "delete"}
+# The OpenRouter key each app has of its own (#600): the app, then the start of its record's name in the store.
+KEY_APPS = {"hermes": "openrouter-persona-", "canvas": "openrouter-canvas-"}
 # A key step that fails never fails the persona change (ADR-0014): the job is reported as completed.
 SOFT_STEPS = frozenset(KEY_STEPS)
-LOCK_STEPS = SOFT_STEPS | {"rotate", "create"}
+LOCK_STEPS = SOFT_STEPS | {"rotate", "create", "canvas_rotate", "canvas_create"}
 STALE_SECONDS = 3 * 86400
 OVERDUE_GRACE = 2 * 86400  # a due key waits for its quiet hour (#572)
 GITHUB_NEW_TOKEN = "https://github.com/settings/personal-access-tokens/new"
@@ -460,6 +463,11 @@ def make_validators(cfg):
             raise Refused("invalid_field", "mode must be rotate or create.")
         return value
 
+    def target(value):
+        if not isinstance(value, str) or value not in KEY_APPS:
+            raise Refused("invalid_field", "target must be hermes or canvas.")
+        return value
+
     def bounded(low, high):
         def validate(value):
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
@@ -486,7 +494,7 @@ def make_validators(cfg):
             raise Refused("invalid_field", "Use a real date as YYYY-MM-DD.") from None
         return value
 
-    return {"capabilities": capabilities, "secret": secret, "value": secret_value, "preset": preset, "repos": repos, "mode": mode, "take_over": flag, "auto": flag,
+    return {"capabilities": capabilities, "secret": secret, "value": secret_value, "preset": preset, "repos": repos, "mode": mode, "target": target, "take_over": flag, "auto": flag,
             "interval_days": bounded(*INT_FIELDS["interval_days"]), "hour": bounded(*INT_FIELDS["hour"]),
             "limit": bounded(*INT_FIELDS["limit"]), "name": reminder_name, "use": reminder_use,
             "date": reminder_date, "sha": sha, "phrase": phrase, "password": password, "confirm_archive": confirm_archive, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
@@ -560,8 +568,8 @@ OPERATIONS = {
     "secret_set": ("secrets", frozenset({"secret", "value"}), frozenset({"secret", "value"})),
     "github_token_set": ("secrets", frozenset({"persona", "preset", "repos", "value", "take_over"}),
                          frozenset({"persona", "preset", "repos", "value"})),
-    "secret_rotate": ("write", frozenset({"persona", "mode", "take_over"}), frozenset({"persona", "mode"})),
-    "secret_policy_set": ("secrets", frozenset({"persona", "interval_days", "hour", "limit", "auto"}),
+    "secret_rotate": ("write", frozenset({"persona", "mode", "take_over", "target"}), frozenset({"persona", "mode"})),
+    "secret_policy_set": ("secrets", frozenset({"persona", "interval_days", "hour", "limit", "auto", "target"}),
                           frozenset({"persona"})),
     "key_reminder_set": ("secrets", frozenset({"name", "use", "date"}), frozenset({"name"})),
 }
@@ -625,7 +633,7 @@ def parse_request(cfg, raw):
             raise Refused("bad_request", "Missing field.")
     if op == "delete_persona" and fields - {"remove_from_backups"} not in DELETE_FORMS:
         raise Refused("bad_request", "Give one persona, one archive or a list of either, each with its typed name.")
-    if op == "secret_policy_set" and len(fields) < 2:
+    if op == "secret_policy_set" and not fields - {"persona", "target"}:
         raise Refused("bad_request", "Give at least one setting to change.")
     if op == "key_reminder_set" and fields - {"name"} not in (set(), {"use", "date"}):
         raise Refused("bad_request", "Give a use and a date, or only the name to remove the reminder.")
@@ -1458,16 +1466,33 @@ def tool_argv(cfg, *args):
     return ["python3", "-IB", str(cfg.scripts / "haven-secrets.py"), *args]
 
 
-def store_has(cfg, name):
+def store_has(cfg, name, kind="secret"):
     """True if a stored secret of that name exists. Looks at a file name only, never its content."""
     try:
-        return stat.S_ISREG(os.lstat(cfg.secrets_dir / f"{name}.secret").st_mode)
+        return stat.S_ISREG(os.lstat(cfg.secrets_dir / f"{name}.{kind}").st_mode)
     except OSError:
         return False
 
 
 def key_step(cfg, step, persona):
-    return (step, tool_argv(cfg, KEY_STEPS[step], persona), False)
+    return (step, tool_argv(cfg, KEY_STEPS[step], persona, *target_args("canvas" if step.startswith("canvas_") else "hermes")), False)
+
+
+def target_args(target):
+    return ["--app", "canvas"] if target == "canvas" else []
+
+
+def key_steps(cfg, action, persona):
+    """The disable, enable or delete step for each OpenRouter key Haven holds for the persona."""
+    steps = [key_step(cfg, f"key_{action}", persona)] if store_has(cfg, KEY_APPS["hermes"] + persona) else []
+    return steps + canvas_key_steps(cfg, action, persona)
+
+
+def canvas_key_steps(cfg, action, persona):
+    # A first key that Canvas has not confirmed yet has only a pending record. It is at the provider all the same.
+    name = KEY_APPS["canvas"] + persona
+    held = store_has(cfg, name) or store_has(cfg, name, "pending")
+    return [key_step(cfg, f"canvas_key_{action}", persona)] if held else []
 
 
 def whole(value, low=0):
@@ -1514,7 +1539,6 @@ def read_secrets(cfg, now=None):
         dates[name] = (date, stale)
         tracked.append({"name": name, "use": use, "date": date, "stale": stale})
     secrets_out, renew = [], []
-    managed = set()
     for item in data["secrets"][:200]:
         if isinstance(item, dict) and item.get("kind") == "github":
             persona = item.get("persona")
@@ -1538,15 +1562,17 @@ def read_secrets(cfg, now=None):
             secrets_out.append({"name": RUNPOD_SECRET, "kind": "pasted", "provider": "RunPod", "persona": None,
                                 "use": "Open WebUI (RUNPOD_API_KEY)", "state": "stored"})
             continue
-        if not isinstance(item, dict) or item.get("kind") not in ("management", "persona"):
+        if not isinstance(item, dict) or item.get("kind") not in ("management", "persona", "canvas"):
             continue
-        persona = item.get("persona")
-        if item["kind"] == "persona" and not (isinstance(persona, str) and PERSONA_NAME.fullmatch(persona)):
+        persona = item.get("persona") if item["kind"] != "management" else None
+        if item["kind"] != "management" and not (isinstance(persona, str) and PERSONA_NAME.fullmatch(persona)):
             continue
-        name = MANAGEMENT_SECRET if item["kind"] == "management" else f"openrouter-persona-{persona}"
+        target = "canvas" if item["kind"] == "canvas" else "hermes"
+        name = MANAGEMENT_SECRET if persona is None else KEY_APPS[target] + persona
         result = item.get("result") if isinstance(item.get("result"), str) and len(item["result"]) <= 60 else None
         row = {"name": name, "kind": item["kind"], "provider": "OpenRouter", "persona": persona,
-               "use": "Creates each persona's key" if persona is None else f"{persona}: Hermes (OPENROUTER_API_KEY)",
+               "use": "Creates each persona's key" if persona is None else
+               f"{persona}: Canvas (Haven OpenRouter connection)" if target == "canvas" else f"{persona}: Hermes (OPENROUTER_API_KEY)",
                "state": item.get("state") if item.get("state") in ("active", "disabled", "deleting", "stored") else "stored",
                "limit": whole(item.get("limit")), "rotated": whole(item.get("rotated")), "next": whole(item.get("next")),
                "interval_days": whole(item.get("interval_days")), "hour": whole(item.get("hour")),
@@ -1554,7 +1580,6 @@ def read_secrets(cfg, now=None):
                "expiry": item.get("expiry") if item.get("expiry") in ("date", "never", "failed") else None}
         secrets_out.append(row)
         if persona is not None:
-            managed.add(persona)
             failed = bool(result) and result.startswith(("failed", "stopped"))
             overdue = row["auto"] and row["next"] is not None and row["next"] + OVERDUE_GRACE < now and row["state"] == "active"
             if failed or overdue:
@@ -1582,7 +1607,7 @@ def read_secrets(cfg, now=None):
     renew.sort(key=lambda r: (r["days"] if r["days"] is not None else
                               (10 ** 6 if r["state"] == "no_date" else 10 ** 6 + 1 if r["state"] == "ok" else -10 ** 6), r["name"]))
     return {"management": any(r["kind"] == "management" for r in secrets_out), "secrets": secrets_out,
-            "keys_to_renew": renew, "unmanaged": []}
+            "keys_to_renew": renew, "unmanaged": [], "unmanaged_canvas": []}
 
 
 def delete_personas(plan, default):
@@ -1700,21 +1725,24 @@ class Agent:
         raise Refused("unknown_op", "Unknown operation.")
 
     def secrets_list(self):
-        """Secrets and Keys to renew, plus the Hermes personas whose key Haven does not manage yet."""
+        """Secrets and Keys to renew, plus the personas whose Hermes or Canvas key Haven does not manage yet."""
         if store_has(self.cfg, MANAGEMENT_SECRET):
             # #592: refresh key dates older than a day. The answer is not used: a failure shows in the listing.
             run(self.cfg, tool_argv(self.cfg, "refresh-expiry", "--stale"), timeout=READ_TIMEOUT)
         result = read_secrets(self.cfg)
-        managed = {row["persona"] for row in result["secrets"] if row["persona"]}
+        managed = {(row["kind"], row["persona"]) for row in result["secrets"] if row["persona"]}
         names = sorted(entry[:-4] for entry in os.listdir(declarations_dir(self.cfg)) if entry.endswith(".env"))
         for name in names:
-            if PERSONA_NAME.fullmatch(name) and name not in RESERVED_PERSONAS and name not in managed:
+            if PERSONA_NAME.fullmatch(name) and name not in RESERVED_PERSONAS:
                 try:
                     found = read_declaration(self.cfg, name)
                 except Refused:
                     continue
-                if found and "hermes" in found[2]["apps"]:
+                apps = found[2]["apps"] if found else []
+                if "hermes" in apps and ("persona", name) not in managed:
                     result["unmanaged"].append(name)
+                if "canvas" in apps and ("canvas", name) not in managed:
+                    result["unmanaged_canvas"].append(name)
         return result
 
     def secrets_write(self, op, args):
@@ -1753,7 +1781,7 @@ class Agent:
                           message.get(rc, "The token was not installed. The previous value was put back."))
         if op == "secret_policy_set":
             persona = args["persona"]
-            argv = tool_argv(cfg, "policy", persona)
+            argv = tool_argv(cfg, "policy", persona, *target_args(args.get("target")))
             for field, flag in (("interval_days", "--interval-days"), ("hour", "--hour"), ("limit", "--limit")):
                 if field in args:
                     argv += [flag, str(args[field])]
@@ -1967,7 +1995,7 @@ class Agent:
             # Fixed argv: the script, then the validated name. No other input.
             archive = ("archive", [str(cfg.scripts / "persona-archive.sh"), persona], False)
             # The key is disabled once the data is archived (ADR-0014). A provider failure never blocks it.
-            keys = [key_step(cfg, "key_disable", persona)] if store_has(cfg, f"openrouter-persona-{persona}") else []
+            keys = key_steps(cfg, "disable", persona)
             if not current[2]["apps"]:
                 return {"steps": [archive] + keys, "stage": None, "live": None}
             # An enabled persona is disabled first in the same job (#518, as delete_persona does). If any
@@ -2011,10 +2039,17 @@ class Agent:
             ("reconcile", [str(cfg.scripts / "persona-hermes.sh"), "reconcile"], True),
             ("routes", routes, False),
         ]
-        if op == "create_persona" and internet is True and "hermes" in apps and store_has(cfg, MANAGEMENT_SECRET):
-            # Hermes gets its own key with a monthly limit. If the provider is unreachable the persona
-            # still exists and the Secrets page shows the key as missing (ADR-0014).
-            steps.append(key_step(cfg, "key_create", persona))
+        if op == "create_persona" and internet is True and store_has(cfg, MANAGEMENT_SECRET):
+            # Hermes and Canvas each get their own key with a monthly limit. If the provider is unreachable the
+            # persona still exists and the Secrets page shows the key as missing (ADR-0014).
+            steps += [key_step(cfg, step, persona) for app, step in
+                      (("hermes", "key_create"), ("canvas", "canvas_key_create")) if app in apps]
+        if op in ("set_apps", "enable_persona"):
+            # #600: Canvas's key is disabled while the persona does not have Canvas, and enabled when it is back.
+            # A persona that never had one is offered a key on the Secrets page.
+            had, has = "canvas" in parsed["apps"], "canvas" in apps
+            if op == "enable_persona" or had != has:
+                steps += canvas_key_steps(cfg, "enable" if has else "disable", persona)
         return {
             "steps": steps,
             "stage": stage,
@@ -2044,9 +2079,7 @@ class Agent:
             # The key goes with the last archive of a persona that no longer exists, never while it could return.
             others = [name for name in os.listdir(cfg.data_dir / "persona-archive")
                       if name != archive and ARCHIVE_NAME.fullmatch(name) and ARCHIVE_NAME.fullmatch(name).group(1) == owner]
-            keys = [key_step(cfg, "key_delete", owner)] if (
-                not others and read_declaration(cfg, owner) is None
-                and store_has(cfg, f"openrouter-persona-{owner}")) else []
+            keys = key_steps(cfg, "delete", owner) if not others and read_declaration(cfg, owner) is None else []
             if not others and read_declaration(cfg, owner) is None and store_has(cfg, f"github-persona-{owner}"):
                 keys.append(key_step(cfg, "token_delete", owner))
             return {"steps": [("delete", [script, "--archive", archive], False)] + keys, "stage": None,
@@ -2056,7 +2089,7 @@ class Agent:
         if current is None:
             raise Refused("not_found", "No declaration for that persona.")
         delete = ("delete", [script, "--persona", persona], False)
-        keys = [key_step(cfg, "key_delete", persona)] if store_has(cfg, f"openrouter-persona-{persona}") else []
+        keys = key_steps(cfg, "delete", persona)
         if store_has(cfg, f"github-persona-{persona}"):
             keys.append(key_step(cfg, "token_delete", persona))
         if not current[2]["apps"]:
@@ -2150,21 +2183,21 @@ class Agent:
 
     def plan_secret_rotate(self, args):
         """Plan one rotation, or the creation of a managed key (with take_over: Manage this key)."""
-        cfg, persona, mode = self.cfg, args["persona"], args["mode"]
+        cfg, persona, mode, target = self.cfg, args["persona"], args["mode"], args.get("target", "hermes")
         found = read_declaration(cfg, persona)
         if found is None:
             raise Refused("not_found", "No declaration for that persona.")
-        if "hermes" not in found[2]["apps"]:
-            raise Refused("conflict", "The persona must have Hermes enabled.")
+        if target not in found[2]["apps"]:
+            raise Refused("conflict", f"The persona must have {target.capitalize()} enabled.")
         if not store_has(cfg, MANAGEMENT_SECRET):
             raise Refused("conflict", "Store the OpenRouter management key first.")
-        if mode == "rotate" and not store_has(cfg, f"openrouter-persona-{persona}"):
+        if mode == "rotate" and not store_has(cfg, KEY_APPS[target] + persona):
             raise Refused("conflict", "That persona has no managed key yet. Create one.")
-        if mode == "create" and store_has(cfg, f"openrouter-persona-{persona}"):
+        if mode == "create" and store_has(cfg, KEY_APPS[target] + persona):
             raise Refused("conflict", "That persona already has a managed key. Rotate it.")
-        argv = tool_argv(cfg, mode, persona) + (["--take-over"] if args.get("take_over") else [])
-        # The tool verifies and uses this agent's apply lock, and restarts only that persona's app.
-        return {"steps": [(mode, argv, False)], "stage": None, "live": None}
+        argv = tool_argv(cfg, mode, persona, *target_args(target)) + (["--take-over"] if args.get("take_over") else [])
+        # The tool verifies and uses this agent's apply lock, and restarts only that persona's Hermes (Canvas: nothing).
+        return {"steps": [(f"canvas_{mode}" if target == "canvas" else mode, argv, False)], "stage": None, "live": None}
 
     def plan_restore(self, archive):
         """Refuse an unknown archive or a persona name in use, then plan the one restore step."""
@@ -2181,7 +2214,7 @@ class Agent:
         if read_declaration(cfg, persona) is not None:
             raise Refused("conflict", "A persona with that name already exists. Archive or rename it first.")
         # Fixed argv: the script, then the validated archive name. No other input.
-        keys = [key_step(cfg, "key_enable", persona)] if store_has(cfg, f"openrouter-persona-{persona}") else []
+        keys = key_steps(cfg, "enable", persona)
         return {"steps": [("restore", [str(cfg.scripts / "persona-restore.sh"), archive], False)] + keys,
                 "stage": None, "live": None, "persona": persona}
 

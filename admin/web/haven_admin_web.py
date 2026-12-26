@@ -103,8 +103,8 @@ FORMS = {
     # sent to the agent once. The answer is a page that never holds it. There is no reveal.
     "/secret-set": ("secret_set", frozenset({"csrf", "secret", "value", "again"})),
     "/github-token": ("github_token_set", frozenset({"csrf", "persona", "preset", "repos", "value", "again", "take_over"})),
-    "/secret-rotate": ("secret_rotate", frozenset({"csrf", "persona", "mode", "take_over"})),
-    "/secret-policy": ("secret_policy_set", frozenset({"csrf", "persona", "interval_days", "hour", "limit", "auto"})),
+    "/secret-rotate": ("secret_rotate", frozenset({"csrf", "persona", "mode", "take_over", "target"})),
+    "/secret-policy": ("secret_policy_set", frozenset({"csrf", "persona", "interval_days", "hour", "limit", "auto", "target"})),
     "/key-reminder": ("key_reminder_set", frozenset({"csrf", "name", "use", "date"})),
     "/key-reminder-remove": ("key_reminder_set", frozenset({"csrf", "name"})),
 }
@@ -229,6 +229,12 @@ STEP_LABELS = {
     "key_enable": "Enable the persona's key at the provider",
     "key_delete": "Delete the persona's key at the provider",
     "token_delete": "Revoke the persona's GitHub token",
+    "canvas_rotate": "Create and test a new key, put it in Canvas, then delete the old key",
+    "canvas_create": "Create a key with a monthly limit and put it in Canvas",
+    "canvas_key_create": "Create the persona's Canvas key (a failure here does not undo the persona)",
+    "canvas_key_disable": "Disable the persona's Canvas key at the provider",
+    "canvas_key_enable": "Enable the persona's Canvas key at the provider",
+    "canvas_key_delete": "Delete the persona's Canvas key at the provider",
 }
 # The owner-only restore and backup removal steps.
 # Shown wherever an app that needs a model provider meets internet off (#386, #564).
@@ -545,6 +551,11 @@ def build_request(path, fields, catalog, current=None):
         if not pattern.fullmatch(typed):
             raise FormError(f"That is not {label} key.")
         request["secret"], request["value"] = name, typed
+    if "target" in allowed and fields.get("target"):
+        # #600: which app's key. Left out for Hermes.
+        if one(fields, "target") != "canvas":
+            raise FormError("The form could not be read.")
+        request["target"] = "canvas"
     if "mode" in allowed:
         mode = one(fields, "mode")
         if mode not in ("rotate", "create"):
@@ -564,7 +575,7 @@ def build_request(path, fields, catalog, current=None):
         if one(fields, "auto") not in ("on", "off"):
             raise FormError("Automatic rotation must be on or off.")
         request["auto"] = one(fields, "auto") == "on"
-    if path == "/secret-policy" and set(request) == {"op", "persona"}:
+    if path == "/secret-policy" and not set(request) - {"op", "persona", "target"}:
         raise FormError("Change at least one setting.")
     if "name" in allowed:
         name = one(fields, "name")
@@ -2128,10 +2139,15 @@ def day_text(epoch):
 
 
 PERSONA_KEY_NAME = re.compile(r"openrouter-persona-[a-z][a-z0-9-]{0,25}")
+CANVAS_KEY_NAME = re.compile(r"openrouter-canvas-[a-z][a-z0-9-]{0,25}")
 
 
 def _hermes_owns(name, item):
     return name == MANAGEMENT_SECRET or bool(PERSONA_KEY_NAME.fullmatch(name))
+
+
+def _canvas_owns(name, item):
+    return bool(CANVAS_KEY_NAME.fullmatch(name))
 
 
 def _runpod_owns(name, item):
@@ -2173,7 +2189,7 @@ def renew_rows(items):
             continue
         name = item.get("name")
         if not isinstance(name, str) or not (REMINDER_NAME.fullmatch(name) or PERSONA_KEY_NAME.fullmatch(name)
-                                             or GITHUB_KEY_NAME.fullmatch(name)):
+                                             or CANVAS_KEY_NAME.fullmatch(name) or GITHUB_KEY_NAME.fullmatch(name)):
             continue
         label, tone = RENEW_STATES[item["state"]]
         use = item.get("use") if isinstance(item.get("use"), str) and len(item["use"]) <= 100 else ""
@@ -2210,12 +2226,14 @@ def render_keys_to_renew(result, heading_id="s-renew"):
 
 def secret_row(item, csrf):
     persona = item.get("persona")
-    name = f"openrouter-persona-{persona}"
+    canvas = item.get("kind") == "canvas"
+    name = f"openrouter-{'canvas' if canvas else 'persona'}-{persona}"
+    field = f"C-{persona}" if canvas else persona      # one persona may have a row in both sections; names are lowercase
     rotated, nxt = day_text(item.get("rotated")), day_text(item.get("next"))
     auto = item.get("auto") is True
     result = item.get("result") if isinstance(item.get("result"), str) and len(item["result"]) <= 60 else "-"
     state = item.get("state") if item.get("state") in ("active", "disabled", "deleting") else "stored"
-    fields = hidden("csrf", csrf) + hidden("persona", persona)
+    fields = hidden("csrf", csrf) + hidden("persona", persona) + (hidden("target", "canvas") if canvas else "")
     rotate = ""
     if state == "active":
         rotate = (f'<form method="post" action="/secret-rotate">{fields}{hidden("mode", "rotate")}'
@@ -2224,23 +2242,53 @@ def secret_row(item, csrf):
     interval, hour = item.get("interval_days"), item.get("hour")
     limit = item.get("limit")
     schedule = (f'<form method="post" action="/secret-policy" autocomplete="off">{fields}'
-                f'<label for="d-{e(persona)}">Days between rotations</label>'
-                f'<input id="d-{e(persona)}" name="interval_days" inputmode="numeric" pattern="[0-9]{{1,3}}" placeholder="{e(count(interval))}">'
-                f'<label for="h-{e(persona)}">Hour (UTC)</label>'
-                f'<input id="h-{e(persona)}" name="hour" inputmode="numeric" pattern="[0-9]{{1,2}}" placeholder="{e(count(hour))}">'
-                f'<label for="l-{e(persona)}">Monthly limit (USD), applied at the next rotation</label>'
-                f'<input id="l-{e(persona)}" name="limit" inputmode="numeric" pattern="[0-9]{{1,3}}" placeholder="{e(count(limit))}">'
-                f'<label for="a-{e(persona)}">Automatic rotation</label>'
-                f'<select id="a-{e(persona)}" name="auto"><option value="">Keep ({"on" if auto else "off"})</option>'
+                f'<label for="d-{e(field)}">Days between rotations</label>'
+                f'<input id="d-{e(field)}" name="interval_days" inputmode="numeric" pattern="[0-9]{{1,3}}" placeholder="{e(count(interval))}">'
+                f'<label for="h-{e(field)}">Hour (UTC)</label>'
+                f'<input id="h-{e(field)}" name="hour" inputmode="numeric" pattern="[0-9]{{1,2}}" placeholder="{e(count(hour))}">'
+                f'<label for="l-{e(field)}">Monthly limit (USD), applied at the next rotation</label>'
+                f'<input id="l-{e(field)}" name="limit" inputmode="numeric" pattern="[0-9]{{1,3}}" placeholder="{e(count(limit))}">'
+                f'<label for="a-{e(field)}">Automatic rotation</label>'
+                f'<select id="a-{e(field)}" name="auto"><option value="">Keep ({"on" if auto else "off"})</option>'
                 '<option value="on">On</option><option value="off">Off</option></select>'
                 '<button type="submit">Save schedule</button></form>')
     return (f'<tr><th scope="row">{e(name)}</th><td data-label="Provider">OpenRouter</td>'
-            f'<td data-label="Where used">{e(persona)}: Hermes</td>'
+            f'<td data-label="Where used">{e(persona)}: {"Canvas" if canvas else "Hermes"}</td>'
             f'<td data-label="Last rotation">{e(rotated)}</td>'
             f'<td data-label="Next rotation">{e(nxt if auto else "off")}</td>'
             f'<td data-label="Last result">{e(result)} {badge(state, {"active": "ok", "disabled": "muted"}.get(state, "warn"))}'
             f'{" " + badge("pending", "warn") if item.get("pending") is True else ""}</td>'
             f'<td data-label="Actions">{rotate}<details><summary>Schedule</summary>{schedule}</details></td></tr>')
+
+
+KEY_TABLE = ('<table class="personas"><thead><tr><th scope="col">Name</th><th scope="col">Provider</th>'
+             '<th scope="col">Where used</th><th scope="col">Last rotation</th><th scope="col">Next rotation</th>'
+             '<th scope="col">Last result</th><th scope="col">Actions</th></tr></thead><tbody>{}</tbody></table>')
+
+
+def render_canvas_section(result, csrf):
+    """Model keys (Canvas), #600: each persona's own key inside Agent Canvas. Hidden when no persona has Canvas."""
+    managed = [i for i in result.get("secrets") or [] if isinstance(i, dict) and i.get("kind") == "canvas"
+               and isinstance(i.get("persona"), str) and PERSONA_NAME.fullmatch(i["persona"])]
+    unmanaged = [n for n in result.get("unmanaged_canvas") or [] if isinstance(n, str) and PERSONA_NAME.fullmatch(n)]
+    if not managed and not unmanaged:
+        return ""
+    make = "".join(
+        f'<li><strong>{e(n)}</strong> has no key from Haven. '
+        f'<form method="post" action="/secret-rotate">{hidden("csrf", csrf)}{hidden("persona", n)}{hidden("mode", "create")}'
+        f'{hidden("target", "canvas")}<label class="check"><input type="checkbox" name="take_over" value="yes"> Replace the key '
+        'of a "Haven OpenRouter" connection that is already there</label><button type="submit">Create a key</button></form></li>'
+        for n in unmanaged)
+    return ('<p class="hint"><strong>Before you rotate:</strong> a conversation that already exists in Canvas keeps its old key '
+            'and stops working when that key is deleted. Pick its model again in that conversation to give it the new key. '
+            'New conversations get the new key. This is also true for automatic rotation. Haven does not rotate while a '
+            'conversation is running or Canvas is stopped; it tries again later.</p>'
+            + (KEY_TABLE.format("".join(secret_row(i, csrf) for i in managed)) if managed else '')
+            + (f'<ul class="actions">{make}</ul>' if make else "")
+            + '<p class="hint"><strong>Do this once in Canvas:</strong> open Settings, then LLM. Add or edit an LLM profile, set '
+            'Provider connection to "Haven OpenRouter", choose the model and make the profile active. Haven never changes your '
+            'model or a profile with a key you typed. Then delete the old hand-made key at OpenRouter yourself. '
+            'No value is ever shown here.</p>')
 
 
 def render_hermes_section(result, csrf):
@@ -2265,9 +2313,7 @@ def render_hermes_section(result, csrf):
              'Keep a copy in your password manager. Pasting a new one replaces the old.</p>'
              '<button type="submit">Test and store</button></form>')
     table = ("".join(secret_row(i, csrf) for i in managed))
-    keys = (('<table class="personas"><thead><tr><th scope="col">Name</th><th scope="col">Provider</th>'
-             '<th scope="col">Where used</th><th scope="col">Last rotation</th><th scope="col">Next rotation</th>'
-             f'<th scope="col">Last result</th><th scope="col">Actions</th></tr></thead><tbody>{table}</tbody></table>')
+    keys = (KEY_TABLE.format(table)
             if managed else '<p class="empty">No persona has a managed key yet.</p>')
     manage = "".join(
         f'<li><strong>{e(n)}</strong> has a hand-entered key. '
@@ -2387,6 +2433,10 @@ SECTIONS = (
      "help": "The OpenRouter keys behind each persona's Hermes.",
      "used": "Each persona's Hermes env file (OPENROUTER_API_KEY), and any named profile's that sets its own.",
      "rotation": "Rotating a persona key makes a new one, tests it, and restarts only that persona's Hermes."},
+    {"id": "canvas", "title": "Model keys (Canvas)", "owns": _canvas_owns, "render": render_canvas_section,
+     "help": "The OpenRouter key of each persona's Agent Canvas. It is separate from that persona's Hermes key.",
+     "used": 'The "Haven OpenRouter" provider connection inside that persona\'s Canvas.',
+     "rotation": "Rotating makes a new key, tests it and puts it in Canvas, then deletes the old one. No app is restarted."},
     {"id": "runpod", "title": "Pasted keys (RunPod)", "owns": _runpod_owns, "always": True, "render": render_runpod_section,
      "help": "A key you make at the provider and paste here. Haven tests and installs it.",
      "used": "Open WebUI's RunPod function (RUNPOD_API_KEY in the stack env file).",

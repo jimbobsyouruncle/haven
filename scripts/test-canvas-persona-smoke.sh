@@ -7,7 +7,9 @@
 #    no published port and no global IPv6 address, with the reviewed limits;
 #  - its health check passes and the UI answers from the persona network, while another
 #    persona's network cannot reach it;
-#  - the Canvas-generated Agent Server key and a conversation survive recreation.
+#  - the Canvas-generated Agent Server key and a conversation survive recreation;
+#  - #600: scripts/haven-secrets.py installs and rotates an OpenRouter key in Canvas, a
+#    linked LLM profile uses the replacement, and both survive recreation.
 # It prints file names, sizes and fixed words only. Never a key value, and container
 # logs are shown only on failure, with every long token masked.
 set -Eeuo pipefail
@@ -23,6 +25,7 @@ alpha="haven-persona-canvas-a-$$" beta="haven-persona-canvas-b-$$"
 scratch="$(mktemp -d)"
 data="$scratch/alpha_data"
 client="canvas-client-$$" peer="canvas-peer-$$"
+llm="canvas-llm-$$"
 compose_env=()
 mask() { sed -E 's/[A-Za-z0-9+/_=-]{32,}/[masked]/g'; }
 compose() {
@@ -37,7 +40,7 @@ cleanup() {
     docker logs --tail 80 "$(cname 2>/dev/null)" 2>&1 | mask >&2 || true
   fi
   compose down --remove-orphans >/dev/null 2>&1 || true
-  docker rm -f "$client" "$peer" >/dev/null 2>&1 || true
+  docker rm -f "$client" "$peer" "$llm" >/dev/null 2>&1 || true
   python3 -B "$script_dir/persona-firewall.py" --remove "$alpha" >/dev/null 2>&1 || true
   python3 -B "$script_dir/persona-firewall.py" --remove "$beta" >/dev/null 2>&1 || true
   rm -rf -- "$scratch"
@@ -200,4 +203,74 @@ c="$(cname)"
 [[ "$(api "$key" GET "$search" | status_of)" =~ ^40[13]$ ]]
 echo "A key the owner writes to the key file is used after the app restarts."
 [[ "$(stat -c '%u:%g:%a' "$key_file")" == "$uid:$gid:600" || "$(stat -c '%u:%g' "$key_file")" == "$uid:$gid" ]]
+
+# 7. #600: Haven's key for Canvas, with the real tool, the real container and a stand-in for
+#    OpenRouter's key API. A stand-in model on the persona network records a digest of the key
+#    each request carries, so what is checked is the key Canvas really sends.
+docker run --detach --name "$llm" --network "$alpha" --user "$uid:$gid" --entrypoint node "$image" -e '
+  const c = require("crypto");
+  require("http").createServer((q, s) => { let b = ""; q.on("data", d => b += d); q.on("end", () => {
+    if (q.method !== "POST") { s.writeHead(404); return s.end(); }
+    console.log("key " + c.createHash("sha256").update((q.headers.authorization || "").replace(/^Bearer /, "")).digest("hex"));
+    const m = { id: "x", created: 1, model: "m" };
+    if (JSON.parse(b).stream) {
+      s.writeHead(200, { "content-type": "text/event-stream" });
+      const e = (d, f) => s.write("data: " + JSON.stringify({ ...m, object: "chat.completion.chunk", choices: [{ index: 0, delta: d, finish_reason: f }] }) + "\n\n");
+      e({ role: "assistant", content: "ok" }, null); e({}, "stop"); return s.end("data: [DONE]\n\n"); }
+    s.writeHead(200, { "content-type": "application/json" });
+    s.end(JSON.stringify({ ...m, object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
+  }); }).listen(9000)' >/dev/null
+llm_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$llm")"
+[[ "$llm_ip" =~ ^[0-9.]+$ ]]
+export HAVEN_PERSONA_ENCRYPTION_TEST=1 CANVAS_KEY_STATE="$scratch/canvas-key" CANVAS_KEY_PERSONA="${alpha#haven-persona-}"
+canvas_key() { /usr/bin/python3 -IB "$script_dir/test-canvas-key.py" "$@"; }
+canvas_key create
+connection="$(canvas_key connection)"
+[[ "$connection" =~ ^[0-9a-f]{32}$ ]]
+# The owner's part: point the connection at the stand-in and link the active LLM profile to it.
+sleep 2
+[[ "$(api "$new_key" PATCH "/api/llm/provider-connections/$connection" "{\"base_url\":\"http://$llm_ip:9000/v1\"}" | status_of)" == 200 ]]
+[[ "$(api "$new_key" POST /api/profiles/haven '{"llm":{"model":"openai/gpt-4o-mini","provider_connection_id":"'"$connection"'"},"include_secrets":true}' | status_of)" == 201 ]]
+[[ "$(api "$new_key" POST /api/profiles/haven/activate | status_of)" == 200 ]]
+canvas_key refuses-outside-change
+canvas_key take-over
+# talk: a new conversation from the active agent profile sends the key Haven holds now, and no other.
+agent_profile="$(WANT_ID=1 api "$new_key" GET /api/agent-profiles | sed -n 2p)"
+[[ -n "$agent_profile" ]]
+talk() {
+  local before made id line
+  before="$(docker logs "$llm" 2>/dev/null | grep -c '^key ' || true)"
+  made="$(WANT_ID=1 api "$new_key" POST /api/conversations \
+    '{"agent_profile_id":"'"$agent_profile"'","workspace":{"kind":"LocalWorkspace","working_dir":"'"$workspace"'"}}')"
+  [[ "$(head -n 1 <<< "$made")" =~ ^20[01]$ ]]
+  id="$(sed -n 2p <<< "$made")"
+  [[ "$(api "$new_key" POST "/api/conversations/$id/events" \
+    '{"role":"user","content":[{"type":"text","text":"hi"}],"run":true}' | status_of)" == 200 ]]
+  for _ in $(seq 1 30); do
+    line="$(docker logs "$llm" 2>/dev/null | grep '^key ' | tail -n "+$((before + 1))" | sort -u || true)"
+    [[ -z "$line" ]] || break
+    sleep 1
+  done
+  [[ "$line" == "key $(canvas_key digest)" ]]
+}
+talk
+echo 'Canvas uses the key Haven installed.'
+for _ in $(seq 1 30); do canvas_key idle && break; sleep 1; done
+started="$(docker inspect -f '{{.State.StartedAt}}' "$c")"
+first="$(canvas_key digest)"
+canvas_key rotate
+[[ "$(canvas_key digest)" != "$first" ]]
+talk
+canvas_key active-copy
+[[ "$(docker inspect -f '{{.State.StartedAt}}' "$c")" == "$started" ]]
+echo 'After a rotation a linked LLM profile uses the replacement, without a restart.'
+compose down --remove-orphans
+canvas_key refuses-while-down
+compose up --detach canvas
+wait_healthy
+c="$(cname)"
+talk
+canvas_key active-copy
+echo 'The connection, the linked profile and the replacement key survive recreation.'
+canvas_key no-leak < <(docker logs "$c" 2>&1)
 echo 'Canvas persona smoke passed.'

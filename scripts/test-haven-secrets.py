@@ -1706,6 +1706,366 @@ class NamedProfiles(RotationBase):
             self.install()
 
 
+class FakeCanvas:
+    """The pinned Agent Server's behaviour as tested for #600: a connection's key is never given back, the active
+    settings and each conversation hold their own copy, and a write moves the connection's update time."""
+
+    def __init__(self, clock):
+        self.clock, self.rows, self.active, self.running, self.mode, self.calls = clock, {}, None, 0, 'up', []
+
+    def add(self, key, name=hs.CANVAS_CONNECTION, ident='conn1'):
+        self.rows[ident] = {'key': key, 'name': name, 'updated': int(self.clock())}
+
+    def link(self, ident='conn1'):
+        """The owner activates an LLM profile linked to the connection."""
+        self.active = {'id': ident, 'key': self.rows[ident]['key']}
+
+    def keys(self):
+        """Every key a new conversation could use."""
+        return [r['key'] for r in self.rows.values()] + ([self.active['key']] if self.active else [])
+
+    def __call__(self, persona, request):
+        self.calls.append(request['op'])
+        mode, op = self.mode, request['op']
+        if mode == 'down' or mode == f'down-at-{op}':
+            raise hs.NotReady('Canvas is not running.')
+        if mode == f'refuse-{op}':
+            raise hs.Refusal('Canvas refused the request (HTTP 422).')
+        brief = lambda i: {'id': i, 'name': self.rows[i]['name'], 'updated': self.rows[i]['updated']}   # noqa: E731
+        if op == 'state':
+            return {'ok': True, 'running': self.running, 'connections': [brief(i) for i in self.rows]}
+        if op == 'install':
+            ident = request['id'] or f'conn{len(self.rows) + 1}'
+            row = self.rows.setdefault(ident, {'name': request['name']})
+            row.update(key=request['key'], updated=int(self.clock()))
+            if mode.startswith('lost'):               # written, but the answer never arrived
+                self.mode = 'down' if mode == 'lost-then-down' else 'up'
+                raise hs.NotReady('Canvas did not answer.')
+            return {'ok': True, 'connection': brief(ident)}
+        if self.active and self.active['id'] == request['id']:
+            self.active['key'] = request['key']
+        return {'ok': True}
+
+
+class CanvasKey(RotationBase):
+    """#600: the OpenRouter key of a persona's Agent Canvas, separate from its Hermes key."""
+
+    NAME = 'openrouter-canvas-alpha'
+    STEPS = ['lock', 'intent', 'created', 'recorded', 'tested', 'writing', 'written', 'refreshed', 'checked',
+             'stored', 'committed', 'deleted-old']
+
+    def setUp(self):
+        super().setUp()
+        self.now = 1798000000
+        self.canvas = self.host.canvas = FakeCanvas(self.clock)
+        sleep = mock.patch.object(hs.time, 'sleep')
+        sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def clock(self):
+        self.now += 1
+        return self.now
+
+    def manager(self, checkpoint=None):
+        manager = hs.CanvasManager.of(self.tree.manager(checkpoint=checkpoint))
+        manager.clock, manager.wait = self.clock, 0
+        return manager
+
+    def made(self, linked=True):
+        self.assertEqual(self.manager().rotate('alpha', create=True), 'created')
+        if linked:
+            self.canvas.link()
+        return self.canvas.rows['conn1']['key']
+
+    def entry(self):
+        return self.tree.store().get('secret', self.NAME)
+
+    def pending(self):
+        return self.tree.store().get('pending', self.NAME)
+
+    def assert_canvas_works(self):
+        for key in self.canvas.keys():
+            self.assertTrue(self.provider.accepts(key), 'Canvas holds a key the provider refuses')
+
+    def assert_settled(self):
+        self.assert_canvas_works()
+        self.assertIsNone(self.pending())
+        self.assertEqual(set(self.canvas.keys()), {self.entry()['value']})
+        self.assertEqual([k['value'] for k in self.provider.keys.values()], [self.entry()['value']])
+
+    def test_create_and_rotate_reach_every_copy_and_delete_the_old_key_last(self):
+        old, seen = self.made(), []
+
+        def look(step):
+            seen.append(step)
+            self.assertEqual(self.provider.accepts(old), step != 'deleted-old', step)
+            self.assert_canvas_works()
+        self.assertEqual(self.manager(checkpoint=look).rotate('alpha'), 'rotated')
+        self.assertEqual(seen, self.STEPS)
+        self.assertNotIn(old, self.canvas.keys())
+        self.assert_settled()
+        self.assertEqual(self.host.restarts, [], 'no app is restarted')
+        self.assertEqual(self.entry()['connection']['id'], 'conn1')
+
+    def test_hermes_and_canvas_keys_are_independent(self):
+        self.create()
+        hermes, restarts = env_value(self.tree.env('alpha')), list(self.host.restarts)
+        canvas = self.made()
+        self.manager().set_policy('alpha', {'limit': 40, 'hour': 5})
+        self.manager().rotate('alpha')
+        self.assertEqual((env_value(self.tree.env('alpha')), self.host.restarts), (hermes, restarts))
+        self.assertNotIn('hour', self.tree.store().get('secret', 'openrouter-persona-alpha'))
+        canvas, calls = self.canvas.keys(), len(self.canvas.calls)
+        self.tree.manager().rotate('alpha')
+        self.assertEqual((self.canvas.keys(), len(self.canvas.calls)), (canvas, calls))
+        self.assertEqual({k['limit'] for k in self.provider.managed_active('canvas-alpha').values()}, {40})
+        self.manager().delete('alpha')
+        self.assert_one_working_key()
+
+    def test_no_persona_name_makes_one_record_name_equal_another(self):
+        for persona in ('alpha', 'canvas', 'canvas-alpha', 'persona-alpha', 'management'):
+            names = [hs.APP_PREFIX[app] + persona for app in hs.APP_PREFIX]
+            self.assertEqual([hs.app_of(n) for n in names], [('hermes', persona), ('canvas', persona)])
+        self.assertEqual(hs.app_of('openrouter-management'), (None, None))
+        self.assertEqual(hs.app_of('github-persona-alpha'), (None, None))
+
+    def test_every_failure_leaves_canvas_a_working_key(self):
+        modes = ('down', 'down-at-install', 'down-at-refresh', 'refuse-install', 'refuse-refresh', 'refuse-state',
+                 'lost', 'lost-then-down')
+        for linked in (False, True):
+            for failure in ('create', 'create-lost', 'test') + modes:
+                with self.subTest(failure=failure, linked=linked):
+                    self.setUp()
+                    self.made(linked)
+                    if failure in modes:
+                        self.canvas.mode = failure
+                    else:
+                        self.provider.fail[failure] = True
+                    with contextlib.suppress(hs.Failed, hs.Refusal):
+                        self.manager().rotate('alpha')
+                    self.assert_canvas_works()
+                    # Trying again at once, while it is still broken, is no worse.
+                    with contextlib.suppress(hs.Failed, hs.Refusal):
+                        self.manager().recover('alpha')
+                    self.assert_canvas_works()
+                    self.canvas.mode = 'up'
+                    self.provider.fail.clear()
+                    self.now += 3600
+                    self.manager().recover('alpha')
+                    self.assert_settled()
+                    self.manager().rotate('alpha')
+                    self.assert_settled()
+
+    def test_a_kill_at_every_step_is_finished_or_undone(self):
+        for later in (0, 3600):
+            for step in self.STEPS:
+                with self.subTest(step=step, later=later):
+                    self.setUp()
+                    self.made()
+                    with self.assertRaises(hs.Killed):
+                        self.manager(checkpoint=killer(step)).rotate('alpha')
+                    self.assert_canvas_works()
+                    self.now += later
+                    if step == 'writing' and not later:
+                        # A request may still be on its way: nothing is deleted yet.
+                        with self.assertRaises(hs.NotReady):
+                            self.manager().recover('alpha')
+                        self.assert_canvas_works()
+                        self.now += 3600
+                    self.manager().recover('alpha')
+                    self.assert_settled()
+
+    def test_a_first_key_interrupted_while_canvas_is_down_is_finished_by_the_timer(self):
+        self.canvas.mode = 'lost-then-down'
+        with self.assertRaises(hs.Failed) as caught:
+            self.manager().rotate('alpha', create=True)
+        self.assertTrue(caught.exception.retry)
+        self.assertIsNone(self.entry())
+
+        def factory():
+            manager = self.tree.manager()
+            manager.clock = self.clock
+            return manager
+        with captured() as (_, err):
+            self.assertEqual(hs.rotate_due(factory), hs.BUSY)
+        self.assertIn('Trying again', err.getvalue())
+        self.canvas.mode = 'up'
+        with captured() as (out, _):
+            self.assertEqual(hs.rotate_due(factory), hs.OK)
+        self.assertIn('the new key is in use', out.getvalue())
+        self.assert_settled()
+
+    def test_a_change_made_in_canvas_stops_unless_taken_over(self):
+        self.made()
+        for change in ('edited', 'deleted'):
+            with self.subTest(change=change):
+                outside = self.provider.seed(OUTSIDE)
+                if change == 'edited':
+                    self.canvas.rows['conn1'].update(key=OUTSIDE, updated=int(self.clock()))
+                else:
+                    self.canvas.rows.clear()
+                    self.canvas.active = None
+                with self.assertRaises(hs.ExternalChange):
+                    self.manager().rotate('alpha')
+                self.assertEqual(self.entry()['result'], 'stopped: value changed outside Haven')
+                self.manager().rotate('alpha', take_over=True)
+                self.assertIn(outside, self.provider.keys, 'Haven must not delete a key it never made')
+                del self.provider.keys[outside]
+                self.canvas.link(self.entry()['connection']['id'])
+                self.assert_settled()
+
+    def test_an_existing_connection_needs_take_over_and_others_are_never_touched(self):
+        hand = self.provider.seed(HAND)
+        self.canvas.add(HAND, name='My own', ident='mine')
+        self.canvas.link('mine')
+        self.canvas.add(OUTSIDE)
+        with self.assertRaises(hs.Refusal):
+            self.manager().rotate('alpha', create=True)
+        self.manager().rotate('alpha', create=True, take_over=True)
+        self.assertEqual((self.canvas.rows['mine']['key'], self.canvas.active['key']), (HAND, HAND))
+        self.assertNotEqual(self.canvas.rows['conn1']['key'], OUTSIDE)
+        self.assertIn(hand, self.provider.keys)
+        self.canvas.add(OUTSIDE, ident='conn2')
+        self.canvas.rows['conn1']['name'] = 'Renamed'      # still found by its id
+        self.assertEqual(self.manager().state('alpha', 'conn1')[1]['id'], 'conn1')
+
+    def test_a_running_conversation_or_a_stopped_canvas_postpones_the_rotation(self):
+        old = self.made()
+        self.manager().set_policy('alpha', {'interval_days': 7, 'hour': 3})
+        self.now = (self.now // 86400 + 9) * 86400 + 3 * 3600
+        for state in ({'running': 1}, {'mode': 'down'}):
+            for name, value in state.items():
+                setattr(self.canvas, name, value)
+            keys = dict(self.provider.keys)
+            with self.assertRaises(hs.NotReady):
+                self.manager().rotate_if_due('alpha')
+            self.assertEqual((self.canvas.keys(), self.provider.keys), ([old, old], keys))
+            self.assertEqual(self.entry()['result'], 'waiting: Canvas was not ready')
+            self.canvas.running, self.canvas.mode = 0, 'up'
+        late = self.manager()
+        late.clock = lambda: self.now + 5 * 86400
+        self.assertIn(('fail', f'{self.NAME}: rotation is overdue'), late.health())
+        # The next hourly run in the quiet hours does it; no day is lost.
+        self.now += 3600
+        self.assertEqual(self.manager().rotate_if_due('alpha'), 'key rotated')
+        self.assert_settled()
+
+    def test_lifecycle(self):
+        value = self.made()
+        self.canvas.mode = 'down'                 # an archived persona has no running Canvas
+        self.assertEqual(self.manager().disable('alpha'), 'disabled')
+        self.assertFalse(self.provider.accepts(value))
+        self.assertEqual(self.manager().disable('alpha', enable=True), 'enabled')
+        self.assertTrue(self.provider.accepts(value))
+        # The provider lost it: the timer goes on until Canvas is up, at any hour and with the schedule off.
+        self.manager().set_policy('alpha', {'auto': False})
+        self.provider.keys.clear()
+        with self.assertRaises(hs.NotReady):
+            self.manager().disable('alpha', enable=True)
+        with self.assertRaises(hs.NotReady):
+            self.manager().rotate_if_due('alpha')
+        self.canvas.mode, self.canvas.running = 'up', 1
+        self.assertEqual(self.manager().rotate_if_due('alpha'), 'key rotated')
+        self.assert_settled()
+        self.assertIsNone(self.manager().rotate_if_due('alpha'))
+        self.assertEqual(self.manager().delete('alpha'), 'deleted')
+        self.assertEqual((self.provider.keys, self.entry()), ({}, None))
+        self.assertEqual(self.manager().delete('alpha'), 'nothing to delete')
+
+    def test_archive_and_delete_do_not_wait_for_canvas_to_settle_a_rotation(self):
+        for first in (True, False):
+            for refuse in (True, False):
+                with self.subTest(first=first, refuse=refuse):
+                    self.setUp()
+                    if not first:
+                        self.made()
+                    self.canvas.mode = 'lost-then-down'
+                    with self.assertRaises(hs.Failed):
+                        self.manager().rotate('alpha', create=first)
+                    if refuse:
+                        self.canvas.mode = 'refuse-state'
+                    self.manager().disable('alpha')
+                    self.assertFalse(any(self.provider.accepts(k) for k in self.canvas.keys()))
+                    if not first:
+                        self.manager().disable('alpha', enable=True)
+                        self.assert_canvas_works()
+                    self.manager().delete('alpha')
+                    self.assertEqual((self.provider.keys, self.pending(), self.entry()), ({}, None, None))
+
+    def test_a_persona_without_canvas_is_unaffected(self):
+        self.canvas.mode = 'down'
+        with self.assertRaises(hs.NotReady):
+            self.manager().rotate('beta', create=True)
+        self.assertEqual((self.provider.keys, self.tree.store().names('secret')), ({}, ['openrouter-management']))
+        self.create()
+        calls = len(self.canvas.calls)
+        with captured():
+            hs.rotate_due(self.tree.manager)
+        self.assertEqual(len(self.canvas.calls), calls)
+        self.assert_one_working_key()
+
+    def test_the_command_line_selects_the_app_and_shows_no_value(self):
+        def run(*argv):
+            with captured() as (out, err):
+                code = hs.main(list(argv), lambda: self.tree.manager())
+            text = out.getvalue() + err.getvalue()
+            self.assertNotIn('CANARY', text)
+            return code, text
+        self.canvas.clock = time.time
+        code, text = run('create', 'alpha', '--app', 'canvas', '--limit', '7')
+        self.assertEqual(code, hs.OK, text)
+        self.assertIn(hs.CANVAS_CONNECTION, text)
+        self.assertEqual((self.entry()['limit'], self.host.restarts), (7, []))
+        self.assertEqual(run('policy', 'alpha', '--app', 'canvas', '--hour', '9')[0], hs.OK)
+        rows = {r['name']: r for r in json.loads(run('list', '--json')[1])['secrets']}
+        self.assertEqual((rows[self.NAME]['kind'], rows[self.NAME]['persona'], rows[self.NAME]['hour']), ('canvas', 'alpha', 9))
+        self.assertEqual(run('recover')[0], hs.OK)
+        self.assertEqual(run('delete', 'alpha', '--app', 'canvas')[0], hs.OK)
+        for argv in (('rotate', 'alpha', '--app'), ('rotate', 'alpha', '--app', 'files'), ('list', '--app', 'canvas'),
+                     ('set-github', 'alpha', '--app', 'canvas'), ('rotate-due', '--app', 'canvas')):
+            self.assertEqual(run(*argv)[0], hs.REFUSED, argv)
+
+    def test_the_request_reaches_the_container_on_standard_input_only(self):
+        host, seen = hs.Host(), []
+        answers = {}
+
+        def fake(argv, **kwargs):
+            seen.append((argv, kwargs))
+            out = answers['ids'] if 'ps' in argv else answers['out']
+            return subprocess.CompletedProcess(argv, answers.get('rc', 0), out, b'')
+        with mock.patch.object(hs.subprocess, 'run', fake):
+            answers.update(ids=b'0123456789ab\n', out=b'{"ok": true}')
+            host.canvas('alpha', {'op': 'install', 'key': HAND})
+            argv, kwargs = seen[-1]
+            self.assertIn('0123456789ab', argv)
+            self.assertIn(HAND, kwargs['input'].decode())
+            for argv, kwargs in seen:
+                self.assertNotIn(HAND, str(argv) + str(kwargs['env']))
+            self.assertIn('label=com.docker.compose.project=haven-persona-alpha', seen[0][0])
+            for ids, out, rc, error in ((b'', b'', 0, hs.NotReady), (b'0123456789ab\nba9876543210\n', b'', 0, hs.NotReady),
+                                        (b'--privileged\n', b'', 0, hs.NotReady), (b'0123456789ab', b'nonsense', 0, hs.NotReady),
+                                        (b'0123456789ab', b'[]', 0, hs.NotReady), (b'0123456789ab', b'{"ok": true}', 1, hs.NotReady),
+                                        (b'0123456789ab', b'{"ok": true, "x": "' + b'a' * hs.MAX_RECORD + b'"}', 0, hs.NotReady),
+                                        (b'0123456789ab', b'{"ok": false, "http": 500}', 0, hs.NotReady),
+                                        (b'0123456789ab', b'{"ok": false, "http": "x"}', 0, hs.NotReady),
+                                        (b'0123456789ab', b'{"ok": false, "http": 422}', 0, hs.Refusal)):
+                answers.update(ids=ids, out=out, rc=rc)
+                with self.subTest(ids=ids, out=out[:40]), self.assertRaises(error):
+                    host.canvas('alpha', {'op': 'state'})
+
+    def test_an_unexpected_answer_from_canvas_changes_nothing(self):
+        old = self.made()
+        good = {'id': 'conn1', 'name': hs.CANVAS_CONNECTION, 'updated': 5}
+        for answer in ({}, {'running': True, 'connections': []}, {'running': 0, 'connections': {}},
+                       {'running': 0, 'connections': [dict(good, id='../x')]}, {'running': 0, 'connections': [dict(good, updated='5')]},
+                       {'running': 0, 'connections': ['x']}, {'running': 0, 'connections': [good, dict(good, id='conn2')]}):
+            with self.subTest(answer=answer), mock.patch.object(self.host, 'canvas', lambda persona, request: dict(answer, ok=True)):
+                manager = self.manager()
+                with self.assertRaises((hs.NotReady, hs.Refusal)):
+                    manager.state('alpha')
+        self.assertEqual(self.canvas.keys(), [old, old])
+
+
 class _Response(io.BytesIO):
     def __enter__(self):
         return self

@@ -264,6 +264,15 @@ Consequences:
 - **Review.** This is an ADR and authentication change, so the owner merges it.
   Canvas stays optional per persona, and the standalone service remains until #566.
 
+## Amendment 2026-12-26 — Haven uses Canvas's server key in place (#600)
+
+This narrows decision 2 above. Haven still does not generate, store, supply or inject an Agent Server key, and
+the one-time prompt stays. The one change: Haven's root-only secret tool runs a fixed program inside the
+persona's own Canvas container, as the persona's user, that reads the key from Canvas's file and uses it for one
+local request. That is how Haven replaces the persona's OpenRouter key
+([ADR-0014](0014-secret-manager.md#agent-canvas-keys)). The server key does not leave the container and is never
+printed, logged, stored or put in an argument. Network isolation, mounts and the browser route are unchanged.
+
 ## Amendment 2026-12-25 — Canvas runs only as a persona app (#566)
 
 The standalone Canvas, its supervisor, its two networks and its firewall policy

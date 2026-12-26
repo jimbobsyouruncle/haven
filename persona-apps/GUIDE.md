@@ -337,6 +337,9 @@ key it did not create. This includes a named profile with its own key, such as a
 imported one: take over once, and check the monthly limit first, because all of the
 persona's profiles then share one key. Values are never printed, logged or passed as arguments.
 
+Agent Canvas has its own key. Add `--app canvas` to `create`, `rotate`, `disable`, `enable`, `delete`, `recover` or
+`policy`; see [Agent Canvas first use](#agent-canvas-first-use).
+
 ### Agent Canvas first use
 
 Any persona can enable `canvas`; the `developer` persona is created with `canvas`
@@ -352,8 +355,8 @@ reach Canvas's ports on the persona network; another persona cannot.
 **Signing in.** Open `https://<persona>-canvas.<TLS_DOMAIN>` and sign in to Haven.
 Without the Haven login the page, API and WebSocket are all refused. Canvas then
 shows its own API-key screen **once**, because the pinned Canvas refuses to put its key into a page that
-is not bound to loopback (its start-up log says so). Haven does not hold or supply
-this key. Canvas generates it on first start and writes it, without a trailing
+is not bound to loopback (its start-up log says so). Haven does not store or supply
+this key; to change the provider key below, it uses it in place, inside the Canvas container. Canvas generates it on first start and writes it, without a trailing
 newline, to
 `$HAVEN_DATA_DIR/<persona>_data/canvas/.openhands/agent-canvas/api-key.txt`
 (owned by the persona's UID, mode `0600`; the start-up log names this file and
@@ -380,8 +383,29 @@ The CI smoke test starts the pinned image under this contract and shows that Can
 generates the file, accepts that key and refuses a missing or wrong one, keeps the
 key and a conversation across recreation, and uses a replaced key after a restart.
 
-**Provider key and GitHub token.** In Canvas settings enter this persona's own
-provider key, and a fine-grained GitHub token limited to the repositories you
+**Provider key from Haven (#600).** With the OpenRouter management key stored, a persona created with Canvas and
+Internet on gets its own OpenRouter key. For an existing persona choose **Create a key** under Model keys (Canvas) on
+the console's Secrets page, while Canvas is running. Haven keeps the key in a Canvas provider connection named
+**Haven OpenRouter**. Then, once:
+
+1. In Canvas open Settings, then LLM. Add or edit an LLM profile, set **Provider connection** to Haven OpenRouter,
+   choose the model and make the profile active.
+2. Start a new conversation and check that you get a reply.
+3. Delete the old hand-made key at OpenRouter. Haven cannot delete a key it did not make.
+
+Haven rotates the key on its own schedule (90 days by default) without restarting Canvas. **A conversation that
+already exists keeps its old key and stops working after a rotation, also after a restart. Pick its model again in
+that conversation to give it the new key.** Haven does not rotate while a conversation is running, or while Canvas is
+stopped; it tries again later. If you edit or delete the connection in Canvas, the next rotation stops until you
+choose to replace the outside value. From the command line:
+
+```bash
+sudo python3 -IB ./scripts/haven-secrets.py create developer --app canvas
+sudo python3 -IB ./scripts/haven-secrets.py rotate developer --app canvas
+```
+
+**Other provider key and GitHub token.** For another provider, enter this persona's own
+provider key in Canvas settings. Also enter a fine-grained GitHub token limited to the repositories you
 choose (no organisation-wide or `repo`-everything token). Canvas encrypts stored
 settings with the persona's settings-encryption key. Provisioning generates that
 key once, when `canvas/` is new and empty, in
