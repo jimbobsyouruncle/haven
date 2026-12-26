@@ -1,6 +1,6 @@
 # Troubleshooting & Operations
 
-Start with [Diagnostic triage](#diagnostic-triage) to find which layer is failing, then jump to that section.
+Start with [Manual triage](#manual-triage) to find which layer is failing, then jump to that section.
 
 ---
 
