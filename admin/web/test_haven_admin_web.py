@@ -3498,6 +3498,41 @@ class ConsoleTests(unittest.TestCase):
         finally:
             web.SECTIONS = saved
 
+    def test_the_canvas_section_warns_before_rotating_and_names_its_own_key(self):
+        """#600: hidden without Canvas; a persona with both apps gets one row in each section."""
+        self.personas(persona("alpha"))
+        self.secrets_reply()
+        self.assertNotIn("Model keys (Canvas)", self.get("/secrets")[2])
+        hermes = self.agent.replies["secrets_list"]["result"]["secrets"]
+        canvas = dict(hermes[1], name="openrouter-canvas-alpha", kind="canvas", hour=5)
+        self.secrets_reply(secrets=hermes + [canvas, dict(canvas, persona=HOSTILE)], unmanaged_canvas=["dev", HOSTILE], keys_to_renew=[
+            {"name": "openrouter-canvas-alpha", "use": "alpha: Canvas", "date": None, "state": "renew_now", "days": None,
+             "stale": False, "reason": "rotation overdue", "link": None}])
+        _, _, page = self.get("/secrets")
+        section = page[page.index('id="s-sec-canvas"'):page.index('id="s-sec-runpod"')]
+        self.assertNotIn(HOSTILE, page)
+        self.assertLess(section.index("keeps its old key"), section.index("Rotate now"))
+        for text in ("openrouter-canvas-alpha", "alpha: Canvas", "Create a key", "<strong>dev</strong>", "Haven OpenRouter"):
+            self.assertIn(text, section)
+        self.assertNotIn("openrouter-persona-alpha", section)
+        self.assertEqual(section.count('name="target" value="canvas"'), 3)      # rotate, schedule, create
+        self.assertEqual(page.count('name="target"'), 3)
+        self.assertIn("Section: Model keys (Canvas).", page)
+        ids = re.findall(r' id="([^"]+)"', page)
+        self.assertEqual(len(ids), len(set(ids)), "an id is used twice")
+        self.agent.replies["secret_rotate"] = {"ok": True, "result": {"job": JOB}}
+        self.agent.replies["secret_policy_set"] = {"ok": True, "result": {"done": True}}
+        self.agent.requests.clear()
+        self.assertEqual(self.post("/secret-rotate", [("persona", "dev"), ("target", "canvas"), ("mode", "create")])[0], 303)
+        self.assertEqual(self.post("/secret-policy", [("persona", "alpha"), ("target", "canvas"), ("hour", "6")])[0], 200)
+        self.assertEqual([(w["op"], w["persona"], w["target"]) for w in self.writes()],
+                         [("secret_rotate", "dev", "canvas"), ("secret_policy_set", "alpha", "canvas")])
+        self.agent.requests.clear()
+        for path, fields in (("/secret-rotate", [("target", "files"), ("mode", "rotate")]), ("/secret-policy", [("target", "canvas")]),
+                             ("/secret-policy", [("target", "hermes"), ("hour", "1")])):
+            self.assertEqual(self.post(path, [("persona", "alpha")] + fields)[0], 400, fields)
+        self.assertEqual(self.writes(), [])
+
     def test_secret_forms_validate_post_once_and_never_echo_or_expose_the_value(self):
         self.personas(persona("alpha"))
         self.secrets_reply()

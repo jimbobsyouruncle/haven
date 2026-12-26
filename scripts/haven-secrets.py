@@ -32,6 +32,10 @@ Commands (run as root; every mutating one takes the persona apply lock):
   recover [PERSONA]
                   Finish or undo an interrupted rotation from its pending record.
                   Every mutating command does this first for its persona.
+  --app canvas    With create, rotate, disable, enable, delete, recover or policy: the
+                  separate key of the persona's Agent Canvas (#600), kept in Canvas as
+                  the provider connection "Haven OpenRouter". Canvas must be running
+                  for create and rotate. No app is restarted. Default: hermes.
   policy PERSONA [--interval-days N] [--hour H] [--limit USD] [--auto on|off]
                   Set a managed key's rotation interval, quiet hour, monthly limit
                   and automatic-rotation switch within fixed bounds (#571). A new
@@ -131,7 +135,9 @@ REMINDER_DATE = re.compile(r'(20[2-9][0-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[
 KEY_SHAPED = re.compile(r'(?i)\b(sk-|github_pat_|gh[pousr]_|xox[a-z]-|tskey-|akia|bearer|-----begin)|'
                         r'(?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{20,}')
 MIN_INTERVAL, MAX_INTERVAL = 7, 365
-SECRET_NAME = re.compile(r'openrouter-(management|persona-[a-z][a-z0-9-]{0,25})|runpod-api|github-persona-[a-z][a-z0-9-]{0,25}')
+# openrouter-persona-<persona> is the Hermes key and openrouter-canvas-<persona> the Canvas key (#600). The word
+# after "openrouter-" is fixed, so no persona name can make one name equal the other.
+SECRET_NAME = re.compile(r'openrouter-(management|(persona|canvas)-[a-z][a-z0-9-]{0,25})|runpod-api|github-persona-[a-z][a-z0-9-]{0,25}')
 # A named Hermes profile is persona/profiles/<name>, with its own .env that wins over the default one.
 PROFILE_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 MAX_PROFILES = 50
@@ -165,7 +171,7 @@ OK, REFUSED, FAILED, EXTERNAL, RETRY, BUSY = 0, 1, 2, 3, 4, 75
 STATE_TEXT = {'active': 'active', 'disabled': 'disabled', 'deleting': 'deleting'}
 RESULT_TEXT = {text: text for text in (
     'ok', 'enabled', 'disabled', 'delete pending', 'failed: the app did not come back', 'failed: rotation did not finish',
-    'stopped: value changed outside Haven')}
+    'stopped: value changed outside Haven', 'waiting: Canvas was not ready')}
 
 
 EXPIRY_TEXT = {'date': 'date recorded', 'never': 'never expires', 'failed': 'failed', 'unreachable': 'failed'}
@@ -190,6 +196,10 @@ class Failed(Exception):
     def __init__(self, message, retry=False):
         super().__init__(message)
         self.retry = retry
+
+
+class NotReady(Failed):
+    """Canvas is stopped, unreachable or busy. Every key stays as it is; try again later."""
 
 
 class ProfileGone(Refusal):
@@ -710,6 +720,52 @@ class StackEnv(EnvFile):
         return value if POD_ID.fullmatch(value) else None
 
 
+# --- Agent Canvas (#600) --------------------------------------------------------------------
+
+CANVAS_CONNECTION = 'Haven OpenRouter'     # the connection's display name; its id is recorded after creation
+CANVAS_IDENT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+# Runs inside the persona's own Canvas container as the persona's user, so nothing is opened on the network and
+# Canvas's server key never leaves the container: this program reads it there and prints only the fields below.
+# The request, with the provider key, arrives on standard input. The program text is fixed.
+CANVAS_CLIENT = r'''
+const fs = require("fs");
+const done = (o) => { process.stdout.write(JSON.stringify(o)); process.exit(0); };
+(async () => {
+  const req = JSON.parse(fs.readFileSync(0, "utf8"));
+  const key = fs.readFileSync("/persona/.openhands/agent-canvas/api-key.txt", "utf8").trim();
+  const call = async (method, path, body) => {
+    const r = await fetch("http://127.0.0.1:" + (process.env.AGENT_SERVER_PORT || "18000") + path, {
+      method, redirect: "error", signal: AbortSignal.timeout(20000),
+      headers: { "X-Session-API-Key": key, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+    if (!r.ok) { await r.arrayBuffer(); const e = new Error("http"); e.http = r.status; throw e; }
+    return r.json();
+  };
+  const base = "/api/llm/provider-connections";
+  const brief = (c) => ({ id: String(c.id), name: String(c.display_name), updated: c.updated_at });
+  if (req.op === "state") {
+    const list = await call("GET", base);
+    const running = await call("GET", "/api/conversations/count?status=running");
+    done({ ok: true, running, connections: list.slice(0, 64).map(brief) });
+  }
+  if (req.op === "install") {
+    const c = req.id ? await call("PATCH", base + "/" + encodeURIComponent(req.id), { api_key: req.key })
+      : await call("POST", base, { display_name: req.name, provider: "openrouter", api_key: req.key });
+    done({ ok: true, connection: brief(c) });
+  }
+  if (req.op === "refresh") {
+    // Canvas copies a linked connection's key into its active settings. Replace that copy; the model stays.
+    const s = await call("GET", "/api/settings");
+    const llm = (s.agent_settings || {}).llm;
+    if (llm && llm.provider_connection_id === req.id)
+      await call("PATCH", "/api/settings", { agent_settings_diff: { llm: { api_key: req.key } } });
+    done({ ok: true });
+  }
+  done({ ok: false, http: 0 });
+})().catch((e) => done({ ok: false, http: e.http || 0 }));
+'''
+
+
 # --- Host (launcher, firewall identity) -----------------------------------------------
 
 LAUNCHER = os.path.join(HERE, 'persona-hermes.sh')
@@ -732,10 +788,10 @@ class Host:
     def __init__(self, settle=5, wait=60):
         self.settle, self.wait = settle, wait
 
-    def run(self, argv, stdin=None, timeout=300):
+    def run(self, argv, stdin=None, timeout=300, data=None):
+        source = {'input': data} if data is not None else {'stdin': stdin if stdin is not None else subprocess.DEVNULL}
         try:
-            result = subprocess.run(argv, stdin=stdin if stdin is not None else subprocess.DEVNULL,
-                                    capture_output=True, env=clean_env(), timeout=timeout, check=False)
+            result = subprocess.run(argv, capture_output=True, env=clean_env(), timeout=timeout, check=False, **source)
         except (OSError, subprocess.TimeoutExpired):
             raise Failed('A host command could not run.') from None
         return result
@@ -798,14 +854,40 @@ class Host:
             raise Failed(f'The persona launcher could not restart {app} (exit {result.returncode}). '
                          + ' | '.join(tail)[:400])
 
+    def containers(self, persona, app):
+        """The IDs of the app's running containers."""
+        return self.run(DOCKER + ['ps', '--quiet', '--filter', f'label=com.docker.compose.project=haven-persona-{persona}',
+                                  '--filter', f'label=com.docker.compose.service={app}',
+                                  '--filter', 'status=running'], timeout=60).stdout.split()
+
+    def canvas(self, persona, request):
+        """One fixed request to the persona's Canvas. The answer is the persona's: the caller checks every field.
+
+        NotReady means no usable answer, so a change may or may not have been made.
+        """
+        ids = self.containers(persona, 'canvas')
+        if len(ids) != 1 or not re.fullmatch(rb'[0-9a-f]{12,64}', ids[0]):
+            raise NotReady('Canvas is not running.')
+        try:
+            result = self.run(DOCKER + ['exec', '--interactive', ids[0].decode('ascii'), 'node', '-e', CANVAS_CLIENT],
+                              data=json.dumps(request).encode('utf-8'), timeout=90)
+            answer = json.loads(result.stdout) if result.returncode == 0 and len(result.stdout) <= MAX_RECORD else None
+        except (Failed, ValueError, RecursionError):
+            answer = None
+        if not isinstance(answer, dict):
+            raise NotReady('Canvas did not answer.')
+        if answer.get('ok') is not True:
+            code = answer.get('http')
+            if isinstance(code, int) and 400 <= code < 500:
+                raise Refusal(f'Canvas refused the request (HTTP {code}).')
+            raise NotReady('Canvas did not answer.')
+        return answer
+
     def running(self, persona, app):
         """True if the app's container is up and stays up for a short settle time."""
-        project = f'haven-persona-{persona}'
         deadline = time.monotonic() + self.wait
         while True:
-            ids = self.run(DOCKER + ['ps', '--quiet', '--filter', f'label=com.docker.compose.project={project}',
-                                     '--filter', f'label=com.docker.compose.service={app}',
-                                     '--filter', 'status=running'], timeout=60).stdout.split()
+            ids = self.containers(persona, app)
             if ids:
                 time.sleep(self.settle)
                 state = self.run(DOCKER + ['inspect', '--format', '{{.State.Running}} {{.State.Restarting}}',
@@ -1108,8 +1190,15 @@ def set_runpod(manager, value, provider):
 
 # --- Rotation --------------------------------------------------------------------------------
 
-def persona_secret(persona):
-    return f'openrouter-persona-{persona}'
+APP_PREFIX = {'hermes': 'openrouter-persona-', 'canvas': 'openrouter-canvas-'}
+
+
+def app_of(name):
+    """(app, persona) for a persona's OpenRouter record name, else (None, None)."""
+    for app, prefix in APP_PREFIX.items():
+        if name.startswith(prefix):
+            return app, name[len(prefix):]
+    return None, None
 
 
 def valid_date(text):
@@ -1132,11 +1221,17 @@ class Manager:
     so a kill at any point leaves exactly one working key.
     """
 
+    app = 'hermes'
+    label = 'haven-'
+
     def __init__(self, store, provider, host, clock=time.time, checkpoint=None):
         self.store, self.provider, self.host, self.clock = store, provider, host, clock
         self.checkpoint = checkpoint or (lambda step: None)
 
     # -- helpers
+    def secret(self, persona):
+        return APP_PREFIX[self.app] + persona
+
     def management(self):
         data = self.store.get('secret', MANAGEMENT['openrouter'])
         if not data:
@@ -1158,11 +1253,11 @@ class Manager:
         return {'': old.get('value') or None, **(old.get('profiles') or {})}
 
     def record_result(self, persona, text):
-        entry = self.store.get('secret', persona_secret(persona))
+        entry = self.store.get('secret', self.secret(persona))
         if entry:
             entry['result'] = text
             entry['result_at'] = int(self.clock())
-            self.store.put('secret', persona_secret(persona), entry)
+            self.store.put('secret', self.secret(persona), entry)
 
     def app_ok(self, persona):
         return self.host.running(persona, DESTINATIONS['openrouter-persona']['app'])
@@ -1178,12 +1273,12 @@ class Manager:
     def recover(self, persona):
         """Finish or undo an interrupted rotation. Returns a text, or None if none was pending."""
         self.check_persona(persona)
-        secret = persona_secret(persona)
+        secret = self.secret(persona)
         pending = self.store.get('pending', secret)
         if not pending:
             return None
         management = self.management()
-        step, new, old = pending['step'], pending.get('new'), pending.get('old')
+        step, old = pending['step'], pending.get('old')
         if step == 'creating':
             # The key may exist at the provider without its value being recorded.
             for ident in self.provider.find_by_label(management, pending['label']):
@@ -1194,6 +1289,11 @@ class Manager:
             self.try_delete(management, old.get('ident'))
             self.store.delete('pending', secret)
             return 'finished: the old key was removed'
+        return self.recover_written(persona, pending)
+
+    def recover_written(self, persona, pending):
+        """Finish or undo from what the env files hold now."""
+        new = pending['new']
         before = self.old_values(pending)
         current = self.env(persona).read(before)
         written = [name for name, value in current.items() if value == new['value']]
@@ -1221,7 +1321,7 @@ class Manager:
     def undo(self, persona, pending, restore):
         """Put the old value back (if it was replaced), then delete the new key."""
         management = self.management()
-        secret = persona_secret(persona)
+        secret = self.secret(persona)
         new = pending['new']
         if restore:
             changed = self.env(persona).restore(new['value'], self.old_values(pending))
@@ -1238,7 +1338,7 @@ class Manager:
     def commit(self, persona, pending):
         """Step 6: record the new key as current, delete the old key, clear the pending record."""
         management = self.management()
-        secret = persona_secret(persona)
+        secret = self.secret(persona)
         new, old = pending['new'], pending.get('old') or {}
         entry = self.store.get('secret', secret) or {}
         entry.update({'value': new['value'], 'ident': new['ident'], 'limit': pending['limit'],
@@ -1246,6 +1346,9 @@ class Manager:
                       'result_at': int(self.clock()), 'created': entry.get('created', int(self.clock()))})
         entry.pop('expiry', None)      # the next lookup reads the new key's own date
         entry.pop('expiry_at', None)
+        entry.pop('renew', None)
+        if 'connection' in pending:
+            entry['connection'] = pending['connection']
         self.store.put('secret', secret, entry)
         self.checkpoint('stored')
         pending['step'] = 'committed'
@@ -1258,7 +1361,7 @@ class Manager:
     # -- the six steps
     def rotate(self, persona, take_over=False, create=False):
         self.check_persona(persona)
-        secret = persona_secret(persona)
+        secret = self.secret(persona)
         self.recover(persona)
         management = self.management()
         entry = self.store.get('secret', secret)
@@ -1268,18 +1371,10 @@ class Manager:
             raise Refusal('This persona has no managed key. Use create.')
         if entry and entry.get('state') != 'active':
             raise Refusal('The key is not active. Enable it first.')
-        env = self.env(persona)
-        current = env.targets()
-        if entry and any(value != entry['value'] for value in current.values()):
-            self.record_result(persona, 'stopped: value changed outside Haven')
-            if not take_over:
-                raise ExternalChange()
-        if not entry and any(current.values()) and not take_over:
-            raise Refusal('The persona env file already holds a key. Use --take-over to replace it.')
+        found, old = self.look(persona, entry, take_over)
+        old['ident'] = entry['ident'] if entry else None
         limit = entry['limit'] if entry else self.limit
-        old = {'value': current[''], 'profiles': {name: value for name, value in current.items() if name},
-               'ident': entry['ident'] if entry else None}
-        label = f'haven-{persona}-{now_iso(self.clock())[:10].replace("-", "")}-{os.urandom(3).hex()}'
+        label = f'{self.label}{persona}-{now_iso(self.clock())[:10].replace("-", "")}-{os.urandom(3).hex()}'
         interval = ((entry or {}).get('interval_days', INTERVAL_DAYS) + EXPIRY_MARGIN_DAYS) * 86400
         expires = now_iso(self.clock() + interval)
         pending = {'step': 'creating', 'label': label, 'limit': limit, 'old': old, 'new': None}
@@ -1304,6 +1399,30 @@ class Manager:
             self.undo(persona, pending, restore=False)
             raise Failed(f'Step 3: the new key was refused by the provider. {exc}') from None
         self.checkpoint('tested')
+        self.install(persona, pending, found)
+        self.checkpoint('checked')
+        # Step 6.
+        try:
+            self.commit(persona, pending)
+        except ProviderError as exc:
+            raise Failed(f'Step 6: the old key was not deleted yet; recover finishes it. {exc}', retry=True) from None
+        return 'rotated' if not create else 'created'
+
+    def look(self, persona, entry, take_over):
+        """Before a key is made: where the value goes and what is there now. Stops if it was changed outside Haven."""
+        env = self.env(persona)
+        current = env.targets()
+        if entry and any(value != entry['value'] for value in current.values()):
+            self.record_result(persona, 'stopped: value changed outside Haven')
+            if not take_over:
+                raise ExternalChange()
+        if not entry and any(current.values()) and not take_over:
+            raise Refusal('The persona env file already holds a key. Use --take-over to replace it.')
+        return (env, current), {'value': current[''], 'profiles': {name: value for name, value in current.items() if name}}
+
+    def install(self, persona, pending, found):
+        """Steps 4 and 5. On any failure the old values are back and the new key is deleted."""
+        (env, current), value = found, pending['new']['value']
         # Step 4: write the env files and restart only the app that uses them.
         try:
             env.write(value, current)
@@ -1329,20 +1448,13 @@ class Manager:
             self.undo(persona, pending, restore=True)
             self.record_result(persona, 'failed: the app did not come back')
             raise Failed(f'Step 5: {reason or "the app did not come back"}. The old key was put back.')
-        self.checkpoint('checked')
-        # Step 6.
-        try:
-            self.commit(persona, pending)
-        except ProviderError as exc:
-            raise Failed(f'Step 6: the old key was not deleted yet; recover finishes it. {exc}', retry=True) from None
-        return 'rotated' if not create else 'created'
 
     limit = DEFAULT_LIMIT
 
     def set_policy(self, persona, changes):
         """Change a managed key's schedule, quiet hour, monthly limit or switch. Takes effect at the next run."""
         self.check_persona(persona)
-        secret = persona_secret(persona)
+        secret = self.secret(persona)
         entry = self.store.get('secret', secret)
         if not entry:
             raise Refusal('This persona has no managed key.')
@@ -1390,18 +1502,20 @@ class Manager:
                              'result': None, 'pending': bool(data.get('revoke')),
                              'expiry': data.get('expiry'), 'expires': data.get('expires')})
                 continue
-            managed = name.startswith('openrouter-persona-')
+            app, persona = app_of(name)
+            managed = app is not None
             interval = data.get('interval_days', INTERVAL_DAYS)
             auto = data.get('auto', True) is not False
             rotated = data.get('rotated')
             rows.append({
-                'name': name, 'kind': 'persona' if managed else 'management', 'provider': 'openrouter',
-                'persona': name[len('openrouter-persona-'):] if managed else None,
+                'name': name, 'kind': {'hermes': 'persona', 'canvas': 'canvas'}.get(app, 'management'),
+                'provider': 'openrouter', 'persona': persona,
                 'state': STATE_TEXT.get(data.get('state'), 'stored'), 'limit': data.get('limit'),
                 'rotated': rotated if isinstance(rotated, int) else None,
                 'stored': data.get('stored') if isinstance(data.get('stored'), int) else None,
                 'interval_days': interval, 'hour': data.get('hour', DEFAULT_HOUR), 'auto': auto,
-                'next': rotated + interval * 86400 if managed and auto and isinstance(rotated, int) else None,
+                'next': (rotated if data.get('renew') is True else rotated + interval * 86400)
+                if managed and auto and isinstance(rotated, int) else None,
                 'result': RESULT_TEXT.get(data.get('result')), 'pending': name in pending,
                 'expiry': data.get('expiry') if data.get('expiry') in ('date', 'never', 'failed') else None,
                 'expires': data.get('expires') if isinstance(data.get('expires'), str)
@@ -1461,6 +1575,8 @@ class Manager:
     def due(self, entry):
         """True if the timer should try this key now: due, in its quiet hour and not tried today."""
         now, rotated = self.clock(), entry.get('rotated')
+        if entry.get('state') == 'active' and entry.get('renew') is True:
+            return True      # the provider no longer has the key in use, so every run tries
         if entry.get('state') != 'active' or entry.get('auto', True) is False or not isinstance(rotated, int):
             return False
         if now < rotated + entry.get('interval_days', INTERVAL_DAYS) * 86400:
@@ -1473,7 +1589,7 @@ class Manager:
 
     def rotate_if_due(self, persona):
         """Finish an interrupted rotation, then rotate if due. Returns a text or None. Call under the lock."""
-        secret = persona_secret(persona)
+        secret = self.secret(persona)
         recovered = self.recover(persona)
         entry = self.store.get('secret', secret)
         if not entry or not self.due(entry):
@@ -1484,6 +1600,13 @@ class Manager:
         try:
             return 'key ' + self.rotate(persona)
         except ExternalChange:
+            raise
+        except NotReady:
+            # Not a failed rotation: the hourly run tries again, and a key left too long shows as overdue.
+            latest = self.store.get('secret', secret) or {}
+            latest.pop('attempted', None)
+            latest.update({'result': 'waiting: Canvas was not ready', 'result_at': int(self.clock())})
+            self.store.put('secret', secret, latest)
             raise
         except Exception:
             latest = self.store.get('secret', secret) or {}
@@ -1553,8 +1676,11 @@ class Manager:
 
     def disable(self, persona, enable=False):
         self.check_persona(persona)
-        secret = persona_secret(persona)
         self.recover(persona)
+        return self.set_state(persona, enable)
+
+    def set_state(self, persona, enable):
+        secret = self.secret(persona)
         entry = self.store.get('secret', secret)
         if not entry:
             raise Refusal('This persona has no managed key.')
@@ -1567,6 +1693,8 @@ class Manager:
             if enable and exc.missing:
                 # The provider no longer has it: make a new key in its place.
                 entry['state'] = 'active'
+                if self.app == 'canvas':
+                    entry['renew'] = True      # Canvas may not be up yet; the timer goes on until it is
                 self.store.put('secret', secret, entry)
                 return self.rotate(persona, take_over=False)
             raise Failed(f'The provider did not change the key. {exc}') from None
@@ -1592,7 +1720,7 @@ class Manager:
 
     def delete(self, persona):
         self.check_persona(persona)
-        secret = persona_secret(persona)
+        secret = self.secret(persona)
         self.recover(persona)
         entry = self.store.get('secret', secret)
         if not entry:
@@ -1608,6 +1736,170 @@ class Manager:
             raise Failed(f'The provider did not delete the key; delete it again. {exc}', retry=True) from None
         self.store.delete('secret', secret)
         return 'deleted'
+
+
+class CanvasManager(Manager):
+    """The key of a persona's Agent Canvas (#600): a provider connection inside Canvas instead of an env file.
+
+    Canvas never gives a stored key back, so an old value cannot be put back after a write. The order is therefore
+    forward-only: replacing the key is one request that either happened or did not. The connection's own update time
+    says which. Until that is known, both keys are kept at the provider, so the one Canvas holds always works.
+    """
+
+    app = 'canvas'
+    label = 'haven-canvas-'
+    wait = 180           # Canvas needs a minute or two after its container starts
+    WINDOW = 120         # a write that Haven began lands within this many seconds or not at all
+
+    @classmethod
+    def of(cls, manager):
+        found = cls(manager.store, manager.provider, manager.host, manager.clock, manager.checkpoint)
+        found.limit = manager.limit
+        return found
+
+    def state(self, persona, ident=None, wait=0):
+        """(running conversations, {'id', 'updated'} or None): the recorded connection, or the one with Haven's name."""
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                answer = self.host.canvas(persona, {'op': 'state'})
+                break
+            except NotReady as exc:
+                if 'not running' in str(exc) or time.monotonic() >= deadline:
+                    raise
+            time.sleep(5)
+        running, rows = answer.get('running'), answer.get('connections')
+        if count(running) == '-' or not isinstance(rows, list):
+            raise NotReady('Canvas sent an unexpected answer.')
+        rows = [(self.connection(r), r.get('name')) for r in rows]
+        hits = [c for c, _ in rows if c['id'] == ident] or [c for c, name in rows if name == CANVAS_CONNECTION]
+        if len(hits) > 1:
+            raise Refusal(f'Canvas has more than one connection named "{CANVAS_CONNECTION}". Delete or rename the others.')
+        return running, hits[0] if hits else None
+
+    @staticmethod
+    def connection(row):
+        """{'id', 'updated'} from Canvas's answer, checked."""
+        if not (isinstance(row, dict) and isinstance(row.get('id'), str) and CANVAS_IDENT.fullmatch(row['id'])
+                and count(row.get('updated')) != '-'):
+            raise NotReady('Canvas sent an unexpected answer.')
+        return {'id': row['id'], 'updated': row['updated']}
+
+    def look(self, persona, entry, take_over):
+        self.host.identity(persona)
+        known = (entry or {}).get('connection')
+        running, found = self.state(persona, (known or {}).get('id'), wait=self.wait)
+        if entry and found != known:
+            self.record_result(persona, 'stopped: value changed outside Haven')
+            if not take_over:
+                raise ExternalChange()
+        if not entry and found and not take_over:
+            raise Refusal(f'Canvas already has a connection named "{CANVAS_CONNECTION}". Use --take-over to replace its key.')
+        if entry and running and not entry.get('renew'):
+            raise NotReady('A conversation is running in Canvas, and it would lose its key. Wait for it or pause it.')
+        return found, {}
+
+    def install(self, persona, pending, found):
+        new = pending['new']
+        # The connection's time has whole seconds: a write in the same second as the last one would look like none.
+        while found and self.clock() < found['updated'] + 1 <= self.clock() + 2:
+            time.sleep(0.2)
+        pending.update({'step': 'writing', 'began': int(self.clock()), 'before': found})
+        self.store.put('pending', self.secret(persona), pending)
+        self.checkpoint('writing')
+        try:
+            answer = self.host.canvas(persona, {'op': 'install', 'id': found['id'] if found else None,
+                                                'key': new['value'], 'name': CANVAS_CONNECTION})
+            pending['connection'] = self.connection(answer.get('connection'))
+            self.store.put('pending', self.secret(persona), pending)      # from here no clock is needed to tell
+        except NotReady:
+            pass            # it may have been written: settle() asks Canvas
+        except Refusal as exc:
+            self.undo(persona, pending, restore=False)
+            raise Failed(f'Step 4: {exc} The old key stays in use.') from None
+        self.checkpoint('written')
+        try:
+            written = self.settle(persona, pending)
+        except NotReady as exc:
+            raise Failed(f'Step 5: {exc} Both keys are kept; recover finishes it.', retry=True) from None
+        if not written:
+            raise Failed('Step 4: Canvas did not take the new key. The old key stays in use.')
+
+    def settle(self, persona, pending):
+        """Did Canvas take the new key? True: it is in use everywhere Canvas keeps it. False: undone."""
+        before, began, confirmed = pending['before'], pending['began'], pending.get('connection')
+        _, now = self.state(persona, (confirmed or before or {}).get('id'))
+        if now == before and not confirmed:
+            if 0 <= self.clock() - began < self.WINDOW:
+                raise NotReady('It is not clear yet whether Canvas took the new key.')
+            self.undo(persona, pending, restore=False)
+            return False
+        if now != confirmed if confirmed else now is None or not began - 1 <= now['updated'] <= began + self.WINDOW:
+            self.undo(persona, pending, restore=False)
+            self.record_result(persona, 'stopped: value changed outside Haven')
+            raise ExternalChange()
+        try:
+            self.host.canvas(persona, {'op': 'refresh', 'id': now['id'], 'key': pending['new']['value']})
+        except Refusal as exc:
+            raise NotReady(f'{exc} Its active settings may still hold the old key.') from None
+        self.checkpoint('refreshed')
+        pending['connection'] = now
+        return True
+
+    def recover_written(self, persona, pending):
+        if pending['step'] != 'writing':       # created, or already being undone: Canvas never saw the new key
+            self.undo(persona, pending, restore=False)
+            return 'undone: the old key stays in use'
+        try:
+            if not self.settle(persona, pending):
+                return 'undone: the old key stays in use'
+        except ExternalChange:
+            return 'stopped: the value was changed outside Haven'
+        self.commit(persona, pending)
+        return 'finished: the new key is in use'
+
+    def drop(self, persona):
+        """Settle an interrupted rotation when Canvas may be gone. Returns the provider's keys left to act on."""
+        try:
+            self.recover(persona)
+        except (NotReady, Refusal):
+            pass
+        pending = self.store.get('pending', self.secret(persona))
+        return pending, [pending['new']['ident']] if pending and pending.get('new') else []
+
+    def disable(self, persona, enable=False):
+        self.check_persona(persona)
+        pending, more = self.drop(persona)
+        entry = self.store.get('secret', self.secret(persona))
+        if not pending:
+            return self.set_state(persona, enable)
+        if not entry:
+            if enable:
+                raise NotReady('Canvas is not ready, so the first key is not installed yet.')
+            return self.delete(persona)        # a first key that was never confirmed
+        # Canvas may hold either key of an unsettled rotation, so both get the same state.
+        for ident in more + [entry['ident']]:
+            try:
+                self.provider.set_disabled(self.management(), ident, not enable)
+            except ProviderError as exc:
+                if not exc.missing:
+                    raise Failed(f'The provider did not change the key. {exc}', retry=True) from None
+        word = 'enabled' if enable else 'disabled'
+        entry.update({'state': 'active' if enable else 'disabled', 'result': word, 'result_at': int(self.clock())})
+        self.store.put('secret', self.secret(persona), entry)
+        return word
+
+    def delete(self, persona):
+        self.check_persona(persona)
+        pending, more = self.drop(persona)
+        for ident in more:
+            try:
+                self.provider.delete_key(self.management(), ident)
+            except ProviderError as exc:
+                raise Failed(f'The provider did not delete the key; delete it again. {exc}', retry=True) from None
+        if pending:
+            self.store.delete('pending', self.secret(persona))
+        return super().delete(persona)
 
 
 # --- Input, locks, commands ----------------------------------------------------------------------
@@ -1665,7 +1957,7 @@ def parse(argv):
         raise Refusal('Usage: haven-secrets.py COMMAND ... (see the module help).')
     command, rest = argv[0], argv[1:]
     options = {'fd': None, 'limit': DEFAULT_LIMIT, 'take_over': False, 'json': False, 'policy': {},
-               'preset': None, 'repos': []}
+               'preset': None, 'repos': [], 'app': 'hermes'}
     positional = []
     i = 0
     while i < len(rest):
@@ -1676,6 +1968,11 @@ def parse(argv):
             options['json'] = True
         elif arg == '--stale':
             options['stale'] = True
+        elif arg == '--app':
+            i += 1
+            if i >= len(rest) or rest[i] not in APP_PREFIX:
+                raise Refusal('--app needs hermes or canvas.')
+            options['app'] = rest[i]
         elif arg in ('--preset', '--repo'):
             i += 1
             if i >= len(rest):
@@ -1721,6 +2018,8 @@ def parse(argv):
         raise Refusal('Wrong number of arguments.')
     if options['fd'] is not None and command not in ('set-management', 'set-runpod', 'set-github'):
         raise Refusal('--fd applies to set-management, set-runpod and set-github only.')
+    if options['app'] != 'hermes' and command not in ('create', 'rotate', 'disable', 'enable', 'delete', 'recover', 'policy'):
+        raise Refusal('--app does not apply to this command.')
     if (options['preset'] or options['repos']) and command != 'set-github':
         raise Refusal('--preset and --repo apply to set-github only.')
     if options['limit'] != DEFAULT_LIMIT and command not in ('create', 'policy'):
@@ -1741,10 +2040,16 @@ def make_manager(provider=None, host=None, store=None, checkpoint=None):
     return Manager(store or Store(), provider, host or Host(), checkpoint=checkpoint)
 
 
+def for_app(manager, app):
+    return CanvasManager.of(manager) if app == 'canvas' else manager
+
+
 def rotate_due(manager_factory):
     """One timer run. The lock is taken per key, so the console is never held for the whole run."""
     manager = manager_factory()
     names = manager.store.names('secret')
+    # A first Canvas key that is not settled yet has only a pending record.
+    names += [n for n in manager.store.names('pending') if app_of(n)[0] == 'canvas' and n not in names]
     if not names:
         return OK
     failed = busy = False
@@ -1765,26 +2070,30 @@ def rotate_due(manager_factory):
             except Exception as exc:  # noqa: BLE001 - a revocation retry never stops the rotations
                 say(f'{name}: unexpected {type(exc).__name__}.', sys.stderr)
             continue
-        if not name.startswith('openrouter-persona-'):
+        app, persona = app_of(name)
+        if app is None:
             continue
-        persona = name[len('openrouter-persona-'):]
+        who = persona if app == 'hermes' else f'{persona} (Canvas)'
         try:
             with apply_lock():
-                result = manager_factory().rotate_if_due(persona)
+                result = for_app(manager_factory(), app).rotate_if_due(persona)
             if result:
-                say(f'{persona}: {result}.')
+                say(f'{who}: {result}.')
         except Busy:
             busy = True
-            say(f'{persona}: a persona change is running; trying again at the next run.', sys.stderr)
+            say(f'{who}: a persona change is running; trying again at the next run.', sys.stderr)
+        except NotReady as exc:
+            busy = True
+            say(f'{who}: {exc} Trying again at the next run.', sys.stderr)
         except ExternalChange:
             failed = True
-            say(f'{persona}: the key was changed outside Haven; nothing was replaced.', sys.stderr)
+            say(f'{who}: the key was changed outside Haven; nothing was replaced.', sys.stderr)
         except (Refusal, Failed, ProviderError) as exc:
             failed = True
-            say(f'{persona}: {exc}', sys.stderr)
+            say(f'{who}: {exc}', sys.stderr)
         except Exception as exc:  # noqa: BLE001 - never a traceback, and the other keys still run
             failed = True
-            say(f'{persona}: unexpected {type(exc).__name__}.', sys.stderr)
+            say(f'{who}: unexpected {type(exc).__name__}.', sys.stderr)
     return FAILED if failed else BUSY if busy else OK
 
 
@@ -1853,10 +2162,11 @@ def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=R
         manager = manager_factory()
         manager.limit = options['limit']
         if command == 'recover':
-            names = positional or [n[len('openrouter-persona-'):] for n in manager.store.names('pending')
-                                   if n.startswith('openrouter-persona-')]
-            for persona in names:
-                say(f'{persona}: {manager.recover(persona) or "nothing pending"}')
+            todo = [(options['app'], positional[0])] if positional else [
+                app_of(n) for n in manager.store.names('pending') if app_of(n)[0]]
+            for app, persona in todo:
+                say(f'{persona}{" (Canvas)" if app == "canvas" else ""}: '
+                    f'{for_app(manager, app).recover(persona) or "nothing pending"}')
             return OK
         if command == 'refresh-expiry':
             manager.refresh_expiry(stale_only=options.get('stale', False))
@@ -1868,7 +2178,7 @@ def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=R
         if command == 'reminder-remove':
             say(manager.remove_reminder(positional[0]))
             return OK
-        persona = positional[0]
+        persona, manager = positional[0], for_app(manager, options['app'])
         if command == 'policy':
             say(f'{persona}: {manager.set_policy(persona, options["policy"])}.')
             return OK
@@ -1882,7 +2192,10 @@ def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=R
             result = manager.disable(persona, enable=True)
         else:
             result = manager.delete(persona)
-        say(f'{persona}: key {result}.')
+        say(f'{persona}: {"Canvas " if manager.app == "canvas" else ""}key {result}.')
+        if manager.app == 'canvas' and result in ('created', 'rotated'):
+            say(f'In Canvas, link an LLM profile to the connection "{CANVAS_CONNECTION}" once. A conversation that already '
+                'existed keeps its old key until you pick its model again.')
         return OK
 
 
@@ -1894,7 +2207,7 @@ def main(argv=None, manager_factory=make_manager, stdin=None):
         say('A persona change is running. Try again at the next run.', sys.stderr)
         return BUSY
     except ExternalChange:
-        say('The key was changed outside Haven, in the default or a named Hermes profile. The rotation stopped and nothing was replaced. '
+        say('The key was changed outside Haven, in the default or a named Hermes profile or in Canvas. The rotation stopped and nothing was replaced. '
             'Run it again with --take-over to replace the outside value.', sys.stderr)
         return EXTERNAL
     except Refusal as exc:

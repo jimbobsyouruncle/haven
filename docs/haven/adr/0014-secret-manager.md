@@ -17,6 +17,9 @@ part 4 (Cloudflare) is not implemented. *History: until the owner's merge this l
 "Proposed, 2026-12-22 ... Nothing is implemented, deployed or verified."*
 **Amended 2026-12-26** (owner decision, [#572](https://github.com/jimbobsyouruncle/haven/issues/572)): a persona's
 keys also go to its named Hermes profiles; see [Where values are written](#where-values-are-written).
+**Amended 2026-12-26** (owner request, [#600](https://github.com/jimbobsyouruncle/haven/issues/600); in effect
+with the owner's merge): Haven also manages the OpenRouter key of a persona's Agent Canvas; see
+[Agent Canvas keys](#agent-canvas-keys). It is source and not verified on the host until its owner check.
 **Amends:** [ADR-0002](0002-persona-credentials.md), which left automatic rotation and credential
 migration unapproved, and [ADR-0009](0009-web-admin-console.md), whose operation allowlist grows.
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md), [ADR-0011](0011-persona-encryption-at-rest.md),
@@ -177,6 +180,42 @@ profile, so the imported `ciso` profile kept its old key while the rotation repo
 - Each file gets the same checks as the default one. A linked profile stops the rotation before a key is
   made. A failure or interruption puts every file back, or finishes every file, before a key is deleted.
 
+### Agent Canvas keys
+
+A persona with the `canvas` app gets an OpenRouter key for Canvas ([#600](https://github.com/jimbobsyouruncle/haven/issues/600)),
+separate from its Hermes key. Its record is `openrouter-canvas-<persona>`, with its own limit, schedule and
+history. Rotating one key never changes or restarts the other app.
+
+**Where it goes.** Canvas has no env file for this. It keeps provider keys encrypted in its own settings, so the
+tool uses Canvas's own API (`/api/llm/provider-connections`) and keeps the key in one connection named
+**Haven OpenRouter**. The owner links an LLM profile to it once. Haven changes only that connection's key, and the
+copy of it in Canvas's active settings when they are linked to that connection. It never changes a model, another
+connection, or a profile with a key the owner typed.
+
+**How the tool reaches it.** It runs one fixed program with `docker exec` in the persona's own Canvas container,
+as the persona's user. The provider key goes in on standard input. The program reads Canvas's server key inside
+the container and never prints it, so that key does not reach the host tool, the store, an argument or a log. No
+port, firewall rule, mount or network destination is added. Canvas's answer comes from the persona, so every
+field of it is checked.
+
+**Order.** The [rotation](#rotation) steps apply, with these differences:
+
+- Canvas never gives a stored key back, so an old value cannot be put back after the write. The write is one
+  request that either happened or did not, and the connection's update time says which. Until that is known, both
+  keys stay valid at OpenRouter and the hourly timer settles it. The old key is deleted only after that.
+- No app is restarted. New conversations use the new key.
+- **A conversation that already exists keeps its old key**, also after Canvas restarts, and stops working when that
+  key is deleted. Picking its model again in that conversation gives it the new key. The console says so next to
+  **Rotate now**. Haven does not rotate while a conversation is running.
+- If Canvas is stopped or busy, nothing changes. The timer tries again each hour of the quiet hours, and the key
+  shows as overdue after two days.
+- A connection that was edited or deleted in Canvas since Haven's last write counts as changed outside Haven.
+  Canvas's times have whole seconds, so an edit in the same second as Haven's write is not noticed.
+
+**Lifecycle.** As in the [table below](#persona-lifecycle), and: removing the Canvas app disables the key and adding
+it back enables it. Adding Canvas to a persona that has no key offers one on the Secrets page. If the provider no
+longer has a key that is enabled again, the timer makes a new one as soon as Canvas runs.
+
 ### Rotation
 
 These steps are for a persona's OpenRouter key. Cloudflare tokens follow the same order, with the
@@ -205,7 +244,7 @@ does today.
 
 | Event | Key |
 | --- | --- |
-| Create with Hermes and internet on | Create a key with a monthly limit and install it. If the provider is unreachable the persona is still created and the console shows the key as missing |
+| Create with Hermes or Canvas and internet on | Create a key for each of the two apps, with a monthly limit, and install it. If the provider is unreachable the persona is still created and the console shows the key as missing |
 | Archive | Disable the key |
 | Rehydrate | Enable the key, or create a new one if it is gone |
 | Delete | Delete the key. A provider failure never blocks the delete; it is reported and retried |
@@ -220,7 +259,7 @@ cannot delete the old hand-made key unless the owner does so at the provider.
 | --- | --- | --- |
 | `secrets_list` | read | Names, states and dates only. Also feeds the Status page section |
 | `secret_set` | secret | Stores and tests a pasted value. The value is never returned, logged, audited or put in a job or argument |
-| `secret_rotate` | write | Runs the rotation above for one secret |
+| `secret_rotate` | write | Runs the rotation above for one secret. An optional `target` of `canvas` names the Canvas key |
 | `secret_policy_set` | write | Sets the interval, hour, monthly limit or off switch, within fixed bounds |
 | `key_reminder_set` | write | Adds, changes or removes a tracked key's name, use and date. Refuses text shaped like a key |
 
@@ -231,6 +270,7 @@ provider hosts over verified HTTPS and never sends anything but key-management r
 
 - **The agent can read its own key.** The value is in its env file, so a malicious prompt could leak
   it. The monthly limit bounds the cost and rotation bounds the time. This is unchanged from today.
+  The same is true of the Canvas key: anything that can read Canvas's server key can read it through Canvas's API.
 - **The OpenRouter management key is on the Pi.** Root on the Pi could use it to create or change any
   key on the account, including limits. Capping automatic top-up at OpenRouter bounds the loss.
 - **The Cloudflare management token is on the Pi.** It can create a token with more access than its own
@@ -259,7 +299,7 @@ Four issues, filed once this ADR is merged. An issue may take more than one PR:
    renewal or backups.
 
 Agent Canvas as a persona app (#564) keeps its provider settings differently from Hermes. How it
-receives a managed key is decided there.
+receives a managed key was decided in #600; see [Agent Canvas keys](#agent-canvas-keys).
 
 ## Acceptance
 
@@ -278,6 +318,9 @@ receives a managed key is decided there.
   may win. Issue 3 must prove that a changed env value reaches it before calling that rotation supported.
 
 ## Rollback
+
+An earlier version of the tool ignores `openrouter-canvas-*` records. Canvas keeps a working key until its expiry
+date; before then, type a key into the Haven OpenRouter connection yourself.
 
 Turn rotation off in the console. Env files keep working keys, and hand entry in the Hermes WebUI
 works as it does today. Set new keys before the managed ones reach their expiry date.

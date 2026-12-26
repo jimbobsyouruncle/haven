@@ -298,6 +298,7 @@
 - scripts/test-backup-system-units.sh - FILE: scripts/test-backup-system-units.sh
 - scripts/test-backup.sh - shellcheck disable=SC2317,SC2329 # helpers and the EXIT trap are called indirectly
 - scripts/test-bootstrap.sh - FILE: scripts/test-bootstrap.sh
+- scripts/test-canvas-key.py - Steps of test-canvas-persona-smoke.sh for Haven's Canvas key (#600). Not a test on its own.
 - scripts/test-canvas-persona-smoke.sh - #564: run the pinned Agent Canvas image under the persona app contract on a
 - scripts/test-canvas-retire.py - Tests for scripts/canvas-retire.py (#566).
 - scripts/test-check-agent-context.sh - Fixture test for scripts/check-agent-context.sh.
