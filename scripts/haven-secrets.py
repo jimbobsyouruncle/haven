@@ -13,12 +13,14 @@ Commands (run as root; every mutating one takes the persona apply lock):
                   The value is read as for set-management.
   set-github PERSONA --preset read|code --repo OWNER/NAME [--repo ...] [--take-over]
                   Test a pasted fine-grained GitHub token against the named
-                  repositories, write it as GH_TOKEN in the persona's env file,
-                  restart its Hermes and revoke the token Haven held before. The
-                  preset is recorded as requested; GitHub does not report it back.
+                  repositories, write it as GH_TOKEN in the persona's env file and
+                  in every named Hermes profile's, restart its Hermes and revoke
+                  the token Haven held before. The preset is recorded as
+                  requested; GitHub does not report it back.
   create PERSONA [--limit USD] [--take-over]
                   Create the persona's own OpenRouter key with a monthly limit and
-                  install it as OPENROUTER_API_KEY in the persona's Hermes env file.
+                  install it as OPENROUTER_API_KEY in the persona's Hermes env file
+                  and in each named profile's env file that already sets one.
                   Refuses an env file that already holds a key unless --take-over.
   rotate PERSONA [--take-over]
                   The six ADR-0014 steps: create, test, write, restart, check,
@@ -113,11 +115,13 @@ DESTINATIONS = {
         'file': ('persona', '.env'),       # below <data_dir>/<persona>_data
         'variable': 'OPENROUTER_API_KEY',
         'app': 'hermes',
+        'every_profile': False,            # a named profile without the variable may use another provider
     },
     'github-persona': {
         'file': ('persona', '.env'),
         'variable': 'GH_TOKEN',
         'app': 'hermes',
+        'every_profile': True,
     },
 }
 REMINDER_NAME = re.compile(r'[a-z][a-z0-9-]{0,31}')
@@ -128,6 +132,9 @@ KEY_SHAPED = re.compile(r'(?i)\b(sk-|github_pat_|gh[pousr]_|xox[a-z]-|tskey-|aki
                         r'(?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{20,}')
 MIN_INTERVAL, MAX_INTERVAL = 7, 365
 SECRET_NAME = re.compile(r'openrouter-(management|persona-[a-z][a-z0-9-]{0,25})|runpod-api|github-persona-[a-z][a-z0-9-]{0,25}')
+# A named Hermes profile is persona/profiles/<name>, with its own .env that wins over the default one.
+PROFILE_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
+MAX_PROFILES = 50
 PERSONA_NAME = re.compile(r'[a-z][a-z0-9-]{0,25}')
 RESERVED = {'backup', 'deploy', 'hermes', 'ollama', 'webui'}
 KEY_VALUE = re.compile(r'sk-or-[A-Za-z0-9_-]{16,200}')
@@ -183,6 +190,10 @@ class Failed(Exception):
     def __init__(self, message, retry=False):
         super().__init__(message)
         self.retry = retry
+
+
+class ProfileGone(Refusal):
+    """A named profile's directory no longer exists."""
 
 
 class ExternalChange(Exception):
@@ -409,11 +420,17 @@ class Identity:
 
 
 class EnvFile:
-    """One persona env file: a fixed destination, opened without following links."""
+    """One persona env file: a fixed destination, opened without following links.
 
-    def __init__(self, persona, identity, destination='openrouter-persona'):
+    profile '' is the default profile (persona/.env), otherwise persona/profiles/<profile>/.env.
+    """
+
+    def __init__(self, persona, identity, destination='openrouter-persona', profile=''):
         if destination not in DESTINATIONS:
             raise Refusal('Unknown destination.')
+        if profile and not PROFILE_NAME.fullmatch(profile):
+            raise Refusal('Unknown profile.')
+        self.below = ['profiles', profile] if profile else []
         table = DESTINATIONS[destination]
         self.variable = table['variable']
         self.pattern = GITHUB_VALUE if destination == 'github-persona' else KEY_VALUE
@@ -422,11 +439,14 @@ class EnvFile:
         self.identity = identity
         self.line = re.compile(rb'(?:export[ \t]+)?' + re.escape(self.variable.encode()) + rb'[ \t]*=')
 
-    def _open_dir(self):
+    def _open_dir(self, below=None):
         """Walk to the file's directory one component at a time, never through a link."""
+        below = self.below if below is None else below
         fd = os.open('/', O_DIR)
         try:
             names = [p for p in self.identity.data_dir.split('/') if p] + [f'{self.persona}_data', self.parts[0]]
+            root = len(names) - 2          # root's own directory; everything below it is the persona's
+            names += below
             for index, part in enumerate(names):
                 try:
                     nxt = os.open(part, O_DIR, dir_fd=fd)
@@ -434,14 +454,16 @@ class EnvFile:
                     if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                         raise Refusal('A persona env path component is a link or not a directory.') from None
                     if exc.errno == errno.ENOENT:
+                        if index > root + 1:
+                            raise ProfileGone('The Hermes profile does not exist.') from None
                         raise Refusal('The persona env directory does not exist.') from None
                     raise
                 os.close(fd)
                 fd = nxt
                 info = os.fstat(fd)
-                if index == len(names) - 2 and (info.st_uid != ROOT_UID or info.st_mode & 0o022):
+                if index == root and (info.st_uid != ROOT_UID or info.st_mode & 0o022):
                     raise Refusal('The persona data directory is not controlled by root.')
-                if index == len(names) - 1 and info.st_uid not in (self.identity.uid, ROOT_UID):
+                if index > root and info.st_uid not in (self.identity.uid, ROOT_UID):
                     raise Refusal('The persona env directory has the wrong owner.')
             return fd
         except BaseException:
@@ -556,6 +578,70 @@ class EnvFile:
             os.fsync(dfd)
         finally:
             os.close(dfd)
+
+
+class PersonaEnv:
+    """The managed variable in the persona's default profile and its named profiles.
+
+    Values are handled as {profile: value or None}, with '' for the default profile.
+    """
+
+    def __init__(self, persona, identity, destination='openrouter-persona'):
+        self.make = lambda profile: EnvFile(persona, identity, destination, profile)
+        self.every_profile = DESTINATIONS[destination]['every_profile']
+
+    def profiles(self):
+        """Names of the persona's named profiles. A linked profile is refused: Hermes would read it, Haven would not."""
+        try:
+            dfd = self.make('')._open_dir(['profiles'])
+        except ProfileGone:
+            return []
+        try:
+            found = []
+            for name in sorted(os.listdir(dfd)):
+                if not PROFILE_NAME.fullmatch(name):
+                    continue
+                try:
+                    mode = os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(mode):
+                    raise Refusal('A Hermes profile is a link.')
+                if stat.S_ISDIR(mode):
+                    found.append(name)
+            if len(found) > MAX_PROFILES:
+                raise Refusal(f'The persona has more than {MAX_PROFILES} Hermes profiles.')
+            return found
+        finally:
+            os.close(dfd)
+
+    def read(self, names):
+        """{profile: value} for the given profiles. One that was removed meanwhile is left out."""
+        values = {}
+        for name in names:
+            with contextlib.suppress(ProfileGone):
+                values[name] = self.make(name).read_value()
+        return values
+
+    def targets(self):
+        """Every place this secret goes, with its current value. The default profile is always one."""
+        values = self.read([''] + self.profiles())
+        return {name: value for name, value in values.items() if not name or value or self.every_profile}
+
+    def write(self, value, old):
+        """Set value in every place in old that still holds its old value."""
+        for name, was in old.items():
+            with contextlib.suppress(ProfileGone):
+                self.make(name).replace(value, expect=was)
+
+    def restore(self, value, old):
+        """Put the old value back in every place that holds value. True if one did."""
+        changed = False
+        for name, now in self.read(old).items():
+            if now == value and old[name] != value:
+                self.make(name).restore(old[name], expect=value)
+                changed = True
+        return changed
 
 
 # --- Stack env file (#572) ---------------------------------------------------------
@@ -963,17 +1049,22 @@ def set_github(manager, persona, value, preset, repositories, github, take_over=
     if not 0 < len(repositories) <= MAX_REPOS or not all(REPOSITORY.fullmatch(r) for r in repositories):
         raise Refusal(f'Name 1 to {MAX_REPOS} repositories as owner/name.')
     name = github_secret(persona)
-    env = EnvFile(persona, manager.host.identity(persona), 'github-persona')
+    env = PersonaEnv(persona, manager.host.identity(persona), 'github-persona')
     entry = manager.store.get('secret', name) or {}
-    held, current = entry.get('value'), env.read_value()
-    if held and current and current not in (held, value) and not take_over:
+    held, current = entry.get('value'), env.targets()
+    foreign = any(v and v not in (held, value) for v in current.values())
+    if held and foreign and not take_over:
         raise ExternalChange()
     try:
         expires = github.check(value, repositories)
     except ProviderError as exc:
         raise Refusal(f'The token was not accepted; nothing was changed. {exc}') from None
     app = DESTINATIONS['github-persona']['app']
-    env.replace(value, expect=current)
+    try:
+        env.write(value, current)
+    except Exception:
+        env.restore(value, current)
+        raise
     ok = False
     try:
         manager.host.restart(persona, app)
@@ -981,7 +1072,7 @@ def set_github(manager, persona, value, preset, repositories, github, take_over=
     except (Failed, Refusal):
         ok = False
     if not ok:
-        env.restore(current, expect=value) if current is not None else env.replace(None, expect=value)
+        env.restore(value, current)
         with contextlib.suppress(Failed, Refusal):
             manager.host.restart(persona, app)
         raise Failed('Hermes did not come back with the new token. The old value was put back.')
@@ -990,7 +1081,7 @@ def set_github(manager, persona, value, preset, repositories, github, take_over=
         'value': value, 'stored': int(manager.clock()), 'preset': preset, 'repos': repositories,
         'expiry': 'date' if expires else 'never', 'expires': expires, 'revoke': sorted(set(old))})
     revoked = revoke_old(manager, name, github)
-    return {'held': bool(held), 'foreign': bool(current) and current != held, 'revoked': revoked}
+    return {'held': bool(held), 'foreign': foreign, 'revoked': revoked}
 
 
 def set_runpod(manager, value, provider):
@@ -1037,8 +1128,8 @@ class Manager:
     """Create, rotate, disable, enable and delete a persona's key, restart-safe.
 
     A pending record in the store holds the new and old values before any env file
-    is written. recover() reads the env file to decide whether to finish or undo, so
-    a kill at any point leaves exactly one working key.
+    is written. recover() reads those env files to decide whether to finish or undo,
+    so a kill at any point leaves exactly one working key.
     """
 
     def __init__(self, store, provider, host, clock=time.time, checkpoint=None):
@@ -1058,7 +1149,13 @@ class Manager:
             raise Refusal('Use a non-reserved lowercase persona name.')
 
     def env(self, persona):
-        return EnvFile(persona, self.host.identity(persona))
+        return PersonaEnv(persona, self.host.identity(persona))
+
+    @staticmethod
+    def old_values(pending):
+        """{profile: value} before the rotation. A record from before named profiles has the default one only."""
+        old = pending.get('old') or {}
+        return {'': old.get('value') or None, **(old.get('profiles') or {})}
 
     def record_result(self, persona, text):
         entry = self.store.get('secret', persona_secret(persona))
@@ -1097,38 +1194,41 @@ class Manager:
             self.try_delete(management, old.get('ident'))
             self.store.delete('pending', secret)
             return 'finished: the old key was removed'
-        current = self.env(persona).read_value()
-        if current == new['value']:
-            ok = False
-            try:
-                self.restart(persona)
-                ok = self.app_ok(persona)
-            except (Failed, ProviderError):
-                ok = False
-            if ok:
-                self.commit(persona, pending)
-                return 'finished: the new key is in use'
-            self.undo(persona, pending, restore=True)
-            return 'undone: the app did not come back with the new key'
-        if current == (old.get('value') or None):
-            self.undo(persona, pending, restore=False)
+        before = self.old_values(pending)
+        current = self.env(persona).read(before)
+        written = [name for name, value in current.items() if value == new['value']]
+        changed = [name for name, value in current.items() if value not in (new['value'], before[name])]
+        if changed:
+            # Something else is in a file: leave it, and take the new key out of any other file.
+            self.undo(persona, pending, restore=bool(written))
+            self.record_result(persona, 'stopped: value changed outside Haven')
+            return 'stopped: the value was changed outside Haven'
+        if len(written) < len(current):
+            self.undo(persona, pending, restore=bool(written))
             return 'undone: the old key stays in use'
-        # Something else is in the file: the new key was never used. Remove it, leave the rest.
-        self.try_delete(management, new['ident'])
-        self.store.delete('pending', secret)
-        self.record_result(persona, 'stopped: value changed outside Haven')
-        return 'stopped: the value was changed outside Haven'
+        ok = False
+        try:
+            self.restart(persona)
+            ok = self.app_ok(persona)
+        except (Failed, ProviderError):
+            ok = False
+        if ok:
+            self.commit(persona, pending)
+            return 'finished: the new key is in use'
+        self.undo(persona, pending, restore=True)
+        return 'undone: the app did not come back with the new key'
 
     def undo(self, persona, pending, restore):
         """Put the old value back (if it was replaced), then delete the new key."""
         management = self.management()
         secret = persona_secret(persona)
-        old, new = pending.get('old') or {}, pending['new']
+        new = pending['new']
         if restore:
-            self.env(persona).replace(old.get('value') or None, expect=new['value'])
+            changed = self.env(persona).restore(new['value'], self.old_values(pending))
             self.checkpoint('restored')
-            with contextlib.suppress(Failed, ProviderError):
-                self.restart(persona)
+            if changed:
+                with contextlib.suppress(Failed, ProviderError):
+                    self.restart(persona)
         pending['step'] = 'undoing'
         self.store.put('pending', secret, pending)
         self.provider.delete_key(management, new['ident'])
@@ -1169,15 +1269,16 @@ class Manager:
         if entry and entry.get('state') != 'active':
             raise Refusal('The key is not active. Enable it first.')
         env = self.env(persona)
-        current = env.read_value()
-        if entry and current != entry['value']:
+        current = env.targets()
+        if entry and any(value != entry['value'] for value in current.values()):
             self.record_result(persona, 'stopped: value changed outside Haven')
             if not take_over:
                 raise ExternalChange()
-        if not entry and current and not take_over:
+        if not entry and any(current.values()) and not take_over:
             raise Refusal('The persona env file already holds a key. Use --take-over to replace it.')
         limit = entry['limit'] if entry else self.limit
-        old = {'value': current, 'ident': entry['ident'] if entry else None}
+        old = {'value': current[''], 'profiles': {name: value for name, value in current.items() if name},
+               'ident': entry['ident'] if entry else None}
         label = f'haven-{persona}-{now_iso(self.clock())[:10].replace("-", "")}-{os.urandom(3).hex()}'
         interval = ((entry or {}).get('interval_days', INTERVAL_DAYS) + EXPIRY_MARGIN_DAYS) * 86400
         expires = now_iso(self.clock() + interval)
@@ -1203,19 +1304,17 @@ class Manager:
             self.undo(persona, pending, restore=False)
             raise Failed(f'Step 3: the new key was refused by the provider. {exc}') from None
         self.checkpoint('tested')
-        # Step 4: write the env file and restart only the app that uses it.
+        # Step 4: write the env files and restart only the app that uses them.
         try:
-            env.replace(value, expect=current)
+            env.write(value, current)
         except ExternalChange:
-            self.undo(persona, pending, restore=False)
+            self.undo(persona, pending, restore=True)
             self.record_result(persona, 'stopped: value changed outside Haven')
             raise
         except (OSError, Refusal) as exc:
-            landed = False
-            with contextlib.suppress(Exception):
-                landed = env.read_value() == value      # the rename may have landed before a late error
-            self.undo(persona, pending, restore=landed)
-            raise Failed(f'Step 4: the env file was not written. {exc}') from None
+            # Some files may hold the new key, and a rename may have landed before a late error.
+            self.undo(persona, pending, restore=True)
+            raise Failed(f'Step 4: an env file was not written. {exc}') from None
         self.checkpoint('written')
         # Steps 4 and 5: restart, then check that the app is running. Otherwise put the old value back.
         ok, reason = False, ''
@@ -1795,7 +1894,7 @@ def main(argv=None, manager_factory=make_manager, stdin=None):
         say('A persona change is running. Try again at the next run.', sys.stderr)
         return BUSY
     except ExternalChange:
-        say('The key was changed outside Haven. The rotation stopped and nothing was replaced. '
+        say('The key was changed outside Haven, in the default or a named Hermes profile. The rotation stopped and nothing was replaced. '
             'Run it again with --take-over to replace the outside value.', sys.stderr)
         return EXTERNAL
     except Refusal as exc:

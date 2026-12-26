@@ -318,7 +318,9 @@ app's configuration does not affect another's.
 `scripts/haven-secrets.py` keeps one OpenRouter management key and each
 persona's own key in `/etc/haven/secrets/` (root only, encrypted under a key
 derived from the Pi device key). It writes `OPENROUTER_API_KEY` in
-`research_data/persona/.env` and restarts only that persona's Hermes. Run it as
+`research_data/persona/.env`, and in each named Hermes profile's own
+`persona/profiles/<profile>/.env` that already sets one, then restarts only that
+persona's Hermes. A pasted GitHub token goes to every profile. Run it as
 root; it takes the persona apply lock without waiting (exit 75 if held).
 
 ```bash
@@ -331,7 +333,9 @@ sudo python3 -IB ./scripts/haven-secrets.py disable research            # also: 
 
 A key in the env file that Haven did not write, or one changed since, stops
 `create` and `rotate` (exit 3); `--take-over` replaces it, and Haven never deletes a
-key it did not create. Values are never printed, logged or passed as arguments.
+key it did not create. This includes a named profile with its own key, such as an
+imported one: take over once, and check the monthly limit first, because all of the
+persona's profiles then share one key. Values are never printed, logged or passed as arguments.
 
 ### Agent Canvas first use
 

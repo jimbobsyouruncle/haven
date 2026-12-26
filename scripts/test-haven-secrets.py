@@ -1535,6 +1535,177 @@ class GitHubToken(RotationBase):
             client.check(self.NEW, ['o/r', 'o/hidden'])
 
 
+class NamedProfiles(RotationBase):
+    """A named Hermes profile has its own env file, which wins over the default one (#572)."""
+
+    NEW = 'github_pat_NEWCANARY_' + 'b2' * 20
+
+    def profile(self, name, text='', persona='alpha'):
+        path = os.path.join(self.tree.data, f'{persona}_data', 'persona', 'profiles', name)
+        os.makedirs(path, mode=0o700)
+        with open(os.path.join(path, '.env'), 'w') as handle:
+            handle.write('PROFILE_KEY=keep\n' + text)
+        return os.path.join(path, '.env')
+
+    def managed(self):
+        """alpha with one key in its default profile and in the named profile work, and one keyless profile."""
+        self.create()
+        value = env_value(self.tree.env('alpha'))
+        self.work = self.profile('work', f'OPENROUTER_API_KEY={value}\n')
+        self.other = self.profile('codex')
+        return value
+
+    def assert_same_working_key(self):
+        self.assert_one_working_key()
+        self.assertEqual(env_value(self.work), env_value(self.tree.env('alpha')))
+        self.assertIsNone(env_value(self.other), 'a profile without the key must not get one')
+        self.assertIn('PROFILE_KEY=keep', open(self.work).read())
+
+    def test_rotation_covers_each_profile_that_has_the_key(self):
+        old = self.managed()
+        self.host.restarts.clear()
+        self.tree.manager().rotate('alpha')
+        self.assert_same_working_key()
+        self.assertFalse(self.provider.accepts(old))
+        self.assertEqual(self.host.restarts, [('alpha', 'hermes')])
+        self.assertEqual(stat.S_IMODE(os.stat(self.work).st_mode), 0o600)
+
+    def test_a_profile_with_its_own_key_needs_take_over(self):
+        old = self.managed()
+        own = self.provider.seed(HAND)
+        with open(self.work, 'w') as handle:
+            handle.write(f'OPENROUTER_API_KEY={HAND}\nPROFILE_KEY=keep\n')
+        with self.assertRaises(hs.ExternalChange):
+            self.tree.manager().rotate('alpha')
+        self.assertEqual((env_value(self.work), env_value(self.tree.env('alpha'))), (HAND, old))
+        self.tree.manager().rotate('alpha', take_over=True)
+        self.assert_same_working_key()
+        self.assertIn(own, self.provider.keys, 'Haven must not delete a key it never made')
+        self.setUp()
+        self.profile('work', f'OPENROUTER_API_KEY={HAND}\n')
+        with self.assertRaises(hs.Refusal):
+            self.create()
+
+    def test_every_failure_puts_each_profile_back(self):
+        for failure in ('restart', 'not-running', 'second-write', 'changed'):
+            with self.subTest(failure=failure):
+                self.setUp()
+                old = self.managed()
+                self.provider.seed(HAND)
+                with open(self.work, 'w') as handle:
+                    handle.write(f'OPENROUTER_API_KEY={HAND}\nPROFILE_KEY=keep\n')
+                manager, patch, expected = self.tree.manager(), contextlib.nullcontext(), HAND
+                if failure == 'restart':
+                    self.host.fail_restart = True
+                elif failure == 'not-running':
+                    self.host.running = lambda persona, app: False
+                elif failure == 'second-write':
+                    real = hs.EnvFile.replace
+
+                    def replace(env, value, expect):
+                        if env.below and 'NEWCANARY' in value:
+                            raise OSError('disk full')
+                        return real(env, value, expect)
+                    patch = mock.patch.object(hs.EnvFile, 'replace', replace)
+                else:
+                    expected = OUTSIDE
+
+                    def edit(step):
+                        if step == 'tested':
+                            with open(self.work, 'w') as handle:
+                                handle.write(f'OPENROUTER_API_KEY={OUTSIDE}\n')
+                    manager = self.tree.manager(checkpoint=edit)
+                with patch, self.assertRaises((hs.Failed, hs.ExternalChange)):
+                    manager.rotate('alpha', take_over=True)
+                self.assertEqual((env_value(self.tree.env('alpha')), env_value(self.work)), (old, expected))
+                self.assertEqual(len(self.provider.managed_active('alpha')), 1, 'the new key must be deleted')
+                self.assertIsNone(self.tree.store().get('pending', 'openrouter-persona-alpha'))
+
+    def test_a_kill_between_or_after_the_writes_is_recovered(self):
+        for step in STEPS + ['between']:
+            with self.subTest(step=step):
+                self.setUp()
+                self.managed()
+                real = hs.EnvFile.replace
+
+                def replace(env, value, expect):
+                    if step == 'between' and env.below:
+                        raise hs.Killed()
+                    return real(env, value, expect)
+                with mock.patch.object(hs.EnvFile, 'replace', replace), self.assertRaises(hs.Killed):
+                    self.tree.manager(checkpoint=killer(step)).rotate('alpha')
+                if step == 'between':
+                    self.assertNotEqual(env_value(self.work), env_value(self.tree.env('alpha')))
+                self.tree.manager().recover('alpha')
+                self.assert_same_working_key()
+                self.tree.manager().rotate('alpha')
+                self.assert_same_working_key()
+
+    def test_a_profile_removed_during_an_interruption_does_not_block_recovery(self):
+        self.managed()
+        with self.assertRaises(hs.Killed):
+            self.tree.manager(checkpoint=killer('written')).rotate('alpha')
+        os.unlink(self.work)
+        os.rmdir(os.path.dirname(self.work))
+        self.assertIn('new key is in use', self.tree.manager().recover('alpha'))
+        self.assert_one_working_key()
+
+    def test_a_record_from_before_named_profiles_is_still_recovered(self):
+        self.managed()
+        with self.assertRaises(hs.Killed):
+            self.tree.manager(checkpoint=killer('recorded')).rotate('alpha')
+        store = self.tree.store()
+        pending = store.get('pending', 'openrouter-persona-alpha')
+        del pending['old']['profiles']
+        store.put('pending', 'openrouter-persona-alpha', pending)
+        self.assertIn('old key stays', self.tree.manager().recover('alpha'))
+        self.assert_same_working_key()
+
+    def test_unsafe_profiles_are_refused_before_a_key_is_made(self):
+        for kind in ('linked-profile', 'linked-directory', 'linked-file'):
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.managed()
+                profiles = os.path.dirname(os.path.dirname(self.work))
+                if kind == 'linked-profile':
+                    os.symlink(os.path.dirname(self.work), os.path.join(profiles, 'alias'))
+                elif kind == 'linked-directory':
+                    os.rename(profiles, profiles + '-real')
+                    os.symlink(profiles + '-real', profiles)
+                else:
+                    os.rename(self.work, self.work + '.real')
+                    os.symlink(self.work + '.real', self.work)
+                before = dict(self.provider.keys)
+                with self.assertRaises(hs.Refusal):
+                    self.tree.manager().rotate('alpha')
+                self.assertEqual(self.provider.keys, before)
+        for name in ('../x', '.import-ciso', 'a/b', 'UP'):
+            with self.assertRaises(hs.Refusal):
+                hs.EnvFile('alpha', hs.Identity(UID, GID, self.tree.data), profile=name)
+
+    def install(self, up=True, **kwargs):
+        self.host.running = lambda persona, app: up
+        github = mock.Mock()
+        github.check.return_value = '2027-03-24'
+        return hs.set_github(self.tree.manager(), 'alpha', self.NEW, 'read', ['o/r'], github, **kwargs)
+
+    def test_a_github_token_reaches_every_profile_and_is_undone_everywhere(self):
+        self.managed()
+        with open(self.work, 'a') as handle:
+            handle.write('GH_TOKEN=ghp_handmade\n')
+        paths = (self.tree.env('alpha'), self.work, self.other)
+        with self.assertRaises(hs.Failed):
+            self.install(up=False)
+        self.assertEqual([env_value(p, 'GH_TOKEN') for p in paths], [None, 'ghp_handmade', None])
+        self.assertTrue(self.install()['foreign'])
+        self.assertEqual([env_value(p, 'GH_TOKEN') for p in paths], [self.NEW] * 3)
+        self.assertIsNone(env_value(self.tree.env('beta'), 'GH_TOKEN'))
+        with open(self.other, 'w') as handle:
+            handle.write('GH_TOKEN=ghp_changedoutside\n')
+        with self.assertRaises(hs.ExternalChange):
+            self.install()
+
+
 class _Response(io.BytesIO):
     def __enter__(self):
         return self

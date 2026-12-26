@@ -15,6 +15,8 @@ until its owner check. The pasted RunPod key (`set-runpod` and its console form)
 the host. Pasted GitHub tokens (`set-github` and its console form) are source and not verified on the host;
 part 4 (Cloudflare) is not implemented. *History: until the owner's merge this line read
 "Proposed, 2026-12-22 ... Nothing is implemented, deployed or verified."*
+**Amended 2026-12-26** (owner decision, [#572](https://github.com/jimbobsyouruncle/haven/issues/572)): a persona's
+keys also go to its named Hermes profiles; see [Where values are written](#where-values-are-written).
 **Amends:** [ADR-0002](0002-persona-credentials.md), which left automatic rotation and credential
 migration unapproved, and [ADR-0009](0009-web-admin-console.md), whose operation allowlist grows.
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md), [ADR-0011](0011-persona-encryption-at-rest.md),
@@ -76,7 +78,7 @@ Haven makes the manual step short instead of automatic:
    administration, workflows or secrets.
 2. The owner pastes the token. The tool accepts only the `github_pat_` form, never a classic token, and
    checks that it signs in and can reach the repositories named for it.
-3. It writes `GH_TOKEN` to that persona's env file, restarts the app and undoes both if the app does not
+3. It writes `GH_TOKEN` to that persona's env file and to every named Hermes profile's, restarts the app and undoes both if the app does not
    come back, as in [Rotation](#rotation).
 4. It then revokes the old token through GitHub's credential revocation API. A hand-entered token that
    Haven never held is left for the owner to delete, and the console says so.
@@ -162,6 +164,19 @@ persona's owner, changes only the managed variable, keeps every other line, and 
 atomically with the same owner and mode `0600`. If the managed value was changed outside Haven, for
 example in the Hermes WebUI, the tool stops for that secret and the console asks whether to take over.
 
+**Named Hermes profiles** (owner decision, 2026-12-26). A named profile has its own env file,
+`persona/profiles/<profile>/.env`, and its jobs use that one. The first version wrote only the default
+profile, so the imported `ciso` profile kept its old key while the rotation reported success. Now:
+
+- The OpenRouter key also replaces `OPENROUTER_API_KEY` in each named profile that sets one. A profile
+  without the variable is left alone, because it may use another provider on purpose.
+- A pasted `GH_TOKEN` goes to every named profile, so every profile's agent and jobs can read and use it.
+- A profile value that Haven did not write counts as changed outside Haven, so it is replaced only when
+  the owner takes over. Haven does not delete that key at the provider.
+- All of the persona's profiles share one key and its monthly limit.
+- Each file gets the same checks as the default one. A linked profile stops the rotation before a key is
+  made. A failure or interruption puts every file back, or finishes every file, before a key is deleted.
+
 ### Rotation
 
 These steps are for a persona's OpenRouter key. Cloudflare tokens follow the same order, with the
@@ -171,7 +186,7 @@ checks in the table above in place of steps 4 and 5.
 2. Create the new key at the provider, with the persona's monthly limit and an expiry date 30 days
    after the next planned rotation. Record it as pending before writing any env file.
 3. Test the new key against the provider. If that fails, delete it and change nothing.
-4. Write the env file and restart only the app that uses it.
+4. Write the env files and restart only the app that uses them.
 5. Check that the app is running. If it is not, put the old value back, restart, and delete the new key.
 6. Delete the old key at the provider and clear the pending record.
 
