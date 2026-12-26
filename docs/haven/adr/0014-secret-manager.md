@@ -13,13 +13,17 @@ are merged ([#570](https://github.com/jimbobsyouruncle/haven/issues/570),
 checks are source ([#572](https://github.com/jimbobsyouruncle/haven/issues/572)) and not verified on the host
 until its owner check. The pasted RunPod key (`set-runpod` and its console form) is source and not verified on
 the host. Pasted GitHub tokens (`set-github` and its console form) are source and not verified on the host;
-part 4 (Cloudflare) is not implemented. *History: until the owner's merge this line read
+of part 4
+(Cloudflare), the DNS token (`rotate-dns`) is source and not verified on the host, and the R2 token is not
+implemented. *History: until the owner's merge this line read
 "Proposed, 2026-12-22 ... Nothing is implemented, deployed or verified."*
 **Amended 2026-12-26** (owner decision, [#572](https://github.com/jimbobsyouruncle/haven/issues/572)): a persona's
 keys also go to its named Hermes profiles; see [Where values are written](#where-values-are-written).
 **Amended 2026-12-26** (owner request, [#600](https://github.com/jimbobsyouruncle/haven/issues/600); in effect
 with the owner's merge): Haven also manages the OpenRouter key of a persona's Agent Canvas; see
 [Agent Canvas keys](#agent-canvas-keys). It is source and not verified on the host until its owner check.
+**Amended 2026-12-26** ([#573](https://github.com/jimbobsyouruncle/haven/issues/573); in effect with the owner's
+merge): the DNS template also has Zone Read on the same zone; see [DNS token](#dns-token).
 **Amends:** [ADR-0002](0002-persona-credentials.md), which left automatic rotation and credential
 migration unapproved, and [ADR-0009](0009-web-admin-console.md), whose operation allowlist grows.
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md), [ADR-0011](0011-persona-encryption-at-rest.md),
@@ -144,7 +148,7 @@ permission, zone or bucket. The owner sets the zone and the bucket once, on the 
 
 | Token | Grants | Written to | Before the old token is deleted |
 | --- | --- | --- | --- |
-| DNS | DNS edit on the one Haven zone | The root-owned file `HAVEN_TLS_TOKEN_FILE` names, and its mapped copy under `userns-remap` | Cloudflare reports the new token active, Caddy has loaded it, and a test DNS record was created and removed |
+| DNS | DNS edit and Zone Read on the one Haven zone | The root-owned file `HAVEN_TLS_TOKEN_FILE` names, and its mapped copy under `userns-remap` | Cloudflare reports the new token active, Caddy has loaded it, and a test DNS record was created and removed |
 | R2 backup | Object access to the one backup bucket, with delete only if the current token has it | `r2.env` in the backup credential directory; the repository URL and other lines are unchanged | A full backup finished as complete with the new token |
 
 R2's access key ID is the token's ID and its secret is the SHA-256 of the token's value. The rotation
@@ -152,6 +156,32 @@ holds the backup lock while it writes, so it never changes keys under a running 
 still never reads backup credentials: only the tool does, started as its own systemd unit. This changes
 ADR-0009's rule that only the backup units load them. Until a backup completes, both tokens work and
 the console shows the rotation as waiting. If the backup fails, the tool restores the old value.
+
+#### DNS token
+
+- **Zone Read.** Caddy's Cloudflare plugin looks the zone up by name before it writes a record, so a token with
+  only DNS edit cannot renew a certificate. The template has both, on the one zone.
+- **Target.** `cloudflare-target` records the account and zone IDs. It exists only on the host's command line: the
+  admin agent has no operation for it. The tool refuses a zone that does not hold `TLS_DOMAIN`, and a token whose
+  answer from Cloudflare is not exactly the template.
+- **Test before writing.** With the new token the tool finds the zone by name and creates and removes the TXT record
+  `_haven-token-check.<TLS_DOMAIN>`. Until that passes, no file changes.
+- **Files.** Caddy has the token file bind-mounted, and a file replaced by rename would not reach it. The tool
+  therefore rewrites the file and its mapped copy in place, checks that the container sees the same content, and
+  reloads Caddy without a restart. Caddy can print a token it rejects, so its output is never shown.
+- **Failure.** The old token is put back and loaded again before the new one is deleted. While it is not certain
+  which token Caddy holds, both stay valid and the hourly timer settles it.
+- **Console.** Storing the management token, the first rotation and the schedule are commands on the host. The
+  console shows only the management token's date, under Keys to renew.
+
+First use, on the host as root, with `T=/opt/haven/scripts/haven-secrets.py`:
+
+1. At Cloudflare, make an **account** API token with only **Account API Tokens: Edit** and an expiry date.
+2. `python3 -IB $T cloudflare-target ACCOUNT_ID ZONE_ID` (both are on the zone's overview page).
+3. `python3 -IB $T set-management cloudflare`, and paste the token at the hidden prompt.
+4. `python3 -IB $T rotate-dns --take-over`. Then run `scripts/tls-check.sh` and delete the hand-made token at Cloudflare.
+
+`rotate-dns` rotates again, `policy-dns` sets the schedule (90 days by default) and `recover` settles an interrupted run.
 
 Out of scope: the restic repository password (losing it loses every backup), the auth cookie secret,
 deploy and SSH keys, GitHub Actions secrets, and the shared Hermes that #562 retires.
@@ -321,6 +351,9 @@ receives a managed key was decided in #600; see [Agent Canvas keys](#agent-canva
 
 An earlier version of the tool ignores `openrouter-canvas-*` records. Canvas keeps a working key until its expiry
 date; before then, type a key into the Haven OpenRouter connection yourself.
+
+An earlier version of the tool ignores the Cloudflare records. Caddy keeps a working token until its expiry date;
+before then, write a hand-made token to `HAVEN_TLS_TOKEN_FILE` and run `install.sh`.
 
 Turn rotation off in the console. Env files keep working keys, and hand entry in the Hermes WebUI
 works as it does today. Set new keys before the managed ones reach their expiry date.

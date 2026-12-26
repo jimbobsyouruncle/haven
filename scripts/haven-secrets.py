@@ -36,6 +36,19 @@ Commands (run as root; every mutating one takes the persona apply lock):
                   separate key of the persona's Agent Canvas (#600), kept in Canvas as
                   the provider connection "Haven OpenRouter". Canvas must be running
                   for create and rotate. No app is restarted. Default: hermes.
+  cloudflare-target ACCOUNT_ID ZONE_ID
+                  Host only: name the one Cloudflare account and zone Haven may make a
+                  DNS token for (#573). Neither is a secret. No request can change them.
+  set-management cloudflare
+                  Store the Cloudflare management token (an account token that can edit
+                  Account API Tokens). The value is read as for set-management openrouter.
+  rotate-dns [--take-over]
+                  Replace the token Caddy uses for certificates: create it from the fixed
+                  template, test it with a DNS record, write HAVEN_TLS_TOKEN_FILE and its
+                  mapped copy, reload Caddy, then delete the old token. The first run needs
+                  --take-over, because it replaces a hand-made token.
+  policy-dns [--interval-days N] [--hour H] [--auto on|off]
+                  The DNS token's schedule.
   policy PERSONA [--interval-days N] [--hour H] [--limit USD] [--auto on|off]
                   Set a managed key's rotation interval, quiet hour, monthly limit
                   and automatic-rotation switch within fixed bounds (#571). A new
@@ -97,6 +110,7 @@ def host_path(variable, default, environ=os.environ):
     return default
 
 
+TLS_TOKEN_DIR = host_path('HAVEN_TLS_TOKEN_DIR', '/etc/haven/acme')
 TEST_MODE = os.environ.get(TEST_FLAG) == '1'
 STORE = host_path('HAVEN_SECRETS_DIR', '/etc/haven/secrets')
 APPLY_LOCK = host_path('HAVEN_PERSONA_APPLY_LOCK', '/run/haven-persona-apply.lock')
@@ -113,7 +127,8 @@ MAX_ENV = 1024 * 1024
 # --- Fixed tables -----------------------------------------------------------
 # A request can never supply a path, a variable name or an app. Part 1 has one
 # managed secret kind. Later parts add rows here, in review, not by request.
-MANAGEMENT = {'openrouter': 'openrouter-management'}
+MANAGEMENT = {'openrouter': 'openrouter-management', 'cloudflare': 'cloudflare-management'}
+CLOUDFLARE_TARGET, DNS_SECRET = 'cloudflare-target', 'cloudflare-dns'
 DESTINATIONS = {
     'openrouter-persona': {
         'file': ('persona', '.env'),       # below <data_dir>/<persona>_data
@@ -137,7 +152,8 @@ KEY_SHAPED = re.compile(r'(?i)\b(sk-|github_pat_|gh[pousr]_|xox[a-z]-|tskey-|aki
 MIN_INTERVAL, MAX_INTERVAL = 7, 365
 # openrouter-persona-<persona> is the Hermes key and openrouter-canvas-<persona> the Canvas key (#600). The word
 # after "openrouter-" is fixed, so no persona name can make one name equal the other.
-SECRET_NAME = re.compile(r'openrouter-(management|(persona|canvas)-[a-z][a-z0-9-]{0,25})|runpod-api|github-persona-[a-z][a-z0-9-]{0,25}')
+SECRET_NAME = re.compile(r'openrouter-(management|(persona|canvas)-[a-z][a-z0-9-]{0,25})|runpod-api|github-persona-[a-z][a-z0-9-]{0,25}|'
+                         r'cloudflare-(management|target|dns)')
 # A named Hermes profile is persona/profiles/<name>, with its own .env that wins over the default one.
 PROFILE_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 MAX_PROFILES = 50
@@ -155,6 +171,12 @@ GITHUB_VALUE = re.compile(r'github_pat_[A-Za-z0-9_]{30,240}')
 REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.\.?$)[A-Za-z0-9._-]{1,100}')
 MAX_REPOS = 10
 PRESETS = ('read', 'code')
+# The forms Caddy's Cloudflare plugin accepts, without user tokens (cfut_) and other providers' keys.
+CLOUDFLARE_VALUE = re.compile(r'cfat_[A-Za-z0-9_-]{32,256}|(?!sk-|github_pat_|gh[pousr]_|cf[a-z]+_)[A-Za-z0-9_-]{35,50}')
+CLOUDFLARE_ID = re.compile(r'[0-9a-f]{32}')
+# The DNS token's whole template. Caddy finds the zone by name before it writes a record, so it needs Zone Read too.
+DNS_PERMISSIONS = ('DNS Write', 'Zone Read')
+ZONE_SCOPE = 'com.cloudflare.api.account.zone'
 
 DEFAULT_LIMIT = 10          # USD a month, for a persona's key
 MIN_LIMIT, MAX_LIMIT = 1, 500
@@ -719,6 +741,98 @@ class StackEnv(EnvFile):
         value = found[-1].decode('ascii', 'replace') if found else ''
         return value if POD_ID.fullmatch(value) else None
 
+    def setting(self, name):
+        """A plain setting (never a secret) from the stack env file, or ''."""
+        found = re.findall(rb'(?m)^' + name.encode() + rb'=["\']?([^"\'\r\n]*)', self._load()[0])
+        return found[-1].decode('ascii', 'replace') if found else ''
+
+
+# --- DNS token files (#573) ----------------------------------------------------------
+
+class DnsTokenFiles:
+    """HAVEN_TLS_TOKEN_FILE and, under userns-remap, the copy Caddy's mapped root reads.
+
+    The running proxy has one of them bind-mounted by inode, so they are rewritten in place. The pending record
+    holds the old and the new value before the first write, which makes a half-written file recoverable.
+    """
+
+    def __init__(self, path, mount=''):
+        name = os.path.basename(path)
+        if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9._-]{0,99}', name) or path != f'{TLS_TOKEN_DIR}/{name}':
+            raise Refusal(f'HAVEN_TLS_TOKEN_FILE must name a file directly in {TLS_TOKEN_DIR}.')
+        if mount and mount != f'{TLS_TOKEN_DIR}-mapped/{name}':
+            raise Refusal('HAVEN_TLS_TOKEN_MOUNT is not the expected copy of the DNS token.')
+        self.paths = [path] + ([mount] if mount else [])      # the last one is what Caddy reads
+
+    @contextlib.contextmanager
+    def _open(self, path, flags):
+        try:
+            dfd = os.open(os.path.dirname(path), O_DIR)
+        except OSError:
+            raise Refusal('The DNS token directory is missing or a link.') from None
+        try:
+            info = os.fstat(dfd)
+            if info.st_uid != ROOT_UID or info.st_mode & 0o022:
+                raise Refusal('The DNS token directory is not controlled by root.')
+            try:
+                fd = os.open(os.path.basename(path), flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dfd)
+            except OSError:
+                raise Refusal('A DNS token file is missing, a link or not writable.') from None
+        finally:
+            os.close(dfd)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 4096
+                    or (path == self.paths[0] and info.st_uid != ROOT_UID)):
+                raise Refusal('A DNS token file is linked, wrongly owned, too large or readable by others.')
+            yield fd
+        finally:
+            os.close(fd)
+
+    def _raw(self, path):
+        with self._open(path, os.O_RDONLY) as fd:
+            return os.pread(fd, 4097, 0)
+
+    @staticmethod
+    def _text(raw):
+        value = raw.decode('ascii', 'replace').rstrip('\r\n')
+        SCRUB.add(value)
+        return value
+
+    def values(self):
+        return [self._text(self._raw(path)) for path in self.paths]
+
+    def digest(self):
+        """SHA-256 of the file Caddy reads, to compare with what the container sees. Never printed."""
+        return hashlib.sha256(self._raw(self.paths[-1])).hexdigest()
+
+    def _put(self, path, value, accept):
+        with self._open(path, os.O_RDWR) as fd:
+            raw = os.pread(fd, 4097, 0)
+            if not accept(self._text(raw)):
+                return False
+            data = value.encode('ascii') + (b'\n' if raw.endswith(b'\n') else b'')
+            if os.pwrite(fd, data, 0) != len(data):
+                raise OSError('short write')
+            os.ftruncate(fd, len(data))
+            os.fsync(fd)
+            return True
+
+    def write(self, value, expect):
+        for path in self.paths:
+            if not self._put(path, value, lambda now: now == expect):
+                raise ExternalChange()
+
+    @staticmethod
+    def torn(now, new, old):
+        """True for what a power loss during a write can leave: one value cut short or with the other's tail."""
+        return now not in (new, old) and any(now.startswith(v) or v.startswith(now) for v in (new, old))
+
+    def restore(self, new, old):
+        """Put old back in every file that holds new, or a half-written value. An outside value is left alone."""
+        for path in self.paths:
+            self._put(path, old, lambda now: now == new or self.torn(now, new, old))
+
 
 # --- Agent Canvas (#600) --------------------------------------------------------------------
 
@@ -815,6 +929,36 @@ class Host:
         if state.stdout.decode('ascii', 'replace').split() != ['true', 'false']:
             raise Failed('Open WebUI did not stay up.')
 
+    def dns(self):
+        """(token files, domain) when Caddy gets its certificates through a Cloudflare DNS token."""
+        env = self.stack_env()
+        if (env.setting('TLS_ENABLED').lower() not in ('1', 'yes', 'true')
+                or (env.setting('TLS_VALIDATION') or 'dns') != 'dns'
+                or (env.setting('ACME_DNS_PROVIDER') or 'cloudflare') != 'cloudflare'):
+            raise Refusal('Haven does not use a Cloudflare DNS token for its certificates.')
+        return DnsTokenFiles(env.setting('HAVEN_TLS_TOKEN_FILE'), env.setting('HAVEN_TLS_TOKEN_MOUNT')), env.setting('TLS_DOMAIN')
+
+    def proxy_running(self):
+        state = self.run(DOCKER + ['inspect', '--format', '{{.State.Running}}', 'haven-proxy'], timeout=60)
+        word = state.stdout.decode('ascii', 'replace').strip()
+        if state.returncode != 0 or word not in ('true', 'false'):
+            raise Failed('The state of the proxy could not be read.', retry=True)
+        return word == 'true'
+
+    def proxy_digest(self):
+        """SHA-256 of the token file as the proxy container sees it, or None."""
+        result = self.run(DOCKER + ['exec', 'haven-proxy', 'sha256sum', '/run/secrets/cloudflare_dns_token'], timeout=60)
+        match = re.match(rb'([0-9a-f]{64}) ', result.stdout)
+        return match.group(1).decode('ascii') if result.returncode == 0 and match else None
+
+    def proxy_reload(self):
+        """Make Caddy read the token again, without dropping connections. --force: the config text is the same.
+
+        Caddy can print a token it rejects, so its output is never shown.
+        """
+        return self.run(DOCKER + ['exec', 'haven-proxy', 'caddy', 'reload', '--force', '--config', '/etc/caddy/Caddyfile',
+                                  '--adapter', 'caddyfile'], timeout=120).returncode == 0
+
     def identity(self, persona):
         result = self.run(['bash', PROVISION, persona, '--check'])
         match = IDENTITY.fullmatch(result.stdout.decode('utf-8', 'replace').strip())
@@ -910,6 +1054,24 @@ class ProviderError(Exception):
         self.unreachable = unreachable
 
 
+def expiry_day(stamp, provider):
+    """A provider's time as YYYY-MM-DD (UTC), or None for no expiry."""
+    if stamp is None:
+        return None
+    try:
+        if not isinstance(stamp, str) or len(stamp) > 40:
+            raise ValueError
+        when = datetime.datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=datetime.timezone.utc)
+        day = when.astimezone(datetime.timezone.utc).date().isoformat()
+    except ValueError:
+        day = ''
+    if not REMINDER_DATE.fullmatch(day):
+        raise ProviderError(f'{provider} sent an unreadable expiry date.')
+    return day
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -978,21 +1140,7 @@ class OpenRouter:
         data = answer.get('data') if isinstance(answer, dict) else None
         if not isinstance(data, dict) or 'expires_at' not in data:
             raise ProviderError('OpenRouter did not report an expiry date.')
-        stamp = data['expires_at']
-        if stamp is None:
-            return None
-        try:
-            if not isinstance(stamp, str) or len(stamp) > 40:
-                raise ValueError
-            when = datetime.datetime.fromisoformat(stamp.replace('Z', '+00:00'))
-            if when.tzinfo is None:
-                when = when.replace(tzinfo=datetime.timezone.utc)
-            day = when.astimezone(datetime.timezone.utc).date().isoformat()
-        except ValueError:
-            raise ProviderError('OpenRouter sent an unreadable expiry date.') from None
-        if not REMINDER_DATE.fullmatch(day):
-            raise ProviderError('OpenRouter sent an unreadable expiry date.')
-        return day
+        return expiry_day(data['expires_at'], 'OpenRouter')
 
     def set_disabled(self, management, ident, disabled):
         self._call('PATCH', f'/keys/{self._ident(ident)}', management, {'disabled': bool(disabled)})
@@ -1087,6 +1235,139 @@ class GitHub:
 
     def revoke(self, value):
         self._call('/credentials/revoke', body={'credentials': [value]})
+
+
+class Cloudflare:
+    """Account tokens on the one fixed host, for one account and one zone. Offers what Manager needs of a provider.
+
+    The new token's permissions come only from DNS_PERMISSIONS and the zone only from the host's own record.
+    """
+
+    BASE = 'https://api.cloudflare.com/client/v4'
+    CHECK = 'haven token check'
+    tries, pause = 6, 5         # a new token can take some seconds to work everywhere
+
+    def __init__(self, account, zone, domain=''):
+        if not CLOUDFLARE_ID.fullmatch(account or '') or not CLOUDFLARE_ID.fullmatch(zone or ''):
+            raise Refusal('The Cloudflare account and zone IDs are 32 lowercase hexadecimal characters each.')
+        self.tokens, self.zone, self.domain, self.expires = f'/accounts/{account}/tokens', zone, domain, None
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect(),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+
+    def _call(self, method, path, bearer, body=None):
+        request = urllib.request.Request(
+            self.BASE + path, data=None if body is None else json.dumps(body).encode('utf-8'), method=method,
+            headers={'Authorization': 'Bearer ' + bearer, 'Accept': 'application/json',
+                     'Content-Type': 'application/json', 'User-Agent': 'haven-secrets'})
+        try:
+            with self.opener.open(request, timeout=20) as response:
+                answer = json.loads(response.read(4 * 1024 * 1024))
+        except urllib.error.HTTPError as exc:
+            raise ProviderError(f'Cloudflare answered HTTP {exc.code}.', missing=exc.code == 404) from None
+        except (urllib.error.URLError, OSError, ValueError):
+            raise ProviderError('Cloudflare could not be reached or sent an unreadable answer.', unreachable=True) from None
+        if not isinstance(answer, dict) or answer.get('success') is not True:
+            raise ProviderError('Cloudflare did not accept the request.')
+        return answer.get('result')
+
+    def _rows(self, method, path, bearer):
+        rows = self._call(method, path, bearer)
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise ProviderError('Cloudflare sent an unexpected answer.')
+        return rows
+
+    @staticmethod
+    def _ident(row):
+        value = row.get('id') if isinstance(row, dict) else None
+        if not isinstance(value, str) or not CLOUDFLARE_ID.fullmatch(value):
+            raise ProviderError('Cloudflare sent an unexpected identifier.')
+        return value
+
+    def _active(self, value):
+        found = self._call('GET', self.tokens + '/verify', value)
+        if not isinstance(found, dict) or found.get('status') != 'active':
+            raise ProviderError('Cloudflare does not report the token as active.')
+        return found
+
+    def verify_management(self, management):
+        """The token's expiry day (None if it has none), after it proves it can list the account's tokens."""
+        found = self._active(management)
+        self._rows('GET', self.tokens + '?page=1&per_page=50', management)
+        return expiry_day(found.get('expires_on'), 'Cloudflare')
+
+    def policy(self, management):
+        """The fixed template, with the names in DNS_PERMISSIONS looked up as Cloudflare's IDs."""
+        groups = self._rows('GET', self.tokens + '/permission_groups', management)
+        idents = []
+        for name in DNS_PERMISSIONS:
+            hits = [g for g in groups if g.get('name') == name and g.get('scopes') == [ZONE_SCOPE]]
+            if len(hits) != 1:
+                raise ProviderError('Cloudflare does not list the expected DNS permissions.')
+            idents.append(self._ident(hits[0]))
+        return {'effect': 'allow', 'permission_groups': [{'id': i} for i in idents],
+                'resources': {f'{ZONE_SCOPE}.{self.zone}': '*'}}
+
+    def create_key(self, management, label, _limit, expires_at):
+        policy = self.policy(management)
+        made = self._call('POST', self.tokens, management, {'name': label, 'policies': [policy], 'expires_on': expires_at})
+        value = made.get('value') if isinstance(made, dict) else None
+        if not isinstance(value, str) or not CLOUDFLARE_VALUE.fullmatch(value):
+            raise ProviderError('Cloudflare sent an unexpected answer.')
+        SCRUB.add(value)
+        # The token must grant exactly the template. Otherwise the caller deletes it by its label.
+        got = made.get('policies')
+        got = got[0] if isinstance(got, list) and len(got) == 1 and isinstance(got[0], dict) else {}
+        if (got.get('effect') != 'allow' or got.get('resources') != policy['resources']
+                or sorted(self._ident(g) for g in got.get('permission_groups') or [])
+                != sorted(g['id'] for g in policy['permission_groups'])):
+            raise ProviderError('Cloudflare made a token that differs from the template.')
+        self.expires = expires_at[:10]
+        return value, self._ident(made)
+
+    def test_key(self, value):
+        """The token is active, finds the zone the way Caddy does, and can add and remove a record."""
+        for left in reversed(range(self.tries)):
+            try:
+                return self._test(value)
+            except ProviderError:
+                if not left:
+                    raise
+            time.sleep(self.pause)
+
+    def _test(self, value):
+        self._active(value)
+        zone = self._call('GET', f'/zones/{self.zone}', value)
+        name = zone.get('name') if isinstance(zone, dict) else None
+        if not isinstance(name, str) or not re.fullmatch(r'[a-z0-9.-]{3,253}', name):
+            raise ProviderError('Cloudflare sent an unexpected zone.')
+        if self.domain != name and not self.domain.endswith('.' + name):
+            raise ProviderError('The recorded Cloudflare zone does not hold TLS_DOMAIN.')
+        if [z.get('id') for z in self._rows('GET', f'/zones?name={name}', value)] != [self.zone]:
+            raise ProviderError('The token does not find the zone by its name.')
+        records, record = f'/zones/{self.zone}/dns_records', f'_haven-token-check.{self.domain}'
+        # A record that an interrupted check left behind goes first.
+        for row in self._rows('GET', f'{records}?type=TXT&name={record}', value):
+            if row.get('name') == record and self.CHECK in str(row.get('content')):
+                self._call('DELETE', f'{records}/{self._ident(row)}', value)
+        made = self._call('POST', records, value, {'type': 'TXT', 'name': record, 'content': f'"{self.CHECK}"', 'ttl': 60})
+        self._call('DELETE', f'{records}/{self._ident(made)}', value)
+
+    def delete_key(self, management, ident):
+        try:
+            self._call('DELETE', f'{self.tokens}/{self._ident({"id": ident})}', management)
+        except ProviderError as exc:
+            if not exc.missing:
+                raise
+
+    def find_by_label(self, management, label):
+        found = []
+        for page in range(1, 41):
+            rows = self._rows('GET', f'{self.tokens}?page={page}&per_page=50', management)
+            found += [self._ident(r) for r in rows if r.get('name') == label]
+            if not rows:
+                return found
+        raise ProviderError('The Cloudflare account has too many tokens to search.')
 
 
 PROVIDERS = {'openrouter': OpenRouter}
@@ -1347,8 +1628,9 @@ class Manager:
         entry.pop('expiry', None)      # the next lookup reads the new key's own date
         entry.pop('expiry_at', None)
         entry.pop('renew', None)
-        if 'connection' in pending:
-            entry['connection'] = pending['connection']
+        for field in ('connection', 'expires'):
+            if field in pending:
+                entry[field] = pending[field]
         self.store.put('secret', secret, entry)
         self.checkpoint('stored')
         pending['step'] = 'committed'
@@ -1502,14 +1784,17 @@ class Manager:
                              'result': None, 'pending': bool(data.get('revoke')),
                              'expiry': data.get('expiry'), 'expires': data.get('expires')})
                 continue
+            if name == CLOUDFLARE_TARGET:
+                continue
             app, persona = app_of(name)
-            managed = app is not None
+            managed = app is not None or name == DNS_SECRET
             interval = data.get('interval_days', INTERVAL_DAYS)
             auto = data.get('auto', True) is not False
             rotated = data.get('rotated')
             rows.append({
-                'name': name, 'kind': {'hermes': 'persona', 'canvas': 'canvas'}.get(app, 'management'),
-                'provider': 'openrouter', 'persona': persona,
+                'name': name, 'kind': name if name.startswith('cloudflare-') else
+                {'hermes': 'persona', 'canvas': 'canvas'}.get(app, 'management'),
+                'provider': name.split('-', 1)[0], 'persona': persona,
                 'state': STATE_TEXT.get(data.get('state'), 'stored'), 'limit': data.get('limit'),
                 'rotated': rotated if isinstance(rotated, int) else None,
                 'stored': data.get('stored') if isinstance(data.get('stored'), int) else None,
@@ -1638,10 +1923,10 @@ class Manager:
                 if row['pending']:
                     found.append(('warn', f'{name}: the previous token is not revoked yet'))
                 continue
-            if row['kind'] == 'pasted':
+            if row['kind'] in ('pasted', MANAGEMENT['cloudflare']):
                 pasted.append(name)
                 continue
-            if row['persona'] is None:
+            if row['kind'] == 'management':
                 management = row
                 continue
             if row['state'] != 'active':
@@ -1902,6 +2187,131 @@ class CanvasManager(Manager):
         return super().delete(persona)
 
 
+class DnsManager(Manager):
+    """The Cloudflare token Caddy uses for certificates (#573). There is one, so the persona argument is a fixed word.
+
+    A token is deleted only when neither the files nor the running Caddy can still hold it. While that is not
+    certain, both tokens stay valid and the hourly timer settles it.
+    """
+
+    app = 'dns'
+    limit = None
+
+    @classmethod
+    def of(cls, manager):
+        target = manager.store.get('secret', CLOUDFLARE_TARGET)
+        if not target:
+            raise Refusal('No Cloudflare zone is recorded. Run cloudflare-target first.')
+        return cls(manager.store, Cloudflare(target['account'], target['zone']), manager.host, manager.clock,
+                   manager.checkpoint)
+
+    def secret(self, persona):
+        return DNS_SECRET
+
+    def management(self):
+        data = self.store.get('secret', MANAGEMENT['cloudflare'])
+        if not data:
+            raise Refusal('No Cloudflare management token is stored. Run set-management cloudflare first.')
+        return data['value']
+
+    def look(self, persona, entry, take_over):
+        files, self.provider.domain = self.host.dns()
+        values = files.values()
+        if len(set(values)) != 1 or not self.host.proxy_running() or self.host.proxy_digest() != files.digest():
+            raise Refusal('Caddy does not run with the current DNS token file. Run install.sh again first.')
+        if not CLOUDFLARE_VALUE.fullmatch(values[0]) and not values[0].startswith('cfut_'):
+            raise Refusal('The DNS token file does not hold a Cloudflare token.')
+        if entry and values[0] != entry['value']:
+            self.record_result(persona, 'stopped: value changed outside Haven')
+            if not take_over:
+                raise ExternalChange()
+        if not entry and not take_over:
+            raise Refusal('The DNS token was made by hand. Use --take-over to replace it.')
+        return files, {'value': values[0]}
+
+    def load(self, files):
+        """True if the running Caddy sees the current file and has read it."""
+        return self.host.proxy_digest() == files.digest() and self.host.proxy_reload()
+
+    def install(self, persona, pending, found):
+        pending.update({'step': 'writing', 'expires': self.provider.expires})
+        self.store.put('pending', DNS_SECRET, pending)
+        self.checkpoint('writing')
+        try:
+            found.write(pending['new']['value'], expect=pending['old']['value'])
+            self.checkpoint('written')
+            loaded = self.host.proxy_running() and self.load(found)
+        except ExternalChange:
+            self.undo(persona, pending, restore=True)
+            self.record_result(persona, 'stopped: value changed outside Haven')
+            raise
+        except (OSError, Refusal, Failed) as exc:
+            self.undo(persona, pending, restore=True)
+            raise Failed(f'Step 4: the new token was not installed. {exc} The old token was put back.') from None
+        if not loaded:
+            self.undo(persona, pending, restore=True)
+            self.record_result(persona, 'failed: the app did not come back')
+            raise Failed('Step 5: Caddy did not load the new token. The old token was put back.')
+        self.checkpoint('loaded')
+
+    def undo(self, persona, pending, restore):
+        if restore:
+            files, _ = self.host.dns()
+            files.restore(pending['new']['value'], pending['old']['value'])
+            self.checkpoint('restored')
+            # A stopped Caddy holds no token and reads the file when it starts.
+            if self.host.proxy_running() and not self.load(files):
+                raise Failed('The old token is back in its file, but Caddy did not load it. Both tokens are kept; '
+                             'recover finishes it.', retry=True)
+        super().undo(persona, pending, restore=False)
+
+    def recover_written(self, persona, pending):
+        if pending['step'] != 'writing':       # created, or already put back: Caddy does not have the new token
+            self.undo(persona, pending, restore=False)
+            return 'undone: the old key stays in use'
+        files, _ = self.host.dns()
+        new, old = pending['new']['value'], pending['old']['value']
+        values = files.values()
+        outside = [v for v in values if v not in (new, old) and not files.torn(v, new, old)]
+        if set(values) == {new} and self.host.proxy_running() and self.load(files):
+            self.commit(persona, pending)
+            return 'finished: the new key is in use'
+        self.undo(persona, pending, restore=True)
+        if outside:
+            self.record_result(persona, 'stopped: value changed outside Haven')
+            return 'stopped: the value was changed outside Haven'
+        return 'undone: the old key stays in use'
+
+
+def set_cloudflare_target(manager, account, zone):
+    """Record the one account and zone. Typed on the host only: the admin agent has no operation for it."""
+    Cloudflare(account, zone)
+    known = manager.store.get('secret', CLOUDFLARE_TARGET)
+    if manager.store.get('pending', DNS_SECRET):
+        raise Refusal('A DNS token rotation is waiting to finish. Run recover first.')
+    if known and known['account'] != account and manager.store.get('secret', DNS_SECRET):
+        raise Refusal('Haven holds a DNS token in the recorded account, so the account cannot change.')
+    manager.store.put('secret', CLOUDFLARE_TARGET, {'account': account, 'zone': zone})
+
+
+def set_cloudflare_management(manager, value):
+    """Test and store the Cloudflare management token. Returns its expiry day, or None."""
+    provider = DnsManager.of(manager).provider
+    try:
+        day = provider.verify_management(value)
+    except ProviderError as exc:
+        raise Failed(f'The provider did not accept the management token. {exc}') from None
+    name = MANAGEMENT['cloudflare']
+    manager.store.put('secret', name, {'value': value, 'stored': int(manager.clock())})
+    if day:
+        # Cloudflare's date is fixed when the token is made, so it is not refreshed and never counts as stale.
+        manager.store.put('reminder', name, {'use': 'Cloudflare management token', 'date': day,
+                                             'set': int(manager.clock()), 'source': 'owner'})
+    else:
+        manager.store.delete('reminder', name)
+    return day
+
+
 # --- Input, locks, commands ----------------------------------------------------------------------
 
 def read_value(fd=None, stdin=None, pattern=KEY_VALUE, what='OpenRouter management key'):
@@ -2010,7 +2420,8 @@ def parse(argv):
     shapes = {'set-management': 1, 'create': 1, 'rotate': 1, 'disable': 1, 'enable': 1, 'delete': 1,
               'recover': (0, 1), 'list': 0, 'refresh-expiry': 0, 'policy': 1, 'reminder-set': 3, 'reminder-remove': 1,
               'rotate-due': 0, 'health': 0, 'set-runpod': 0,
-              'set-github': 1, 'delete-github': 1}
+              'set-github': 1, 'delete-github': 1,
+              'cloudflare-target': 2, 'rotate-dns': 0, 'policy-dns': 0}
     if command not in shapes:
         raise Refusal('Unknown command.')
     allowed = shapes[command] if isinstance(shapes[command], tuple) else (shapes[command],)
@@ -2024,14 +2435,16 @@ def parse(argv):
         raise Refusal('--preset and --repo apply to set-github only.')
     if options['limit'] != DEFAULT_LIMIT and command not in ('create', 'policy'):
         raise Refusal('--limit applies to create and policy only.')
-    if (options['json'] and command != 'list') or (options['policy'].keys() - {'limit'} and command != 'policy'):
+    if (options['json'] and command != 'list') or (options['policy'].keys() - {'limit'} and command not in ('policy', 'policy-dns')):
         raise Refusal('That option does not apply to this command.')
-    if command == 'policy' and not options['policy']:
+    if command == 'policy-dns' and 'limit' in options['policy']:
+        raise Refusal('A DNS token has no limit.')
+    if command in ('policy', 'policy-dns') and not options['policy']:
         raise Refusal('Give at least one setting to change.')
     if options.get('stale') and command != 'refresh-expiry':
         raise Refusal('--stale applies to refresh-expiry only.')
-    if options['take_over'] and command not in ('create', 'rotate', 'set-github'):
-        raise Refusal('--take-over applies to create, rotate and set-github only.')
+    if options['take_over'] and command not in ('create', 'rotate', 'set-github', 'rotate-dns'):
+        raise Refusal('--take-over applies to create, rotate, rotate-dns and set-github only.')
     return command, positional, options
 
 
@@ -2041,6 +2454,8 @@ def make_manager(provider=None, host=None, store=None, checkpoint=None):
 
 
 def for_app(manager, app):
+    if app == 'dns':
+        return DnsManager.of(manager)
     return CanvasManager.of(manager) if app == 'canvas' else manager
 
 
@@ -2049,7 +2464,8 @@ def rotate_due(manager_factory):
     manager = manager_factory()
     names = manager.store.names('secret')
     # A first Canvas key that is not settled yet has only a pending record.
-    names += [n for n in manager.store.names('pending') if app_of(n)[0] == 'canvas' and n not in names]
+    names += [n for n in manager.store.names('pending')
+              if (app_of(n)[0] == 'canvas' or n == DNS_SECRET) and n not in names]
     if not names:
         return OK
     failed = busy = False
@@ -2070,10 +2486,10 @@ def rotate_due(manager_factory):
             except Exception as exc:  # noqa: BLE001 - a revocation retry never stops the rotations
                 say(f'{name}: unexpected {type(exc).__name__}.', sys.stderr)
             continue
-        app, persona = app_of(name)
+        app, persona = ('dns', 'dns') if name == DNS_SECRET else app_of(name)
         if app is None:
             continue
-        who = persona if app == 'hermes' else f'{persona} (Canvas)'
+        who = {'hermes': persona, 'dns': 'DNS token'}.get(app, f'{persona} (Canvas)')
         try:
             with apply_lock():
                 result = for_app(manager_factory(), app).rotate_if_due(persona)
@@ -2143,8 +2559,15 @@ def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=R
     if command == 'set-management':
         if positional[0] not in MANAGEMENT:
             raise Refusal('Unknown provider.')
-        value = read_value(options['fd'], stdin)
         manager = manager_factory()
+        if positional[0] == 'cloudflare':
+            value = read_value(options['fd'], stdin, CLOUDFLARE_VALUE, 'Cloudflare account token')
+            with apply_lock():
+                day = set_cloudflare_management(manager, value)
+            say('The Cloudflare management token was tested and stored. ' + (f'It expires {day}.' if day else
+                'It has no expiry date: make one that has, or set a replace-by date with reminder-set.'))
+            return OK
+        value = read_value(options['fd'], stdin)
         try:
             manager.provider.verify_management(value)
         except ProviderError as exc:
@@ -2164,6 +2587,8 @@ def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=R
         if command == 'recover':
             todo = [(options['app'], positional[0])] if positional else [
                 app_of(n) for n in manager.store.names('pending') if app_of(n)[0]]
+            if not positional and manager.store.get('pending', DNS_SECRET):
+                say(f'DNS token: {DnsManager.of(manager).recover("dns")}')
             for app, persona in todo:
                 say(f'{persona}{" (Canvas)" if app == "canvas" else ""}: '
                     f'{for_app(manager, app).recover(persona) or "nothing pending"}')
@@ -2171,6 +2596,21 @@ def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=R
         if command == 'refresh-expiry':
             manager.refresh_expiry(stale_only=options.get('stale', False))
             say('Expiry dates refreshed.')
+            return OK
+        if command == 'cloudflare-target':
+            set_cloudflare_target(manager, *positional)
+            say('The Cloudflare account and zone were recorded.')
+            return OK
+        if command in ('rotate-dns', 'policy-dns'):
+            dns = DnsManager.of(manager)
+            if command == 'policy-dns':
+                say(f'DNS token: {dns.set_policy("dns", options["policy"])}.')
+                return OK
+            entry = manager.store.get('secret', DNS_SECRET)
+            result = dns.rotate('dns', take_over=options['take_over'], create=not entry)
+            say(f'DNS token: {result}. Caddy uses the new token.')
+            if options['take_over']:
+                say('If the token that was there before was made by hand, delete it at Cloudflare yourself.')
             return OK
         if command == 'reminder-set':
             say(manager.set_reminder(*positional))
@@ -2207,7 +2647,7 @@ def main(argv=None, manager_factory=make_manager, stdin=None):
         say('A persona change is running. Try again at the next run.', sys.stderr)
         return BUSY
     except ExternalChange:
-        say('The key was changed outside Haven, in the default or a named Hermes profile or in Canvas. The rotation stopped and nothing was replaced. '
+        say('The key was changed outside Haven, in a Hermes profile, in Canvas or in the DNS token file. The rotation stopped and nothing was replaced. '
             'Run it again with --take-over to replace the outside value.', sys.stderr)
         return EXTERNAL
     except Refusal as exc:

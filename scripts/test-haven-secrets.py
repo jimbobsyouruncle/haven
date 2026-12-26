@@ -29,6 +29,7 @@ SCRATCH = tempfile.mkdtemp(prefix='haven-secrets-test-')
 os.environ['HAVEN_PERSONA_ENCRYPTION_TEST'] = '1'
 os.environ['HAVEN_SECRETS_DIR'] = os.path.join(SCRATCH, 'unused-store')
 os.environ['HAVEN_PERSONA_APPLY_LOCK'] = os.path.join(SCRATCH, 'apply.lock')
+os.environ['HAVEN_TLS_TOKEN_DIR'] = os.path.join(SCRATCH, 'acme')
 os.environ['HAVEN_PERSONA_DECLARATIONS'] = os.path.join(SCRATCH, 'declarations')
 for variable in ('HAVEN_APPLY_LOCK_FD',):
     os.environ.pop(variable, None)
@@ -330,7 +331,7 @@ class StoreTests(unittest.TestCase):
 
         def unknown_secrets_are_refused():
             store = self.tree.store()
-            for name in ('../x', 'openrouter-management/../x', 'cloudflare-dns', 'openrouter-persona-Hermes!',
+            for name in ('../x', 'openrouter-management/../x', 'cloudflare-zone', 'openrouter-persona-Hermes!',
                          'openrouter-persona-', 'github-token'):
                 with self.subTest(name=name), self.assertRaises(hs.Refusal):
                     store.put('secret', name, {'value': HAND})
@@ -2064,6 +2065,417 @@ class CanvasKey(RotationBase):
                 with self.assertRaises((hs.NotReady, hs.Refusal)):
                     manager.state('alpha')
         self.assertEqual(self.canvas.keys(), [old, old])
+
+
+class FakeCloudflareApi:
+    """Cloudflare stand-in behind hs.Cloudflare._call: it keeps real templates, tokens and records."""
+
+    ACCOUNT, ZONE = 'a' * 32, 'b' * 32
+    MANAGEMENT = 'cfat_MGMTCANARY' + 'm' * 32
+    HAND = 'HANDCANARY' + 'h' * 30
+    GROUPS = [{'id': f'{n:032x}', 'name': name, 'scopes': [scope]} for n, (name, scope) in enumerate([
+        ('DNS Write', hs.ZONE_SCOPE), ('Zone Read', hs.ZONE_SCOPE), ('DNS Read', hs.ZONE_SCOPE),
+        ('Zone Read', 'com.cloudflare.api.account'), ('Account API Tokens Write', 'com.cloudflare.api.account')], 1)]
+
+    def __init__(self):
+        self.tokens = {'c' * 32: {'value': self.HAND, 'name': 'hand', 'policies': []}}
+        self.records, self.requests, self.fail, self.count = {}, [], set(), 0
+        self.expires, self.widen = '2027-06-01T00:00:00Z', False
+
+    def accepts(self, value):
+        return any(t['value'] == value for t in self.tokens.values())
+
+    def call(self, provider, method, path, bearer, body=None):
+        self.requests.append((method, path, bearer, body))
+        path = path.split('?')[0]
+        for word in self.fail:
+            if (method + ' ' + path).startswith(word):
+                raise hs.ProviderError('The fake call failed.')
+        base = f'/accounts/{self.ACCOUNT}/tokens'
+        if path == base + '/verify':
+            if bearer == self.MANAGEMENT:
+                return {'id': 'd' * 32, 'status': 'active', 'expires_on': self.expires}
+            if self.accepts(bearer):
+                return {'id': 'e' * 32, 'status': 'active'}
+            raise hs.ProviderError('Cloudflare answered HTTP 401.')
+        if path.startswith(base):
+            if bearer != self.MANAGEMENT:
+                raise hs.ProviderError('Cloudflare answered HTTP 403.')
+            if path == base + '/permission_groups':
+                return self.GROUPS
+            if method == 'POST':
+                self.count += 1
+                ident = f'{self.count + 100:032x}'
+                made = {'value': f'cfat_NEWCANARY{self.count:04d}' + 'n' * 30, 'name': body['name'], 'policies': body['policies']}
+                self.tokens[ident] = made
+                if 'lost' in self.fail:
+                    raise hs.ProviderError('The fake answer was lost.')
+                extra = [{'effect': 'allow', 'resources': {'*': '*'}, 'permission_groups': []}] if self.widen else []
+                return dict(made, id=ident, policies=body['policies'] + extra)
+            if method == 'DELETE':
+                self.tokens.pop(path[len(base) + 1:], None)
+                return {}
+            page = int(self.requests[-1][1].split('page=')[1].split('&')[0])
+            return [{'id': i, 'name': t['name']} for i, t in self.tokens.items()] if page == 1 else []
+        if not self.accepts(bearer):
+            raise hs.ProviderError('Cloudflare answered HTTP 403.')
+        if path == '/zones':
+            return [{'id': self.ZONE, 'name': 'example.com'}]
+        records = f'/zones/{self.ZONE}/dns_records'
+        if path == f'/zones/{self.ZONE}':
+            return {'id': self.ZONE, 'name': 'example.com'}
+        if path == records and method == 'POST':
+            self.count += 1
+            self.records[f'{self.count + 100:032x}'] = dict(body)
+            return {'id': f'{self.count + 100:032x}'}
+        if path == records:
+            return [dict(r, id=i) for i, r in self.records.items()]
+        assert method == 'DELETE' and path.startswith(records + '/'), path
+        self.records.pop(path[len(records) + 1:])
+        return {}
+
+
+class FakeCaddy(hs.Host):
+    """Caddy keeps the token it last loaded, and sees the file through the inode it was started with."""
+
+    def __init__(self, files):
+        super().__init__(settle=0, wait=0)
+        self.files, self.up, self.fail_reload, self.reloads = files, True, 0, 0
+        self.inode = open(files.paths[-1], 'rb')
+        self.token = self.seen()
+
+    def seen(self):
+        return os.pread(self.inode.fileno(), 4096, 0).decode().strip()
+
+    def dns(self):
+        return self.files, 'ai.example.com'
+
+    def proxy_running(self):
+        return self.up
+
+    def proxy_digest(self):
+        return hashlib.sha256(os.pread(self.inode.fileno(), 4096, 0)).hexdigest()
+
+    def proxy_reload(self):
+        self.reloads += 1
+        if self.fail_reload:
+            self.fail_reload -= 1
+            return False
+        self.token = self.seen()
+        return True
+
+
+class DnsToken(unittest.TestCase):
+    KILLS = ('intent', 'created', 'recorded', 'tested', 'writing', 'between', 'written', 'loaded', 'checked',
+             'stored', 'committed', 'deleted-old')
+
+    def setUp(self):
+        self.addCleanup(mock.patch.stopall)
+        self.fresh()
+
+    def fresh(self, managed=True, mapped=True):
+        mock.patch.stopall()
+        self.api = FakeCloudflareApi()
+        api = self.api
+        mock.patch.object(hs.Cloudflare, '_call', lambda p, *a, **k: api.call(p, *a, **k)).start()
+        mock.patch.object(hs.Cloudflare, 'pause', 0).start()
+        self.tree = Tree()
+        name = f'token{os.urandom(4).hex()}'
+        path = f'{hs.TLS_TOKEN_DIR}/{name}'
+        paths = [path] + ([f'{hs.TLS_TOKEN_DIR}-mapped/{name}'] if mapped else [])
+        for each in paths:
+            os.makedirs(os.path.dirname(each), mode=0o700, exist_ok=True)
+            with open(each, 'w') as handle:
+                handle.write(api.HAND + '\n')
+            os.chmod(each, 0o600)
+        self.files = hs.DnsTokenFiles(*paths)
+        self.caddy = FakeCaddy(self.files)
+        self.addCleanup(self.caddy.inode.close)
+        store = self.tree.store()
+        store.put('secret', hs.CLOUDFLARE_TARGET, {'account': api.ACCOUNT, 'zone': api.ZONE})
+        store.put('secret', 'cloudflare-management', {'value': api.MANAGEMENT})
+        if managed:
+            self.dns().rotate('dns', take_over=True, create=True)
+            api.tokens.pop('c' * 32)      # the owner deletes the hand-made one
+            self.first = self.caddy.token
+            api.requests.clear()
+
+    def base(self, checkpoint=None):
+        return self.tree.manager(checkpoint=checkpoint, host=self.caddy)
+
+    def dns(self, checkpoint=None):
+        return hs.DnsManager.of(self.base(checkpoint))
+
+    def settled(self):
+        """One token at Cloudflare, and it is the one in every file, in Caddy and in the store."""
+        self.assertEqual(set(self.files.values()), {self.caddy.token})
+        self.assertEqual([t['value'] for t in self.api.tokens.values()], [self.caddy.token])
+        self.assertEqual(self.tree.store().get('secret', 'cloudflare-dns')['value'], self.caddy.token)
+        self.assertIsNone(self.tree.store().get('pending', 'cloudflare-dns'))
+        self.assertEqual(self.api.records, {})
+
+    def test_a_rotation_is_tested_loaded_and_only_then_deletes_the_old_token(self):
+        for mapped in (True, False):
+            self.fresh(mapped=mapped)
+            self.assertEqual(self.dns().rotate('dns'), 'rotated')
+            self.assertNotEqual(self.caddy.token, self.first)
+            self.settled()
+            calls = [(m, p.split('?')[0].split('/')[-1] if m != 'DELETE' else p.split('/')[-2]) for m, p, _, _ in self.api.requests]
+            self.assertLess(calls.index(('POST', 'dns_records')), calls.index(('DELETE', 'tokens')))
+            for path in self.files.paths:
+                self.assertEqual(open(path).read(), self.caddy.token + '\n')
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_the_template_is_fixed(self):
+        self.dns().rotate('dns')
+        body = next(b for m, p, _, b in self.api.requests if m == 'POST' and p.endswith('/tokens'))
+        self.assertEqual(set(body), {'name', 'policies', 'expires_on'})
+        self.assertEqual(body['policies'], [{
+            'effect': 'allow', 'permission_groups': [{'id': f'{1:032x}'}, {'id': f'{2:032x}'}],
+            'resources': {f'com.cloudflare.api.account.zone.{self.api.ZONE}': '*'}}])
+        for argv in (['rotate-dns', self.api.ZONE], ['rotate-dns', '--zone', self.api.ZONE], ['rotate-dns', '--repo', 'a/b'],
+                     ['rotate-dns', '--app', 'canvas'], ['policy-dns', '--limit', '10'], ['policy-dns']):
+            with self.assertRaises(hs.Refusal):
+                hs.parse(argv)
+        for zone in ('*', self.api.ZONE.upper(), self.api.ZONE + '/x', ''):
+            with self.assertRaises(hs.Refusal):
+                hs.Cloudflare(self.api.ACCOUNT, zone)
+        # An answer with more than the template is refused and the token removed.
+        self.api.widen, before = True, self.caddy.token
+        with self.assertRaises(hs.Failed):
+            self.dns().rotate('dns')
+        self.assertEqual(self.caddy.token, before)
+        self.settled()
+
+    def test_every_failure_leaves_the_old_token_in_use(self):
+        zone = f'/zones/{self.api.ZONE}'
+        for fail in ('lost', 'GET /zones', f'POST {zone}', f'DELETE {zone}', 'POST /accounts'):
+            with self.subTest(fail=fail):
+                self.fresh()
+                self.api.fail = {fail}
+                with self.assertRaises(hs.Failed):
+                    self.dns().rotate('dns')
+                self.assertEqual(self.caddy.token, self.first)
+                self.assertEqual(self.caddy.reloads, 1)      # the first installation only
+                self.api.records.clear()
+                self.settled()
+        self.fresh()
+        self.caddy.fail_reload = 1
+        with self.assertRaises(hs.Failed):
+            self.dns().rotate('dns')
+        self.assertEqual(self.caddy.token, self.first)
+        self.settled()
+
+    def test_both_tokens_are_kept_until_it_is_certain_which_one_caddy_holds(self):
+        self.caddy.fail_reload = 3
+        for run in (lambda: self.dns().rotate('dns'), lambda: self.dns().recover('dns')):
+            with self.assertRaises(hs.Failed) as caught:
+                run()
+            self.assertTrue(caught.exception.retry)
+            self.assertEqual(len(self.api.tokens), 2)
+            self.assertEqual(set(self.files.values()), {self.first})
+        self.dns().recover('dns')
+        self.assertEqual(self.caddy.token, self.first)
+        self.settled()
+
+    def test_an_undeleted_old_token_is_deleted_later(self):
+        self.api.fail = {'DELETE /accounts'}
+        with self.assertRaises(hs.Failed) as caught:
+            self.dns().rotate('dns')
+        self.assertTrue(caught.exception.retry)
+        self.assertEqual(len(self.api.tokens), 2)
+        self.api.fail = set()
+        self.dns().recover('dns')
+        self.assertNotEqual(self.caddy.token, self.first)
+        self.settled()
+
+    def test_a_kill_at_every_step_leaves_a_working_token_and_is_settled(self):
+        for step in self.KILLS:
+            for restarted in (False, True):
+                with self.subTest(step=step, restarted=restarted):
+                    self.fresh()
+                    put, done = hs.DnsTokenFiles._put, []
+
+                    def once(files, path, value, accept):
+                        result = put(files, path, value, accept)
+                        done.append(path)
+                        if step == 'between':
+                            raise hs.Killed()
+                        return result
+                    with mock.patch.object(hs.DnsTokenFiles, '_put', once), self.assertRaises(hs.Killed):
+                        self.dns(killer(step)).rotate('dns')
+                    self.assertTrue(self.api.accepts(self.caddy.token))
+                    for value in self.files.values():
+                        self.assertTrue(self.api.accepts(value))
+                    if restarted:
+                        self.caddy.token = self.caddy.seen()
+                    self.dns().recover('dns')
+                    self.settled()
+
+    def test_a_kill_while_undoing_is_settled(self):
+        for step in ('restored', 'new-deleted'):
+            with self.subTest(step=step):
+                self.fresh()
+                self.caddy.fail_reload = 1
+                with self.assertRaises(hs.Killed):
+                    self.dns(killer(step)).rotate('dns')
+                self.assertTrue(self.api.accepts(self.caddy.token))
+                self.dns().recover('dns')
+                self.assertEqual(self.caddy.token, self.first)
+                self.settled()
+
+    def test_a_half_written_file_gets_the_old_token_back(self):
+        for keep in (0, 9, 30):
+            self.fresh()
+            with self.assertRaises(hs.Killed):
+                self.dns(killer('written')).rotate('dns')
+            with open(self.files.paths[0], 'r+') as handle:
+                handle.truncate(keep)
+            self.dns().recover('dns')
+            self.assertEqual(self.caddy.token, self.first)
+            self.settled()
+
+    def test_an_outside_change_stops_and_is_kept(self):
+        outside = 'cfut_OUTSIDECANARY' + 'o' * 32
+        for path in self.files.paths:
+            open(path, 'w').write(outside + '\n')
+        with self.assertRaises(hs.ExternalChange):
+            self.dns().rotate('dns')
+        self.assertEqual(set(self.files.values()), {outside})
+        self.assertEqual(len(self.api.tokens), 1)
+        self.dns().rotate('dns', take_over=True)
+        self.settled()
+        # Changed while a rotation was interrupted: left alone, and the unused new token is removed.
+        with self.assertRaises(hs.Killed):
+            self.dns(killer('writing')).rotate('dns')
+        for path in self.files.paths:
+            open(path, 'w').write(outside + '\n')
+        self.assertIn('outside', self.dns().recover('dns'))
+        self.assertEqual(set(self.files.values()), {outside})
+        self.assertEqual(len(self.api.tokens), 1)
+
+    def test_a_first_rotation_needs_take_over_and_a_proxy_in_step(self):
+        self.fresh(managed=False)
+        with self.assertRaises(hs.Refusal):
+            self.dns().rotate('dns', create=True)
+        self.caddy.up = False
+        with self.assertRaises(hs.Refusal):
+            self.dns().rotate('dns', take_over=True, create=True)
+        self.caddy.up = True
+        # A file replaced by rename: the running container still sees the old inode.
+        path = self.files.paths[-1]
+        open(path + '.new', 'w').write(self.api.HAND)
+        os.chmod(path + '.new', 0o600)
+        os.rename(path + '.new', path)
+        with self.assertRaises(hs.Refusal):
+            self.dns().rotate('dns', take_over=True, create=True)
+        self.assertEqual(len(self.api.tokens), 1)
+
+    def test_unsafe_token_files_are_refused(self):
+        for path, mount in (('/etc/passwd', ''), (f'{hs.TLS_TOKEN_DIR}/../x', ''), (f'{hs.TLS_TOKEN_DIR}/a', '/etc/passwd'),
+                            (f'{hs.TLS_TOKEN_DIR}/a/b', ''), ('', '')):
+            with self.assertRaises(hs.Refusal):
+                hs.DnsTokenFiles(path, mount)
+        path = self.files.paths[0]
+        os.link(path, path + '.link')
+        with self.assertRaises(hs.Refusal):
+            self.files.values()
+        os.rename(path + '.link', path + '.real')
+        os.unlink(path)
+        os.symlink(path + '.real', path)
+        with self.assertRaises(hs.Refusal):
+            self.files.values()
+        os.unlink(path)
+        os.rename(path + '.real', path)
+        os.chmod(path, GROUP_WRITABLE_FILE)
+        with self.assertRaises(hs.Refusal):
+            self.files.values()
+
+    def test_the_timer_rotates_when_due_and_health_reports(self):
+        store = self.tree.store()
+        entry = store.get('secret', 'cloudflare-dns')
+        now = time.time()
+        hour = time.gmtime(now).tm_hour
+        entry.update(rotated=int(now) - 91 * 86400, hour=hour)
+        store.put('secret', 'cloudflare-dns', entry)
+        with captured() as (out, err):
+            self.assertEqual(hs.rotate_due(self.base), hs.OK)
+        self.assertIn('DNS token: key rotated', out.getvalue())
+        self.settled()
+        with captured():
+            hs.rotate_due(self.base)
+        self.assertEqual(len([r for r in self.api.requests if r[0] == 'POST' and r[1].endswith('/tokens')]), 1)
+        self.assertIn(('warn', 'cloudflare-management: no replace-by date is recorded'), self.base().health())
+        entry = store.get('secret', 'cloudflare-dns')
+        entry.update(rotated=int(now) - 100 * 86400, attempted=int(now))
+        store.put('secret', 'cloudflare-dns', entry)
+        self.assertIn(('fail', 'cloudflare-dns: rotation is overdue'), self.base().health())
+
+    def test_commands_show_no_value_and_never_mix_providers(self):
+        def run(argv, value=None):
+            stdin = mock.Mock(isatty=lambda: False, buffer=io.BytesIO((value or '').encode()))
+            with captured() as (out, err):
+                code = hs.main(argv, self.base, stdin)
+            text = out.getvalue() + err.getvalue()
+            for token in ('CANARY', self.api.ZONE, self.api.ACCOUNT):
+                self.assertNotIn(token, text)
+            return code, text
+        self.assertEqual(run(['set-management', 'cloudflare'], self.api.MANAGEMENT)[0], hs.OK)
+        self.assertEqual(self.tree.store().get('reminder', 'cloudflare-management')['date'], '2027-06-01')
+        for wrong in (MANAGEMENT, 'cfut_' + 'x' * 48, 'github_pat_' + 'x' * 34):
+            self.api.requests.clear()
+            self.assertEqual(run(['set-management', 'cloudflare'], wrong)[0], hs.REFUSED)
+            self.assertEqual(self.api.requests, [])
+        self.assertEqual(run(['cloudflare-target', 'f' * 32, self.api.ZONE])[0], hs.REFUSED)      # another account
+        self.assertEqual(run(['cloudflare-target', self.api.ACCOUNT, '*'])[0], hs.REFUSED)
+        self.assertEqual(run(['cloudflare-target', self.api.ACCOUNT, self.api.ZONE])[0], hs.OK)
+        self.assertEqual(run(['policy-dns', '--interval-days', '30'])[0], hs.OK)
+        self.assertEqual(run(['rotate-dns'])[0], hs.OK)
+        self.settled()
+        code, text = run(['list', '--json'])
+        kinds = {row['name']: row['kind'] for row in json.loads(text)['secrets']}
+        # The admin agent shows only kinds it knows, and "management" means OpenRouter's key there.
+        self.assertEqual(kinds, {'cloudflare-management': 'cloudflare-management', 'cloudflare-dns': 'cloudflare-dns'})
+        with self.assertRaises(hs.Killed):
+            self.dns(killer('written')).rotate('dns')
+        self.assertIn('finished', run(['recover'])[1])
+        self.settled()
+        self.assertNotIn(b'CANARY', self.tree.tree_text())
+        self.assertEqual(self.tree.provider.expiry_calls, [])
+        self.assertEqual(hs.Manager(self.tree.store(), self.tree.provider, self.caddy).refresh_expiry(), 'expiry looked up')
+        self.assertEqual(self.tree.provider.expiry_calls, [])
+
+    def test_host_commands_carry_no_value_and_hide_caddys_output(self):
+        host, seen = hs.Host(), []
+
+        def run(argv, **_):
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 1, b'true\n', b"API token 'cfat_LEAKCANARY' appears invalid")
+        with mock.patch.object(host, 'run', run), captured() as (out, err):
+            self.assertFalse(host.proxy_reload())
+            self.assertIsNone(host.proxy_digest())
+            with self.assertRaises(hs.Failed):
+                host.proxy_running()
+        self.assertNotIn('LEAK', out.getvalue() + err.getvalue() + str(seen))
+
+    def test_settings_come_from_the_stack_env_file(self):
+        path = os.path.join(self.tree.base, 'stack.env')
+        name = os.path.basename(self.files.paths[0])
+        good = {'TLS_ENABLED': 'yes', 'TLS_VALIDATION': 'dns', 'ACME_DNS_PROVIDER': 'cloudflare', 'TLS_DOMAIN': 'ai.example.com',
+                'HAVEN_TLS_TOKEN_FILE': self.files.paths[0], 'HAVEN_TLS_TOKEN_MOUNT': self.files.paths[1]}
+        host = hs.Host()
+        for change, fine in (({}, True), ({'HAVEN_TLS_TOKEN_MOUNT': ''}, True), ({'TLS_ENABLED': 'no'}, False),
+                             ({'TLS_VALIDATION': 'http'}, False), ({'ACME_DNS_PROVIDER': 'rfc2136'}, False),
+                             ({'HAVEN_TLS_TOKEN_FILE': f'/tmp/{name}'}, False)):
+            with open(path, 'w') as handle:
+                handle.write(''.join(f'{k}={v}\n' for k, v in {**good, **change}.items()))
+            os.chmod(path, 0o600)
+            with self.subTest(change=change), mock.patch.object(host, 'stack_env', lambda: hs.StackEnv(path)):
+                if fine:
+                    self.assertEqual(host.dns()[1], 'ai.example.com')
+                else:
+                    with self.assertRaises(hs.Refusal):
+                        host.dns()
 
 
 class _Response(io.BytesIO):
