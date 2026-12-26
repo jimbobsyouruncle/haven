@@ -66,7 +66,7 @@ def main(step):
     elif step == 'idle':
         return 0 if manager.state(PERSONA)[0] == 0 else 1
     elif step == 'connection':
-        print(entry['connection']['id'])
+        print(manager.state(PERSONA)[1]['id'])     # from Canvas, not from the record that holds the key
     elif step == 'digest':
         print(hashlib.sha256(entry['value'].encode()).hexdigest())
     elif step == 'active-copy':
