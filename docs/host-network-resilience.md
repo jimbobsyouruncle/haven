@@ -8,7 +8,7 @@ change host network settings.
 
 Tracked by #306. Canvas recovery after the same incident is #305, fixed by
 PR #307; see
-[Canvas recovery after a supervisor failure](../openhands/README.md#public-deployment-acceptance).
+Canvas then ran standalone; it is now a persona app and that supervisor is retired (#566).
 
 ## Incident 2026-11-27 (host `jarvis`)
 
@@ -198,7 +198,7 @@ Ethernet, for anything that may interrupt the link.
    journal findings first, if you can reach the console.
 6. **After recovery**, run `sudo /opt/haven/doctor.sh`. If Canvas is not
    healthy, follow
-   [Canvas recovery](../openhands/README.md#public-deployment-acceptance)
+   [persona guide](../persona-apps/GUIDE.md#agent-canvas-first-use)
    rather than starting its container directly.
 
 ## Verify native reconnection (controlled, optional)

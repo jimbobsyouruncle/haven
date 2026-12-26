@@ -36,7 +36,7 @@ if [[ "$persona" == --declaration ]]; then
   printf -v declaration_input 'PERSONA_ID=%s\nPERSONA_APPS=%s' "$persona" "$apps"
   if [[ -n "$internet" ]]; then declaration_input+=$'\n'"PERSONA_INTERNET=$internet"; fi
   if [[ -n "$capabilities" ]]; then declaration_input+=$'\n'"PERSONA_CAPABILITIES=$capabilities"; fi
-  [[ "$persona" != canvas ]] || die "Use the existing setup path for Canvas."
+  [[ "$persona" != canvas ]] || die "The persona name canvas is reserved."
 fi
 persona_valid_name "$persona" || die "Use a non-reserved lowercase persona name."
 app_dirs=()

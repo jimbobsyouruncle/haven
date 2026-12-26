@@ -275,7 +275,6 @@ def internet_note(apps, hidden=False):
 # Shared Haven services, each on its existing route.
 SHARED = (
     ("Open WebUI", "", "/", "Chat with the local and RunPod models."),
-    ("Canvas", "canvas.", "/", "Shared Canvas, when it is enabled."),
 )
 # The console's own Status page, shown on the Hub beside the shared services (#477).
 STATUS_TILE = ("Status", "/status", "Health and diagnostics.")

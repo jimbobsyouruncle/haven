@@ -9,10 +9,10 @@ from pathlib import Path
 import sys
 import subprocess
 
-# Share the rule reader, atomic installer primitives and uplink selection with
-# the existing Canvas firewall, which is also an executable entry point.
+# Share the rule reader and uplink selection with canvas-retire.py. Loaded by
+# path: this file is run directly and imported by path in tests.
 spec = importlib.util.spec_from_file_location(
-    "canvas_firewall", Path(__file__).with_name("canvas-firewall.py")
+    "bridge_firewall", Path(__file__).with_name("bridge_firewall.py")
 )
 firewall = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(firewall)

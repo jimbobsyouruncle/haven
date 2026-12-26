@@ -1453,8 +1453,7 @@ fi
 
 local canvas_state=absent canvas_ids=none canvas_owner canvas_key canvas_path
 local canvas_root="$HAVEN_DATA_DIR/canvas_data"
-if [[ "$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_ENABLED)" == on ||
-      -e "$canvas_root" || -L "$canvas_root" ]]; then
+if [[ -e "$canvas_root" || -L "$canvas_root" ]]; then
   canvas_state=incomplete
   canvas_ids="$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_UID):$(_haven_file_get "$HAVEN_STACK_ENV_FILE" CANVAS_GID)"
   if [[ -e "$canvas_root/settings-key.recovered" || -L "$canvas_root/settings-key.recovered" ]]; then

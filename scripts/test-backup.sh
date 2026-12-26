@@ -1773,33 +1773,24 @@ if [[ ${1:-} == --canvas-root ]]; then
     "$root_data/canvas_data/persona" "$root_data/canvas_data/projects"
   sudo -n install -m 0600 -o 24567 -g 24567 "$CANVAS_CAPTURE/files/canvas_data/projects/worktree.txt" \
     "$root_data/canvas_data/projects/prior.txt"
-  cat > "$STUB/id" <<'EOF'
-#!/usr/bin/env bash
-if [[ ${2:-} == haven-canvas ]]; then echo 24567; else exec /usr/bin/id "$@"; fi
-EOF
-  cat > "$STUB/getent" <<'EOF'
-#!/usr/bin/env bash
-if [[ ${2:-} == 24567 ]]; then echo haven-canvas:x:24567; else exec /usr/bin/getent "$@"; fi
-EOF
-  chmod +x "$STUB/id" "$STUB/getent"
-  cat > "$root_app/backup/backup-containers.sh" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' "$1" >> "$CANVAS_RESTORE_CONTROL_LOG"
-[[ "$1" == canvas-restore-hold || "$1" == canvas-restore-release ]]
-EOF
-  sed -n '/^restore_canvas() (/,/^)/p' "$REPO_SRC/backup/restore.sh" > "$root_app/function.sh"
+  mkdir -p "$root_app/bin"
+  # shellcheck disable=SC2016 # Expanded by the stub, not here.
+  printf '#!/usr/bin/env bash\nprintf %%s "${CANVAS_WRITERS:-}"\n' > "$root_app/bin/docker"
+  chmod +x "$root_app/bin/docker"
+  sed -n '/^canvas_restore_ids() {/,/^)/p' "$REPO_SRC/backup/restore.sh" > "$root_app/function.sh"
   root_rc=0
-  # shellcheck disable=SC2024 # Keep fixture logs owned by the test account.
-  sudo -n env PATH="$STUB:$PATH" CANVAS_FIXTURE_ROOT="$CANVAS_FIXTURE_ROOT" \
-    HAVEN_DATA_DIR="$root_data" HAVEN_LIB_DIR="$root_app/scripts/lib" STAGED_ROOT="$CANVAS_CAPTURE" \
-    CANVAS_RESTORE_CONTROL_LOG="$root_app/control.log" CANVAS_IDS=24567:24567 \
-    bash -c 'set -Eeuo pipefail
-      die() { echo "$*" >&2; exit 1; }
-      warn() { echo "$*" >&2; }
-      log() { :; }; ok() { :; }; event() { :; }
-      source "$1/scripts/lib/canvas.sh"
-      source "$2/function.sh"
-      restore_canvas' _ "$REPO_SRC" "$root_app" > "$TMPROOT/canvas-root.out" 2>&1 || root_rc=$?
+  canvas_restore() { # DATA_DIR RUNNING_CONTAINER
+    sudo -n env PATH="$root_app/bin:$PATH" HAVEN_DATA_DIR="$1" STAGED_ROOT="$CANVAS_CAPTURE" \
+      CANVAS_IDS=24567:24567 CANVAS_WRITERS="$2" \
+      bash -c 'set -Eeuo pipefail
+        die() { echo "$*" >&2; exit 1; }
+        warn() { echo "$*" >&2; }
+        log() { :; }; ok() { :; }; event() { :; }
+        _haven_file_get() { :; }
+        source "$1/function.sh"
+        restore_canvas' _ "$root_app"
+  }
+  canvas_restore "$root_data" "" > "$TMPROOT/canvas-root.out" 2>&1 || root_rc=$?
   check "Canvas live-restore logic succeeds in the isolated fixture" 0 "$root_rc"
   if (( root_rc != 0 )); then cat "$TMPROOT/canvas-root.out"; fi
   assert "Canvas restore applies the destination persona UID/GID" test \
@@ -1812,8 +1803,17 @@ EOF
     "$(sudo -n find "$root_data" -path '*/previous/projects/prior.txt' -print -quit)"
   assert "Canvas recovered key is root-owned and private" test \
     "$(sudo -n stat -c '%u:%a' "$root_data/canvas_data/settings-key.recovered")" = 0:600
-  assert "Canvas restore leaves the supervisor stopped" grep -Fxq canvas-restore-hold "$root_app/control.log"
-  assert "Canvas restore releases its hold" grep -Fxq canvas-restore-release "$root_app/control.log"
+  writer_rc=0
+  canvas_restore "$root_data" haven-canvas >/dev/null 2>&1 || writer_rc=$?
+  check "Canvas restore refuses while a Canvas container runs" 1 "$writer_rc"
+  fresh="$TMPROOT/canvas-restore-fresh"
+  mkdir -p "$fresh"
+  fresh_rc=0
+  canvas_restore "$fresh" "" >/dev/null 2>&1 || fresh_rc=$?
+  check "Canvas data restores onto a host that never ran Canvas" 0 "$fresh_rc"
+  assert "the fresh Canvas tree has a private root-owned parent" test \
+    "$(sudo -n stat -c '%u:%a' "$fresh/canvas_data")" = 0:700
+  sudo -n rm -rf -- "$fresh"
   sudo -n rm -rf -- "$root_data"
 fi
 

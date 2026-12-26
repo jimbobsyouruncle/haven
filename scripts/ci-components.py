@@ -27,7 +27,7 @@ SMOKE_PERSONA_INPUTS = re.compile(r"""
     persona-apps/(?!canvas/).+
   | scripts/test-persona-hermes\.sh
   | scripts/(?:provision-persona|persona-hermes)\.sh
-  | scripts/(?:persona-app-check|persona-firewall|persona-keys)\.py
+  | scripts/(?:bridge_firewall|persona-app-check|persona-firewall|persona-keys)\.py
   | scripts/lib/(?:haven-env|userns-base|persona-reservations)\.sh
 """, re.X)
 SMOKE_IMPORT_INPUTS = re.compile(
@@ -43,16 +43,16 @@ SMOKE_FREE = re.compile(r"""
   | \.github/dependabot\.yml
   | \.github/workflows/(?:agent-context|deploy|pr-update-train|validate|[a-z-]+-arm64)\.yml
   | scripts/test-.+
-  | scripts/(?:bootstrap|canvas-runtime|sandbox-firewall|uninstall|userns-init)\.sh
+  | scripts/(?:bootstrap|sandbox-firewall|uninstall|userns-init)\.sh
   | scripts/persona-(?:reconcile|unlock-boot)\.sh
   | scripts/(?:deploy|prune|tls)-[a-z-]+\.(?:sh|py)
-  | scripts/lib/(?:admin-network|canvas|git-reason|installer-env-render
+  | scripts/lib/(?:admin-network|git-reason|installer-env-render
       |secret-guard-integrity|tls|userns-setup)\.sh
 """, re.X)
 
 PERSONA = re.compile(r"""
     persona-apps/.+
-  | scripts/(?:test-)?(?:provision-persona|setup-persona)\.sh
+  | scripts/(?:test-)?provision-persona\.sh
   | scripts/(?:test-)?persona-(?:archive|delete|encrypt|hermes|restore|routes)\.sh
   | scripts/(?:test-)?persona-app-check\.py
   | scripts/test-persona-(?:boot-units|boot-unlock|encryption|launcher)\.sh

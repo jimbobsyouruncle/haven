@@ -13,8 +13,8 @@
 # switch: stop everything, give the data its mapped owners and turn the remap on.
 # rollback is the exact inverse, works after a switch that stopped at any step,
 # and can be repeated. The other daemon does not know the networks of the first,
-# so their bridges and firewall rules stay behind and Canvas refuses to start
-# on them; only a reboot clears them. finish then runs the same
+# so their bridges and firewall rules stay behind; only a reboot clears
+# them. finish then runs the same
 # render/start/verify step as a deploy. The remapped daemon has its own empty
 # image store, so images are pulled and built again; the old store is kept,
 # untouched, for rollback.
@@ -169,11 +169,7 @@ run_check() {
 stop_units() {
   local unit
   systemctl stop "${timers[@]}"
-  # The deploy step starts these again. Docker pulls Canvas in on every start,
-  # so it is disabled until then too.
-  if systemctl cat haven-canvas.service >/dev/null 2>&1; then
-    systemctl disable --now haven-canvas.service
-  fi
+  # The deploy step starts these again.
   for unit in haven-admin-agent.service haven-persona-start.service; do
     if systemctl cat "$unit" >/dev/null 2>&1; then systemctl stop "$unit"; fi
   done

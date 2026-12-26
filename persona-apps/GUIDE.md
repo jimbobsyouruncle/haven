@@ -60,7 +60,7 @@ records this trust model and the accepted risk.
    state, backup coverage and **Last apply** result. Select the last apply
    result to open that job. Jobs are forgotten when the host admin agent
    restarts.
-5. **Shared Haven services** links Open WebUI, Canvas, Status and the
+5. **Shared Haven services** links Open WebUI, Status and the
    hub.
 
 ### Create a persona

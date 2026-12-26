@@ -48,8 +48,6 @@ trap 'printf "Smoke failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
 image="$(sed -n 's/^    image: \(ghcr.io\/openhands\/agent-canvas@sha256:[0-9a-f]\{64\}\)$/\1/p' "$apps/canvas/compose.yml")"
 [[ -n "$image" ]]
-# The standalone service and this app must stay on the same pinned digest.
-grep -qF -- "$image" "$repo/docker-compose.yml.tmpl"
 docker pull -q "$image" >/dev/null
 printf 'Image entrypoint=%s cmd=%s user=%s\n' \
   "$(docker image inspect -f '{{json .Config.Entrypoint}}' "$image")" \

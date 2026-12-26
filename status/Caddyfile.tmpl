@@ -316,15 +316,6 @@ https://{$TLS_DOMAIN} {
 	}
 }
 
-#@canvas
-%CANVAS_INGRESS_SNIPPET%
-https://canvas.{$TLS_DOMAIN} {
-	import trusted_only
-	import secure_headers
-	import hsts
-	import tls_dns
-	import canvas_ingress auth:8080 canvas:8000 canvas
-}
 #@on
 https://status.{$TLS_DOMAIN} {
 	import hsts

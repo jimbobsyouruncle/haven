@@ -797,7 +797,7 @@ def build_diagnostic() -> str:
     add("")
     add("ABOUT THIS FILE")
     add("---------------")
-    add("Diagnostics for a self-hosted AI stack: Open WebUI, Agent Canvas,")
+    add("Diagnostics for a self-hosted AI stack: Open WebUI, personas")
     add("and Ollama in Docker on a Raspberry Pi, with cloud inference fallback.")
     add("")
     add("This bundle contains NO credentials. Log lines are additionally passed")
