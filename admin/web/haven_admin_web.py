@@ -2385,7 +2385,7 @@ def render_other_section(result, csrf):
 SECTIONS = (
     {"id": "hermes", "title": "Model keys (Hermes)", "owns": _hermes_owns, "always": True, "render": render_hermes_section,
      "help": "The OpenRouter keys behind each persona's Hermes.",
-     "used": "Each persona's Hermes env file (OPENROUTER_API_KEY).",
+     "used": "Each persona's Hermes env file (OPENROUTER_API_KEY), and any named profile's that sets its own.",
      "rotation": "Rotating a persona key makes a new one, tests it, and restarts only that persona's Hermes."},
     {"id": "runpod", "title": "Pasted keys (RunPod)", "owns": _runpod_owns, "always": True, "render": render_runpod_section,
      "help": "A key you make at the provider and paste here. Haven tests and installs it.",
