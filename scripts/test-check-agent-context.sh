@@ -120,6 +120,7 @@ printf 'class NestedTests:\n    def nested_py_helper(self):\n        pass\n\ndef
 printf '#!/usr/bin/env bash\nattest_helper() {\n  true\n}\n' > "$TMP_REPO/lib/attest-tool.sh"
 printf 'def support_helper():\n    pass\n' > "$TMP_REPO/sub/test_support/util.py"
 printf 'def contest_helper():\n    pass\n' > "$TMP_REPO/lib/contest.py"
+printf 'def only_a_helper():\n    pass\n' > "$TMP_REPO/sub/test_bare.py"
 
 git -C "$TMP_REPO" init -q
 git -C "$TMP_REPO" config user.name "fixture"
@@ -236,6 +237,13 @@ if ! grep -Fxq '## sub/test-nested.sh' "$TMP_REPO/CODE_INDEX.md" ||
    ! grep -Fq -- 'def support_helper(' "$TMP_REPO/CODE_INDEX.md" ||
    ! grep -Fq -- 'def contest_helper(' "$TMP_REPO/CODE_INDEX.md"; then
   echo "FAIL: nested test files must drop helpers; production lookalikes stay indexed"
+  exit 1
+fi
+
+# A Python test file with no class leaves no bare heading; REPO_MAP keeps it.
+if grep -Fxq '## sub/test_bare.py' "$TMP_REPO/CODE_INDEX.md" ||
+   ! grep -Fq -- 'test_bare.py' "$TMP_REPO/REPO_MAP.md"; then
+  echo "FAIL: a bare Python test heading must be dropped from CODE_INDEX.md only"
   exit 1
 fi
 

@@ -477,6 +477,52 @@ jobs:
         # default, and that the import leaves exactly one live copy.
         run: sudo --preserve-env=GITHUB_ACTIONS bash scripts/test-persona-import-hermes-image.sh hermes-nonroot-smoke
 
+      # #630: the optional Matrix layer (off by default, and nothing enables it
+      # yet). Reuses the layers of the build above; the dependency guard, extras
+      # and managed-guard build checks run again with the layer in place.
+      - name: Check the optional Matrix library layer on ARM64
+        run: |
+          set -euo pipefail
+          PY=/opt/hermes-agent/.hermes/venv/bin/python
+          ADDED="aiohttp-socks aiosqlite asyncpg base58 mautrix pycryptodome python-olm python-socks unpaddedbase64"
+
+          # The default image carries none of the added packages.
+          docker run --rm --network none hermes-nonroot-smoke "$PY" -I -B -c '
+          import importlib.metadata as md, sys
+          have = {d.metadata["Name"].lower().replace("_", "-") for d in md.distributions()}
+          found = sorted(have & set(sys.argv[1].split()))
+          sys.exit(f"default image has Matrix packages: {found}" if found else 0)
+          ' "$ADDED"
+          echo "The default image has none of the Matrix packages."
+
+          SECONDS=0
+          docker build \
+            --build-arg HAVEN_UID=10001 \
+            --build-arg HAVEN_GID=10001 \
+            --build-arg HAVEN_MATRIX=on \
+            -t hermes-matrix-smoke hermes
+          echo "Matrix layer build added ${SECONDS}s."
+          for image in hermes-nonroot-smoke hermes-matrix-smoke; do
+            echo "${image}: $(docker image inspect -f '{{.Size}}' "$image") bytes"
+          done
+
+          # As the persona's non-root user with no network.
+          docker run --rm --network none --user 10001:10001 --cap-drop ALL \
+            --security-opt no-new-privileges -w /opt/hermes-agent \
+            hermes-matrix-smoke "$PY" -B -c '
+          import importlib.metadata as md, os, platform, sys
+          print("uid", os.getuid(), platform.machine(), sys.version.split()[0])
+          import olm
+          print("olm Account keys:", sorted(olm.Account().identity_keys))
+          from mautrix.crypto import OlmMachine
+          print("imported", OlmMachine.__module__, OlmMachine.__name__)
+          from plugins.platforms.matrix.adapter import _check_e2ee_deps
+          assert _check_e2ee_deps(), "_check_e2ee_deps() is False"
+          print("adapter _check_e2ee_deps(): True")
+          for name in sys.argv[1].split():
+              print(name, md.version(name))
+          ' "$ADDED"
+
       - name: Show what Hermes writes at first start (paths only)
         # Always runs, so a pull request shows what Hermes writes and where
         # tools install. `docker diff` output is a change type plus a path.

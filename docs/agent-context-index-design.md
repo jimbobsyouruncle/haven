@@ -441,7 +441,8 @@ bytes, test-file helper names were the cheapest content to drop. The rule is:
 * **Test files** are paths whose basename is `test-*.sh`, `test-*.py` or
   `test_*.py`, at any depth. They keep their `## path` heading. Python test
   files also keep class names. All function, method and case names under them
-  are omitted.
+  are omitted. A Python test file left with no class also loses its heading
+  (#630); `REPO_MAP.md` still lists it.
 * **Production files are never normalized this way.** That includes files that
   only resemble tests (`attest-tool.sh`, `contest.py`, `test_support/util.py`)
   and production functions named `test_*`. The existing image-pin and

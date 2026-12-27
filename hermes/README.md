@@ -15,6 +15,7 @@ The single shared `hermes-agent` service is retired
 | `patches/0001-kanban-prompt-body-chars.patch` | The one local patch the build applies to the pinned Hermes checkout |
 | `patches/webui/0001-haven-agent-guard.patch` | The local patch the build applies to the pinned WebUI checkout: every WebUI-built agent registers the declared `pre_tool_call` hooks for its profile (and refuses to start if one is not registered) and is capped to the effective `platform_toolsets.cli` (#401). It adds the image's capability servers the profile allows, because the WebUI does not read the managed layer for its tool list (#602) |
 | `test_webui_agent_guard.py` | Offline fixtures for that patch, read from the patch itself |
+| `matrix/`, `test_matrix_lock.py` | Hashed lock files, their build check and offline fixtures for the [optional Matrix libraries](#optional-matrix-libraries-off) (#630) |
 | `capabilities/` | Reviewed local MCP servers a Hermes image can carry, none by default (#602, [capabilities/README.md](capabilities/README.md)) |
 | `patches/0002-haven-managed-scope-dir.patch` | Fixes the Hermes managed configuration directory at `/etc/hermes`; no environment variable selects or disables it (#365). Applied to every copy of the Hermes source in the image |
 | `agent-hooks/secret-guard.py` | The `pre_tool_call` secret guard. The image installs it root-owned `0555` at `/opt/haven/agent-hooks/secret-guard.py` (#365) |
@@ -41,6 +42,15 @@ masked prompt and is never baked into the image or any tracked file. With no tok
 closed ("GitHub acceptance evidence unavailable"), which is the intended behaviour. Key names
 only are documented here; see [`../SECURITY.md`](../SECURITY.md#github-credential-separation) and
 [`../docs/TROUBLESHOOTING.md`](../docs/TROUBLESHOOTING.md).
+
+## Optional Matrix libraries (off)
+
+`HAVEN_MATRIX=on` at build time adds the libraries for the Matrix adapter, `libolm` included
+([ADR-0015](../docs/haven/adr/0015-matrix-chat.md)). The default is empty and any other value fails the build.
+**No Haven path passes this argument, and none may until the adapter patch of #630 lands:** the pinned adapter can
+still send unencrypted messages. The nine packages install from the hashed files in `matrix/`, copied from Hermes'
+`uv.lock` and checked against it during the build; a Hermes pin bump updates them. `python-olm` is compiled during
+that build, and nothing is downloaded at start.
 
 ---
 
