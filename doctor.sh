@@ -1154,11 +1154,15 @@ doctor_secrets() {
     case "$level" in
       pass) pass "$text" ;;
       warn) warn "$text" "See the Secrets page in the admin console." ;;
-      fail) fail "$text" "Open the Secrets page. For a failed rotation see journalctl -u haven-secrets.service." ;;
+      fail) fail "$text" "Open the Secrets page. For a failed rotation see journalctl -u haven-secrets.service -u haven-r2-rotation.service." ;;
     esac
   done <<<"$out"
   if command -v systemctl >/dev/null 2>&1 && ! systemctl is-active --quiet haven-secrets.timer; then
     warn "haven-secrets.timer is not active, so keys are not rotated on a schedule" "Re-run ./install.sh as root."
+  fi
+  if [[ -e "$store/cloudflare-r2.secret" || -e "$store/cloudflare-r2.pending" ]] &&
+     command -v systemctl >/dev/null 2>&1 && ! systemctl is-active --quiet haven-r2-rotation.timer; then
+    warn "haven-r2-rotation.timer is not active, so the backup token is not rotated" "Re-run ./install.sh as root."
   fi
   return 0
 }

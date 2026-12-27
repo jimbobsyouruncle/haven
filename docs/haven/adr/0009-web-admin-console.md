@@ -348,8 +348,9 @@ CSRF checks apply.
   name, option or path comes from the request. That unit is the capture half of the
   system-mode backup (`backup/system/`): it runs as the unprivileged `haven-backup`
   account with no network and no credentials, and on success systemd starts the upload
-  unit (`OnSuccess=`), the only unit that receives the R2 and repository credentials,
-  through `LoadCredential=`. **The agent never reads, receives or passes a backup
+  unit (`OnSuccess=`), which receives the R2 and repository credentials
+  through `LoadCredential=`. Besides the backup units, only the secret manager's own
+  `rotate-r2` reads and replaces the R2 pair ([ADR-0014](0014-secret-manager.md#r2-backup-token), #573). **The agent never reads, receives or passes a backup
   credential.** It does not start the per-user backup unit: in per-user mode, or when
   either system unit is not installed, it returns `unavailable` and starts nothing.
 - **One run at a time.** Before starting, the agent asks systemd for the load and

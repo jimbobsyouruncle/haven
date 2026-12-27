@@ -187,6 +187,8 @@ Copy the **Access Key ID** and **Secret Access Key** now — the secret is shown
 
 You also need your **account ID**, visible on the R2 Overview page. The endpoint is derived from it: `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`.
 
+Haven can later replace this token by itself every 90 days (system mode): see [ADR-0014](../docs/haven/adr/0014-secret-manager.md#r2-backup-token).
+
 ### 3. Run the installer
 
 ```bash

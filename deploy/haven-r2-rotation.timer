@@ -1,0 +1,15 @@
+# ---------------------------------------------------------------------------
+# FILE: deploy/haven-r2-rotation.timer
+# PURPOSE (plain English):
+#   Runs haven-r2-rotation.service every hour. A run does nothing unless a new
+#   token waits for a backup or the token is due and in its quiet hour (UTC).
+# ---------------------------------------------------------------------------
+[Unit]
+Description=Check the haven R2 backup token every hour
+
+[Timer]
+OnCalendar=*-*-* *:35:00
+Unit=haven-r2-rotation.service
+
+[Install]
+WantedBy=timers.target
