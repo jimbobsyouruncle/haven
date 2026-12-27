@@ -599,8 +599,18 @@
 - hooks
 - hooks_auto_accept
 
+## hermes/matrix/verify_lock.py
+- class Mismatch(Exception)
+- def entries(text)
+- def header(text, key)
+- def verify(install_dir, lock_dir, installed_version)
+- def main(argv)
+
 ## hermes/test_dependency_guard.py
 - class DependencyGuardTest(TestCase)
+
+## hermes/test_matrix_lock.py
+- class MatrixLockTest(TestCase)
 
 ## hermes/test_verify_pinned_extras.py
 - class VerifyPinnedExtrasTest(TestCase)
@@ -713,8 +723,6 @@
   - def pipes()
   - def _status_callback(emitter)
   - async def pipe(body, __event_emitter__, **kwargs)
-
-## openwebui/test_refactor.py
 
 ## persona-apps/canvas/compose.yml
 - canvas
@@ -1670,8 +1678,6 @@
 
 ## scripts/test-ci-parity.sh
 
-## scripts/test-compose-ports.py
-
 ## scripts/test-container-upgrade.sh
 
 ## scripts/test-deploy-forced-command.sh
@@ -1743,8 +1749,6 @@
 
 ## scripts/test-install-tailscale-migration.sh
 
-## scripts/test-persona-app-check.py
-
 ## scripts/test-persona-archive.sh
 
 ## scripts/test-persona-boot-units.sh
@@ -1756,8 +1760,6 @@
 ## scripts/test-persona-encrypt.sh
 
 ## scripts/test-persona-encryption.sh
-
-## scripts/test-persona-firewall.py
 
 ## scripts/test-persona-hermes.sh
 
@@ -1785,8 +1787,6 @@
 
 ## scripts/test-persona-network.sh
 
-## scripts/test-persona-reown.py
-
 ## scripts/test-persona-restore.sh
 
 ## scripts/test-persona-routes.sh
@@ -1801,8 +1801,6 @@
 ## scripts/test-prune-docker-cache.sh
 
 ## scripts/test-read-probe.sh
-
-## scripts/test-rehearsal-helpers.py
 
 ## scripts/test-rehearsal-userns.sh
 
@@ -2002,8 +2000,6 @@
 - def prepare(listen)
 - def main()
 
-## status/test_backup_probe.py
-
 ## status/test_backup_socket.py
 - class BackupSocketTests(TestCase)
 
@@ -2012,8 +2008,6 @@
 
 ## status/test_hub_urls.py
 - class Server()
-
-## status/test_pod_probe.py
 
 ## tests/qualification/ollama.sh
 - cleanup()

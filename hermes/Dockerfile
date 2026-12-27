@@ -442,6 +442,42 @@ RUN if [ -n "${HAVEN_CAPABILITIES}" ]; then \
       /usr/local/bin/python3 -I -B /usr/local/lib/haven/capabilities/catalog.py install "${HAVEN_CAPABILITIES}"; \
     fi
 
+# --- Optional Matrix libraries (ADR-0015, #630) ------------------------------
+# Off unless HAVEN_MATRIX=on, and no Haven path passes it yet: the adapter patch
+# that makes Matrix safe to use is not written. Installed into the payload venv
+# from the hashed lock files in matrix/, which verify_lock.py checks against the
+# pinned Hermes uv.lock. python-olm has no CPython 3.14 wheel: it is compiled with
+# gcc (the bundled interpreter asks for clang) in a throwaway venv, without build
+# isolation, so only the hashed build tools are used. Nothing installs at start.
+ARG HAVEN_MATRIX=""
+COPY matrix /usr/local/lib/haven/matrix
+RUN set -eu; \
+    case "${HAVEN_MATRIX}" in \
+      "") exit 0 ;; \
+      on) ;; \
+      *) echo "HAVEN_MATRIX must be empty or 'on', not '${HAVEN_MATRIX}'" >&2; exit 1 ;; \
+    esac; \
+    lock=/usr/local/lib/haven/matrix; \
+    venv="${HERMES_INSTALL_DIR}/.hermes/venv"; \
+    "$venv/bin/python" -I -B "$lock/verify_lock.py" "${HERMES_INSTALL_DIR}" "$lock"; \
+    uv="$(find "${HERMES_INSTALL_DIR}/tools" -maxdepth 2 -type f -name uv)"; \
+    test -x "$uv"; \
+    export TMPDIR=/tmp/matrix UV_CACHE_DIR=/tmp/matrix/cache UV_NO_CONFIG=1 UV_LINK_MODE=copy CC=gcc CXX=g++; \
+    mkdir -p /tmp/matrix; \
+    olm="$(grep -v '^#' "$lock/python-olm.lock")"; \
+    sdist="/tmp/matrix/${olm%% *}"; sdist="/tmp/matrix/${sdist##*/}"; \
+    curl -fsSL --retry 5 --retry-all-errors -o "$sdist" "${olm%% *}"; \
+    echo "${olm##* }  $sdist" | sha256sum -c -; \
+    "$uv" venv -q -p "$venv/bin/python" /tmp/matrix/build; \
+    "$uv" pip install -p /tmp/matrix/build/bin/python --require-hashes --no-deps --only-binary :all: \
+      -r "$lock/build-requirements.lock"; \
+    "$uv" build --wheel --no-build-isolation -p /tmp/matrix/build/bin/python -o /tmp/matrix/wheels "$sdist"; \
+    "$uv" pip install -p "$venv/bin/python" --require-hashes --no-deps --only-binary :all: --compile-bytecode \
+      -r "$lock/requirements.lock"; \
+    "$uv" pip install -p "$venv/bin/python" --no-deps --offline --compile-bytecode /tmp/matrix/wheels/python_olm-*.whl; \
+    "$uv" pip check -p "$venv/bin/python"; \
+    rm -rf /tmp/matrix
+
 EXPOSE 8501 8642
 
 USER ${HAVEN_UID}:${HAVEN_GID}

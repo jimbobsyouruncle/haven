@@ -1,0 +1,22 @@
+# Optional Matrix libraries for the Hermes image (ADR-0015, #630). Installed only with HAVEN_MATRIX=on.
+# Versions and hashes are copied from uv.lock at the pinned Hermes commit; verify_lock.py checks them at build.
+# hermes-commit: 3d0a61ac94e1181985177fdd975c4efeb478e9b7
+# matrix-extra: mautrix[encryption]==0.21.1 aiosqlite==0.22.1 asyncpg==0.31.0 aiohttp-socks==0.11.0 aiohttp==3.14.3
+aiohttp-socks==0.11.0 \
+    --hash=sha256:9aacce57c931b8fbf8f6d333cf3cafe4c35b971b35430309e167a35a8aab9ec1
+aiosqlite==0.22.1 \
+    --hash=sha256:21c002eb13823fad740196c5a2e9d8e62f6243bd9e7e4a1f87fb5e44ecb4fceb
+asyncpg==0.31.0 \
+    --hash=sha256:98cc158c53f46de7bb677fd20c417e264fc02b36d901cc2a43bd6cb0dc6dbfd2 \
+    --hash=sha256:9322b563e2661a52e3cdbc93eed3be7748b289f792e0011cb2720d278b366ce2
+base58==2.1.1 \
+    --hash=sha256:11a36f4d3ce51dfc1043f3218591ac4eb1ceb172919cebe05b52a5bcc8d245c2
+mautrix==0.21.1 \
+    --hash=sha256:7685b998eae26f6c5b3a0e010e6dd2d838364009dd7d6319dac804988f4b6823
+pycryptodome==3.23.0 \
+    --hash=sha256:67bd81fcbe34f43ad9422ee8fd4843c8e7198dd88dd3d40e6de42ee65fbe1490 \
+    --hash=sha256:c8987bd3307a39bc03df5c8e0e3d8be0c4c3518b7f044b0f4c15d1aa78f52575
+python-socks==2.8.2 \
+    --hash=sha256:7cf785d0631e0659384a773b3c402bc22cccdc23894ba1d65f8524748ace1193
+unpaddedbase64==2.1.0 \
+    --hash=sha256:485eff129c30175d2cd6f0cd8d2310dff51e666f7f36175f738d75dfdbd0b1c6
