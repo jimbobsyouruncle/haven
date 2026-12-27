@@ -64,9 +64,12 @@ Commands (run as root; every mutating one takes the persona apply lock):
                   Set a managed key's rotation interval, quiet hour, monthly limit
                   and automatic-rotation switch within fixed bounds (#571). A new
                   limit applies to the next rotation.
-  reminder-set NAME USE YYYY-MM-DD | reminder-remove NAME
+  reminder-set NAME USE YYYY-MM-DD [--every DAYS] | reminder-remove NAME
                   A tracked key: a name, where it is used and a renew-by date.
                   Never a value; text shaped like a key is refused (#571).
+                  With --every it is a check that comes back.
+  reminder-done NAME
+                  A check is done: ask again after its number of days, from today.
   refresh-expiry [--stale]
                   Ask OpenRouter for each held key's own expiry (GET /key on the one
                   fixed host) and record the date, "never expires" or "lookup failed".
@@ -1970,15 +1973,26 @@ class Manager:
         self.store.put('secret', secret, entry)
         return 'policy set'
 
-    def set_reminder(self, name, use, date):
+    def set_reminder(self, name, use, date, every=None):
         if not REMINDER_NAME.fullmatch(name or ''):
             raise Refusal('Use a lowercase name of up to 32 letters, digits and hyphens.')
         if not REMINDER_USE.fullmatch(use or '') or KEY_SHAPED.search(use) or KEY_SHAPED.search(name):
             raise Refusal('The text is not accepted. A reminder holds a name and a use, never a key.')
         if not REMINDER_DATE.fullmatch(date or '') or not valid_date(date):
             raise Refusal('Use a real date as YYYY-MM-DD.')
-        self.store.put('reminder', name, {'use': use, 'date': date, 'set': int(self.clock()), 'source': 'owner'})
+        # The console sends no interval, so changing a check's date there keeps it repeating.
+        every = every or (self.store.get('reminder', name) or {}).get('every')
+        self.store.put('reminder', name, {'use': use, 'date': date, 'set': int(self.clock()), 'source': 'owner',
+                                          **({'every': every} if every else {})})
         return 'reminder set'
+
+    def reminder_done(self, name):
+        entry = self.store.get('reminder', name) if REMINDER_NAME.fullmatch(name or '') else None
+        if not entry or not entry.get('every'):
+            raise Refusal('No repeating reminder has that name.')
+        entry.update(date=now_iso(self.clock() + entry['every'] * 86400)[:10], set=int(self.clock()))
+        self.store.put('reminder', name, entry)
+        return f'next check on {entry["date"]}'
 
     def remove_reminder(self, name):
         if not REMINDER_NAME.fullmatch(name or ''):
@@ -2029,6 +2043,7 @@ class Manager:
         for name in self.store.names('reminder'):
             data = self.store.get('reminder', name)
             reminders.append({'name': name, 'use': data.get('use'), 'date': data.get('date'), 'set': data.get('set'),
+                              'every': data.get('every'),
                               'source': 'provider' if data.get('source') == 'provider' else 'owner',
                               'refreshed': data.get('refreshed', data.get('set'))})
         return {'secrets': rows, 'reminders': reminders}
@@ -2176,7 +2191,13 @@ class Manager:
             if name not in reminders:
                 found.append(('warn', f'{name}: no replace-by date is recorded'))
         for name, reminder in sorted(reminders.items()):
-            date_row(name, reminder['date'], 'the key')
+            if not reminder['every']:
+                date_row(name, reminder['date'], 'the key')
+            elif (datetime.date.fromisoformat(reminder['date']) - today).days <= 7:
+                found.append(('warn', f'{name}: due {reminder["date"]}: {reminder["use"]}. Afterwards run reminder-done {name}'))
+        known = {row['name'] for row in data['secrets']}
+        found += [('warn', f'{name}: a first rotation is waiting to finish')
+                  for name in self.store.names('pending') if name not in known]
         if not found and data['secrets']:
             found.append(('pass', 'No key needs renewal and no rotation has failed'))
         return found
@@ -2514,6 +2535,7 @@ class R2Manager(Manager):
 
     app = 'r2'
     limit = None
+    FAILED = 'backup-token-rotation'
 
     @classmethod
     def of(cls, manager, file=None):
@@ -2575,6 +2597,7 @@ class R2Manager(Manager):
         held = (self.store.get('secret', R2_SECRET) or {}).get('ident')
         if held not in (pending['new']['ident'], pending['old']['ident']):
             self.try_delete(self.management(), held)      # r2.env was changed outside, so Haven's own token is unused
+        self.store.delete('reminder', self.FAILED)
         super().commit(persona, pending)
 
     @staticmethod
@@ -2616,6 +2639,9 @@ class R2Manager(Manager):
                 return 'finished: a complete backup used the new key and the old one was deleted'
             if upload[2]:
                 self.undo(persona, pending, restore=True)
+                if not self.store.get('secret', R2_SECRET):      # nothing else records a failed first rotation
+                    self.set_reminder(self.FAILED, 'The first R2 token rotation failed, start it again',
+                                      now_iso(self.clock())[:10], every=MIN_INTERVAL)
                 self.record_result(persona, 'failed: the backup did not finish')
                 return 'undone: the backup failed, so the old key was put back'
         return None      # no upload yet, or an incomplete one: both tokens stay valid
@@ -2767,7 +2793,7 @@ def parse(argv):
                 options['preset'] = rest[i]
             else:
                 options['repos'].append(rest[i])
-        elif arg in ('--fd', '--limit', '--interval-days', '--hour', '--auto'):
+        elif arg in ('--fd', '--limit', '--interval-days', '--hour', '--auto', '--every'):
             i += 1
             if i >= len(rest):
                 raise Refusal('A flag is missing its value.')
@@ -2779,6 +2805,10 @@ def parse(argv):
                 if not re.fullmatch(r'[0-9]{1,3}', rest[i]):
                     raise Refusal(f'{arg} needs a whole number.')
                 options['policy']['interval_days' if arg == '--interval-days' else 'hour'] = int(rest[i])
+            elif arg == '--every':
+                if not re.fullmatch(r'[0-9]{1,3}', rest[i]) or not MIN_INTERVAL <= int(rest[i]) <= MAX_INTERVAL:
+                    raise Refusal(f'--every must be from {MIN_INTERVAL} to {MAX_INTERVAL} days.')
+                options['every'] = int(rest[i])
             elif arg == '--fd':
                 if not re.fullmatch(r'[3-9]|[1-9][0-9]{1,3}', rest[i]):
                     raise Refusal('--fd needs a descriptor number.')
@@ -2794,7 +2824,7 @@ def parse(argv):
             positional.append(arg)
         i += 1
     shapes = {'set-management': 1, 'renew-management': 1, 'create': 1, 'rotate': 1, 'disable': 1, 'enable': 1, 'delete': 1,
-              'recover': (0, 1), 'list': 0, 'refresh-expiry': 0, 'policy': 1, 'reminder-set': 3, 'reminder-remove': 1,
+              'recover': (0, 1), 'list': 0, 'refresh-expiry': 0, 'policy': 1, 'reminder-set': 3, 'reminder-remove': 1, 'reminder-done': 1,
               'rotate-due': 0, 'health': 0, 'set-runpod': 0,
               'set-github': 1, 'delete-github': 1,
               'cloudflare-target': 2, 'rotate-dns': 0, 'policy-dns': 0, 'rotate-r2': 0, 'policy-r2': 0}
@@ -2821,6 +2851,8 @@ def parse(argv):
         raise Refusal('--due applies to rotate-r2 only, without --take-over.')
     if command in ('policy', 'policy-dns', 'policy-r2') and not options['policy']:
         raise Refusal('Give at least one setting to change.')
+    if options.get('every') and command != 'reminder-set':
+        raise Refusal('--every applies to reminder-set only.')
     if options.get('stale') and command != 'refresh-expiry':
         raise Refusal('--stale applies to refresh-expiry only.')
     if options['take_over'] and command not in ('create', 'rotate', 'set-github', 'rotate-dns', 'rotate-r2'):
@@ -3020,7 +3052,10 @@ def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=R
                     'or puts it back if the backup fails.')
             return OK
         if command == 'reminder-set':
-            say(manager.set_reminder(*positional))
+            say(manager.set_reminder(*positional, every=options.get('every')))
+            return OK
+        if command == 'reminder-done':
+            say(manager.reminder_done(positional[0]))
             return OK
         if command == 'reminder-remove':
             say(manager.remove_reminder(positional[0]))

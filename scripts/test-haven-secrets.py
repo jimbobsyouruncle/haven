@@ -2832,6 +2832,39 @@ class R2Token(unittest.TestCase):
         self.assertIn('changed outside', self.run_main('rotate-r2', '--due')[1])
         self.assertEqual(self.pair(), ['9' * 32, '8' * 64])
 
+    def test_doctor_sees_a_first_rotation_that_waits_or_failed(self):
+        self.fresh(managed=False)
+        self.run_main('rotate-r2', '--take-over')
+        self.assertIn(('warn', 'cloudflare-r2: a first rotation is waiting to finish'), self.base().health())
+        self.api.tokens[self.pair()[0]]['value'] += 'x'
+        self.host.backup()
+        self.run_main('rotate-r2', '--due')
+        self.assertEqual(self.pair(), self.hand)
+        failed = [text for level, text in self.base().health() if text.startswith('backup-token-rotation: due ')]
+        self.assertEqual(len(failed), 1)
+        self.run_main('rotate-r2', '--take-over')
+        self.host.backup()
+        self.assertIn('finished', self.run_main('rotate-r2', '--due')[1])
+        self.assertFalse([t for _, t in self.base().health() if 'backup-token-rotation' in t or 'waiting' in t])
+
+    def test_a_check_comes_back_after_it_is_done(self):
+        day = lambda n: hs.now_iso(self.host.now + n * 86400)[:10]
+        due = lambda: [text for level, text in self.base().health() if text.startswith('backup-password')]
+        use = 'Check that the LastPass note matches the Pi'
+        self.assertEqual(self.run_main('reminder-set', 'backup-password', use, day(90), '--every', '90')[0], hs.OK)
+        self.host.now += 82 * 86400
+        self.assertEqual(due(), [])
+        self.host.now += 20 * 86400      # late: still one warning, never a failure
+        self.assertEqual(due(), [f'backup-password: due {day(-12)}: {use}. Afterwards run reminder-done backup-password'])
+        self.assertIn(day(90), self.run_main('reminder-done', 'backup-password')[1])
+        self.assertEqual(due(), [])
+        self.assertEqual(self.run_main('reminder-set', 'backup-password', use, day(3))[0], hs.OK)      # as the console does
+        self.assertEqual(self.tree.store().get('reminder', 'backup-password')['every'], 90)
+        self.assertEqual(self.run_main('reminder-set', 'once', 'A key', day(60))[0], hs.OK)
+        for argv in (('reminder-done', 'once'), ('reminder-done', 'missing'), ('reminder-done', '../x'), ('list', '--every', '30'),
+                     ('reminder-set', 'x', 'A key', day(9), '--every', '6'), ('reminder-set', 'x', 'A key', day(9), '--every', '366')):
+            self.assertEqual(self.run_main(*argv)[0], hs.REFUSED)
+
     def test_only_its_own_command_touches_the_backup_credentials(self):
         self.run_main('rotate-r2')
         with mock.patch.object(hs, 'R2File', side_effect=AssertionError('r2.env was read')):
