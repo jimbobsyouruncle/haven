@@ -181,6 +181,7 @@ PERSONA_NAME = re.compile(r'[a-z][a-z0-9-]{0,25}')
 RESERVED = {'backup', 'deploy', 'hermes', 'ollama', 'webui'}
 KEY_VALUE = re.compile(r'sk-or-[A-Za-z0-9_-]{16,200}')
 IDENT = re.compile(r'[A-Za-z0-9]{8,128}')
+WORKSPACE = re.compile(r'[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')     # an OpenRouter workspace's id
 RUNPOD_SECRET = 'runpod-api'
 RUNPOD_VARIABLE = 'RUNPOD_API_KEY'
 # Another provider's key is refused by its prefix, so it is never sent to RunPod.
@@ -1274,9 +1275,26 @@ class OpenRouter:
         """A key that can list keys is a management key."""
         self._call('GET', '/keys', management)
 
-    def create_key(self, management, label, limit, expires_at):
-        answer = self._call('POST', '/keys', management, {
-            'name': label, 'limit': limit, 'limit_reset': 'monthly', 'expires_at': expires_at})
+    def workspace_of(self, management, ident):
+        """The workspace a key is in, or None when OpenRouter no longer has the key."""
+        try:
+            answer = self._call('GET', f'/keys/{self._ident(ident)}', management)
+        except ProviderError as exc:
+            if exc.missing:
+                return None
+            raise
+        data = answer.get('data') if isinstance(answer, dict) else None
+        found = data.get('workspace_id') if isinstance(data, dict) else None
+        if not isinstance(found, str) or not WORKSPACE.fullmatch(found):
+            raise ProviderError("OpenRouter did not report the key's workspace.")
+        return found
+
+    def create_key(self, management, label, limit, expires_at, workspace=None):
+        """Without a workspace, OpenRouter puts the key in the default one."""
+        body = {'name': label, 'limit': limit, 'limit_reset': 'monthly', 'expires_at': expires_at}
+        if workspace:
+            body['workspace_id'] = workspace
+        answer = self._call('POST', '/keys', management, body)
         value = answer.get('key') if isinstance(answer, dict) else None
         data = answer.get('data') if isinstance(answer, dict) else None
         if not isinstance(value, str) or not KEY_VALUE.fullmatch(value) or not isinstance(data, dict):
@@ -1311,10 +1329,11 @@ class OpenRouter:
             if not exc.missing:
                 raise
 
-    def find_by_label(self, management, label):
-        found, offset = [], 0
+    def find_by_label(self, management, label, workspace=None):
+        """Without a workspace, OpenRouter lists only the default one."""
+        found, offset, where = [], 0, f'&workspace_id={workspace}' if workspace else ''
         for _ in range(20):
-            answer = self._call('GET', f'/keys?offset={offset}', management)
+            answer = self._call('GET', f'/keys?offset={offset}{where}', management)
             rows = answer.get('data') if isinstance(answer, dict) else None
             if not isinstance(rows, list) or not rows:
                 break
@@ -1500,7 +1519,10 @@ class Cloudflare:
     def target(self):
         return self.zone
 
-    def create_key(self, management, label, _limit, expires_at):
+    def workspace_of(self, _management, _ident):
+        return None      # Cloudflare has no workspaces
+
+    def create_key(self, management, label, _limit, expires_at, workspace=None):
         policy = self.policy(management)
         made = self._call('POST', self.tokens, management, {'name': label, 'policies': [policy], 'expires_on': expires_at})
         value = made.get('value') if isinstance(made, dict) else None
@@ -1552,7 +1574,7 @@ class Cloudflare:
             if not exc.missing:
                 raise
 
-    def find_by_label(self, management, label):
+    def find_by_label(self, management, label, workspace=None):
         found = []
         for page in range(1, 41):
             rows = self._rows('GET', f'{self.tokens}?page={page}&per_page=50', management)
@@ -1815,7 +1837,7 @@ class Manager:
         step, old = pending['step'], pending.get('old')
         if step == 'creating':
             # The key may exist at the provider without its value being recorded.
-            for ident in self.provider.find_by_label(management, pending['label']):
+            for ident in self.provider.find_by_label(management, pending['label'], pending.get('workspace')):
                 self.provider.delete_key(management, ident)
             self.store.delete('pending', secret)
             return 'undone: an unfinished new key was removed'
@@ -1881,7 +1903,7 @@ class Manager:
         entry.pop('expiry', None)      # the next lookup reads the new key's own date
         entry.pop('expiry_at', None)
         entry.pop('renew', None)
-        for field in ('connection', 'expires', 'bucket'):
+        for field in ('connection', 'expires', 'bucket', 'workspace'):
             if field in pending:
                 entry[field] = pending[field]
         self.store.put('secret', secret, entry)
@@ -1913,12 +1935,15 @@ class Manager:
         interval = ((entry or {}).get('interval_days', INTERVAL_DAYS) + EXPIRY_MARGIN_DAYS) * 86400
         expires = now_iso(self.clock() + interval)
         pending = {'step': 'creating', 'label': label, 'limit': limit, 'old': old, 'new': None}
+        workspace = self.workspace(management, entry)
+        if workspace:
+            pending['workspace'] = workspace
         self.checkpoint('lock')
         # Step 2: record the intent, create the key, record it as pending. No env file yet.
         self.store.put('pending', secret, pending)
         self.checkpoint('intent')
         try:
-            value, ident = self.provider.create_key(management, label, limit, expires)
+            value, ident = self.provider.create_key(management, label, limit, expires, workspace)
         except ProviderError as exc:
             self.recover(persona)                      # remove a key that may exist unrecorded
             raise Failed(f'Step 2: the provider did not create the key. {exc}') from None
@@ -1944,6 +1969,15 @@ class Manager:
         except ProviderError as exc:
             raise Failed(f'Step 6: the old key was not deleted yet; recover finishes it. {exc}', retry=True) from None
         return 'rotated' if not create else 'created'
+
+    def workspace(self, management, entry):
+        """Where the new key goes: with the key it replaces, so a key the owner moved stays where it was moved to."""
+        if not entry:
+            return None
+        try:
+            return self.provider.workspace_of(management, entry['ident']) or entry.get('workspace')
+        except ProviderError as exc:
+            raise Failed(f"Step 2: the key's workspace was not read; nothing was changed. {exc}") from None
 
     def look(self, persona, entry, take_over):
         """Before a key is made: where the value goes and what is there now. Stops if it was changed outside Haven."""
