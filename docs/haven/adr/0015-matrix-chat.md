@@ -4,6 +4,9 @@
 is implemented, deployed or verified. Epic: [#628](https://github.com/jimbobsyouruncle/haven/issues/628).
 **Amended 2026-12-27** (owner request: "I want attachments on"; in effect with the owner's merge): attachments are on; see
 [Attachments](#attachments). The first version left them off.
+**Amended 2026-12-27** (owner decision after the first tests of [#630](https://github.com/jimbobsyouruncle/haven/issues/630); in
+effect with the owner's merge): a one-time code replaces the comparison on both sides, the server checks uploads by content only,
+and the Element X test moves to the first throwaway persona on the Pi; see [What the first tests showed](#what-the-first-tests-showed).
 **Amends:** [ADR-0008](0008-persona-runtime-isolation.md): no Matrix Authentication Service at first, and one narrow
 network path from a connected persona to the Matrix server.
 **Related:** [ADR-0009](0009-web-admin-console.md#matrix), [ADR-0011](0011-persona-encryption-at-rest.md),
@@ -43,16 +46,19 @@ pins has a Matrix adapter, but read at source it does not meet the owner's rule 
 ### Hermes
 
 The adapter in `NousResearch/hermes-agent` at `3d0a61ac94e1181985177fdd975c4efeb478e9b7` has these gaps, even with
-encryption set to `required`. They were found by reading the source, not by running it:
+encryption set to `required`. They were found by reading the source and then reproduced on 2026-12-27:
 
 | Gap | Haven's patch |
 | --- | --- |
-| Sends plain text when the server says a room is unencrypted, or when that query fails | Never send a message or file without encryption |
-| Shares message keys with unverified devices, so a hijacked server could add a device and read new messages | Share only with devices signed by the owner's pinned identity |
+| Sends plain text when the server says a room is unencrypted, and uploads a file unencrypted when that query fails | Never send a message or file without encryption |
+| Shares message keys with unverified devices, so a hijacked server could add a device and read new messages | Share only with the owner's devices, and only those signed by the owner's pinned identity. Nobody else in the room gets keys |
 | No check was found that an incoming message was encrypted, so a hijacked server could pose as the owner | Ignore every message that did not arrive encrypted from a signed device |
 
-The owner's Matrix identity is confirmed once, by comparing a code shown on both sides, and then pinned. If it changes,
-the chat stops with a clear error. A persona answers only the owner, only in its approved room. Reactions are not
+The owner's Matrix identity is confirmed once, with a **one-time code**. Haven shows the code when a persona is connected, on a
+channel the owner already trusts (the console or the command line). The owner sends it in the encrypted room, and the persona
+pins the identity that signed the sending device. The code is random, expires after 10 minutes, works once and allows few
+attempts. Until it is accepted, the persona answers nothing else. If the identity changes later, the chat stops with a clear
+error, and only connecting again pins a new one. A persona answers only the owner, only in its approved room. Reactions are not
 encrypted, so they never approve an action. The Matrix libraries go in an optional image layer; other personas keep
 today's image content.
 
@@ -62,8 +68,9 @@ Files are encrypted on the sending device. The key travels inside the encrypted 
 
 - **Haven patches the adapter's uploads.** Today it encrypts the file but gives the server its real name and type. The
   patch sends neither, and refuses to upload a file it could not encrypt.
-- **The server module refuses** uploads with a file type other than plain binary, and content it recognises as an ordinary
-  image, document or archive. This is a safety net against mistakes. The server cannot prove that a file is encrypted.
+- **The server module refuses** content it recognises as an ordinary image, document or archive. Synapse does not give a module
+  the declared type or name. This is a safety net against mistakes: other plain content, such as a text file, is accepted. The
+  encryption is done by Element X and the patched adapter, not enforced here. Profile and room pictures are refused too.
 - **The persona keeps a file list.** Synapse cannot tell which room an encrypted file belongs to, but the persona decrypts
   the message that names it. The patch records the server ID of every file and thumbnail in its room before it decides
   whether to open it. The list holds no names or keys and stays in the persona's data. Haven checks each entry's form and
@@ -136,6 +143,9 @@ last seen (a copy of the page from 2026-12-12). Haven does not carry that change
 - **Copies on the owner's devices.** Haven cannot erase what a phone has stored, or the owner's encrypted key backup.
 - **Traces on flash.** Purged rows can survive in flash as encrypted text. The persona's keys are gone, but the owner's
   key backup could still open that text.
+- **First contact.** A server that is already hijacked while a persona is being connected could pass the code on and have its own
+  identity pinned. Comparing a code on both sides would prevent that, but the adapter's library has no support for it.
+- **A plain file from another app.** The server cannot recognise every unencrypted file.
 - **Files a persona never saw** outlive it by up to 90 days after they were last opened, as encrypted data.
 - **Files as untrusted input.** Hermes opens what the owner sends. A harmful file could act with that persona's access,
   as with a file uploaded through its web page today.
@@ -162,12 +172,24 @@ Public access, phone push, calls and federation each need a new owner decision. 
 [#632](https://github.com/jimbobsyouruncle/haven/issues/632) console. Each lists its acceptance. Only a throwaway
 persona is connected until #631's deletion is proven. The first work in #629 and #630 must prove, before the rest is built:
 
-- the module can refuse all three things without breaking key exchange, normal chat or encrypted files in Element X;
+- the module can refuse all three things without breaking key exchange, normal chat or encrypted files;
 - a photo with a thumbnail and a document sent each way arrive intact, and every file is on the persona's list;
-- signed-device-only key sharing works between the patched adapter and Element X;
+- signed-device-only key sharing works between the patched adapter and an independent Matrix client;
 - Synapse runs within its memory limit on the Pi.
 
-If one fails, the work stops and this ADR is revised.
+If one fails, the work stops and this ADR is revised. **Element X** is tested with the first throwaway persona on the Pi, before
+any real persona is connected. If that fails, finished code may need rework.
+
+### What the first tests showed
+
+On 2026-12-27, on an x86 computer, the real adapter at the pinned commit ran against Synapse 1.167.1 and matrix-js-sdk 45.4.0 with
+its Rust encryption library:
+
+- Each gap above was reproduced, and a prototype of the patch refused each one. A photo and a document arrived intact each way.
+- The server module refused plain messages, rooms without encryption, and a plain image and PDF. Chat and encrypted files still worked.
+- Raising the adapter's trust threshold is not enough by itself: it accepts a replaced identity when the key store is new, and it
+  shares keys with other room members. The pin and the owner-only list are both needed.
+- **Not tested:** `libolm` on ARM64, Element X, and memory use on the Pi. Synapse used at most about 157 MiB on x86.
 
 ## Rollback
 
