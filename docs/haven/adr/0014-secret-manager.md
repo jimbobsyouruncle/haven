@@ -247,7 +247,7 @@ the others, and every key that was not rotated is listed. A backup then starts, 
 backup used the new one.
 
 - **What changes.** One console action can now replace every managed key. Before, each needed its own.
-- **Risk.** Whoever controls the console can restart every Hermes and start a backup at once. They still cannot read a key or
+- **Accepted risk (owner, 2026-12-27).** Whoever controls the console can restart every Hermes and start a backup at once. They still cannot read a key or
   widen its access. Each key could already be rotated there one by one.
 - **Not covered, and listed on the page:** both management keys, RunPod, GitHub tokens, keys typed into an app, sign-in, SSH and
   Tailscale. A stolen management key can make new keys, so it is replaced first. A value changed outside Haven stops that
