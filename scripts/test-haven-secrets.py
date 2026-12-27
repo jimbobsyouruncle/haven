@@ -175,6 +175,17 @@ class FakeHost:
     def identity(self, persona):
         return hs.Identity(UID, GID, self.tree.data)
 
+    def personas(self):
+        return sorted(name[:-5] for name in os.listdir(self.tree.data) if name.endswith('_data'))
+
+    def stack_env(self):
+        path = os.path.join(self.tree.base, 'stack.env')
+        if not os.path.exists(path):
+            with open(path, 'w') as handle:
+                handle.write('# stack\nRUNPOD_API_KEY=runpodCANARY0123456789abcdefghijkl\nWEBUI_PORT=3000\n')
+            os.chmod(path, 0o600)
+        return hs.StackEnv(path, owner=UID)
+
     def restart(self, persona, app):
         if self.fail_restart:
             raise hs.Failed('The persona launcher could not restart hermes (exit 1).')
@@ -1535,6 +1546,85 @@ class GitHubToken(RotationBase):
         self.assertEqual(client.check(self.NEW, ['o/r']), '2027-03-24')
         with self.assertRaisesRegex(hs.ProviderError, 'cannot reach o/hidden'):
             client.check(self.NEW, ['o/r', 'o/hidden'])
+
+
+class KeyCheck(RotationBase):
+    """The comparison of the persona keys: fixed codes and names, never a value."""
+
+    SHARED = 'tvly-CANARY0123456789abcdef'
+
+    def add(self, persona, text):
+        with open(self.tree.env(persona), 'a') as handle:
+            handle.write(text)
+
+    def findings(self):
+        before = self.tree.tree_text(), [open(self.tree.env(p)).read() for p in ('alpha', 'beta')]
+        with captured() as (out, err):
+            self.assertEqual(hs.run_command(['check'], lambda: self.tree.manager()), hs.OK)
+        self.assertNotIn('CANARY', out.getvalue() + err.getvalue())
+        self.assertEqual(before, (self.tree.tree_text(), [open(self.tree.env(p)).read() for p in ('alpha', 'beta')]))
+        result = json.loads(out.getvalue())
+        return [(r['code'], r['name'], r['personas']) for r in result['findings']], result
+
+    def test_separate_keys_pass(self):
+        self.host.stack_env()
+        self.create()
+        self.tree.manager().rotate('beta', create=True)
+        self.add('alpha', 'TAVILY_API_KEY=your-key-goes-right-here\nMODEL_NAME=shared-model-name-0123456789\n')
+        self.add('beta', 'TAVILY_API_KEY=your-key-goes-right-here\nMODEL_NAME=shared-model-name-0123456789\n')
+        found, result = self.findings()
+        self.assertEqual((found, result['personas'], result['keys']), ([], 2, 2))
+
+    def test_a_key_in_two_personas_is_found_in_any_spelling_and_profile(self):
+        self.host.stack_env()
+        self.add('alpha', f'export TAVILY_API_KEY="{self.SHARED}"\n')
+        path = os.path.join(self.tree.data, 'beta_data', 'persona', 'profiles', 'work')
+        os.makedirs(path, mode=0o700)
+        with open(os.path.join(path, '.env'), 'w') as handle:
+            handle.write(f"SEARCH_TOKEN = '{self.SHARED}'\n")
+        self.assertEqual(self.findings()[0], [('shared', 'TAVILY_API_KEY', ['alpha', 'beta'])])
+        with captured() as (out, _):
+            hs.run_command(['health'], lambda: self.tree.manager())
+        self.assertIn('fail\tTAVILY_API_KEY is the same key in more than one persona: alpha, beta', out.getvalue())
+        self.assertNotIn('CANARY', out.getvalue())
+
+    def test_the_same_key_twice_in_one_persona_is_not_shared(self):
+        self.host.stack_env()
+        self.add('alpha', f'A_KEY={self.SHARED}\nB_KEY={self.SHARED}\n')
+        self.assertEqual(self.findings()[0], [])
+
+    def test_a_haven_key_inside_a_persona_is_found_under_any_name(self):
+        self.host.stack_env()
+        store = self.tree.store()
+        store.put('secret', 'cloudflare-r2', {'value': 'cfat_CANARY' + 'r' * 40, 'ident': 'a' * 32})
+        half = hs.r2_pair('a' * 32, 'cfat_CANARY' + 'r' * 40)[1]
+        self.add('alpha', f'NOTE={MANAGEMENT}\n')
+        self.add('beta', f'AWS_SECRET_ACCESS_KEY={half}\nMY_POD=runpodCANARY0123456789abcdefghijkl\n')
+        self.assertEqual(self.findings()[0], [('infrastructure', 'AWS_SECRET_ACCESS_KEY', ['beta']),
+                                              ('infrastructure', 'MY_POD', ['beta']), ('infrastructure', 'NOTE', ['alpha'])])
+
+    def test_a_changed_key_a_canvas_key_and_a_key_shaped_name(self):
+        self.host.stack_env()
+        self.create()
+        value = env_value(self.tree.env('alpha'))
+        with open(self.tree.env('alpha'), 'w') as handle:
+            handle.write(f'OPENROUTER_API_KEY={HAND}\n')
+        self.tree.store().put('secret', 'openrouter-canvas-beta', {'value': HAND, 'state': 'active'})
+        self.assertEqual(self.findings()[0], [('changed', 'OPENROUTER_API_KEY', ['alpha']),
+                                              ('shared', 'OPENROUTER_API_KEY', ['alpha', 'beta'])])
+        self.tree.store().put('pending', 'openrouter-persona-alpha', {'step': 'created'})      # a rotation is under way
+        self.assertNotIn('changed', [f[0] for f in self.findings()[0]])
+        self.assertNotIn(value, str(self.findings()))
+        name = 'A1B2C3D4E5F6G7H8I9J0K1L2_KEY'
+        self.add('alpha', f'{name}={self.SHARED}\n')
+        self.add('beta', f'{name}={self.SHARED}\n')
+        self.assertIn(('shared', 'another variable', ['alpha', 'beta']), self.findings()[0])
+
+    def test_what_cannot_be_read_is_reported_and_the_rest_is_still_checked(self):
+        os.unlink(self.tree.env('alpha'))
+        os.symlink(self.tree.env('beta'), self.tree.env('alpha'))
+        with unittest.mock.patch.object(self.host, 'stack_env', side_effect=hs.Refusal('CANARY')):
+            self.assertEqual(self.findings()[0], [('unreadable', 'ENV_FILE', ['alpha']), ('unreadable', 'STACK_ENV', [])])
 
 
 class NamedProfiles(RotationBase):

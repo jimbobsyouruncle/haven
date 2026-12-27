@@ -104,6 +104,7 @@
 - def whole(value, low)
 - def renew_state(date, now)
 - def read_secrets(cfg, now)
+- def read_check(cfg)
 - def delete_personas(plan, default)
 - class Agent()
   - def __init__(cfg)
@@ -123,6 +124,7 @@
   - def plan_bulk_archives(op, archives)
   - def plan_encryption(op, args)
   - def plan_secret_rotate(args)
+  - def plan_rotate_all()
   - def plan_restore(archive)
   - def run_group(job, group, offset, lock, bulk)
   - def run_job(job, plan, lock, records)
@@ -230,6 +232,7 @@
 - def render_create(domain, personas, error, catalog, csrf, preselect, encryption_on)
 - def hub_persona(entry, domain)
 - def render_hub(domain, personas, error)
+- def key_name(name)
 - def step_label(name)
 - def render_results(job)
 - def render_backups(job)
@@ -254,6 +257,8 @@
 - def _runpod_owns(name, item)
 - def _github_owns(name, item)
 - def _tracked_owns(name, item)
+- def render_rotate_all(domain, csrf, nav)
+- def render_key_check(check)
 - def section_for(name, item)
 - def renew_rows(items)
 - def render_keys_to_renew(result, heading_id)
@@ -267,7 +272,7 @@
 - def render_tracked_section(result, csrf)
 - def render_other_section(result, csrf)
 - def render_sections(result, csrf)
-- def render_secrets(domain, result, csrf, error, notice, nav)
+- def render_secrets(domain, result, csrf, error, notice, nav, check)
 - def widget(title, href, badge_html, text)
 - def personas_widget(result)
 - def apps_widget(result)
@@ -321,7 +326,7 @@
   - def read_body()
   - def csrf_valid(fields)
   - def do_POST()
-  - def secrets_page(error, status, notice)
+  - def secrets_page(error, status, notice, check)
   - def credential_set(query)
   - def credential_saved(persona, result)
   - def credential(persona, result, reset)
@@ -335,8 +340,6 @@
 - def main()
 
 ## admin/web/test_haven_admin_web.py
-- class FakeAgent(ThreadingMixIn, UnixStreamServer)
-- class FakeStatus(ThreadingHTTPServer)
 - class ConsoleTests(TestCase)
 - class ConfigTests(TestCase)
 - class CapabilityTests(ConsoleTests)
@@ -603,8 +606,6 @@
 - class VerifyPinnedExtrasTest(TestCase)
 
 ## hermes/test_webui_agent_guard.py
-- class _Spec()
-- class _Stubs()
 - class HavenAgentGuardTest(TestCase)
 
 ## hermes/verify-pinned-extras.py
@@ -714,8 +715,6 @@
   - async def pipe(body, __event_emitter__, **kwargs)
 
 ## openwebui/test_refactor.py
-- class FakeStream()
-- class FakeClient()
 
 ## persona-apps/canvas/compose.yml
 - canvas
@@ -915,6 +914,8 @@
   - def targets()
   - def write(value, old)
   - def restore(value, old)
+- def env_values(data)
+- def key_like(name, value)
 - class StackEnv(EnvFile)
   - def __init__(path, owner)
   - def _load()
@@ -953,6 +954,7 @@
   - def proxy_digest()
   - def proxy_reload()
   - def identity(persona)
+  - def personas()
   - def restart(persona, app)
   - def containers(persona, app)
   - def canvas(persona, request)
@@ -1039,6 +1041,7 @@
   - def due(entry)
   - def rotate_if_due(persona)
   - def health()
+  - def check()
   - def disable(persona, enable)
   - def set_state(persona, enable)
   - def delete_github(persona, github)
@@ -1706,8 +1709,6 @@
 ## scripts/test-haven-env.sh
 
 ## scripts/test-haven-secrets.py
-- class FakeProvider()
-- class FakeHost()
 - class Tree()
 - class StoreTests(TestCase)
 - class EnvTests(TestCase)
@@ -1723,16 +1724,11 @@
 - class Timer(RotationBase)
 - class RunPodKey(RotationBase)
 - class GitHubToken(RotationBase)
+- class KeyCheck(RotationBase)
 - class NamedProfiles(RotationBase)
-- class FakeCanvas()
 - class CanvasKey(RotationBase)
-- class FakeCloudflareApi()
-- class FakeCaddy(Host)
 - class DnsToken(TestCase)
-- class FakeR2Api(FakeCloudflareApi)
-- class FakeBackups(Host)
 - class R2Token(TestCase)
-- class _Response(BytesIO)
 - class Processes(TestCase)
 
 ## scripts/test-hermes-capabilities.sh
@@ -1779,7 +1775,6 @@
 - class Store(TestCase)
 - class UnprivilegedCaller(TestCase)
 - class CryptoErase(TestCase)
-- class FakeKernel()
 - class BackupStaging(TestCase)
 
 ## scripts/test-persona-launcher.sh
@@ -2009,7 +2004,6 @@
 - class BackupSocketTests(TestCase)
 
 ## status/test_docker_proxy.py
-- class FakeDocker(Thread)
 - class ProxyTests(TestCase)
 
 ## status/test_hub_urls.py

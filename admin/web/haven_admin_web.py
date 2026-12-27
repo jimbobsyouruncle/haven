@@ -110,10 +110,13 @@ FORMS = {
     "/key-reminder-done": ("key_reminder_done", frozenset({"csrf", "name"})),
     # #622: the key is dns or r2, and the box beside the button must be ticked.
     "/cloudflare-rotate": ("cloudflare_rotate", frozenset({"csrf", "key", "confirm"})),
+    # Emergency: every key Haven can make itself. Posted only from its confirmation page, with the phrase typed.
+    "/rotate-all": ("rotate_all_keys", frozenset({"csrf", "phrase"})),
 }
 SECRET_PATHS = ("/github-token", "/secret-set", "/secret-rotate", "/secret-policy", "/key-reminder", "/key-reminder-remove",
-                "/key-reminder-done", "/cloudflare-rotate")
-SECRET_JOB_OPS = ("secret_rotate", "cloudflare_rotate")
+                "/key-reminder-done", "/cloudflare-rotate", "/rotate-all")
+SECRET_JOB_OPS = ("secret_rotate", "cloudflare_rotate", "rotate_all_keys")
+ROTATE_ALL_PHRASE = "rotate everything"
 OPENROUTER_KEY = re.compile(r"sk-or-[A-Za-z0-9_-]{16,200}")
 MANAGEMENT_SECRET = "openrouter-management"
 RUNPOD_SECRET = "runpod-api"
@@ -524,6 +527,10 @@ def build_request(path, fields, catalog, current=None):
         raise FormError("Tick the box beside Rotate now to confirm." if path == "/cloudflare-rotate" else
                         "Confirm the change on its confirmation page.")
     request = {"op": op}
+    if op == "rotate_all_keys":
+        if one(fields, "phrase") != ROTATE_ALL_PHRASE:
+            raise FormError(f"Type {ROTATE_ALL_PHRASE} to confirm. Nothing was changed.")
+        request["rotate_phrase"] = ROTATE_ALL_PHRASE
     if "persona" in allowed:
         request["persona"] = valid_persona(one(fields, "persona"))
     if "archive" in allowed:
@@ -1713,11 +1720,16 @@ def render_hub(domain, personas, error=None):
 </section>""", heading="Hub", active="hub", personas=names)
 
 
+def key_name(name):
+    return isinstance(name, str) and bool(PERSONA_KEY_NAME.fullmatch(name) or CANVAS_KEY_NAME.fullmatch(name)
+                                          or name in CLOUDFLARE_NAMES)
+
+
 def step_label(name):
     """A step's label. A bulk job's steps are named <persona>/<step> (#478)."""
     if isinstance(name, str) and "/" in name:
         persona, _, step = name.partition("/")
-        if PERSONA_NAME.fullmatch(persona) or ARCHIVE_NAME.fullmatch(persona):
+        if PERSONA_NAME.fullmatch(persona) or ARCHIVE_NAME.fullmatch(persona) or key_name(persona):
             return f"{persona}: {STEP_LABELS.get(step, step)}"
     return STEP_LABELS.get(name, name)
 
@@ -1725,8 +1737,8 @@ def step_label(name):
 def render_results(job):
     """The per-persona results of a bulk job, or nothing."""
     # A bulk job has one result per persona, or per archive (#506); each name is checked again.
-    results = [(r.get("persona") or r.get("archive"), r) for r in job.get("results") or [] if isinstance(r, dict)]
-    results = [(n, r) for n, r in results if isinstance(n, str) and (PERSONA_NAME.fullmatch(n) or ARCHIVE_NAME.fullmatch(n))]
+    results = [(r.get("persona") or r.get("archive") or r.get("key"), r) for r in job.get("results") or [] if isinstance(r, dict)]
+    results = [(n, r) for n, r in results if isinstance(n, str) and (PERSONA_NAME.fullmatch(n) or ARCHIVE_NAME.fullmatch(n) or key_name(n))]
     if not results:
         return ""
     rows = "".join(f'<tr><th scope="row">{e(n)}</th><td data-label="Result">'
@@ -1805,7 +1817,15 @@ def render_job(domain, job, entry=None, error=None, nav=()):
     if state in ("succeeded", "failed") and job.get("op") in APPLY_OPS:
         parts.append('<p class="hint">The declaration is saved only after provision and reconcile succeed. '
                      'A failure before that leaves the previous working state in place.</p>')
-    bulk = bool(job.get("results"))
+    if job.get("op") == "rotate_all_keys":
+        if job.get("backup_started") is True:
+            parts.append('<p>A backup was started. The old backup key works until that backup is complete; Haven then deletes '
+                         'it at its next hourly check, or puts it back if the backup fails.</p>')
+        elif job.get("backup_started") is False:
+            parts.append('<p class="banner" role="alert">The backup did not start, so <strong>the old backup key still '
+                         'works</strong>. <a href="/backup-run">Start a backup</a> to finish its rotation.</p>')
+        parts.append(ROTATE_BY_HAND)
+    bulk = bool(job.get("results")) and job.get("op") != "rotate_all_keys"
     backups = render_backups(job) if deleted else ""
     if deleted and state in ("succeeded", "failed"):
         parts.append('<p>' + ("Deleted. Nothing is left on the Pi to rehydrate." if state == "succeeded" else
@@ -2181,6 +2201,65 @@ def _tracked_owns(name, item):
 # asked with a secret's name and its Keys to renew row; the first section that owns a name takes it, and a name
 # nobody owns is listed under Other. A section with no keys is hidden unless "always" is set (its form is the only
 # way to add the first key). This is data about the page only: it grants nothing, and no value is ever in it.
+ROTATE_BY_HAND = (
+    '<div class="callout warn"><p><strong>Haven cannot replace these. Do them yourself:</strong></p><ul>'
+    '<li><strong>OpenRouter management key:</strong> make a new one at OpenRouter, paste it on the Secrets page, then delete the old one.</li>'
+    '<li><strong>Cloudflare management token:</strong> make a new one at Cloudflare, run '
+    '<code>sudo python3 -IB /opt/haven/scripts/haven-secrets.py set-management cloudflare</code> on the host, then delete the old one.</li>'
+    '<li><strong>RunPod key and GitHub tokens:</strong> make new ones, paste them on the Secrets page, then delete the old ones.</li>'
+    '<li><strong>Keys you typed into an app yourself</strong>, the Haven sign-in password, SSH keys and Tailscale keys.</li></ul>'
+    '<p>The password that encrypts the backups is never changed.</p></div>')
+
+
+def render_rotate_all(domain, csrf, nav=()):
+    """GET /rotate-all: what an emergency rotation does and does not do. Nothing starts until its POST."""
+    return page(domain, "Haven admin: confirm", (
+        '<h2>Rotate everything?</h2><div class="callout warn">'
+        '<p>For an emergency, such as a key that leaked. Haven replaces every key it can make itself: each persona\'s Hermes and '
+        'Canvas model key, the DNS key and the backup key. It then starts a backup, because the old backup key works until a '
+        'complete backup has used the new one.</p>'
+        '<p>Each running Hermes restarts. If one key fails, its old key stays in use and the others still rotate.</p>'
+        '<p><strong>If the Pi or a management key may be compromised, replace the two management keys below first.</strong> '
+        'Someone who holds one can make new keys again. Rotating does not remove an intruder.</p></div>'
+        f'{ROTATE_BY_HAND}<form method="post" action="/rotate-all" class="card">{hidden("csrf", csrf)}'
+        f'<label for="phrase">Type <strong>{ROTATE_ALL_PHRASE}</strong> to confirm</label>'
+        '<input id="phrase" name="phrase" required autocomplete="off" autocapitalize="none" spellcheck="false">'
+        '<button type="submit" class="danger">Rotate everything</button> <a href="/secrets">Cancel</a></form>'),
+        heading="Confirm", active="secrets", personas=nav)
+
+
+CHECK_FINDINGS = {
+    "shared": ("bad", "The same key is in more than one persona. A leak from one exposes them all: give each its own."),
+    "infrastructure": ("bad", "One of Haven's own keys is inside a persona. Remove it there, then replace it."),
+    "changed": ("warn", "This is not the key Haven manages. Its next rotation will stop until you take it over."),
+    "unreadable": ("warn", "This could not be read, so it was not checked."),
+}
+
+
+def render_key_check(check):
+    """The key health check: its button, and the last answer if one was asked for."""
+    out = ""
+    if check is not None:
+        items = check.get("findings") if isinstance(check, dict) and isinstance(check.get("findings"), list) else None
+        if items is None or any(not isinstance(i, dict) or i.get("code") not in CHECK_FINDINGS for i in items):
+            out = '<p class="banner" role="alert">The keys could not be checked.</p>'
+        elif not items:
+            out = (f'<p class="callout ok" role="status">No problem found. Compared {count(check.get("keys"))} keys in '
+                   f'{count(check.get("personas"))} personas.</p>')
+        else:
+            rows = "".join(
+                f'<li class="renew"><strong>{e(i.get("name"))}</strong> {badge(i["code"], CHECK_FINDINGS[i["code"]][0])}'
+                f'<span class="meta">{e(", ".join(n for n in i.get("personas") or [] if isinstance(n, str)) or "Haven")}. '
+                f'{e(CHECK_FINDINGS[i["code"]][1])}</span></li>' for i in items)
+            out = f'<ul class="rows" role="status">{rows}</ul>'
+    return ('<section aria-labelledby="s-check"><h2 id="s-check">Key health</h2>'
+            '<p class="hint">Checks that no two personas hold the same key, that none holds one of Haven\'s own keys, and that '
+            'managed keys were not changed. It reads each persona\'s Hermes env files; keys saved inside other apps are not '
+            f'checked. Doctor runs the same check.</p>{out}<form method="get" action="/secrets"><input type="hidden" name="check" value="1">'
+            '<button type="submit">Check now</button></form>'
+            '<p><a class="button danger" href="/rotate-all">Rotate everything (emergency)</a></p></section>')
+
+
 SECTIONS = ()  # filled in below, after the render functions the entries point at
 OTHER_SECTION = {"id": "other", "title": "Other",
                  "help": "Keys that belong to no section above. They are listed so none is hidden; Haven has no controls for them."}
@@ -2527,14 +2606,14 @@ def render_sections(result, csrf):
     return "".join(out)
 
 
-def render_secrets(domain, result, csrf, error=None, notice=None, nav=()):
+def render_secrets(domain, result, csrf, error=None, notice=None, nav=(), check=None):
     banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
     if notice:
         banner += f'<p class="callout ok" role="status">{e(notice)}</p>'
     if not isinstance(result, dict):
         return page(domain, "Haven admin: secrets", banner + '<p class="banner" role="alert">The admin agent did not answer.</p>',
                     heading="Secrets", active="secrets", personas=nav)
-    body = banner + render_sections(result, csrf) + render_keys_to_renew(result)
+    body = banner + render_key_check(check) + render_sections(result, csrf) + render_keys_to_renew(result)
     return page(domain, "Haven admin: secrets", body, heading="Secrets", active="secrets", personas=nav)
 
 
@@ -3193,7 +3272,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if parsed.path in ENCRYPTION_PATHS:
             return self.encryption_confirm(parsed.path, parsed.query)
         if parsed.path == "/secrets":
-            return self.secrets_page()
+            return self.secrets_page(check=parsed.query == "check=1")
+        if parsed.path == "/rotate-all":
+            token, csrf_cookie = self.csrf()
+            return self.respond(200, render_rotate_all(self.server.domain, token, self.nav_names()),
+                                "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
         if parsed.path == "/credential-set":
             return self.credential_set(parsed.query)
         if parsed.path in CONFIRM:
@@ -3359,15 +3442,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.home(requested, error="The admin agent sent an invalid response.", status=502)
         return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
 
-    def secrets_page(self, error=None, status=200, notice=None):
+    def secrets_page(self, error=None, status=200, notice=None, check=False):
         """GET /secrets: names, states and dates, and the forms. A read; it shows no value."""
         try:
             result = self.agent({"op": "secrets_list"})
             result = result if isinstance(result, dict) else None
         except AgentError as failure:
             result, error, status = None, error or str(failure), failure.status
+        found = None
+        if check and result is not None:
+            try:
+                found = self.agent({"op": "secrets_check"})
+            except AgentError:
+                found = {}      # shown as "could not be checked"
         token, csrf_cookie = self.csrf()
-        return self.respond(status, render_secrets(self.server.domain, result, token, error, notice, self.nav_names()),
+        return self.respond(status, render_secrets(self.server.domain, result, token, error, notice, self.nav_names(), found),
                             "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
 
     def credential_set(self, query):

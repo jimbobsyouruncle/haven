@@ -60,7 +60,8 @@ def main():
         r"^## (?:[^\n]*/)?(?:test_[^/\n]*|test-[^/\n]*)\.py\n(?:[ ]*- [^\n]*\n)+",
         re.MULTILINE,
     )
-    python_function = re.compile(r"^[ ]*- (?:async )?def [^\n]*\n", re.MULTILINE)
+    # Stand-in classes (Fake*, _*) go with the helpers (#625).
+    python_function = re.compile(r"^[ ]*- (?:(?:async )?def |class (?:Fake|_))[^\n]*\n", re.MULTILINE)
     content = python_test.sub(lambda match: python_function.sub("", match[0]), content)
     # Drop the implicit self/cls parameter from method signatures. The class
     # heading above each method already says what it belongs to.

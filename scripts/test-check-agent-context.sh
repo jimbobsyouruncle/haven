@@ -93,6 +93,10 @@ cat > "$TMP_REPO/test_module.py" <<'EOF'
 from unittest import TestCase
 
 
+class FakeThing:
+    pass
+
+
 class ModuleTests(TestCase):
     def fixture_setup(self):
         return 1
@@ -248,6 +252,7 @@ fi
 # are omitted. Non-test modules keep every symbol.
 if ! grep -Fxq '## test_module.py' "$TMP_REPO/CODE_INDEX.md" ||
    ! grep -Fq -- '- class ModuleTests(TestCase)' "$TMP_REPO/CODE_INDEX.md" ||
+   grep -Fq -- '- class FakeThing' "$TMP_REPO/CODE_INDEX.md" ||
    grep -Fq -- 'fixture_setup' "$TMP_REPO/CODE_INDEX.md" ||
    grep -Fq -- '- def test_add(' "$TMP_REPO/CODE_INDEX.md" ||
    ! grep -Fq -- '- def test_shape(value)' "$TMP_REPO/CODE_INDEX.md"; then

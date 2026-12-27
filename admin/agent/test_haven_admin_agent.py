@@ -197,6 +197,8 @@ with open(os.path.join(here, "tool.log"), "a") as log:
 rc = os.path.join(here, "rc-" + sys.argv[1])
 if sys.argv[1] == "list" and os.path.exists(os.path.join(here, "list.json")):
     sys.stdout.write(open(os.path.join(here, "list.json")).read())
+if sys.argv[1] == "check" and os.path.exists(os.path.join(here, "check.json")):
+    sys.stdout.write(open(os.path.join(here, "check.json")).read())
 sys.exit(int(open(rc).read()) if os.path.exists(rc) else 0)
 """
 
@@ -3049,6 +3051,84 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(read([]), ({}, []))
         rows, _ = read([dict(dns, result=["LEAKME"], rotated="LEAKME", next="LEAKME", state="LEAKME")], waiting="LEAKME")
         self.assertEqual([rows["cloudflare-dns"][k] for k in ("result", "rotated", "next", "state")], [None, None, None, "stored"])
+
+    def test_the_key_check_passes_fixed_fields_and_never_hides_a_finding(self):
+        self.secret_tool()
+
+        def check(**data):
+            (self.scripts / "check.json").write_text(json.dumps(data))
+            answer = self.call(op="secrets_check")
+            self.assertNotIn("LEAKME", json.dumps(answer))
+            return answer
+
+        good = {"code": "shared", "name": "TAVILY_API_KEY", "personas": ["alpha", "beta"]}
+        answer = check(personas=2, keys=5, findings=[dict(good, value="LEAKME"), {"code": "unreadable", "name": "STACK_ENV", "personas": []}])
+        self.assertEqual(answer["result"], {"personas": 2, "keys": 5, "findings": [
+            good, {"code": "unreadable", "name": "STACK_ENV", "personas": []}]})
+        self.assertEqual(self.tool_calls()[-1]["argv"], ["check"])
+        for odd in (dict(good, code="LEAKME"), dict(good, name="LEAKME sk-or"), dict(good, personas=["../LEAKME"]), dict(good, personas="LEAKME"), "LEAKME"):
+            self.assertEqual(check(personas=2, keys=5, findings=[good, odd])["error"], "failed", odd)
+        self.assertEqual(check(personas=2, keys=5)["error"], "failed")
+        self.assertEqual(check(personas="LEAKME", keys=5, findings=[])["error"], "failed")
+        (self.scripts / "rc-check").write_text("4")
+        self.assertEqual(check(personas=2, keys=5, findings=[])["error"], "failed")
+
+    def everything(self):
+        self.declare("alpha", "PERSONA_ID=alpha\nPERSONA_APPS=hermes,canvas\nPERSONA_INTERNET=true\n")
+        self.declare("beta", "PERSONA_ID=beta\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")
+        row = {"state": "active", "result": "ok", "pending": False, "auto": True}
+        names = [("openrouter-persona-alpha", "persona", "alpha"), ("openrouter-persona-beta", "persona", "beta"),
+                 ("openrouter-persona-gone", "persona", "gone"), ("openrouter-canvas-alpha", "canvas", "alpha"),
+                 ("cloudflare-dns", "cloudflare-dns", None), ("cloudflare-r2", "cloudflare-r2", None),
+                 ("cloudflare-management", "cloudflare-management", None), ("runpod-api", "pasted", None),
+                 ("github-persona-alpha", "github", "alpha"), ("openrouter-management", "management", None)]
+        rows = [dict(row, name=n, kind=k, persona=p) for n, k, p in names]
+        rows.append(dict(row, name="openrouter-persona-old", kind="persona", persona="old", state="disabled"))
+        self.secret_tool(secrets=rows, reminders=[])
+        for name, _, _ in names:
+            (self.cfg.secrets_dir / f"{name}.secret").write_text("x")
+        return self.use_fake_systemctl()
+
+    def test_rotate_all_runs_every_key_goes_on_after_a_failure_and_starts_the_backup(self):
+        log = self.everything()
+        for request in ({}, {"rotate_phrase": "Rotate everything"}, {"rotate_phrase": True}, {"rotate_phrase": "rotate everything", "take_over": True},
+                        {"rotate_phrase": "rotate everything", "key": "dns"}):
+            self.assertFalse(self.call(op="rotate_all_keys", **request)["ok"], request)
+        self.assertEqual(self.tool_calls(), [])
+        (self.scripts / "rc-rotate-dns").write_text("4")
+        job = self.wait_job(self.call(op="rotate_all_keys", rotate_phrase="rotate everything", client="192.0.2.9")["result"]["job"])
+        calls = [c for c in self.tool_calls() if c["argv"][0] != "list"]
+        self.assertEqual([c["argv"] for c in calls], [["rotate", "alpha", "--app", "canvas"], ["rotate", "alpha"], ["rotate", "beta"],
+                                                      ["rotate-dns"], ["rotate-r2"]])
+        self.assertEqual({c["lock"] for c in calls}, {str(self.cfg.lock_path)})
+        # The archived persona's key is left out. One that should rotate but cannot start is listed, not hidden.
+        self.assertEqual([(r["key"], r["state"]) for r in job["results"]], [
+            ("openrouter-canvas-alpha", "succeeded"), ("openrouter-persona-alpha", "succeeded"), ("openrouter-persona-beta", "succeeded"),
+            ("cloudflare-dns", "failed"), ("cloudflare-r2", "succeeded"), ("openrouter-persona-gone", "skipped")])
+        self.assertEqual((job["state"], job["backup_started"]), ("failed", True))
+        self.assertIn("may still be the old ones", job["message"])
+        self.assertIn("start --no-block haven-backup-capture.service", log.read_text())
+        lines = self.audit_lines()
+        self.assertEqual(sum(l["op"] == "rotate_all_keys" and str(l["result"]).startswith("accepted") for l in lines), 5)
+        self.assertEqual([l["client"] for l in lines if l["op"] == "backup_run"], ["192.0.2.9"])
+
+    def test_rotate_all_says_when_the_backup_did_not_start_and_refuses_without_keys(self):
+        self.everything()
+        (self.root / "start.fail").write_text("")
+        job = self.wait_job(self.call(op="rotate_all_keys", rotate_phrase="rotate everything")["result"]["job"])
+        self.assertIs(job["backup_started"], False)
+        (self.scripts / "rc-rotate-r2").write_text("75")       # not rotated: no backup is started for it
+        before = self.audit_lines()
+        job = self.wait_job(self.call(op="rotate_all_keys", rotate_phrase="rotate everything")["result"]["job"])
+        self.assertNotIn("backup_started", job)
+        self.assertNotIn("backup_run", [l["op"] for l in self.audit_lines()[len(before):]])
+        lock = agent.try_lock(self.cfg.lock_path)
+        try:
+            self.assertEqual(self.call(op="rotate_all_keys", rotate_phrase="rotate everything")["error"], "busy")
+        finally:
+            os.close(lock)
+        self.secret_tool(secrets=[], reminders=[])
+        self.assertEqual(self.call(op="rotate_all_keys", rotate_phrase="rotate everything")["error"], "conflict")
 
     def test_cloudflare_rotate_runs_one_fixed_command_and_a_check_can_be_marked_done(self):
         self.secret_tool()

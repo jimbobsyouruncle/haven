@@ -94,6 +94,9 @@ LOCK_STEPS = SOFT_STEPS | {"rotate", "create", "canvas_rotate", "canvas_create",
 # The Cloudflare keys the console may rotate (#622): the name in the store and the one fixed tool command.
 CLOUDFLARE_KEYS = {"dns": ("cloudflare-dns", "rotate-dns"), "r2": ("cloudflare-r2", "rotate-r2")}
 CLOUDFLARE_MANAGEMENT = "cloudflare-management"
+CHECK_CODES = ("shared", "infrastructure", "changed", "unreadable")
+ROTATE_ALL_PHRASE = "rotate everything"
+CHECK_VARIABLE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 CLOUDFLARE_USES = {"cloudflare-dns": "Caddy: HTTPS certificates", "cloudflare-r2": "Backups: the R2 bucket",
                    CLOUDFLARE_MANAGEMENT: "Creates and deletes the other two"}
 STALE_SECONDS = 3 * 86400
@@ -473,6 +476,11 @@ def make_validators(cfg):
             raise Refused("invalid_field", "key must be dns or r2.")
         return value
 
+    def rotate_phrase(value):
+        if value != ROTATE_ALL_PHRASE:
+            raise Refused("invalid_field", f"Type {ROTATE_ALL_PHRASE} to confirm.")
+        return value
+
     def target(value):
         if not isinstance(value, str) or value not in KEY_APPS:
             raise Refused("invalid_field", "target must be hermes or canvas.")
@@ -507,7 +515,7 @@ def make_validators(cfg):
     return {"capabilities": capabilities, "secret": secret, "value": secret_value, "preset": preset, "repos": repos, "mode": mode, "key": cloudflare_key, "target": target, "take_over": flag, "auto": flag,
             "interval_days": bounded(*INT_FIELDS["interval_days"]), "hour": bounded(*INT_FIELDS["hour"]),
             "limit": bounded(*INT_FIELDS["limit"]), "name": reminder_name, "use": reminder_use,
-            "date": reminder_date, "sha": sha, "phrase": phrase, "password": password, "confirm_archive": confirm_archive, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
+            "date": reminder_date, "sha": sha, "phrase": phrase, "rotate_phrase": rotate_phrase, "password": password, "confirm_archive": confirm_archive, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
             "app": credential_app, "archive": archive, "personas": bulk(valid_persona), "confirms": bulk(confirm),
             "archives": bulk(archive), "confirm_archives": bulk(confirm_archive), "remove_from_backups": flag}
 
@@ -575,6 +583,8 @@ OPERATIONS = {
     # secret_set takes a pasted value that goes to the tool on standard input only. secret_rotate
     # is a job. secret_policy_set and key_reminder_set change settings within fixed bounds.
     "secrets_list": ("read", frozenset(), frozenset()),
+    # Compares the keys in the persona env files. Answers with fixed codes and names, never a value.
+    "secrets_check": ("read", frozenset(), frozenset()),
     "secret_set": ("secrets", frozenset({"secret", "value"}), frozenset({"secret", "value"})),
     "github_token_set": ("secrets", frozenset({"persona", "preset", "repos", "value", "take_over"}),
                          frozenset({"persona", "preset", "repos", "value"})),
@@ -585,6 +595,8 @@ OPERATIONS = {
     "key_reminder_done": ("secrets", frozenset({"name"}), frozenset({"name"})),
     # #622: rotate one Cloudflare key Haven already manages. No permission, zone, bucket or take_over field.
     "cloudflare_rotate": ("write", frozenset({"key"}), frozenset({"key"})),
+    # Emergency: rotate every key Haven can make itself, one after the other. The typed phrase is the only field.
+    "rotate_all_keys": ("write", frozenset({"rotate_phrase"}), frozenset({"rotate_phrase"})),
 }
 # ADR-0009 "Bulk disable and archive" (#478): these two ops take either one `persona` (with `confirm`
 # for archive) or `personas` (with `confirms`), never both. The batch runs as one job.
@@ -1649,6 +1661,28 @@ def read_secrets(cfg, now=None):
             "keys_to_renew": renew, "unmanaged": [], "unmanaged_canvas": []}
 
 
+def read_check(cfg):
+    """The tool's key check, rebuilt field by field: codes, persona names and variable names."""
+    rc, out = run(cfg, tool_argv(cfg, "check"), timeout=SECRETS_TIMEOUT)
+    try:
+        data = json.loads(out.decode("utf-8")) if rc == 0 and len(out) <= 256 * 1024 else None
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        data = None
+    counts = [whole(data.get(k)) for k in ("personas", "keys")] if isinstance(data, dict) else [None]
+    if None in counts or not isinstance(data.get("findings"), list):
+        raise Refused("failed", "The keys could not be checked.")
+    findings = []
+    for item in data["findings"][:100]:
+        # A finding is never dropped in silence: an odd one stops the check, or the page would look clean.
+        names = item.get("personas") if isinstance(item, dict) else None
+        if not (isinstance(names, list) and all(isinstance(n, str) and PERSONA_NAME.fullmatch(n) for n in names)
+                and item.get("code") in CHECK_CODES and isinstance(item.get("name"), str)
+                and (item["name"] == "another variable" or CHECK_VARIABLE.fullmatch(item["name"]))):
+            raise Refused("failed", "The keys could not be checked.")
+        findings.append({"code": item["code"], "name": item["name"], "personas": names})
+    return {"personas": counts[0], "keys": counts[1], "findings": findings}
+
+
 def delete_personas(plan, default):
     """The personas a delete plan names, once each, in order: a persona's own name, or an archive's persona."""
     names = []
@@ -1756,6 +1790,8 @@ class Agent:
             return encryption_status(self.cfg)
         if op == "secrets_list":
             return self.secrets_list()
+        if op == "secrets_check":
+            return read_check(self.cfg)
         if op == "job":
             job = self.jobs.get(args["id"])
             if job is None:
@@ -1897,11 +1933,14 @@ class Agent:
         try:
             plan = self.plan(op, args)
             bulk = plan.get("bulk")
-            by_archive = "archives" in args
+            by_archive, by_key = "archives" in args, op == "rotate_all_keys"
             job = self.jobs.create(op, dict(args, persona=plan.get("persona", args.get("persona"))),
                                    [name for name, _, _ in plan["steps"]],
-                                   personas=[group["persona"] for group in bulk] if bulk and not by_archive else None,
+                                   personas=[group["persona"] for group in bulk] if bulk and not by_archive and not by_key else None,
                                    archives=[group["archive"] for group in bulk] if bulk and by_archive else None)
+            if by_key:
+                self.jobs.set(job, results=[{"key": group["key"], "state": "pending"} for group in bulk]
+                              + [{"key": name, "state": "skipped"} for name in plan["skipped"]])
             if args.get("remove_from_backups"):
                 # One record per persona the delete names (an archive's persona, once), filled in after the delete.
                 self.jobs.set(job, backup=[{"persona": name, "state": "pending", "reason": ""}
@@ -1909,7 +1948,9 @@ class Agent:
             # Fail closed: nothing runs unless the request is on record. A batch has one line per persona.
             records = [record]
             if bulk:
-                if by_archive:
+                if by_key:
+                    records = [dict(record, args={"key": group["key"]}) for group in bulk]
+                elif by_archive:
                     records = [dict(record, args=dict({"archive": group["archive"]},
                                                       **({"confirm_archive": group["archive"]} if op == "delete_persona" else {})))
                                for group in bulk]
@@ -2027,6 +2068,8 @@ class Agent:
             return self.plan_restore(args["archive"])
         if op == "secret_rotate":
             return self.plan_secret_rotate(args)
+        if op == "rotate_all_keys":
+            return self.plan_rotate_all()
         if op == "cloudflare_rotate":
             name, command = CLOUDFLARE_KEYS[args["key"]]
             if store_has(cfg, name, "pending"):
@@ -2248,6 +2291,28 @@ class Agent:
         # The tool verifies and uses this agent's apply lock, and restarts only that persona's Hermes (Canvas: nothing).
         return {"steps": [(f"canvas_{mode}" if target == "canvas" else mode, argv, False)], "stage": None, "live": None}
 
+    def plan_rotate_all(self):
+        """One group per key in use that Haven makes itself. A key that cannot start is listed as skipped, never hidden."""
+        groups, skipped = [], []
+        for row in read_secrets(self.cfg)["secrets"]:
+            if row["kind"] not in ("persona", "canvas", "cloudflare") or row["name"] == CLOUDFLARE_MANAGEMENT or row["state"] == "disabled":
+                continue
+            try:
+                if row["kind"] == "cloudflare":
+                    group = self.plan("cloudflare_rotate", {"key": row["name"][len("cloudflare-"):]})
+                else:
+                    group = self.plan_secret_rotate({"persona": row["persona"], "mode": "rotate",
+                                                     "target": "canvas" if row["kind"] == "canvas" else "hermes"})
+                groups.append(dict(group, key=row["name"]))
+            except Refused:
+                skipped.append(row["name"])
+        if not groups:
+            raise Refused("conflict", "Haven manages no key that it can rotate now.")
+        # The persona keys go first: they are the likeliest to leak. The backup key goes last, before its backup.
+        groups.sort(key=lambda g: (g["key"].startswith("cloudflare-"), g["key"]))
+        steps = [(f"{group['key']}/{name}", argv, soft) for group in groups for name, argv, soft in group["steps"]]
+        return {"steps": steps, "stage": None, "live": None, "bulk": groups, "skipped": skipped}
+
     def plan_restore(self, archive):
         """Refuse an unknown archive or a persona name in use, then plan the one restore step."""
         cfg = self.cfg
@@ -2335,6 +2400,8 @@ class Agent:
         if not failed:
             message = "Completed, but a key step failed. The persona change was made. See Secrets." \
                 if job.get("key_note") else "Completed."
+        elif bulk and job["op"] == "rotate_all_keys":
+            message = "Some keys were not rotated and may still be the old ones. Each result is listed below."
         elif bulk:
             ok = sum(1 for f, _ in outcomes if not f)
             noun = "archives" if "archive" in groups[0] else "personas"
@@ -2346,6 +2413,16 @@ class Agent:
             message = "A step failed after the declaration was replaced. The next apply or deployment reconciles it."
         else:
             message = "A step failed."
+        if job["op"] == "rotate_all_keys":
+            if any(result["state"] == "skipped" for result in job["results"]):
+                message = "Some keys were not rotated and may still be the old ones. Each result is listed below."
+            if any(group["key"] == "cloudflare-r2" and not bad for group, (bad, _) in zip(groups, outcomes)):
+                # The old backup key works until a complete backup used the new one, so do not wait for the night.
+                try:
+                    started = self.start_backup(dict(records[0], op="backup_run", args={}))["ok"]
+                except Exception:
+                    started = False
+                self.jobs.set(job, backup_started=started)
         # A backup removal keeps the job running until it ends, but never changes its own state (#508).
         if not job.get("backup"):
             self.jobs.set(job, state="failed" if failed else "succeeded", finished=time.strftime(UTCNOW, time.gmtime()), message=message)
