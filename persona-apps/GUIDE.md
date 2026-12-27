@@ -337,6 +337,11 @@ key it did not create. This includes a named profile with its own key, such as a
 imported one: take over once, and check the monthly limit first, because all of the
 persona's profiles then share one key. Values are never printed, logged or passed as arguments.
 
+**A persona with its own OpenRouter workspace.** Make the workspace at OpenRouter and move the persona's
+`haven-<persona>-...` key into it. The key keeps working, and each rotation then makes the new key in the same
+workspace. Move the key; do not paste a new one into the persona, because Haven stops rotating a key it did not
+write. The management key must not be limited to one workspace.
+
 Agent Canvas has its own key. Add `--app canvas` to `create`, `rotate`, `disable`, `enable`, `delete`, `recover` or
 `policy`; see [Agent Canvas first use](#agent-canvas-first-use).
 

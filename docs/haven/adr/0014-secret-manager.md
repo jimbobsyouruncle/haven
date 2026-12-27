@@ -29,6 +29,8 @@ merge): the DNS template also has Zone Read on the same zone; see [DNS token](#d
 **Amended 2026-12-27** (owner decision, [#622](https://github.com/jimbobsyouruncle/haven/issues/622); in effect with the
 owner's merge): the console shows the Cloudflare keys and can start a rotation of the DNS and R2 keys; see
 [Cloudflare keys in the console](#cloudflare-keys-in-the-console).
+**Amended 2026-12-27** (owner request; in effect with the owner's merge): a rotated OpenRouter key stays in the workspace
+of the key it replaces; see [OpenRouter workspaces](#openrouter-workspaces). It is source and not verified on the host.
 **Amends:** [ADR-0002](0002-persona-credentials.md), which left automatic rotation and credential
 migration unapproved, and [ADR-0009](0009-web-admin-console.md), whose operation allowlist grows.
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md), [ADR-0011](0011-persona-encryption-at-rest.md),
@@ -339,6 +341,20 @@ Doctor warns about a failed or overdue rotation and about a key close to expiry.
 A narrow restart subcommand is added to the persona launcher. ADR-0009 lists `restart_app`, but the
 agent does not have it yet. The restart verifies the persona firewall before the app starts, as `up`
 does today.
+
+### OpenRouter workspaces
+
+An OpenRouter workspace has its own rules, such as the filter for sensitive information. The owner wants `ciso`, whose
+sources are public, in a workspace without that filter, and the other personas left as they are.
+
+- The owner makes the workspace and moves the persona's key into it at OpenRouter. The key's value does not change, so
+  Haven sees no outside change.
+- Before each rotation the tool asks OpenRouter which workspace the current key is in, creates the new key there and
+  records it. If OpenRouter no longer has the key, the recorded workspace is used. If the answer cannot be read, the
+  rotation stops and nothing changes, because a key in the wrong workspace would get the wrong rules.
+- A persona's first key goes to the default workspace. There is no setting for this in Haven.
+- The management key must cover the whole account. One limited to a single workspace cannot make a key in another.
+- **Consequence.** Haven does not read or change a workspace's rules, so it cannot tell that a filter is off.
 
 ### Persona lifecycle
 

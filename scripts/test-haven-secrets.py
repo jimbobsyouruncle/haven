@@ -54,6 +54,10 @@ STEPS = ['lock', 'intent', 'created', 'recorded', 'tested', 'written', 'restarte
          'stored', 'committed', 'deleted-old']
 
 
+DEFAULT_WORKSPACE = '00000000-0000-4000-8000-000000000001'
+OWN_WORKSPACE = '00000000-0000-4000-8000-0000000000c1'
+
+
 # --- Fakes ---------------------------------------------------------------------
 
 class FakeProvider:
@@ -93,13 +97,19 @@ class FakeProvider:
         if management != MANAGEMENT:
             raise hs.ProviderError('OpenRouter answered HTTP 401.')
 
-    def create_key(self, management, label, limit, expires_at):
+    def workspace_of(self, management, ident):
+        self.load()
+        self._maybe('workspace')
+        return self.keys[ident].get('workspace', DEFAULT_WORKSPACE) if ident in self.keys else None
+
+    def create_key(self, management, label, limit, expires_at, workspace=None):
         self.load()
         self._maybe('create')
         self.counter += 1
         value = f'sk-or-v1-NEWCANARY{self.counter:04d}0123456789abcdef'
         ident = f'ident{self.counter:08d}'
-        self.keys[ident] = {'value': value, 'label': label, 'disabled': False, 'limit': limit, 'expires': expires_at}
+        self.keys[ident] = {'value': value, 'label': label, 'disabled': False, 'limit': limit, 'expires': expires_at,
+                            'workspace': workspace or DEFAULT_WORKSPACE}
         self.save()
         if self.fail.get('create-lost'):      # created, but the answer never arrived
             raise hs.ProviderError('The fake answer was lost.')
@@ -140,9 +150,11 @@ class FakeProvider:
         self.keys.pop(ident, None)
         self.save()
 
-    def find_by_label(self, management, label):
+    def find_by_label(self, management, label, workspace=None):
+        """Like OpenRouter: one workspace at a time, the default one if none is named."""
         self.load()
-        return [i for i, k in self.keys.items() if k['label'] == label]
+        return [i for i, k in self.keys.items()
+                if k['label'] == label and k.get('workspace', DEFAULT_WORKSPACE) == (workspace or DEFAULT_WORKSPACE)]
 
     def accepts(self, value):
         self.load()
@@ -710,6 +722,60 @@ class RotationFailures(RotationBase):
                 case()
 
 
+class Workspaces(RotationBase):
+    """A new key goes to the OpenRouter workspace of the key it replaces."""
+
+    def moved(self):
+        """A managed key that the owner moved to another workspace. Its value stays the same."""
+        self.create()
+        ident, = self.provider.managed_active('alpha')
+        self.provider.keys[ident]['workspace'] = OWN_WORKSPACE
+        self.provider.save()
+        return ident
+
+    def where(self):
+        self.assert_one_working_key()
+        key, = self.provider.managed_active('alpha').values()
+        return key['workspace']
+
+    def test_a_first_key_and_an_unmoved_key_stay_in_the_default_workspace(self):
+        self.create()
+        self.assertEqual(self.where(), DEFAULT_WORKSPACE)
+        self.tree.manager().rotate('alpha')
+        self.assertEqual(self.where(), DEFAULT_WORKSPACE)
+
+    def test_each_rotation_after_a_move_stays_in_the_workspace(self):
+        old = self.moved()
+        for _ in range(2):
+            self.assertEqual(self.tree.manager().rotate('alpha'), 'rotated')
+            self.assertEqual(self.where(), OWN_WORKSPACE)
+        self.assertNotIn(old, self.provider.keys)
+
+    def test_a_key_deleted_at_openrouter_is_replaced_in_its_last_known_workspace(self):
+        self.moved()
+        self.tree.manager().rotate('alpha')
+        self.provider.keys.clear()
+        self.provider.save()
+        self.assertEqual(self.tree.manager().rotate('alpha'), 'rotated')
+        self.assertEqual(self.where(), OWN_WORKSPACE)
+
+    def test_an_unreadable_workspace_changes_nothing(self):
+        self.moved()
+        before, old = dict(self.provider.keys), env_value(self.tree.env('alpha'))
+        self.provider.fail['workspace'] = True
+        with self.assertRaises(hs.Failed):
+            self.tree.manager().rotate('alpha')
+        self.assertEqual((self.provider.keys, env_value(self.tree.env('alpha'))), (before, old))
+        self.assertIsNone(self.tree.store().get('pending', 'openrouter-persona-alpha'))
+
+    def test_a_key_whose_value_was_lost_is_removed_from_the_workspace(self):
+        old = self.moved()
+        self.provider.fail['create-lost'] = True
+        with self.assertRaises(hs.Failed):
+            self.tree.manager().rotate('alpha')
+        self.assertEqual(list(self.provider.keys), [old])
+
+
 class Interruptions(RotationBase):
     def run_killed(self, flow, step):
         manager = self.tree.manager(checkpoint=killer(step))
@@ -1124,6 +1190,8 @@ class ProviderRequests(unittest.TestCase):
             body = json.loads(request.data)
             self.assertEqual(sorted(body), ['expires_at', 'limit', 'limit_reset', 'name'])
             self.assertEqual(body['limit_reset'], 'monthly')
+            self.provider.create_key(MANAGEMENT, 'haven-alpha-1', 10, '2027-04-23T00:00:00Z', OWN_WORKSPACE)
+            self.assertEqual(json.loads(self.requests[1].data), dict(body, workspace_id=OWN_WORKSPACE))
             self.assertNotIn(MANAGEMENT, request.full_url + request.data.decode())
 
         def errors_carry_the_status_and_never_the_body():
@@ -1166,6 +1234,28 @@ class ProviderRequests(unittest.TestCase):
             self.provider._call = lambda method, path, bearer, body=None: json.loads(pages.pop(0))
             self.assertEqual(self.provider.find_by_label(MANAGEMENT, 'b'), ['bbbbbbbb22', 'cccccccc33'])
 
+        def the_workspace_is_read_and_the_search_stays_in_it():
+            self.answer(body=json.dumps({'data': {'workspace_id': OWN_WORKSPACE}}).encode())
+            self.assertEqual(self.provider.workspace_of(MANAGEMENT, 'abcdef012345'), OWN_WORKSPACE)
+            request, = self.requests
+            self.assertEqual((request.full_url, request.get_method(), request.data),
+                             ('https://openrouter.ai/api/v1/keys/abcdef012345', 'GET', None))
+            for body in (b'{"data": {}}', b'{"data": {"workspace_id": null}}', b'{"data": {"workspace_id": "a&offset=9"}}', b'[]'):
+                with self.subTest(body=body):
+                    self.answer(body=body)
+                    with self.assertRaises(hs.ProviderError):
+                        self.provider.workspace_of(MANAGEMENT, 'abcdef012345')
+            self.answer(status=404)
+            self.assertIsNone(self.provider.workspace_of(MANAGEMENT, 'abcdef012345'))
+            self.answer(status=403)
+            with self.assertRaises(hs.ProviderError):
+                self.provider.workspace_of(MANAGEMENT, 'abcdef012345')
+            self.answer()
+            self.requests.clear()
+            self.provider.find_by_label(MANAGEMENT, 'b', OWN_WORKSPACE)
+            self.assertEqual(self.requests[0].full_url,
+                             f'https://openrouter.ai/api/v1/keys?offset=0&workspace_id={OWN_WORKSPACE}')
+
         def expiry_lookup_reads_the_keys_own_date_over_the_fixed_host():
             self.answer(body=b'{"data": {"expires_at": "2027-03-01T23:30:00-05:00"}}')
             self.assertEqual(self.provider.key_expiry(MANAGEMENT), '2027-03-02')
@@ -1188,7 +1278,7 @@ class ProviderRequests(unittest.TestCase):
                 self.provider.key_expiry(MANAGEMENT)
             self.assertNotIn(MANAGEMENT, str(caught.exception))
 
-        cases = (expiry_lookup_reads_the_keys_own_date_over_the_fixed_host, create_sends_only_a_key_management_request_to_the_fixed_host, errors_carry_the_status_and_never_the_body, unexpected_answers_and_identifiers_are_refused, a_redirect_is_never_followed, find_by_label_pages,)
+        cases = (expiry_lookup_reads_the_keys_own_date_over_the_fixed_host, create_sends_only_a_key_management_request_to_the_fixed_host, errors_carry_the_status_and_never_the_body, unexpected_answers_and_identifiers_are_refused, a_redirect_is_never_followed, find_by_label_pages, the_workspace_is_read_and_the_search_stays_in_it,)
         for case in cases:
             with self.subTest(case=case.__name__):
                 self.setUp()
