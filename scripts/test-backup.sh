@@ -134,7 +134,11 @@ case "$1" in
     [[ -z "${RESTORE_SLEEP:-}" ]] || sleep "$RESTORE_SLEEP"
     exit 0 ;;
   stats)   printf '{"total_size":%s}\n' "${STATS_SIZE:-1000}"; exit 0 ;;
-  ls)      printf '{"path":"/x/files/personas/alpha/a.txt"}\n{"path":"/x/files/personas/alpha/b.txt"}\n{"path":"/x/databases/a.db"}\n'; exit "${RESTIC_LS_RC:-0}" ;;
+  # Real restic prints the chosen snapshot first. "latest" is the newest one, which
+  # 'snapshots --latest 1' above does not list first when backup paths changed.
+  ls)      id="${3:-}"; case "$id" in latest) id=beef5678 ;; *[!0-9a-f]*) id=cafe0001 ;; esac
+           [[ -n "${RESTIC_LS_NO_HEADER:-}" ]] || printf '{"time":"2026-01-02T03:04:05Z","paths":["/x"],"id":"%sffff","short_id":"%s","struct_type":"snapshot"}\n' "$id" "$id"
+           printf '{"path":"/x/files/personas/alpha/a.txt"}\n{"path":"/x/files/personas/alpha/b.txt"}\n{"path":"/x/databases/a.db"}\n'; exit "${RESTIC_LS_RC:-0}" ;;
   check)   exit "${RESTIC_CHECK_RC:-0}" ;;
   forget)  exit 0 ;;
   version) echo "restic 0.0.0 (test stub)"; exit 0 ;;
@@ -609,8 +613,8 @@ for variant in test-first snapshot-first test-only latest; do
   case "$variant" in
     test-first) options=(--test --keep --snapshot chosen-id); expected=chosen-id ;;
     snapshot-first) options=(--snapshot chosen-id --test --keep); expected=chosen-id ;;
-    test-only) options=(--test --keep); expected=latest ;;
-    latest) options=(--latest --test --keep); expected=latest ;;
+    test-only) options=(--test --keep); expected=beef5678 ;;
+    latest) options=(--latest --test --keep); expected=beef5678 ;;
   esac
   run_safety_restore "${options[@]}"
   check "restore safety: $variant succeeds despite credential overrides" 0 "$restore_rc"
@@ -2202,7 +2206,9 @@ check "weekly restore test: success exit code" 0 "$RUN_RC"
 assert "weekly restore test: scratch copy removed" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
 assert "weekly restore test: result says success" rt_result_has '^time=[0-9TZ:-]+ exit=0 status=success reason=ok$'
 assert "weekly restore test: result names snapshot, databases and removal" \
-  rt_result_has '^snapshot=abcd1234 databases_checked=2 databases_passed=2 persona_paths=2 scratch_removed=yes$'
+  rt_result_has '^snapshot=beef5678 databases_checked=2 databases_passed=2 persona_paths=2 scratch_removed=yes$'
+assert "weekly restore test: the named snapshot is the one sized, restored and listed" \
+  bash -c "grep -q '^stats .* beef5678 ' '$RTCALLS' && grep -q '^restore beef5678 ' '$RTCALLS' && grep -q '^ls --json beef5678 ' '$RTCALLS'"
 assert "weekly restore test: restore excludes the persona tree" grep -Fq -- '--exclude /**/files/personas' "$RTCALLS"
 assert "weekly restore test: persona paths verified by a data subset check" grep -Eq '^check --read-data-subset=[0-9]+/20$' "$RTCALLS"
 assert "weekly restore test: persona paths listed without restoring them" grep -Eq '^ls --json' "$RTCALLS"
@@ -2230,6 +2236,14 @@ run_sched RESTIC_CHECK_RC=1 -- --scheduled
 assert "repository check failure: run fails" test "$RUN_RC" -ne 0
 assert "repository check failure: result names it" rt_result_has 'status=failed reason=repo_check_failed$'
 assert "repository check failure: scratch removed" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+
+# An unknown snapshot fails closed before anything is restored.
+for RT_CASE in RESTIC_LS_RC=1 RESTIC_LS_NO_HEADER=1; do
+  run_sched "$RT_CASE" -- --scheduled
+  assert "snapshot lookup ($RT_CASE): run fails" test "$RUN_RC" -ne 0
+  assert "snapshot lookup ($RT_CASE): result names the reason" rt_result_has 'status=failed reason=snapshot_lookup$'
+  assert "snapshot lookup ($RT_CASE): nothing was restored" bash -c "! grep -q '^restore' '$RTCALLS'"
+done
 
 # Disk-space guard: refuse before restoring anything, and when the size is unknown.
 run_sched DF_AVAIL=2000000000 STATS_SIZE=5000000000 -- --scheduled
