@@ -1,0 +1,134 @@
+# ADR-0015 — Encrypted Matrix chat with personas
+
+**Status:** Proposed, 2026-12-27. Approved by the owner's merge of the pull request that adds this file. Nothing
+is implemented, deployed or verified. Epic: [#628](https://github.com/jimbobsyouruncle/haven/issues/628).
+**Amends:** [ADR-0008](0008-persona-runtime-isolation.md): no Matrix Authentication Service at first, and one narrow
+network path from a connected persona to the Matrix server.
+**Related:** [ADR-0009](0009-web-admin-console.md#matrix), [ADR-0011](0011-persona-encryption-at-rest.md),
+[ADR-0014](0014-secret-manager.md).
+
+## Context
+
+On 2026-12-27 the owner asked for a shared Matrix service with end-to-end encryption, where the server can never
+read messages and deleting a persona deletes its Matrix messages. It is for the home network and Tailscale.
+
+ADR-0008 already approves one shared, non-federated Synapse server, with a separate bot account, credentials and
+device keys for each persona. It does not cover deletion, backups or the network path. The Hermes commit Haven
+pins has a Matrix adapter, but read at source it does not meet the owner's rule (see [Hermes](#hermes)).
+
+## Decision
+
+### Server
+
+- One shared **Synapse** container on a pinned image, with its own unprivileged identity. Off until the owner enables it.
+- The server name is **`daemonhub.dev`** (the value of `TLS_DOMAIN`), so accounts look like `@name:daemonhub.dev`.
+  **It cannot be changed later** without starting again. The server itself answers at `matrix.<TLS_DOMAIN>`.
+- Federation, open registration, guests, URL previews and usage reports are off. Haven creates every account.
+- A small Synapse module, kept in this repository, refuses unencrypted messages, rooms without encryption, and
+  uploads. Synapse's own setting only makes encryption the default, so it is not enough.
+- SQLite, in one directory encrypted with its own fscrypt key. Synapse recommends PostgreSQL for most servers. One
+  owner and a few personas do not justify a second database container; Synapse has a tool to move later.
+
+### Access and sign-in
+
+- Caddy serves `matrix.<TLS_DOMAIN>` and `/.well-known/matrix/client` on the main domain to the same home and
+  Tailscale addresses as the rest of Haven. Nothing is public. The `/_synapse` admin paths are refused there.
+- **These routes do not use the Haven sign-in page**, because Matrix apps cannot complete it. Synapse's own password
+  and rate limits protect them. The owner's Matrix password must be long and not used elsewhere.
+- No Matrix Authentication Service at first. Element X still accepts a password without it, but Element has said that
+  it intends to require the newer sign-in. Adding the service then needs an amendment.
+
+### Hermes
+
+The adapter in `NousResearch/hermes-agent` at `3d0a61ac94e1181985177fdd975c4efeb478e9b7` has these gaps, even with
+encryption set to `required`. They were found by reading the source, not by running it:
+
+| Gap | Haven's patch |
+| --- | --- |
+| Sends plain text when the server says a room is unencrypted, or when that query fails | Never send a message or file without encryption |
+| Shares message keys with unverified devices, so a hijacked server could add a device and read new messages | Share only with devices signed by the owner's pinned identity |
+| No check was found that an incoming message was encrypted, so a hijacked server could pose as the owner | Ignore every message that did not arrive encrypted from a signed device |
+
+The owner's Matrix identity is confirmed once, by comparing a code shown on both sides, and then pinned. If it changes,
+the chat stops with a clear error. A persona answers only the owner, only in its approved room. Reactions are not
+encrypted, so they never approve an action. The Matrix libraries go in an optional image layer; other personas keep
+today's image content.
+
+### Persona accounts and network
+
+- Each connected persona has its own bot account, device, recovery key and private room. Its token and keys stay in
+  its own encrypted directory. An unencrypted persona cannot connect, because its keys could not be crypto-erased.
+- The firewall opens one address and port, the Matrix server's, from each connected persona. Personas still cannot
+  reach each other, and the server cannot open a connection to a persona. All four network settings keep their meaning.
+- A new server admin credential stays in the root-only store of ADR-0014. No persona, console or job sees it.
+- Chatting gives no control over Haven. ADR-0009 still requires a separate decision for that.
+
+### Deletion
+
+Deleting a persona does this, in order:
+
+1. Stop the persona, and record its account and rooms in a root-only cleanup list.
+2. On the server: end its logins, purge its rooms, delete its uploads and deactivate its account.
+3. Delete its data as today, which destroys its message keys (ADR-0011).
+
+If the server cannot be reached, step 3 still runs. The cleanup stays on the list, is retried, and shows as
+unfinished until the server confirms it. Archiving locks the account; restoring unlocks it.
+
+Attachments are off because Synapse cannot tell which room an encrypted file belongs to, so the owner's own uploads
+could not be deleted with the persona.
+
+### Backups
+
+**Matrix data is not backed up.** A deleted chat then has no copy in R2. If the Pi is lost, the Matrix history is lost,
+and the server, accounts and connections are set up again. Hermes keeps its own record of each conversation in the
+persona's data, which is backed up and removed as today.
+
+## What the encryption does not hide
+
+- The server sees who talks, when, message sizes, room names and reactions.
+- Root on the Pi can read a running persona's data, and so its conversations.
+- The persona's model provider sees the conversation, as it does today.
+
+## Risks the owner accepts by merging
+
+- **A second login page** that the Haven sign-in does not protect, reachable from home and Tailscale devices.
+- **`libolm`**, the encryption library the adapter uses, was deprecated by its authors on 2024-07-31 and gets no fixes.
+  Replacing it means replacing the adapter's Matrix library.
+- **A server admin credential** on the Pi. Whoever has root could delete rooms or take over accounts, but not read
+  past messages with it.
+- **Copies on the owner's devices.** Haven cannot erase what a phone has stored, or the owner's encrypted key backup.
+- **Traces on flash.** Purged rows can survive in flash as encrypted text. The persona's keys are gone, but the owner's
+  key backup could still open that text.
+- **A patch to maintain.** Every Hermes update must keep the three refusals. If their tests fail, the update waits.
+
+## Options considered
+
+| Option | Result |
+| --- | --- |
+| **Shared Synapse (chosen)** | One login for the owner, documented purge functions, already approved in ADR-0008 |
+| One server for each persona | The cleanest deletion, but a separate login and server for every persona |
+| Tuwunel or Continuwuity | Lighter. Their purge functions were not confirmed |
+| Cloudflare Tunnel | Public login page, and Cloudflare would see logins and metadata |
+| Tailscale Funnel | Public login page, but traffic is decrypted only on the Pi. First choice if public access is ever needed |
+
+Public access, phone push, attachments, calls and federation each need a new owner decision. Haven alerts stay in
+[#450](https://github.com/jimbobsyouruncle/haven/issues/450).
+
+## Delivery and acceptance
+
+[#629](https://github.com/jimbobsyouruncle/haven/issues/629) server,
+[#630](https://github.com/jimbobsyouruncle/haven/issues/630) Hermes,
+[#631](https://github.com/jimbobsyouruncle/haven/issues/631) persona connection and deletion,
+[#632](https://github.com/jimbobsyouruncle/haven/issues/632) console. Each lists its acceptance. Only a throwaway
+persona is connected until #631's deletion is proven. The first work in #629 and #630 must prove, before the rest is built:
+
+- the module can refuse all three things without breaking key exchange or normal chat in Element X;
+- signed-device-only key sharing works between the patched adapter and Element X;
+- Synapse runs within its memory limit on the Pi.
+
+If one fails, the work stops and this ADR is revised.
+
+## Rollback
+
+Disconnect the personas and turn the service off. Haven then behaves as before. The Matrix data stays encrypted on
+the Pi until the owner deletes it.
