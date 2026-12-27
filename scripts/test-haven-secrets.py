@@ -2469,6 +2469,7 @@ class DnsToken(unittest.TestCase):
                 with captured():
                     self.assertEqual(hs.rotate_due(self.base), hs.FAILED)
                 self.assertIn(warning, self.base().health())
+                self.assertEqual({r['name']: r['renewal'] for r in self.base().listing()['secrets']}['cloudflare-management'], 'failed')
         self.fresh()
         self.lease(20)
         self.api.fail = {'PUT /accounts'}
@@ -2836,6 +2837,7 @@ class R2Token(unittest.TestCase):
         self.fresh(managed=False)
         self.run_main('rotate-r2', '--take-over')
         self.assertIn(('warn', 'cloudflare-r2: a first rotation is waiting to finish'), self.base().health())
+        self.assertEqual(self.base().listing()['waiting'], ['cloudflare-r2'])      # the console's only sign of it (#622)
         self.api.tokens[self.pair()[0]]['value'] += 'x'
         self.host.backup()
         self.run_main('rotate-r2', '--due')
@@ -2846,6 +2848,7 @@ class R2Token(unittest.TestCase):
         self.host.backup()
         self.assertIn('finished', self.run_main('rotate-r2', '--due')[1])
         self.assertFalse([t for _, t in self.base().health() if 'backup-token-rotation' in t or 'waiting' in t])
+        self.assertEqual(self.base().listing()['waiting'], [])
 
     def test_a_check_comes_back_after_it_is_done(self):
         day = lambda n: hs.now_iso(self.host.now + n * 86400)[:10]
@@ -3169,7 +3172,8 @@ class Processes(unittest.TestCase):
                          ('alpha', 30, 4, False, None))
         self.assertEqual([r['name'] for r in data['reminders']], ['openrouter-management', 'tailscale-key'])
         self.assertTrue(all(set(row) <= {'name', 'kind', 'provider', 'persona', 'state', 'limit', 'rotated', 'stored',
-                                         'interval_days', 'hour', 'auto', 'next', 'result', 'pending', 'expiry', 'expires'} for row in data['secrets']))
+                                         'interval_days', 'hour', 'auto', 'next', 'result', 'pending', 'expiry', 'expires',
+                                         'renewal'} for row in data['secrets']))
         self.assertEqual(self.run_driver('reminder-remove', 'tailscale-key').returncode, 0)
         self.assertEqual(self.tree.store().names('reminder'), ['openrouter-management'])
 

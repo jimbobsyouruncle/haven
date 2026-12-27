@@ -297,7 +297,9 @@ python3 -B admin/web/test_haven_admin_web.py
   twice in a password field, posted to `/secret-set`, never shown again), a table of persona keys (name, provider,
   where used, last and next rotation, last result) with **Rotate now** and a schedule form (`/secret-rotate`,
   `/secret-policy`), **Manage this key** for a Hermes persona whose key is hand-entered, and a form for tracked keys
-  (`/key-reminder`, `/key-reminder-remove`: a name, a use and a date, never a key; key-shaped text is refused). The Status
+  (`/key-reminder`, `/key-reminder-remove`: a name, a use and a date, never a key; key-shaped text is refused). **Cloudflare
+  keys** (#622) always lists the DNS key, the R2 backup key and the management token; **Rotate now** there (`/cloudflare-rotate`)
+  needs its box ticked. A repeating reminder has a **Checked** button (`/key-reminder-done`). The Status
   page gets one combined **Keys to renew** section, with each key's section named, from `secrets_list`: expired, renew now (7 days), renew soon (30), OK, no date set
   and stale, soonest first; a failed read says so. The console holds a pasted value in memory only while it forwards it (a compromised console could capture it at paste time), has no reveal, puts none in a URL, a log,
   a job or a response, and the status service gets no key data.
