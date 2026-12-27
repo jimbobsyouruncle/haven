@@ -27,9 +27,9 @@ multi-user authorization, isolation or inference policy. See the
 ## 2. Trust boundaries and components
 
 ```text
-Human clients (LAN / Tailscale)        Matrix mobile clients (restricted public entry)
+Human clients (LAN / Tailscale)        Matrix clients (LAN / Tailscale, ADR-0015)
                  |                                    |
-          Caddy 2 / existing DNS-01 ACME -------- Matrix Synapse + MAS
+          Caddy 2 / existing DNS-01 ACME -------- Matrix Synapse
                  |                                    |
       OIDC IdP (Authentik or Kanidm PoC)       authorized E2EE bridge
                  |                                    |

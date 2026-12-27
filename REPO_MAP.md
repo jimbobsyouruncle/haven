@@ -146,6 +146,7 @@
 - docs/haven/adr/0012-retire-legacy-openhands.md - ADR-0012 — Retire the legacy OpenHands 1.10 runtime
 - docs/haven/adr/0013-rootless-container-runtime.md - ADR-0013 — Rootless container runtime: options and feasibility
 - docs/haven/adr/0014-secret-manager.md - ADR-0014 — Secret manager in the admin console
+- docs/haven/adr/0015-matrix-chat.md - ADR-0015 — Encrypted Matrix chat with personas
 ## docs/haven/identity
 
 - docs/haven/identity/CONFIGURATION.md - Canonical source and configuration handoff
