@@ -1,7 +1,9 @@
 # ADR-0015 — Encrypted Matrix chat with personas
 
-**Status:** Proposed, 2026-12-27. Approved by the owner's merge of the pull request that adds this file. Nothing
+**Status:** Approved by the owner's merge of [#633](https://github.com/jimbobsyouruncle/haven/pull/633) on 2026-12-27. Nothing
 is implemented, deployed or verified. Epic: [#628](https://github.com/jimbobsyouruncle/haven/issues/628).
+**Amended 2026-12-27** (owner request: "I want attachments on"; in effect with the owner's merge): attachments are on; see
+[Attachments](#attachments). The first version left them off.
 **Amends:** [ADR-0008](0008-persona-runtime-isolation.md): no Matrix Authentication Service at first, and one narrow
 network path from a connected persona to the Matrix server.
 **Related:** [ADR-0009](0009-web-admin-console.md#matrix), [ADR-0011](0011-persona-encryption-at-rest.md),
@@ -25,7 +27,7 @@ pins has a Matrix adapter, but read at source it does not meet the owner's rule 
   **It cannot be changed later** without starting again. The server itself answers at `matrix.<TLS_DOMAIN>`.
 - Federation, open registration, guests, URL previews and usage reports are off. Haven creates every account.
 - A small Synapse module, kept in this repository, refuses unencrypted messages, rooms without encryption, and
-  uploads. Synapse's own setting only makes encryption the default, so it is not enough.
+  uploads that are recognisably not encrypted (see [Attachments](#attachments)). Synapse's own setting only makes encryption the default, so it is not enough.
 - SQLite, in one directory encrypted with its own fscrypt key. Synapse recommends PostgreSQL for most servers. One
   owner and a few personas do not justify a second database container; Synapse has a tool to move later.
 
@@ -54,6 +56,25 @@ the chat stops with a clear error. A persona answers only the owner, only in its
 encrypted, so they never approve an action. The Matrix libraries go in an optional image layer; other personas keep
 today's image content.
 
+### Attachments
+
+Files are encrypted on the sending device. The key travels inside the encrypted message, so the server cannot open them.
+
+- **Haven patches the adapter's uploads.** Today it encrypts the file but gives the server its real name and type. The
+  patch sends neither, and refuses to upload a file it could not encrypt.
+- **The server module refuses** uploads with a file type other than plain binary, and content it recognises as an ordinary
+  image, document or archive. This is a safety net against mistakes. The server cannot prove that a file is encrypted.
+- **The persona keeps a file list.** Synapse cannot tell which room an encrypted file belongs to, but the persona decrypts
+  the message that names it. The patch records the server ID of every file and thumbnail in its room before it decides
+  whether to open it. The list holds no names or keys and stays in the persona's data. Haven checks each entry's form and
+  that the owner or that persona uploaded it before it deletes anything.
+- **Unused files expire.** Synapse deletes a file that nobody has opened for 90 days. This catches a file the persona never
+  saw, for example one sent while it was off. Such a file cannot be deleted with the persona and stays, encrypted, until
+  it expires. The console says so. Opening an old file in the chat after it expires fails.
+- **Size limit:** 50 MB per file. The adapter's own default is 100 MB, so Haven sets both to the same value.
+- **Hermes keeps its own decrypted copy** in the persona's encrypted data. It is backed up and deleted with the persona,
+  like its other files, and the persona's model provider may receive what it reads.
+
 ### Persona accounts and network
 
 - Each connected persona has its own bot account, device, recovery key and private room. Its token and keys stay in
@@ -67,15 +88,12 @@ today's image content.
 
 Deleting a persona does this, in order:
 
-1. Stop the persona, and record its account and rooms in a root-only cleanup list.
-2. On the server: end its logins, purge its rooms, delete its uploads and deactivate its account.
+1. Stop the persona, and record its account, rooms and file list in a root-only cleanup list.
+2. On the server: end its logins, purge its rooms, delete its uploads and the files on its list, and deactivate its account.
 3. Delete its data as today, which destroys its message keys (ADR-0011).
 
 If the server cannot be reached, step 3 still runs. The cleanup stays on the list, is retried, and shows as
 unfinished until the server confirms it. Archiving locks the account; restoring unlocks it.
-
-Attachments are off because Synapse cannot tell which room an encrypted file belongs to, so the owner's own uploads
-could not be deleted with the persona.
 
 ### Backups
 
@@ -103,7 +121,7 @@ last seen (a copy of the page from 2026-12-12). Haven does not carry that change
 
 ## What the encryption does not hide
 
-- The server sees who talks, when, message sizes, room names and reactions.
+- The server sees who talks, when, message and file sizes, room names and reactions.
 - Root on the Pi can read a running persona's data, and so its conversations.
 - The persona's model provider sees the conversation, as it does today.
 
@@ -118,7 +136,10 @@ last seen (a copy of the page from 2026-12-12). Haven does not carry that change
 - **Copies on the owner's devices.** Haven cannot erase what a phone has stored, or the owner's encrypted key backup.
 - **Traces on flash.** Purged rows can survive in flash as encrypted text. The persona's keys are gone, but the owner's
   key backup could still open that text.
-- **A patch to maintain.** Every Hermes update must keep the three refusals. If their tests fail, the update waits.
+- **Files a persona never saw** outlive it by up to 90 days after they were last opened, as encrypted data.
+- **Files as untrusted input.** Hermes opens what the owner sends. A harmful file could act with that persona's access,
+  as with a file uploaded through its web page today.
+- **A patch to maintain.** Every Hermes update must keep the three refusals and the file rules. If their tests fail, the update waits.
 
 ## Options considered
 
@@ -130,7 +151,7 @@ last seen (a copy of the page from 2026-12-12). Haven does not carry that change
 | Cloudflare Tunnel | Public login page, and Cloudflare would see logins and metadata |
 | Tailscale Funnel | Public login page, but traffic is decrypted only on the Pi. First choice if public access is ever needed |
 
-Public access, phone push, attachments, calls and federation each need a new owner decision. Haven alerts stay in
+Public access, phone push, calls and federation each need a new owner decision. Haven alerts stay in
 [#450](https://github.com/jimbobsyouruncle/haven/issues/450).
 
 ## Delivery and acceptance
@@ -141,7 +162,8 @@ Public access, phone push, attachments, calls and federation each need a new own
 [#632](https://github.com/jimbobsyouruncle/haven/issues/632) console. Each lists its acceptance. Only a throwaway
 persona is connected until #631's deletion is proven. The first work in #629 and #630 must prove, before the rest is built:
 
-- the module can refuse all three things without breaking key exchange or normal chat in Element X;
+- the module can refuse all three things without breaking key exchange, normal chat or encrypted files in Element X;
+- a photo with a thumbnail and a document sent each way arrive intact, and every file is on the persona's list;
 - signed-device-only key sharing works between the patched adapter and Element X;
 - Synapse runs within its memory limit on the Pi.
 
