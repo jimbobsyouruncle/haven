@@ -83,6 +83,24 @@ could not be deleted with the persona.
 and the server, accounts and connections are set up again. Hermes keeps its own record of each conversation in the
 persona's data, which is backed up and removed as today.
 
+### Moving off `libolm`
+
+*Added 2026-12-27 at the owner's request; in effect with the owner's merge.*
+
+`libolm` is temporary. Haven moves to its replacement, `vodozemac`, once a Hermes release supports it. Upstream work is open
+in [hermes-agent#158673](https://github.com/NousResearch/hermes-agent/pull/158673), which was not merged or reviewed when
+last seen (a copy of the page from 2026-12-12). Haven does not carry that change itself.
+
+- **The move is a Hermes update.** Haven's refusals and file rules must pass their tests on the new library first.
+- **The conversion is one-way.** As proposed upstream, it rewrites the persona's key store (`crypto.db`) after copying it.
+  Going back needs the earlier Hermes and that copy.
+- **The copy is allowed.** "Not backed up" above does not forbid it. It stays in the persona's encrypted directory, never goes
+  to R2, is removed once the chat works on the new library, and is destroyed with the persona. The nightly backup takes a
+  persona's whole directory today, so it must exclude this copy before the move.
+- **To prove in #630 before the rest is built:** `libolm` builds and loads in the ARM64 Hermes image. The pinned Hermes selects
+  Python 3.14, and `python-olm` 3.2.16 has ready-made ARM64 builds only up to Python 3.12, so it is compiled from source.
+  That worked on x86 with Python 3.14.6 on 2026-12-27; ARM64 is untested. If it fails, the work stops and this ADR is revised.
+
 ## What the encryption does not hide
 
 - The server sees who talks, when, message sizes, room names and reactions.
@@ -92,8 +110,9 @@ persona's data, which is backed up and removed as today.
 ## Risks the owner accepts by merging
 
 - **A second login page** that the Haven sign-in does not protect, reachable from home and Tailscale devices.
-- **`libolm`**, the encryption library the adapter uses, was deprecated by its authors on 2024-07-31 and gets no fixes.
-  Replacing it means replacing the adapter's Matrix library.
+- **`libolm`, for now.** The encryption library the adapter uses was deprecated by its authors on 2024-07-31 and gets no
+  fixes. They do not believe its known flaws can be attacked over a network. See
+  [Moving off `libolm`](#moving-off-libolm).
 - **A server admin credential** on the Pi. Whoever has root could delete rooms or take over accounts, but not read
   past messages with it.
 - **Copies on the owner's devices.** Haven cannot erase what a phone has stored, or the owner's encrypted key backup.
