@@ -435,19 +435,25 @@ fi
 if [[ "$MODE" == "test" ]]; then
   mkdir -p "$HAVEN_WORK_DIR"
 
-  # Short id of the snapshot under test, for the result file only.
-  _snap_json="$({ if [[ -z "${SNAPSHOT_ID:-}" || "${SNAPSHOT_ID:-}" == latest ]]; then
-      restic snapshots --json --latest 1 --tag haven --tag hybrid-ai
-    else restic snapshots --json "$SNAPSHOT_ID"; fi; } 2>/dev/null || true)"
-  RT_SNAP="$(printf '%s' "$_snap_json" | grep -o '"short_id": *"[0-9a-f]\{8\}"' | head -n1 | grep -o '[0-9a-f]\{8\}' || true)"
-  RT_SNAP="${RT_SNAP:-unknown}"
-  unset _snap_json
+  # Resolve the snapshot once and test exactly that one, so the result always
+  # names what was restored. 'restic ls' picks "latest" as 'restic restore' does
+  # and prints the snapshot first. 'restic snapshots --latest 1' does not: it
+  # returns one snapshot per host and path, the oldest group first.
+  RT_REASON="snapshot_lookup"
+  _header="$(restic ls --json "${SNAPSHOT_ID:-latest}" --tag haven --tag hybrid-ai 2>/dev/null | awk 'NR == 1')" \
+    || die "Could not read the snapshot to test."
+  [[ "$_header" =~ \"short_id\":\ *\"([0-9a-f]{8})\" ]] || die "Could not identify the snapshot to test."
+  RT_SNAP="${BASH_REMATCH[1]}"
+  unset _header
+  # An id given by the caller is used as given.
+  TEST_SNAPSHOT="${SNAPSHOT_ID:-latest}"
+  [[ "$TEST_SNAPSHOT" != latest ]] || TEST_SNAPSHOT="$RT_SNAP"
 
   # DISK-SPACE GUARD: never fill the data filesystem. The size is the whole
   # snapshot (personas included), so the estimate is an upper bound. An unknown
   # size or too little room refuses the test.
   RT_REASON="disk_space"
-  _size="$(restic stats --mode restore-size --json "${SNAPSHOT_ID:-latest}" --tag haven --tag hybrid-ai 2>/dev/null \
+  _size="$(restic stats --mode restore-size --json "$TEST_SNAPSHOT" --tag haven --tag hybrid-ai 2>/dev/null \
     | grep -o '"total_size": *[0-9]*' | grep -o '[0-9]*$' | head -n1 || true)"
   [[ "$_size" =~ ^[0-9]+$ ]] || die "Could not determine the restore size; refusing the test restore."
   _avail="$(df -B1 --output=avail -- "$HAVEN_WORK_DIR" 2>/dev/null | tail -n1 | tr -d '[:space:]' || true)"
@@ -461,7 +467,7 @@ if [[ "$MODE" == "test" ]]; then
   log "Test restore into ${TEST_DIR} (nothing live is touched)..."
   # files/personas is never restored: the scratch copy is unencrypted storage
   # (ADR-0011, #398). The scheduled run verifies those paths below instead.
-  restic restore "${SNAPSHOT_ID:-latest}" --tag haven --tag hybrid-ai --target "$TEST_DIR" \
+  restic restore "$TEST_SNAPSHOT" --tag haven --tag hybrid-ai --target "$TEST_DIR" \
     --exclude '/**/files/personas' || die "Test restore failed."
 
   # Fail closed if any persona tree landed anyway: the scratch copy is removed
@@ -510,7 +516,7 @@ if [[ "$MODE" == "test" ]]; then
     # persona data included, is read within 20 weekly runs. restic's output is
     # discarded: nothing from it reaches the log.
     RT_REASON="persona_verify"
-    RT_PERSONA_PATHS="$(restic ls --json "${SNAPSHOT_ID:-latest}" --tag haven --tag hybrid-ai 2>/dev/null \
+    RT_PERSONA_PATHS="$(restic ls --json "$TEST_SNAPSHOT" --tag haven --tag hybrid-ai 2>/dev/null \
       | awk '/\/files\/personas\//{c++} END{print c+0}')" || die "Could not list the snapshot's persona paths."
     RT_REASON="repo_check_failed"
     restic check --read-data-subset="$(( (10#$(date +%V) % 20) + 1 ))/20" >/dev/null 2>&1 \
