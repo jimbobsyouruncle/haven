@@ -14,8 +14,8 @@ checks are source ([#572](https://github.com/jimbobsyouruncle/haven/issues/572))
 until its owner check. The pasted RunPod key (`set-runpod` and its console form) is source and not verified on
 the host. Pasted GitHub tokens (`set-github` and its console form) are source and not verified on the host;
 of part 4
-(Cloudflare), the DNS token (`rotate-dns`) is source and not verified on the host, and the R2 token is not
-implemented. *History: until the owner's merge this line read
+(Cloudflare), the first DNS token rotation (`rotate-dns`) worked on the host on 2026-12-27, the management token's
+automatic renewal is source and not verified on the host, and the R2 token is not implemented. *History: until the owner's merge this line read
 "Proposed, 2026-12-22 ... Nothing is implemented, deployed or verified."*
 **Amended 2026-12-26** (owner decision, [#572](https://github.com/jimbobsyouruncle/haven/issues/572)): a persona's
 keys also go to its named Hermes profiles; see [Where values are written](#where-values-are-written).
@@ -136,7 +136,7 @@ status API shows none.
 
 | Kind | Examples | Rotation |
 | --- | --- | --- |
-| Management key | OpenRouter management key, Cloudflare account token with API Tokens edit | Pasted by the owner. Never written outside the store |
+| Management key | OpenRouter management key, Cloudflare account token with API Tokens edit | Pasted by the owner. Never written outside the store. Haven moves the Cloudflare token's expiry date forward |
 | Managed key | One OpenRouter key per persona, the Cloudflare DNS token, the R2 backup token | Created, limited, rotated and deleted by Haven |
 | Pasted key | RunPod key and GitHub fine-grained tokens, which have no documented creation API | Haven reminds the owner, tests the pasted value and installs it |
 | Tracked key | A Tailscale key, or the GitHub Actions secret `PR_UPDATE_TOKEN`, which Haven does not hold | Name and expiry date only, never the value. Haven only reminds the owner |
@@ -171,6 +171,12 @@ the console shows the rotation as waiting. If the backup fails, the tool restore
   reloads Caddy without a restart. Caddy can print a token it rejects, so its output is never shown.
 - **Failure.** The old token is put back and loaded again before the new one is deleted. While it is not certain
   which token Caddy holds, both stay valid and the hourly timer settles it.
+- **Management token renewal** (requested by the owner on 2026-12-27). Once a day the timer reads the management
+  token's expiry date from Cloudflare. With fewer than 60 days left it moves the date to 120 days ahead, using the
+  token itself. The value, name, permissions and conditions stay the same, and the tool checks that afterwards. A
+  token without an expiry date is left alone, and a later date is never brought forward. If a renewal fails, doctor
+  warns and the tool tries again daily; the last resort is a new token with `set-management cloudflare`.
+  `renew-management cloudflare` renews at once. Delete the token at Cloudflare to stop all of this.
 - **Console.** Storing the management token, the first rotation and the schedule are commands on the host. The
   console shows only the management token's date, under Keys to renew.
 
@@ -308,6 +314,8 @@ provider hosts over verified HTTPS and never sends anything but key-management r
   use it to redirect the domain or destroy the backups. This weakens the backup guide's advice to give
   the Pi a token that cannot delete. The owner chose this on 2026-12-22 with that warning. Give the
   token an expiry date, and keep an occasional copy of the backups outside this Cloudflare account.
+  Haven renews that date itself, so it ends the token only after Haven has stopped renewing it, for example when
+  the Pi is retired. It does not end a stolen token: whoever holds it can renew it too, so delete it at Cloudflare.
 - **A persona's agent can read its own GitHub token** and use it on every repository the token covers until
   it expires or is revoked. Select only the repositories that persona needs. Branch protection still
   applies.
