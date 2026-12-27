@@ -42,6 +42,9 @@ Commands (run as root; every mutating one takes the persona apply lock):
   set-management cloudflare
                   Store the Cloudflare management token (an account token that can edit
                   Account API Tokens). The value is read as for set-management openrouter.
+  renew-management cloudflare
+                  Move that token's expiry date forward now. rotate-due does this by itself
+                  before the date comes close. The value and permissions stay the same.
   rotate-dns [--take-over]
                   Replace the token Caddy uses for certificates: create it from the fixed
                   template, test it with a DNS record, write HAVEN_TLS_TOKEN_FILE and its
@@ -61,7 +64,8 @@ Commands (run as root; every mutating one takes the persona apply lock):
                   fixed host) and record the date, "never expires" or "lookup failed".
                   --stale skips keys looked up recently (#592).
   rotate-due      What haven-secrets.timer runs every hour: finish interrupted
-                  rotations, refresh stale expiry dates, then rotate each key that is
+                  rotations, refresh stale expiry dates, renew the Cloudflare
+                  management token when its date comes close, then rotate each key that is
                   due and in its quiet hour. One rotation at a time; a held persona
                   lock is skipped and tried again at the next run.
   health          One "pass|warn|fail<TAB>text" line per finding, for doctor.sh.
@@ -185,6 +189,8 @@ INTERVAL_DAYS = 90          # ADR-0014 default rotation interval
 EXPIRY_MARGIN_DAYS = 30     # expiry is the next planned rotation plus this
 QUIET_HOURS = 3             # a due key is tried in its quiet hour and the two after it
 RETRY_AFTER = 20 * 3600     # one automatic attempt a day
+LEASE_DAYS = 120            # the Cloudflare management token's life after each renewal...
+LEASE_LEFT_DAYS = 60        # ...and the days left at which the timer renews it
 OVERDUE_GRACE = 2 * 86400   # a due key waits for its quiet hour; later than this is overdue
 
 OK, REFUSED, FAILED, EXTERNAL, RETRY, BUSY = 0, 1, 2, 3, 4, 75
@@ -1296,6 +1302,35 @@ class Cloudflare:
         self._rows('GET', self.tokens + '?page=1&per_page=50', management)
         return expiry_day(found.get('expires_on'), 'Cloudflare')
 
+    def _own_token(self, management):
+        """The management token's own record, reduced to what an update sends back."""
+        ident = self._ident(self._active(management))
+        row = self._call('GET', f'{self.tokens}/{ident}', management)
+        try:
+            same = {'name': row['name'], 'policies': [
+                {'effect': p['effect'], 'resources': p['resources'],
+                 'permission_groups': sorted(({'id': self._ident(g)} for g in p['permission_groups']), key=lambda g: g['id'])}
+                for p in row['policies']]}
+            same.update({k: row[k] for k in ('condition', 'not_before') if row.get(k)})
+            found = row['id']
+        except (KeyError, TypeError, AttributeError):
+            raise ProviderError('Cloudflare sent an unexpected answer.') from None
+        if found != ident or not same['policies']:
+            raise ProviderError('Cloudflare sent an unexpected answer.')
+        return ident, same
+
+    def extend_management(self, management, expires_at):
+        """Change only the management token's expiry date, and prove that nothing else changed. Returns the new day."""
+        ident, before = self._own_token(management)
+        self._call('PUT', f'{self.tokens}/{ident}', management, dict(before, expires_on=expires_at, status='active'))
+        for left in reversed(range(self.tries)):      # the change can take some seconds to show everywhere
+            day = self.verify_management(management)
+            if day == expires_at[:10] and self._own_token(management) == (ident, before):
+                return day
+            if left:
+                time.sleep(self.pause)
+        raise ProviderError('Cloudflare did not renew the management token as asked. Check it at Cloudflare.')
+
     def policy(self, management):
         """The fixed template, with the names in DNS_PERMISSIONS looked up as Cloudflare's IDs."""
         groups = self._rows('GET', self.tokens + '/permission_groups', management)
@@ -1950,6 +1985,8 @@ class Manager:
                 found.append(('warn', f'{name}: no expiry or replace-by date is recorded'))
             if management['expiry'] == 'failed':
                 found.append(('warn', f'{name}: the expiry date lookup failed'))
+        if (self.store.get('secret', MANAGEMENT['cloudflare']) or {}).get('renewal') == 'failed':
+            found.append(('warn', f'{MANAGEMENT["cloudflare"]}: Haven could not check or renew the token; it tries again daily'))
         for name in pasted:
             if name not in reminders:
                 found.append(('warn', f'{name}: no replace-by date is recorded'))
@@ -2301,15 +2338,52 @@ def set_cloudflare_management(manager, value):
         day = provider.verify_management(value)
     except ProviderError as exc:
         raise Failed(f'The provider did not accept the management token. {exc}') from None
+    manager.store.put('secret', MANAGEMENT['cloudflare'], {'value': value, 'stored': int(manager.clock())})
+    record_management_day(manager, day)
+    return day
+
+
+def record_management_day(manager, day):
     name = MANAGEMENT['cloudflare']
-    manager.store.put('secret', name, {'value': value, 'stored': int(manager.clock())})
     if day:
-        # Cloudflare's date is fixed when the token is made, so it is not refreshed and never counts as stale.
         manager.store.put('reminder', name, {'use': 'Cloudflare management token', 'date': day,
                                              'set': int(manager.clock()), 'source': 'owner'})
     else:
         manager.store.delete('reminder', name)
-    return day
+
+
+def renew_management(manager, now=False):
+    """Once a day, read the management token's expiry date and move it forward when it comes close.
+
+    The value stays the same, so an interruption loses nothing: the next run reads the real date again. A token
+    without an expiry date is left alone, and a later date is never brought forward. Returns a text or None.
+    """
+    name = MANAGEMENT['cloudflare']
+    entry = manager.store.get('secret', name)
+    if not entry:
+        raise Refusal('No Cloudflare management token is stored. Run set-management cloudflare first.')
+    clock, checked = manager.clock(), entry.get('checked')
+    if not now and isinstance(checked, int) and 0 <= clock - checked < RETRY_AFTER:
+        return None
+    provider, done = DnsManager.of(manager).provider, None
+    try:
+        day = provider.verify_management(entry['value'])
+        record_management_day(manager, day)
+        wanted = now_iso(clock + LEASE_DAYS * 86400)
+        if day and day < (wanted if now else now_iso(clock + LEASE_LEFT_DAYS * 86400))[:10]:
+            day = provider.extend_management(entry['value'], wanted)
+            record_management_day(manager, day)
+            done = f'renewed until {day}'
+        entry['renewal'] = 'ok'
+    except ProviderError as exc:
+        if exc.unreachable:       # says nothing about the token, so the next hourly run tries again
+            raise
+        entry.update(renewal='failed', checked=int(clock))
+        manager.store.put('secret', name, entry)
+        raise Failed(f'The management token was not renewed. {exc}') from None
+    entry['checked'] = int(clock)
+    manager.store.put('secret', name, entry)
+    return done or (f'no renewal needed: it {"expires " + day if day else "has no expiry date"}' if now else None)
 
 
 # --- Input, locks, commands ----------------------------------------------------------------------
@@ -2417,7 +2491,7 @@ def parse(argv):
         else:
             positional.append(arg)
         i += 1
-    shapes = {'set-management': 1, 'create': 1, 'rotate': 1, 'disable': 1, 'enable': 1, 'delete': 1,
+    shapes = {'set-management': 1, 'renew-management': 1, 'create': 1, 'rotate': 1, 'disable': 1, 'enable': 1, 'delete': 1,
               'recover': (0, 1), 'list': 0, 'refresh-expiry': 0, 'policy': 1, 'reminder-set': 3, 'reminder-remove': 1,
               'rotate-due': 0, 'health': 0, 'set-runpod': 0,
               'set-github': 1, 'delete-github': 1,
@@ -2437,6 +2511,8 @@ def parse(argv):
         raise Refusal('--limit applies to create and policy only.')
     if (options['json'] and command != 'list') or (options['policy'].keys() - {'limit'} and command not in ('policy', 'policy-dns')):
         raise Refusal('That option does not apply to this command.')
+    if command == 'renew-management' and positional != ['cloudflare']:
+        raise Refusal('Only the Cloudflare management token can be renewed.')
     if command == 'policy-dns' and 'limit' in options['policy']:
         raise Refusal('A DNS token has no limit.')
     if command in ('policy', 'policy-dns') and not options['policy']:
@@ -2486,13 +2562,14 @@ def rotate_due(manager_factory):
             except Exception as exc:  # noqa: BLE001 - a revocation retry never stops the rotations
                 say(f'{name}: unexpected {type(exc).__name__}.', sys.stderr)
             continue
-        app, persona = ('dns', 'dns') if name == DNS_SECRET else app_of(name)
+        app, persona = {DNS_SECRET: ('dns', 'dns'), MANAGEMENT['cloudflare']: ('lease', None)}.get(name) or app_of(name)
         if app is None:
             continue
-        who = {'hermes': persona, 'dns': 'DNS token'}.get(app, f'{persona} (Canvas)')
+        who = {'hermes': persona, 'dns': 'DNS token', 'lease': 'Cloudflare management token'}.get(app, f'{persona} (Canvas)')
         try:
             with apply_lock():
-                result = for_app(manager_factory(), app).rotate_if_due(persona)
+                result = (renew_management(manager_factory()) if app == 'lease' else
+                          for_app(manager_factory(), app).rotate_if_due(persona))
             if result:
                 say(f'{who}: {result}.')
         except Busy:
@@ -2600,6 +2677,9 @@ def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=R
         if command == 'cloudflare-target':
             set_cloudflare_target(manager, *positional)
             say('The Cloudflare account and zone were recorded.')
+            return OK
+        if command == 'renew-management':
+            say(f'Cloudflare management token: {renew_management(manager, now=True)}.')
             return OK
         if command in ('rotate-dns', 'policy-dns'):
             dns = DnsManager.of(manager)

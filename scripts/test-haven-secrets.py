@@ -2081,6 +2081,10 @@ class FakeCloudflareApi:
         self.tokens = {'c' * 32: {'value': self.HAND, 'name': 'hand', 'policies': []}}
         self.records, self.requests, self.fail, self.count = {}, [], set(), 0
         self.expires, self.widen = '2027-06-01T00:00:00Z', False
+        self.own = {'id': 'd' * 32, 'name': 'mgmt', 'status': 'active', 'condition': {'request_ip': {'in': ['192.0.2.0/24']}},
+                    'policies': [{'id': '9' * 32, 'effect': 'allow', 'resources': {f'com.cloudflare.api.account.{self.ACCOUNT}': '*'},
+                                  'permission_groups': [{'id': f'{5:032x}', 'name': 'Account API Tokens Write'}]}]}
+        self.drift = {}
 
     def accepts(self, value):
         return any(t['value'] == value for t in self.tokens.values())
@@ -2103,6 +2107,11 @@ class FakeCloudflareApi:
                 raise hs.ProviderError('Cloudflare answered HTTP 403.')
             if path == base + '/permission_groups':
                 return self.GROUPS
+            if path == base + '/' + 'd' * 32:
+                if method == 'PUT':      # replaces the whole record, as Cloudflare does
+                    self.expires = body['expires_on']
+                    self.own = dict(body, id='d' * 32, **self.drift)
+                return dict(self.own, expires_on=self.expires)
             if method == 'POST':
                 self.count += 1
                 ident = f'{self.count + 100:032x}'
@@ -2405,11 +2414,95 @@ class DnsToken(unittest.TestCase):
         with captured():
             hs.rotate_due(self.base)
         self.assertEqual(len([r for r in self.api.requests if r[0] == 'POST' and r[1].endswith('/tokens')]), 1)
+        self.assertEqual(store.get('reminder', 'cloudflare-management')['date'], '2027-06-01')     # read by the timer
+        store.delete('reminder', 'cloudflare-management')
         self.assertIn(('warn', 'cloudflare-management: no replace-by date is recorded'), self.base().health())
         entry = store.get('secret', 'cloudflare-dns')
         entry.update(rotated=int(now) - 100 * 86400, attempted=int(now))
         store.put('secret', 'cloudflare-dns', entry)
         self.assertIn(('fail', 'cloudflare-dns: rotation is overdue'), self.base().health())
+
+    def lease(self, days):
+        self.api.expires = hs.now_iso(time.time() + days * 86400)
+        self.api.requests.clear()
+        entry = self.tree.store().get('secret', 'cloudflare-management')
+        entry.pop('checked', None)
+        self.tree.store().put('secret', 'cloudflare-management', entry)
+
+    def puts(self):
+        return [b for m, _, _, b in self.api.requests if m == 'PUT']
+
+    def reminder(self):
+        return self.tree.store().get('reminder', 'cloudflare-management')
+
+    def test_the_timer_renews_the_management_token_and_changes_only_its_date(self):
+        before = dict(self.api.own)
+        self.lease(61)
+        with captured():
+            self.assertEqual(hs.rotate_due(self.base), hs.OK)
+        self.assertEqual(self.puts(), [])
+        self.assertEqual(self.reminder()['date'], self.api.expires[:10])      # the date comes from Cloudflare
+        self.lease(59)
+        with captured() as (out, err):
+            self.assertEqual(hs.rotate_due(self.base), hs.OK)
+            count = len(self.api.requests)
+            self.assertEqual(hs.rotate_due(self.base), hs.OK)
+        self.assertEqual(len(self.api.requests), count)      # one check a day
+        self.assertIn('Cloudflare management token: renewed until ', out.getvalue())
+        self.assertNotIn('CANARY', out.getvalue() + err.getvalue())
+        body, = self.puts()
+        self.assertEqual({k: body[k] for k in ('name', 'condition', 'status')}, {k: before[k] for k in ('name', 'condition', 'status')})
+        self.assertEqual(body['policies'], [{'effect': 'allow', 'resources': before['policies'][0]['resources'],
+                                             'permission_groups': [{'id': f'{5:032x}'}]}])
+        self.assertEqual(set(body), {'name', 'condition', 'status', 'policies', 'expires_on'})
+        self.assertEqual(self.reminder()['date'], hs.now_iso(time.time() + hs.LEASE_DAYS * 86400)[:10])
+
+    def test_a_failed_renewal_is_reported_and_tried_again(self):
+        warning = ('warn', 'cloudflare-management: Haven could not check or renew the token; it tries again daily')
+        other = [{'effect': 'allow', 'resources': {'*': '*'}, 'permission_groups': [{'id': f'{1:032x}'}]}]
+        for fail, drift in (({'PUT /accounts'}, {}), (set(), {'policies': other}), (set(), {'condition': None})):
+            with self.subTest(fail=fail, drift=drift):
+                self.fresh()
+                self.lease(20)
+                self.api.fail, self.api.drift = fail, drift
+                with captured():
+                    self.assertEqual(hs.rotate_due(self.base), hs.FAILED)
+                self.assertIn(warning, self.base().health())
+        self.fresh()
+        self.lease(20)
+        self.api.fail = {'PUT /accounts'}
+        with captured():
+            hs.rotate_due(self.base)
+        self.assertIn(('warn', f'cloudflare-management: the key expires {self.api.expires[:10]}'), self.base().health())
+        self.lease(20)
+        self.api.fail = set()
+        with captured():
+            self.assertEqual(hs.rotate_due(self.base), hs.OK)
+        self.assertNotIn(warning, self.base().health())
+        # An outage says nothing about the token: no warning, and the next hourly run tries again.
+        self.lease(20)
+        with captured(), mock.patch.object(hs.Cloudflare, '_call', side_effect=hs.ProviderError('down', unreachable=True)):
+            self.assertEqual(hs.rotate_due(self.base), hs.FAILED)
+        self.assertNotIn(warning, self.base().health())
+        with captured():
+            hs.rotate_due(self.base)
+        self.assertEqual(len(self.puts()), 1)
+
+    def test_renewing_by_hand_never_shortens_or_adds_a_date(self):
+        def run():
+            with captured() as (out, _):
+                self.assertEqual(hs.main(['renew-management', 'cloudflare'], self.base), hs.OK)
+            return out.getvalue()
+        self.lease(90)
+        self.assertIn('renewed until', run())
+        self.lease(365)
+        self.assertIn('no renewal needed: it expires', run())
+        self.assertEqual(self.puts(), [])
+        self.api.expires = None
+        self.assertIn('has no expiry date', run())
+        self.assertEqual(self.puts(), [])
+        with self.assertRaises(hs.Refusal):
+            hs.parse(['renew-management', 'openrouter'])
 
     def test_commands_show_no_value_and_never_mix_providers(self):
         def run(argv, value=None):
