@@ -166,6 +166,9 @@ REMINDER_DATE = re.compile(r'(20[2-9][0-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[
 # Text that looks like a key: a known prefix, or a long mixed token. A reminder holds a name, never a value.
 KEY_SHAPED = re.compile(r'(?i)\b(sk-|github_pat_|gh[pousr]_|xox[a-z]-|tskey-|akia|bearer|-----begin)|'
                         r'(?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{20,}')
+KEY_NAMED = re.compile(r'(?i)(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)$')
+SHOWN_VARIABLE = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
+MAX_FINDINGS = 100
 MIN_INTERVAL, MAX_INTERVAL = 7, 365
 # openrouter-persona-<persona> is the Hermes key and openrouter-canvas-<persona> the Canvas key (#600). The word
 # after "openrouter-" is fixed, so no persona name can make one name equal the other.
@@ -223,6 +226,8 @@ RESULT_TEXT = {text: text for text in (
     'failed: the backup did not finish', 'stopped: value changed outside Haven', 'waiting: Canvas was not ready')}
 
 
+CHECK_TEXT = {'shared': 'is the same key in more than one persona', 'infrastructure': "is one of Haven's own keys, inside a persona",
+              'changed': 'is not the key Haven manages', 'unreadable': 'could not be checked'}
 EXPIRY_TEXT = {'date': 'date recorded', 'never': 'never expires', 'failed': 'failed', 'unreachable': 'failed'}
 
 
@@ -705,6 +710,22 @@ class PersonaEnv:
 
 # --- Stack env file (#572) ---------------------------------------------------------
 
+def env_values(data):
+    """(name, value) for each assignment in an env file."""
+    for line in data.decode('ascii', 'replace').splitlines():
+        match = re.fullmatch(r'\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*', line)
+        if match:
+            value = match[2]
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+                value = value[1:-1]
+            yield match[1], value
+
+
+def key_like(name, value):
+    """True for a variable named like a credential that holds more than a placeholder."""
+    return bool(KEY_NAMED.search(name)) and len(value) >= 16 and any(c.isdigit() for c in value)
+
+
 class StackEnv(EnvFile):
     """RUNPOD_API_KEY in the root-owned stack env file. Every other line is kept."""
 
@@ -1096,6 +1117,17 @@ class Host:
         if base.returncode != 0 or not offset.isdigit():
             raise Refusal('The mapped-ID offset is invalid.')
         return Identity(int(match.group(2)) + int(offset), int(match.group(3)) + int(offset), match.group(4))
+
+    def personas(self):
+        """The declared personas, from root's own directory."""
+        try:
+            info = os.lstat(DECLARATIONS)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != ROOT_UID or info.st_mode & 0o022:
+                raise Refusal('The persona declarations are not a root-controlled directory.')
+            names = sorted(name[:-4] for name in os.listdir(DECLARATIONS) if name.endswith('.env'))
+        except FileNotFoundError:
+            return []
+        return [name for name in names if PERSONA_NAME.fullmatch(name) and name not in RESERVED]
 
     def restart(self, persona, app):
         directory = DECLARATIONS
@@ -2203,6 +2235,73 @@ class Manager:
             found.append(('pass', 'No key needs renewal and no rotation has failed'))
         return found
 
+    # -- are the keys kept apart?
+    def check(self):
+        """Compare the keys in the persona env files with each other and with Haven's own. Changes nothing.
+
+        Returns counts and findings of fixed codes, persona names and variable names. Never a value.
+        """
+        found, holders, own, count_keys = [], {}, set(), 0
+
+        def add(code, name, personas):
+            shown = name if SHOWN_VARIABLE.fullmatch(name) and not KEY_SHAPED.search(name) else 'another variable'
+            row = {'code': code, 'name': shown, 'personas': sorted(personas)}
+            if row not in found:
+                found.append(row)
+
+        managed = {}
+        for name in self.store.names('secret'):
+            data = self.store.get('secret', name) or {}
+            value, (app, persona) = data.get('value'), app_of(name)
+            if not isinstance(value, str):
+                continue
+            if app == 'canvas':
+                holders.setdefault(value, {})[persona] = 'OPENROUTER_API_KEY'
+            elif app == 'hermes':
+                managed[persona, 'OPENROUTER_API_KEY'] = name, value
+            elif name.startswith('github-persona-'):
+                managed[name[len('github-persona-'):], 'GH_TOKEN'] = name, value
+            else:
+                own.add(value)
+                if name == R2_SECRET and isinstance(data.get('ident'), str):
+                    own.add(r2_pair(data['ident'], value)[1])
+        try:
+            own |= {value for name, value in env_values(self.host.stack_env()._load()[0]) if key_like(name, value)}
+        except (OSError, Refusal, Failed):
+            add('unreadable', 'STACK_ENV', [])
+        personas, waiting = self.host.personas(), self.store.names('pending')
+        for persona in personas:
+            try:
+                env = self.env(persona)
+                files = []
+                for profile in [''] + env.profiles():
+                    file = env.make(profile)
+                    with contextlib.suppress(ProfileGone):
+                        dfd = file._open_dir()
+                        try:
+                            files.append((profile, dict(env_values(file._read(dfd) or b''))))
+                        finally:
+                            os.close(dfd)
+            except (OSError, Refusal, Failed):
+                add('unreadable', 'ENV_FILE', [persona])
+                continue
+            for profile, values in files:
+                for name, value in values.items():
+                    if value in own:
+                        add('infrastructure', name, [persona])
+                    elif key_like(name, value):
+                        holders.setdefault(value, {}).setdefault(persona, name)
+                        count_keys += 1
+                for variable in ('OPENROUTER_API_KEY', 'GH_TOKEN'):
+                    record, value = managed.get((persona, variable), (None, None))
+                    if record and record not in waiting and (values.get(variable) or not profile) and values.get(variable) != value:
+                        add('changed', variable, [persona])
+        for where in holders.values():
+            if len(where) > 1:
+                add('shared', where[min(where)], where)
+        found.sort(key=lambda row: (row['code'], row['name'], row['personas']))
+        return {'personas': len(personas), 'keys': count_keys, 'findings': found[:MAX_FINDINGS]}
+
     def disable(self, persona, enable=False):
         self.check_persona(persona)
         self.recover(persona)
@@ -2826,7 +2925,7 @@ def parse(argv):
         i += 1
     shapes = {'set-management': 1, 'renew-management': 1, 'create': 1, 'rotate': 1, 'disable': 1, 'enable': 1, 'delete': 1,
               'recover': (0, 1), 'list': 0, 'refresh-expiry': 0, 'policy': 1, 'reminder-set': 3, 'reminder-remove': 1, 'reminder-done': 1,
-              'rotate-due': 0, 'health': 0, 'set-runpod': 0,
+              'rotate-due': 0, 'health': 0, 'check': 0, 'set-runpod': 0,
               'set-github': 1, 'delete-github': 1,
               'cloudflare-target': 2, 'rotate-dns': 0, 'policy-dns': 0, 'rotate-r2': 0, 'policy-r2': 0}
     if command not in shapes:
@@ -2966,8 +3065,15 @@ def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=R
     if command == 'rotate-due':
         return rotate_due(manager_factory)
     if command == 'health':
-        for level, text in manager_factory().health():
+        manager = manager_factory()
+        for level, text in manager.health() + [
+                ('fail' if row['code'] in ('shared', 'infrastructure') else 'warn',
+                 f'{row["name"]} {CHECK_TEXT[row["code"]]}: {", ".join(row["personas"]) or "Haven"}')
+                for row in manager.check()['findings']]:
             say(f'{level}\t{text}')
+        return OK
+    if command == 'check':
+        say(json.dumps(manager_factory().check(), sort_keys=True, separators=(',', ':')))
         return OK
     if command == 'list' and options['json']:
         say(json.dumps(manager_factory().listing(), sort_keys=True, separators=(',', ':')))

@@ -34,7 +34,7 @@ approved by the owner the same day); see
 2026-12-21 so `archive_persona` accepts an enabled persona and disables it first in the same job
 ([#518](https://github.com/jimbobsyouruncle/haven/issues/518), on the owner's request of the same day); see
 [Archiving a running persona](#archiving-a-running-persona). A Secrets page, a Status page
-section and five operations (seven since #622) are approved in [ADR-0014](0014-secret-manager.md) and are source in
+section and five operations (seven since #622, nine since #625) are approved in [ADR-0014](0014-secret-manager.md) and are source in
 [#571](https://github.com/jimbobsyouruncle/haven/issues/571); see [Secret manager operations](#secret-manager-operations).
 They are not deployed or verified until the owner check on Jarvis.
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
@@ -869,7 +869,7 @@ A universal frontend is still out. The console links to the existing
 ### Secret manager operations
 
 Five operations from [ADR-0014](0014-secret-manager.md) ([#571](https://github.com/jimbobsyouruncle/haven/issues/571)), and two from
-[#622](https://github.com/jimbobsyouruncle/haven/issues/622): `key_reminder_done` and `cloudflare_rotate`.
+[#622](https://github.com/jimbobsyouruncle/haven/issues/622): `key_reminder_done` and `cloudflare_rotate`. [#625](https://github.com/jimbobsyouruncle/haven/issues/625) adds `secrets_check` (a read) and `rotate_all_keys`; see [ADR-0014](0014-secret-manager.md#key-health-check-and-emergency-rotation).
 They use the admin session and the console's exact `Origin` and CSRF checks, and need no re-entry window.
 A pasted secret value is the one input that must reach the root-only tool: it travels in the form body to
 the console, in the agent request, and on a pipe to `scripts/haven-secrets.py`. It is never in a URL, a

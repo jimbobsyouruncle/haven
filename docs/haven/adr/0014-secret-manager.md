@@ -231,6 +231,28 @@ management token, leads **Keys to renew** on the Status page. A repeating remind
   refused while a backup job runs or another one waits.
 - **Still only on the host:** the management token, the account and zone, the first rotation and the schedule.
 
+#### Key health check and emergency rotation
+
+Both are on the Secrets page ([#625](https://github.com/jimbobsyouruncle/haven/issues/625)).
+
+**Check now** runs the tool's `check`. It reads the default and named Hermes env files of every declared persona, the stack
+env file and the store, and compares values in memory. It reports the same key in two personas, one of Haven's own keys inside
+a persona, a managed key that was changed, and what it could not read. It prints names, never a value, and changes nothing.
+`health`, so `doctor.sh`, reports the same. Keys saved inside an app, such as in Canvas or a Hermes database, are not read,
+except the Canvas key Haven itself manages.
+
+**Rotate everything** is for an incident. After a typed phrase, one job rotates each key in use that Haven makes itself: persona
+Hermes and Canvas keys, then DNS, then R2. Each uses the normal rotation, with its test and rollback. A failure does not stop
+the others, and every key that was not rotated is listed. A backup then starts, since the old R2 token works until a complete
+backup used the new one.
+
+- **What changes.** One console action can now replace every managed key. Before, each needed its own.
+- **Accepted risk (owner, 2026-12-27).** Whoever controls the console can restart every Hermes and start a backup at once. They still cannot read a key or
+  widen its access. Each key could already be rotated there one by one.
+- **Not covered, and listed on the page:** both management keys, RunPod, GitHub tokens, keys typed into an app, sign-in, SSH and
+  Tailscale. A stolen management key can make new keys, so it is replaced first. A value changed outside Haven stops that
+  key's rotation. The restic repository password is never changed.
+
 Out of scope: the restic repository password (losing it loses every backup), the auth cookie secret,
 deploy and SSH keys, GitHub Actions secrets, and the shared Hermes that #562 retires.
 
@@ -342,6 +364,8 @@ cannot delete the old hand-made key unless the owner does so at the provider.
 | `key_reminder_set` | write | Adds, changes or removes a tracked key's name, use and date. Refuses text shaped like a key |
 | `key_reminder_done` | write | Sets a repeating reminder's next date (#622) |
 | `cloudflare_rotate` | write (job) | Rotates the DNS or the R2 key with the tool's fixed command (#622) |
+| `secrets_check` | read | Compares the persona keys: fixed codes, persona names and variable names (#625) |
+| `rotate_all_keys` | write (job) | Rotates every key Haven makes itself, then starts a backup. The typed phrase is the only field (#625) |
 
 They use the existing admin session, exact `Origin` and CSRF checks. The tool calls only fixed
 provider hosts over verified HTTPS and never sends anything but key-management requests.

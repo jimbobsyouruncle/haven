@@ -39,7 +39,7 @@ WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disab
           "archive_persona", "restore_persona", "doctor", "app_credential_reveal", "app_credential_reset",
           "app_credential_set", "enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext",
           "delete_persona", "backup_run", "secret_set", "github_token_set", "secret_rotate", "secret_policy_set", "key_reminder_set",
-          "key_reminder_done", "cloudflare_rotate"}
+          "key_reminder_done", "cloudflare_rotate", "rotate_all_keys"}
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
     "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
@@ -3601,6 +3601,59 @@ class ConsoleTests(unittest.TestCase):
         page = self.get(f"/job?id={JOB}")[2]
         for text in ("the next complete backup decides", "A backup job is running.", "Back to Secrets"):
             self.assertIn(text, page)
+
+    def test_the_key_check_runs_when_asked_and_shows_each_finding(self):
+        self.personas(persona("alpha"))
+        self.secrets_reply()
+        self.agent.requests.clear()
+        page = self.get("/secrets")[2]
+        self.assertIn("Check now</button>", page)
+        self.assertNotIn("secrets_check", [r["op"] for r in self.agent.requests])
+        self.agent.replies["secrets_check"] = {"ok": True, "result": {"personas": 2, "keys": 5, "findings": []}}
+        self.assertIn("No problem found. Compared 5 keys in 2 personas.", self.get("/secrets?check=1")[2])
+        findings = [{"code": code, "name": "TAVILY_API_KEY", "personas": ["alpha", "beta"]} for code in ("shared", "infrastructure", "changed")]
+        findings.append({"code": "unreadable", "name": HOSTILE, "personas": []})
+        self.agent.replies["secrets_check"] = {"ok": True, "result": {"personas": 2, "keys": 5, "findings": findings}}
+        page = self.get("/secrets?check=1")[2]
+        for text in ("in more than one persona", "own keys is inside a persona", "not the key Haven manages", "so it was not checked", "alpha, beta"):
+            self.assertIn(text, page)
+        self.assertNotIn("<script>", page)
+        for answer in ({"ok": False, "error": "failed", "message": "x"}, {"ok": True, "result": {}},
+                       {"ok": True, "result": {"findings": [{"code": "new"}]}}):
+            self.agent.replies["secrets_check"] = answer
+            status, _, page = self.get("/secrets?check=1")
+            self.assertEqual((status, "The keys could not be checked." in page, "No problem found" in page), (200, True, False))
+
+    def test_rotate_everything_needs_the_typed_phrase_and_lists_what_is_left(self):
+        self.personas(persona("alpha"))
+        self.secrets_reply()
+        self.assertIn('href="/rotate-all"', self.get("/secrets")[2])
+        self.agent.requests.clear()
+        page = self.get("/rotate-all")[2]
+        for text in ("Type <strong>rotate everything</strong>", "replace the two management keys below first", "GitHub tokens"):
+            self.assertIn(text, page)
+        self.agent.replies["rotate_all_keys"] = {"ok": True, "result": {"job": JOB}}
+        good = [("phrase", "rotate everything")]
+        for fields in ([], [("phrase", "yes")], good + [("take_over", "yes")], good * 2):
+            self.assertEqual(self.post("/rotate-all", fields)[0], 400, fields)
+        self.assertEqual(self.post("/rotate-all", good, origin="https://evil.example")[0], 403)
+        self.assertEqual(self.post("/rotate-all", good, token="x" * 43)[0], 403)
+        self.assertEqual(self.writes(), [])
+        status, headers, _ = self.post("/rotate-all", good)
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        self.assertEqual(self.writes(), [{"op": "rotate_all_keys", "rotate_phrase": "rotate everything", "client": "192.0.2.7"}])
+        job = {"id": JOB, "op": "rotate_all_keys", "persona": None, "state": "failed", "message": "Some keys were not rotated.",
+               "results": [{"key": "openrouter-persona-alpha", "state": "succeeded"}, {"key": "cloudflare-dns", "state": "failed"},
+                           {"key": "openrouter-persona-gone", "state": "skipped"}, {"key": HOSTILE, "state": "failed"}],
+               "steps": [{"name": "cloudflare-dns/cloudflare_dns", "state": "failed", "output": []}], "backup_started": True}
+        self.agent.replies["job"] = {"ok": True, "result": job}
+        page = self.get(f"/job?id={JOB}")[2]
+        for text in ("openrouter-persona-gone", "skipped", "cloudflare-dns: ", "A backup was started.", "Haven cannot replace these", "Back to Secrets"):
+            self.assertIn(text, page)
+        for text in ("<script>", "Each disabled persona"):
+            self.assertNotIn(text, page)
+        self.agent.replies["job"] = {"ok": True, "result": dict(job, backup_started=False)}
+        self.assertIn("the old backup key still works", self.get(f"/job?id={JOB}")[2])
 
     def test_secret_forms_validate_post_once_and_never_echo_or_expose_the_value(self):
         self.personas(persona("alpha"))
