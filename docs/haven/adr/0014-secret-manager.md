@@ -119,7 +119,9 @@ where the key is used, days left and a link to the provider page where a new one
 | No date set | Neither the provider nor the owner gave a date. Shown as a warning, never as OK |
 
 The date comes from the provider where its API reports one, and otherwise from the owner. A key that
-never expires can carry a "replace by" date. The daily timer refreshes the dates, so opening the page
+never expires can carry a "replace by" date. A reminder can also be a check that comes back, for example that the
+owner's copy of the repository password still matches the Pi: `reminder-set NAME USE DATE --every DAYS`, then
+`reminder-done NAME` after each check. Doctor warns from 7 days before it is due. The daily timer refreshes the dates, so opening the page
 makes no provider call, and a date older than 3 days is marked stale. An automated key appears here
 only when its rotation failed or is overdue. Doctor reports the same states: a warning for renew soon
 and no date, a failure for renew now and expired.
@@ -205,7 +207,8 @@ First use, on the host as root, with `T=/opt/haven/scripts/haven-secrets.py`:
 - **Limits.** A backup or restic command started by hand is not seen, so do not run one during a rotation. After a
   restart of the Pi systemd has forgotten the last upload, so the next night's backup decides.
 
-First use: keep one backup copy outside this Cloudflare account, then run `python3 -IB $T rotate-r2 --take-over`.
+First use: run `python3 -IB $T rotate-r2 --take-over`. A backup copy outside this Cloudflare account is advised first; on
+2026-12-27 the owner decided to go without one, so R2 holds the only copy off the Pi.
 `policy-r2` sets the schedule (90 days by default).
 
 Out of scope: the restic repository password (losing it loses every backup), the auth cookie secret,
