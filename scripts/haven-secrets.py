@@ -52,6 +52,14 @@ Commands (run as root; every mutating one takes the persona apply lock):
                   --take-over, because it replaces a hand-made token.
   policy-dns [--interval-days N] [--hour H] [--auto on|off]
                   The DNS token's schedule.
+  rotate-r2 [--take-over | --due]
+                  Replace the R2 token the backups use: create it from the fixed template for
+                  the one bucket in r2.env, test it, and write both of its values to r2.env.
+                  The old token is deleted after the next complete backup, or put back if that
+                  backup fails. The first run needs --take-over. --due is what
+                  haven-r2-rotation.timer runs every hour, as its own unit.
+  policy-r2 [--interval-days N] [--hour H] [--auto on|off]
+                  The R2 token's schedule.
   policy PERSONA [--interval-days N] [--hour H] [--limit USD] [--auto on|off]
                   Set a managed key's rotation interval, quiet hour, monthly limit
                   and automatic-rotation switch within fixed bounds (#571). A new
@@ -89,6 +97,7 @@ import errno
 import fcntl
 import getpass
 import hashlib
+import hmac
 import importlib.util
 import json
 import os
@@ -115,6 +124,7 @@ def host_path(variable, default, environ=os.environ):
 
 
 TLS_TOKEN_DIR = host_path('HAVEN_TLS_TOKEN_DIR', '/etc/haven/acme')
+R2_ENV = host_path('HAVEN_R2_ENV_FILE', '/etc/credstore/haven-backup/r2.env')     # system-mode backups only
 TEST_MODE = os.environ.get(TEST_FLAG) == '1'
 STORE = host_path('HAVEN_SECRETS_DIR', '/etc/haven/secrets')
 APPLY_LOCK = host_path('HAVEN_PERSONA_APPLY_LOCK', '/run/haven-persona-apply.lock')
@@ -132,7 +142,7 @@ MAX_ENV = 1024 * 1024
 # A request can never supply a path, a variable name or an app. Part 1 has one
 # managed secret kind. Later parts add rows here, in review, not by request.
 MANAGEMENT = {'openrouter': 'openrouter-management', 'cloudflare': 'cloudflare-management'}
-CLOUDFLARE_TARGET, DNS_SECRET = 'cloudflare-target', 'cloudflare-dns'
+CLOUDFLARE_TARGET, DNS_SECRET, R2_SECRET = 'cloudflare-target', 'cloudflare-dns', 'cloudflare-r2'
 DESTINATIONS = {
     'openrouter-persona': {
         'file': ('persona', '.env'),       # below <data_dir>/<persona>_data
@@ -157,7 +167,7 @@ MIN_INTERVAL, MAX_INTERVAL = 7, 365
 # openrouter-persona-<persona> is the Hermes key and openrouter-canvas-<persona> the Canvas key (#600). The word
 # after "openrouter-" is fixed, so no persona name can make one name equal the other.
 SECRET_NAME = re.compile(r'openrouter-(management|(persona|canvas)-[a-z][a-z0-9-]{0,25})|runpod-api|github-persona-[a-z][a-z0-9-]{0,25}|'
-                         r'cloudflare-(management|target|dns)')
+                         r'cloudflare-(management|target|dns|r2)')
 # A named Hermes profile is persona/profiles/<name>, with its own .env that wins over the default one.
 PROFILE_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 MAX_PROFILES = 50
@@ -181,6 +191,14 @@ CLOUDFLARE_ID = re.compile(r'[0-9a-f]{32}')
 # The DNS token's whole template. Caddy finds the zone by name before it writes a record, so it needs Zone Read too.
 DNS_PERMISSIONS = ('DNS Write', 'Zone Read')
 ZONE_SCOPE = 'com.cloudflare.api.account.zone'
+# The R2 token's whole template. R2 has no permission to write without deleting, so this includes delete.
+R2_PERMISSIONS, R2_SCOPE = ('Workers R2 Storage Bucket Item Write',), 'com.cloudflare.edge.r2.bucket'
+R2_REPOSITORY = re.compile(r's3:https://([0-9a-f]{32})(?:\.(eu|us|fedramp))?\.r2\.cloudflarestorage\.com/'
+                           r'([a-z0-9][a-z0-9-]{1,61}[a-z0-9])(?:/[A-Za-z0-9._/-]*)?')
+# Every unit that loads the backup credentials, and the capture that starts the upload.
+R2_UPLOAD = 'haven-backup-upload.service'
+R2_UNITS = ('haven-backup-capture.service', R2_UPLOAD, 'haven-backup-check.service', 'haven-backup-forget.service',
+            'haven-backup-restore-test.service')
 
 DEFAULT_LIMIT = 10          # USD a month, for a persona's key
 MIN_LIMIT, MAX_LIMIT = 1, 500
@@ -199,7 +217,7 @@ OK, REFUSED, FAILED, EXTERNAL, RETRY, BUSY = 0, 1, 2, 3, 4, 75
 STATE_TEXT = {'active': 'active', 'disabled': 'disabled', 'deleting': 'deleting'}
 RESULT_TEXT = {text: text for text in (
     'ok', 'enabled', 'disabled', 'delete pending', 'failed: the app did not come back', 'failed: rotation did not finish',
-    'stopped: value changed outside Haven', 'waiting: Canvas was not ready')}
+    'failed: the backup did not finish', 'stopped: value changed outside Haven', 'waiting: Canvas was not ready')}
 
 
 EXPIRY_TEXT = {'date': 'date recorded', 'never': 'never expires', 'failed': 'failed', 'unreachable': 'failed'}
@@ -840,6 +858,90 @@ class DnsTokenFiles:
             self._put(path, old, lambda now: now == new or self.torn(now, new, old))
 
 
+# --- R2 backup credentials (#573) ----------------------------------------------------
+
+class R2File:
+    """The backup units' r2.env. The key ID and the secret change together, in one rename; other lines are kept.
+
+    systemd copies the file for each unit when it starts, so a running backup keeps the pair it started with.
+    """
+
+    KEY, SECRET = 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'
+
+    def __init__(self, path=None):
+        self.path = path or R2_ENV
+
+    def _load(self):
+        folder = os.path.dirname(self.path)
+        try:
+            info = os.lstat(folder)
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError:
+            raise Refusal('The backup credentials are not in the system credential directory.') from None
+        with os.fdopen(fd, 'rb') as handle:
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != ROOT_UID or info.st_mode & 0o022:
+                raise Refusal('The backup credential directory is not controlled by root.')
+            info = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != ROOT_UID
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 65536):
+                raise Refusal('r2.env must be a regular file with mode 0600 that belongs to root.')
+            return handle.read(), info
+
+    @staticmethod
+    def _field(data, name):
+        found = re.findall(rb'(?m)^' + name.encode() + rb'=(.*)$', data)
+        if len(found) != 1:
+            raise Refusal(f'r2.env must set {name} exactly once.')
+        return found[0].decode('ascii', 'replace').strip('\r').strip('"\'')
+
+    def pair(self, data=None):
+        data = self._load()[0] if data is None else data
+        pair = [self._field(data, self.KEY), self._field(data, self.SECRET)]
+        SCRUB.add(pair[1])
+        if not CLOUDFLARE_ID.fullmatch(pair[0]) or not re.fullmatch(r'[0-9a-f]{64}', pair[1]) or b'\nAWS_SESSION_TOKEN=' in data:
+            raise Refusal('r2.env does not hold the key pair of a Cloudflare R2 token.')
+        return pair
+
+    def bucket(self):
+        """(account, jurisdiction, bucket) from the repository address."""
+        found = R2_REPOSITORY.fullmatch(self._field(self._load()[0], 'RESTIC_REPOSITORY'))
+        if not found:
+            raise Refusal('RESTIC_REPOSITORY in r2.env is not a Cloudflare R2 address.')
+        return found[1], found[2] or 'default', found[3]
+
+    def replace(self, pair, expect):
+        data, info = self._load()
+        if self.pair(data) != expect:
+            raise ExternalChange()
+        for name, value in zip((self.KEY, self.SECRET), pair):
+            data = re.sub(rb'(?m)^' + name.encode() + rb'=.*$', (name + '=' + value).encode('ascii'), data)
+        tmp = f'{self.path}.haven-{os.getpid()}-{os.urandom(4).hex()}.tmp'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            with os.fdopen(fd, 'wb') as handle:
+                os.fchown(handle.fileno(), info.st_uid, info.st_gid)
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.rename(tmp, self.path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        folder = os.open(os.path.dirname(self.path), O_DIR)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+
+
+def r2_pair(ident, value):
+    """R2's S3 key pair for a token: its ID, and the SHA-256 of its value."""
+    secret = hashlib.sha256(value.encode('ascii')).hexdigest()
+    SCRUB.add(secret)
+    return [ident, secret]
+
+
 # --- Agent Canvas (#600) --------------------------------------------------------------------
 
 CANVAS_CONNECTION = 'Haven OpenRouter'     # the connection's display name; its id is recorded after creation
@@ -922,6 +1024,22 @@ class Host:
         if result.returncode != 0 or not path.startswith('/'):
             raise Refusal('The stack env file could not be found.')
         return StackEnv(path)
+
+    def backup_units(self):
+        """(busy, last upload). The last upload is (start time, complete, failed), or None if systemd has no record."""
+        busy, upload = False, None
+        for unit in R2_UNITS:
+            result = self.run(['systemctl', '--system', 'show', '--timestamp=unix', '-p', 'LoadState,ActiveState,Result,'
+                               'ExecMainStatus,ExecMainStartTimestamp', '--', unit], timeout=30)
+            state = dict(line.split('=', 1) for line in result.stdout.decode('ascii', 'replace').splitlines() if '=' in line)
+            if result.returncode != 0 or state.get('LoadState') != 'loaded':
+                raise Refusal('The system backup units are not installed, so the R2 token cannot be rotated.')
+            busy = busy or state.get('ActiveState') not in ('inactive', 'failed')      # an unknown state counts as busy
+            started = re.fullmatch(r'@([0-9]+)', state.get('ExecMainStartTimestamp', ''))
+            if unit == R2_UPLOAD and started:
+                good = state.get('Result') == 'success'
+                upload = (int(started[1]), good and state.get('ExecMainStatus') == '0', not good)
+        return busy, upload
 
     def restart_webui(self):
         """Recreate only Open WebUI, so it reads the stack env file again, and check it stays up."""
@@ -1250,6 +1368,7 @@ class Cloudflare:
     """
 
     BASE = 'https://api.cloudflare.com/client/v4'
+    permissions, scope = DNS_PERMISSIONS, ZONE_SCOPE
     CHECK = 'haven token check'
     tries, pause = 6, 5         # a new token can take some seconds to work everywhere
 
@@ -1332,16 +1451,19 @@ class Cloudflare:
         raise ProviderError('Cloudflare did not renew the management token as asked. Check it at Cloudflare.')
 
     def policy(self, management):
-        """The fixed template, with the names in DNS_PERMISSIONS looked up as Cloudflare's IDs."""
+        """The fixed template, with the permission names looked up as Cloudflare's IDs."""
         groups = self._rows('GET', self.tokens + '/permission_groups', management)
         idents = []
-        for name in DNS_PERMISSIONS:
-            hits = [g for g in groups if g.get('name') == name and g.get('scopes') == [ZONE_SCOPE]]
+        for name in self.permissions:
+            hits = [g for g in groups if g.get('name') == name and g.get('scopes') == [self.scope]]
             if len(hits) != 1:
-                raise ProviderError('Cloudflare does not list the expected DNS permissions.')
+                raise ProviderError('Cloudflare does not list the expected permissions.')
             idents.append(self._ident(hits[0]))
         return {'effect': 'allow', 'permission_groups': [{'id': i} for i in idents],
-                'resources': {f'{ZONE_SCOPE}.{self.zone}': '*'}}
+                'resources': {f'{self.scope}.{self.target()}': '*'}}
+
+    def target(self):
+        return self.zone
 
     def create_key(self, management, label, _limit, expires_at):
         policy = self.policy(management)
@@ -1403,6 +1525,67 @@ class Cloudflare:
             if not rows:
                 return found
         raise ProviderError('The Cloudflare account has too many tokens to search.')
+
+
+def s3_headers(host, path, query, key, secret, stamp, region='auto'):
+    """The headers of a GET without a body, signed with AWS Signature Version 4."""
+    scope, empty = f'{stamp[:8]}/{region}/s3/aws4_request', hashlib.sha256(b'').hexdigest()
+    signed = 'host;x-amz-content-sha256;x-amz-date'
+    canonical = f'GET\n{path}\n{query}\nhost:{host}\nx-amz-content-sha256:{empty}\nx-amz-date:{stamp}\n\n{signed}\n{empty}'
+    text = f'AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}'
+    mac = ('AWS4' + secret).encode()
+    for part in (*scope.split('/'), text):
+        mac = hmac.new(mac, part.encode(), hashlib.sha256).digest()
+    return {'x-amz-content-sha256': empty, 'x-amz-date': stamp, 'Authorization':
+            f'AWS4-HMAC-SHA256 Credential={key}/{scope}, SignedHeaders={signed}, Signature={mac.hex()}'}
+
+
+class R2Tokens(Cloudflare):
+    """Account tokens for the one backup bucket. The bucket comes only from r2.env."""
+
+    permissions, scope = R2_PERMISSIONS, R2_SCOPE
+    tries = 12
+
+    def __init__(self, account, zone, jurisdiction, bucket):
+        super().__init__(account, zone)
+        self.account, self.jurisdiction, self.bucket = account, jurisdiction, bucket
+
+    def target(self):
+        return f'{self.account}_{self.jurisdiction}_{self.bucket}'
+
+    def check_current(self, management, ident):
+        """Refuse unless the token in use is this account's and may already write and delete, so nothing is widened."""
+        try:
+            policies = self._call('GET', f'{self.tokens}/{self._ident({"id": ident})}', management)['policies']
+            names = {g['name'] for p in policies for g in p['permission_groups'] if p['effect'] == 'allow'}
+            denied = any(p['effect'] != 'allow' for p in policies)
+        except ProviderError as exc:
+            if not exc.missing:
+                raise
+            raise Refusal('The backup token in use is not an account token of the recorded Cloudflare account.') from None
+        except (KeyError, TypeError):
+            raise ProviderError('Cloudflare sent an unexpected answer.') from None
+        if denied or not names & {*R2_PERMISSIONS, 'Workers R2 Storage Write'}:
+            raise Refusal('The backup token in use cannot write and delete, and Haven does not make a wider one.')
+
+    def _test(self, value):
+        """The token is active and its key pair can list the bucket."""
+        self._list(*r2_pair(self._ident(self._active(value)), value))
+
+    def _list(self, key, secret):
+        """One S3 ListObjectsV2 request for one name."""
+        host = f'{self.account}{"" if self.jurisdiction == "default" else "." + self.jurisdiction}.r2.cloudflarestorage.com'
+        path, query = f'/{self.bucket}', 'list-type=2&max-keys=1'
+        headers = s3_headers(host, path, query, key, secret, time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()))
+        request = urllib.request.Request(f'https://{host}{path}?{query}', headers=dict(headers, **{'User-Agent': 'haven-secrets'}))
+        try:
+            with self.opener.open(request, timeout=20) as response:
+                if b'<ListBucketResult' not in response.read(65536):
+                    raise ProviderError('R2 sent an unexpected answer.')
+        except urllib.error.HTTPError as exc:
+            raise ProviderError(f'R2 answered HTTP {exc.code}.') from None
+        except (urllib.error.URLError, OSError, ValueError):
+            raise ProviderError('R2 could not be reached.', unreachable=True) from None
 
 
 PROVIDERS = {'openrouter': OpenRouter}
@@ -1663,7 +1846,7 @@ class Manager:
         entry.pop('expiry', None)      # the next lookup reads the new key's own date
         entry.pop('expiry_at', None)
         entry.pop('renew', None)
-        for field in ('connection', 'expires'):
+        for field in ('connection', 'expires', 'bucket'):
             if field in pending:
                 entry[field] = pending[field]
         self.store.put('secret', secret, entry)
@@ -1718,6 +1901,8 @@ class Manager:
         self.checkpoint('tested')
         self.install(persona, pending, found)
         self.checkpoint('checked')
+        if pending['step'] == 'waiting':       # R2: the next complete backup decides, see R2Manager
+            return 'written: waiting for a complete backup'
         # Step 6.
         try:
             self.commit(persona, pending)
@@ -1822,7 +2007,7 @@ class Manager:
             if name == CLOUDFLARE_TARGET:
                 continue
             app, persona = app_of(name)
-            managed = app is not None or name == DNS_SECRET
+            managed = app is not None or name in (DNS_SECRET, R2_SECRET)
             interval = data.get('interval_days', INTERVAL_DAYS)
             auto = data.get('auto', True) is not False
             rotated = data.get('rotated')
@@ -2320,14 +2505,131 @@ class DnsManager(Manager):
         return 'undone: the old key stays in use'
 
 
+class R2Manager(Manager):
+    """The R2 token of the backups (#573). There is one, so the persona argument is a fixed word.
+
+    Both tokens stay valid from the write until an upload that started after it ends. A complete one deletes the
+    old token and a failed one puts it back. Nothing is written or deleted while a unit that loads the pair runs.
+    """
+
+    app = 'r2'
+    limit = None
+
+    @classmethod
+    def of(cls, manager, file=None):
+        target, file = manager.store.get('secret', CLOUDFLARE_TARGET), file or R2File()
+        if not target:
+            raise Refusal('No Cloudflare account is recorded. Run cloudflare-target first.')
+        account, jurisdiction, bucket = file.bucket()
+        if account != target['account']:
+            raise Refusal('The backup bucket is not in the recorded Cloudflare account.')
+        made = cls(manager.store, R2Tokens(account, target['zone'], jurisdiction, bucket), manager.host, manager.clock,
+                   manager.checkpoint)
+        made.file = file
+        return made
+
+    def secret(self, persona):
+        return R2_SECRET
+
+    management = DnsManager.management
+
+    def idle(self):
+        if self.host.backup_units()[0]:
+            raise Busy()
+
+    def look(self, persona, entry, take_over):
+        if self.store.get('pending', R2_SECRET):
+            raise Refusal('A new R2 token is already waiting for a complete backup.')
+        self.idle()
+        pair, bucket = self.file.pair(), self.provider.target()
+        if entry and entry.get('bucket') != bucket:
+            raise Refusal('The backup bucket in r2.env is not the one Haven made its token for.')
+        if entry and pair != r2_pair(entry['ident'], entry['value']):
+            self.record_result(persona, 'stopped: value changed outside Haven')
+            if not take_over:
+                raise ExternalChange()
+        if not entry and not take_over:
+            raise Refusal('The R2 token was made by hand. Use --take-over to replace it.')
+        self.provider.check_current(self.management(), pair[0])
+        return pair, {'pair': pair}
+
+    def install(self, persona, pending, found):
+        pending.update({'step': 'writing', 'expires': self.provider.expires, 'bucket': self.provider.target()})
+        # The token that was in the file is the one to delete, also when it was made by hand or changed outside.
+        pending['old']['ident'] = found[0]
+        self.store.put('pending', R2_SECRET, pending)
+        self.checkpoint('writing')
+        try:
+            self.idle()
+            self.file.replace(self.new_pair(pending), expect=found)
+        except (Busy, ExternalChange):
+            self.undo(persona, pending, restore=False)
+            raise
+        except (OSError, Refusal, Failed) as exc:
+            self.undo(persona, pending, restore=True)
+            raise Failed(f'Step 4: the new key was not written. {exc} The old key stays in use.') from None
+        self.checkpoint('written')
+        self.wait(pending)
+
+    def commit(self, persona, pending):
+        held = (self.store.get('secret', R2_SECRET) or {}).get('ident')
+        if held not in (pending['new']['ident'], pending['old']['ident']):
+            self.try_delete(self.management(), held)      # r2.env was changed outside, so Haven's own token is unused
+        super().commit(persona, pending)
+
+    @staticmethod
+    def new_pair(pending):
+        return r2_pair(pending['new']['ident'], pending['new']['value'])
+
+    def wait(self, pending):
+        pending.update({'step': 'waiting', 'written': int(self.clock())})
+        self.store.put('pending', R2_SECRET, pending)
+        self.checkpoint('waiting')
+
+    def undo(self, persona, pending, restore):
+        if restore and self.file.pair() == self.new_pair(pending):
+            self.file.replace(pending['old']['pair'], expect=self.new_pair(pending))
+            self.checkpoint('restored')
+            self.idle()        # a job that started in between has the new pair: keep both until it ends
+        super().undo(persona, pending, restore=False)
+
+    def recover_written(self, persona, pending):
+        if pending['step'] not in ('writing', 'waiting'):      # the new token was never, or is no longer, in the file
+            self.undo(persona, pending, restore=False)
+            return 'undone: the old key stays in use'
+        busy, upload = self.host.backup_units()
+        if busy:
+            raise Busy()
+        SCRUB.add(pending['old']['pair'][1])
+        now = self.file.pair()
+        if now != self.new_pair(pending):
+            self.undo(persona, pending, restore=False)
+            if now == pending['old']['pair']:
+                return 'undone: the old key stays in use'
+            self.record_result(persona, 'stopped: value changed outside Haven')
+            return 'stopped: the value was changed outside Haven'
+        if pending['step'] == 'writing':
+            self.wait(pending)
+        elif upload and upload[0] > pending['written']:
+            if upload[1]:
+                self.commit(persona, pending)
+                return 'finished: a complete backup used the new key and the old one was deleted'
+            if upload[2]:
+                self.undo(persona, pending, restore=True)
+                self.record_result(persona, 'failed: the backup did not finish')
+                return 'undone: the backup failed, so the old key was put back'
+        return None      # no upload yet, or an incomplete one: both tokens stay valid
+
+
 def set_cloudflare_target(manager, account, zone):
     """Record the one account and zone. Typed on the host only: the admin agent has no operation for it."""
     Cloudflare(account, zone)
     known = manager.store.get('secret', CLOUDFLARE_TARGET)
     if manager.store.get('pending', DNS_SECRET):
         raise Refusal('A DNS token rotation is waiting to finish. Run recover first.')
-    if known and known['account'] != account and manager.store.get('secret', DNS_SECRET):
-        raise Refusal('Haven holds a DNS token in the recorded account, so the account cannot change.')
+    held = any(manager.store.get(*row) for row in (('secret', DNS_SECRET), ('secret', R2_SECRET), ('pending', R2_SECRET)))
+    if known and known['account'] != account and held:
+        raise Refusal('Haven holds a token in the recorded account, so the account cannot change.')
     manager.store.put('secret', CLOUDFLARE_TARGET, {'account': account, 'zone': zone})
 
 
@@ -2450,8 +2752,8 @@ def parse(argv):
             options['take_over'] = True
         elif arg == '--json':
             options['json'] = True
-        elif arg == '--stale':
-            options['stale'] = True
+        elif arg in ('--stale', '--due'):
+            options[arg[2:]] = True
         elif arg == '--app':
             i += 1
             if i >= len(rest) or rest[i] not in APP_PREFIX:
@@ -2495,7 +2797,7 @@ def parse(argv):
               'recover': (0, 1), 'list': 0, 'refresh-expiry': 0, 'policy': 1, 'reminder-set': 3, 'reminder-remove': 1,
               'rotate-due': 0, 'health': 0, 'set-runpod': 0,
               'set-github': 1, 'delete-github': 1,
-              'cloudflare-target': 2, 'rotate-dns': 0, 'policy-dns': 0}
+              'cloudflare-target': 2, 'rotate-dns': 0, 'policy-dns': 0, 'rotate-r2': 0, 'policy-r2': 0}
     if command not in shapes:
         raise Refusal('Unknown command.')
     allowed = shapes[command] if isinstance(shapes[command], tuple) else (shapes[command],)
@@ -2509,18 +2811,20 @@ def parse(argv):
         raise Refusal('--preset and --repo apply to set-github only.')
     if options['limit'] != DEFAULT_LIMIT and command not in ('create', 'policy'):
         raise Refusal('--limit applies to create and policy only.')
-    if (options['json'] and command != 'list') or (options['policy'].keys() - {'limit'} and command not in ('policy', 'policy-dns')):
+    if (options['json'] and command != 'list') or (options['policy'].keys() - {'limit'} and command not in ('policy', 'policy-dns', 'policy-r2')):
         raise Refusal('That option does not apply to this command.')
     if command == 'renew-management' and positional != ['cloudflare']:
         raise Refusal('Only the Cloudflare management token can be renewed.')
-    if command == 'policy-dns' and 'limit' in options['policy']:
-        raise Refusal('A DNS token has no limit.')
-    if command in ('policy', 'policy-dns') and not options['policy']:
+    if command in ('policy-dns', 'policy-r2') and 'limit' in options['policy']:
+        raise Refusal('A Cloudflare token has no limit.')
+    if options.get('due') and (command != 'rotate-r2' or options['take_over']):
+        raise Refusal('--due applies to rotate-r2 only, without --take-over.')
+    if command in ('policy', 'policy-dns', 'policy-r2') and not options['policy']:
         raise Refusal('Give at least one setting to change.')
     if options.get('stale') and command != 'refresh-expiry':
         raise Refusal('--stale applies to refresh-expiry only.')
-    if options['take_over'] and command not in ('create', 'rotate', 'set-github', 'rotate-dns'):
-        raise Refusal('--take-over applies to create, rotate, rotate-dns and set-github only.')
+    if options['take_over'] and command not in ('create', 'rotate', 'set-github', 'rotate-dns', 'rotate-r2'):
+        raise Refusal('--take-over applies to create, rotate, rotate-dns, rotate-r2 and set-github only.')
     return command, positional, options
 
 
@@ -2588,6 +2892,16 @@ def rotate_due(manager_factory):
             failed = True
             say(f'{who}: unexpected {type(exc).__name__}.', sys.stderr)
     return FAILED if failed else BUSY if busy else OK
+
+
+def r2_due(r2):
+    """One run of haven-r2-rotation.timer: settle a waiting token, then rotate if due and no backup job runs."""
+    entry = r2.store.get('secret', R2_SECRET)
+    if not r2.store.get('pending', R2_SECRET) and entry and r2.due(entry):
+        r2.idle()
+    result = r2.recover('r2') if r2.store.get('pending', R2_SECRET) else r2.rotate_if_due('r2')
+    if result:
+        say(f'R2 token: {result}.')
 
 
 def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=RunPod, github_factory=GitHub):
@@ -2692,6 +3006,19 @@ def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=R
             if options['take_over']:
                 say('If the token that was there before was made by hand, delete it at Cloudflare yourself.')
             return OK
+        if command in ('rotate-r2', 'policy-r2'):
+            if options.get('due') and R2_SECRET not in manager.store.names('secret') + manager.store.names('pending'):
+                return OK
+            r2 = R2Manager.of(manager)
+            if command == 'policy-r2':
+                say(f'R2 token: {r2.set_policy("r2", options["policy"])}.')
+            elif options.get('due'):
+                r2_due(r2)
+            else:
+                say(f'R2 token: {r2.rotate("r2", options["take_over"], create=not manager.store.get("secret", R2_SECRET))}.')
+                say('Both tokens work until then. Haven checks every hour, then deletes the old token by itself, '
+                    'or puts it back if the backup fails.')
+            return OK
         if command == 'reminder-set':
             say(manager.set_reminder(*positional))
             return OK
@@ -2724,10 +3051,10 @@ def main(argv=None, manager_factory=make_manager, stdin=None):
     try:
         return run_command(argv, manager_factory, stdin)
     except Busy:
-        say('A persona change is running. Try again at the next run.', sys.stderr)
+        say('A persona change or a backup job is running. Try again when it has finished.', sys.stderr)
         return BUSY
     except ExternalChange:
-        say('The key was changed outside Haven, in a Hermes profile, in Canvas or in the DNS token file. The rotation stopped and nothing was replaced. '
+        say('The key was changed outside Haven, in a Hermes profile, in Canvas, in the DNS token file or in r2.env. The rotation stopped and nothing was replaced. '
             'Run it again with --take-over to replace the outside value.', sys.stderr)
         return EXTERNAL
     except Refusal as exc:

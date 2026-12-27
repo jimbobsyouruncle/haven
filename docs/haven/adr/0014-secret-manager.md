@@ -15,7 +15,8 @@ until its owner check. The pasted RunPod key (`set-runpod` and its console form)
 the host. Pasted GitHub tokens (`set-github` and its console form) are source and not verified on the host;
 of part 4
 (Cloudflare), the first DNS token rotation (`rotate-dns`) worked on the host on 2026-12-27, the management token's
-automatic renewal is source and not verified on the host, and the R2 token is not implemented. *History: until the owner's merge this line read
+automatic renewal is source and not verified on the host, and the R2 token
+(`rotate-r2`) is source and not verified on the host. *History: until the owner's merge this line read
 "Proposed, 2026-12-22 ... Nothing is implemented, deployed or verified."*
 **Amended 2026-12-26** (owner decision, [#572](https://github.com/jimbobsyouruncle/haven/issues/572)): a persona's
 keys also go to its named Hermes profiles; see [Where values are written](#where-values-are-written).
@@ -149,13 +150,10 @@ permission, zone or bucket. The owner sets the zone and the bucket once, on the 
 | Token | Grants | Written to | Before the old token is deleted |
 | --- | --- | --- | --- |
 | DNS | DNS edit and Zone Read on the one Haven zone | The root-owned file `HAVEN_TLS_TOKEN_FILE` names, and its mapped copy under `userns-remap` | Cloudflare reports the new token active, Caddy has loaded it, and a test DNS record was created and removed |
-| R2 backup | Object access to the one backup bucket, with delete only if the current token has it | `r2.env` in the backup credential directory; the repository URL and other lines are unchanged | A full backup finished as complete with the new token |
+| R2 backup | Object read and write, which includes delete, on the one backup bucket; refused unless the current token has it | `r2.env` in the backup credential directory; the repository URL and other lines are unchanged | A full backup finished as complete with the new token |
 
-R2's access key ID is the token's ID and its secret is the SHA-256 of the token's value. The rotation
-holds the backup lock while it writes, so it never changes keys under a running backup. The admin agent
-still never reads backup credentials: only the tool does, started as its own systemd unit. This changes
-ADR-0009's rule that only the backup units load them. Until a backup completes, both tokens work and
-the console shows the rotation as waiting. If the backup fails, the tool restores the old value.
+R2's access key ID is the token's ID and its secret is the SHA-256 of the token's value. See
+[R2 backup token](#r2-backup-token).
 
 #### DNS token
 
@@ -188,6 +186,27 @@ First use, on the host as root, with `T=/opt/haven/scripts/haven-secrets.py`:
 4. `python3 -IB $T rotate-dns --take-over`. Then run `scripts/tls-check.sh` and delete the hand-made token at Cloudflare.
 
 `rotate-dns` rotates again, `policy-dns` sets the schedule (90 days by default) and `recover` settles an interrupted run.
+
+#### R2 backup token
+
+- **Who reads it.** `r2.env` is read and changed only by `rotate-r2`, run by the owner or hourly by its own unit,
+  `haven-r2-rotation.service`. The admin agent never does. This changes ADR-0009's rule that only the backup units
+  load the backup credentials. System-mode backups only.
+- **Template.** The bucket and jurisdiction come from `RESTIC_REPOSITORY` in `r2.env`, the account must be the one
+  `cloudflare-target` recorded, and a later run refuses another bucket. R2 has no permission to write without
+  deleting, so the tool refuses when the token in use cannot delete, for example after the backup guide's hardening.
+- **No overlap.** There is no lock that every backup job shares. The tool holds the persona lock, which stops the
+  console from starting a backup, and refuses while a backup, check, removal or restore-test unit runs. A job the
+  timer starts in the same moment is safe too: systemd copies the pair when a unit starts, both values change in one
+  rename, and both tokens are valid then.
+- **Proof.** The new token must list the bucket before `r2.env` changes. It is kept only after an upload that started
+  later ends as complete; then the old token is deleted, also a hand-made one. A failed upload puts the old pair
+  back. After an incomplete one, or none, both tokens stay valid, and doctor says that a rotation is waiting.
+- **Limits.** A backup or restic command started by hand is not seen, so do not run one during a rotation. After a
+  restart of the Pi systemd has forgotten the last upload, so the next night's backup decides.
+
+First use: keep one backup copy outside this Cloudflare account, then run `python3 -IB $T rotate-r2 --take-over`.
+`policy-r2` sets the schedule (90 days by default).
 
 Out of scope: the restic repository password (losing it loses every backup), the auth cookie secret,
 deploy and SSH keys, GitHub Actions secrets, and the shared Hermes that #562 retires.
@@ -359,6 +378,10 @@ receives a managed key was decided in #600; see [Agent Canvas keys](#agent-canva
 
 An earlier version of the tool ignores `openrouter-canvas-*` records. Canvas keeps a working key until its expiry
 date; before then, type a key into the Haven OpenRouter connection yourself.
+
+If an R2 token is waiting for a backup, let that finish before going back to an earlier version, which ignores it.
+With an earlier version the backups keep a working token until its expiry date (`python3 -IB $T list --json` shows
+it); before then, write a hand-made pair to `r2.env`.
 
 An earlier version of the tool ignores the Cloudflare records. Caddy keeps a working token until its expiry date;
 before then, write a hand-made token to `HAVEN_TLS_TOKEN_FILE` and run `install.sh`.

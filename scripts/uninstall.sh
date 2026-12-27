@@ -332,6 +332,8 @@ SYSTEM_UNITS=(
   haven-prune.timer
   haven-secrets.service
   haven-secrets.timer
+  haven-r2-rotation.service
+  haven-r2-rotation.timer
   haven-deploy@.service
   haven-backup-capture.service
   haven-backup-capture.timer

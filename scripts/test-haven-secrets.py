@@ -14,6 +14,7 @@ import io
 import json
 import os
 import pty
+import re
 import select
 import signal
 import stat
@@ -2569,6 +2570,352 @@ class DnsToken(unittest.TestCase):
                 else:
                     with self.assertRaises(hs.Refusal):
                         host.dns()
+
+
+class FakeR2Api(FakeCloudflareApi):
+    """The same account with a backup bucket: a token's key pair is its ID and the SHA-256 of its value."""
+
+    BUCKET = 'haven-backup'
+    GROUPS = FakeCloudflareApi.GROUPS + [{'id': f'{n:032x}', 'name': name, 'scopes': [scope]} for n, (name, scope) in enumerate([
+        ('Workers R2 Storage Bucket Item Write', hs.R2_SCOPE), ('Workers R2 Storage Bucket Item Read', hs.R2_SCOPE),
+        ('Workers R2 Storage Write', 'com.cloudflare.api.account')], 20)]
+
+    def __init__(self):
+        super().__init__()
+        self.tokens = {'c' * 32: {'value': self.HAND, 'name': 'hand', 'policies': [
+            {'effect': 'allow', 'permission_groups': [{'id': f'{20:032x}'}], 'resources': {}}]}}
+
+    def pairs(self):
+        return [[i, hashlib.sha256(t['value'].encode()).hexdigest()] for i, t in self.tokens.items()]
+
+    def call(self, provider, method, path, bearer, body=None):
+        base = f'/accounts/{self.ACCOUNT}/tokens/'
+        if method == 'GET' and path == base + 'verify' and bearer != self.MANAGEMENT:
+            self.requests.append((method, path, bearer, body))
+            return {'status': 'active', 'id': next(i for i, t in self.tokens.items() if t['value'] == bearer)}
+        if method == 'GET' and re.fullmatch(base + '[0-9a-f]{32}', path):
+            token = self.tokens.get(path[len(base):])
+            if not token:
+                raise hs.ProviderError('Cloudflare answered HTTP 404.', missing=True)
+            names = {g['id']: g['name'] for g in self.GROUPS}
+            return {'policies': [dict(p, permission_groups=[dict(g, name=names[g['id']]) for g in p['permission_groups']])
+                                 for p in token['policies']]}
+        return super().call(provider, method, path, bearer, body)
+
+    def list(self, provider, key, secret):
+        if 'list' in self.fail or [key, secret] not in self.pairs():
+            raise hs.ProviderError('R2 answered HTTP 403.')
+
+
+class FakeBackups(hs.Host):
+    """The backup units. A run loads the pair from r2.env when it starts, as systemd does."""
+
+    def __init__(self, path, api):
+        super().__init__(settle=0, wait=0)
+        self.path, self.api, self.now, self.busy, self.upload = path, api, 1_800_000_000, False, None
+
+    def backup_units(self):
+        return self.busy, self.upload
+
+    def backup(self, complete=True):
+        self.now += 86400
+        works = hs.R2File(self.path).pair() in self.api.pairs()
+        self.upload = (self.now, works and complete, not works)
+        self.now += 600
+
+
+class R2Token(unittest.TestCase):
+    KILLS = ('intent', 'created', 'recorded', 'tested', 'writing', 'written', 'waiting')
+    HEAD = '# made by install.sh\nRESTIC_REPOSITORY=s3:https://{}.r2.cloudflarestorage.com/{}\nRESTIC_PASSWORD_FILE=/x/repo-password\n'
+
+    def setUp(self):
+        self.addCleanup(mock.patch.stopall)
+        self.fresh()
+
+    def fresh(self, managed=True):
+        mock.patch.stopall()
+        self.api = api = FakeR2Api()
+        mock.patch.object(hs.Cloudflare, '_call', lambda p, *a, **k: api.call(p, *a, **k)).start()
+        mock.patch.object(hs.R2Tokens, '_list', lambda p, *a: api.list(p, *a)).start()
+        mock.patch.object(hs.Cloudflare, 'pause', 0).start()
+        self.tree = Tree()
+        folder = os.path.join(self.tree.base, 'credstore')
+        os.mkdir(folder, 0o700)
+        self.path = os.path.join(folder, 'r2.env')
+        mock.patch.object(hs, 'R2_ENV', self.path).start()
+        self.put(api.pairs()[0])
+        self.host = FakeBackups(self.path, api)
+        store = self.tree.store()
+        store.put('secret', hs.CLOUDFLARE_TARGET, {'account': api.ACCOUNT, 'zone': api.ZONE})
+        store.put('secret', 'cloudflare-management', {'value': api.MANAGEMENT})
+        self.hand = self.pair()
+        if managed:
+            self.r2().rotate('r2', take_over=True, create=True)
+            self.host.backup()
+            self.r2().recover('r2')
+            self.first = self.pair()
+
+    def put(self, pair, account=None, bucket=None, tail='AWS_DEFAULT_REGION=auto\nRESTIC_HOST=pi\n'):
+        with open(self.path, 'w') as handle:
+            handle.write(self.HEAD.format(account or self.api.ACCOUNT, bucket or self.api.BUCKET)
+                         + 'AWS_ACCESS_KEY_ID={}\nAWS_SECRET_ACCESS_KEY={}\n'.format(*pair) + tail)
+        os.chmod(self.path, 0o600)
+
+    def pair(self):
+        return hs.R2File(self.path).pair()
+
+    def base(self, checkpoint=None):
+        manager = self.tree.manager(checkpoint=checkpoint, host=self.host)
+        manager.clock = lambda: self.host.now
+        return manager
+
+    def r2(self, checkpoint=None):
+        return hs.R2Manager.of(self.base(checkpoint))
+
+    def run_main(self, *argv):
+        with captured() as (out, err):
+            code = hs.main(list(argv), self.base)
+        text = out.getvalue() + err.getvalue()
+        for secret in ('CANARY', self.api.ACCOUNT, self.api.BUCKET, *(p[1] for p in self.api.pairs())):
+            self.assertNotIn(secret, text)
+        return code, text
+
+    def settled(self):
+        """One token at Cloudflare, and it is the one in r2.env and in the store."""
+        self.assertEqual(self.api.pairs(), [self.pair()])
+        self.assertIsNone(self.tree.store().get('pending', 'cloudflare-r2'))
+        self.assertEqual(os.listdir(os.path.dirname(self.path)), ['r2.env'])
+
+    def test_the_old_token_goes_only_after_a_complete_backup(self):
+        before = open(self.path).read()
+        code, text = self.run_main('rotate-r2')
+        self.assertEqual(code, hs.OK, text)
+        new = self.pair()
+        self.assertNotEqual(new, self.first)
+        self.assertEqual(open(self.path).read(), before.replace(self.first[0], new[0]).replace(self.first[1], new[1]))
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        self.assertEqual(self.run_main('rotate-r2', '--due'), (hs.OK, ''))      # the last upload is older
+        self.host.busy = True
+        self.assertEqual(self.run_main('rotate-r2', '--due')[0], hs.BUSY)
+        self.host.busy = False
+        self.host.backup(complete=False)
+        self.assertEqual(self.run_main('rotate-r2', '--due'), (hs.OK, ''))
+        self.assertCountEqual(self.api.pairs(), [self.first, new])
+        self.assertEqual(self.run_main('rotate-r2')[0], hs.REFUSED)             # one at a time
+        self.assertIn(('warn', 'cloudflare-r2: a rotation is waiting to finish'), self.base().health())
+        self.host.backup()
+        self.assertIn('finished', self.run_main('rotate-r2', '--due')[1])
+        self.assertEqual(self.pair(), new)
+        self.settled()
+        self.assertNotIn(b'CANARY', self.tree.tree_text())
+
+    def test_a_failed_backup_puts_the_old_token_back(self):
+        self.run_main('rotate-r2')
+        self.api.tokens[self.pair()[0]]['value'] += 'x'      # the new token stops working
+        self.host.backup()
+        self.assertIn('old key was put back', self.run_main('rotate-r2', '--due')[1])
+        self.assertEqual(self.pair(), self.first)
+        self.settled()
+        self.assertIn(('fail', 'cloudflare-r2: last rotation failed: the backup did not finish'), self.base().health())
+
+    def test_nothing_runs_beside_a_backup_job(self):
+        self.host.busy, count = True, len(self.api.requests)
+        self.assertEqual(self.run_main('rotate-r2')[0], hs.BUSY)
+        self.assertEqual(len(self.api.requests), count)
+        self.host.busy = False
+        def start(step):      # a job starts after the token was made
+            self.host.busy = step == 'writing' or self.host.busy
+        with self.assertRaises(hs.Busy):
+            self.r2(start).rotate('r2')
+        self.assertEqual(self.pair(), self.first)
+        self.settled()
+        # A job that starts while the old pair goes back may hold the new one, so both stay until it ends.
+        self.host.busy = False
+        self.r2().rotate('r2')
+        self.host.now += 10
+        self.host.upload = (self.host.now, False, True)
+        def restart(step):
+            self.host.busy = step == 'restored' or self.host.busy
+        with self.assertRaises(hs.Busy):
+            self.r2(restart).recover('r2')
+        self.assertEqual(len(self.api.tokens), 2)
+        self.host.busy = False
+        self.r2().recover('r2')
+        self.assertEqual(self.pair(), self.first)
+        self.settled()
+
+    def test_a_kill_at_every_step_leaves_a_working_pair_and_is_settled(self):
+        for step in self.KILLS:
+            with self.subTest(step=step):
+                self.fresh()
+                with self.assertRaises(hs.Killed):
+                    self.r2(killer(step)).rotate('r2')
+                self.assertIn(self.pair(), self.api.pairs())
+                self.r2().recover('r2')
+                self.assertIn(self.pair(), self.api.pairs())
+                self.host.backup()
+                self.r2().recover('r2')
+                self.settled()
+        for step in ('stored', 'committed', 'deleted-old', 'restored', 'new-deleted'):
+            with self.subTest(step=step):
+                self.fresh()
+                self.r2().rotate('r2')
+                self.host.backup()
+                if step in ('restored', 'new-deleted'):
+                    self.host.upload = (self.host.now, False, True)
+                with self.assertRaises(hs.Killed):
+                    self.r2(killer(step)).recover('r2')
+                self.assertIn(self.pair(), self.api.pairs())
+                self.r2().recover('r2')
+                self.settled()
+
+    def test_the_template_is_fixed_and_never_wider(self):
+        self.r2().rotate('r2')
+        body = [b for m, p, _, b in self.api.requests if m == 'POST'][-1]
+        self.assertEqual(set(body), {'name', 'policies', 'expires_on'})
+        self.assertEqual(body['policies'], [{'effect': 'allow', 'permission_groups': [{'id': f'{20:032x}'}], 'resources': {
+            f'com.cloudflare.edge.r2.bucket.{self.api.ACCOUNT}_default_{self.api.BUCKET}': '*'}}])
+        for argv in (['rotate-r2', 'other-bucket'], ['rotate-r2', '--repo', 'a/b'], ['policy-r2', '--limit', '5'], ['policy-r2'],
+                     ['rotate-r2', '--due', '--take-over'], ['rotate-dns', '--due']):
+            with self.assertRaises(hs.Refusal):
+                hs.parse(argv)
+        # Another bucket or account in r2.env, or a token in use that cannot delete, is refused before a token is made.
+        cases = [dict(bucket='other-bucket'), dict(account='f' * 32), dict(bucket='x/../y'), 'read', 'gone']
+        for case in cases:
+            with self.subTest(case=case):
+                self.fresh()
+                if case == 'read':
+                    self.api.tokens[self.first[0]]['policies'][0]['permission_groups'] = [{'id': f'{21:032x}'}]
+                elif case == 'gone':
+                    self.api.tokens.clear()
+                else:
+                    self.put(self.first, **case)
+                self.api.requests.clear()
+                self.assertEqual(self.run_main('rotate-r2')[0], hs.REFUSED)
+                self.assertEqual([r for r in self.api.requests if r[0] != 'GET'], [])
+        self.fresh()
+        self.api.widen = True
+        self.assertEqual(self.run_main('rotate-r2')[0], hs.FAILED)
+        self.assertEqual(self.pair(), self.first)
+        self.settled()
+
+    def test_a_token_that_cannot_list_the_bucket_changes_nothing(self):
+        for fail in ('list', 'lost', 'POST /accounts'):
+            with self.subTest(fail=fail):
+                self.fresh()
+                self.api.fail = {fail}
+                self.assertEqual(self.run_main('rotate-r2')[0], hs.FAILED)
+                self.assertEqual(self.pair(), self.first)
+                self.settled()
+
+    def test_a_first_rotation_and_an_outside_change_need_take_over(self):
+        self.fresh(managed=False)
+        self.assertEqual(self.run_main('rotate-r2')[0], hs.REFUSED)
+        self.assertEqual(self.run_main('rotate-r2', '--due'), (hs.OK, ''))
+        self.assertEqual(self.pair(), self.hand)
+        self.assertEqual(self.run_main('rotate-r2', '--take-over')[0], hs.OK)
+        self.host.backup()
+        self.run_main('rotate-r2', '--due')
+        self.settled()                                   # the hand-made token is gone too
+        self.api.tokens['c' * 32] = {'value': self.api.HAND, 'name': 'hand', 'policies': [
+            {'effect': 'allow', 'permission_groups': [{'id': f'{20:032x}'}], 'resources': {}}]}
+        self.put(self.hand)
+        self.assertEqual(self.run_main('rotate-r2')[0], hs.EXTERNAL)
+        self.assertEqual(self.pair(), self.hand)
+        self.assertEqual(self.run_main('rotate-r2', '--take-over')[0], hs.OK)
+        self.host.backup()
+        self.run_main('rotate-r2', '--due')
+        self.settled()                                   # the one Haven held as well
+        # A pair that somebody writes while a token waits is kept.
+        self.run_main('rotate-r2')
+        self.put(['9' * 32, '8' * 64])
+        self.assertIn('changed outside', self.run_main('rotate-r2', '--due')[1])
+        self.assertEqual(self.pair(), ['9' * 32, '8' * 64])
+
+    def test_only_its_own_command_touches_the_backup_credentials(self):
+        self.run_main('rotate-r2')
+        with mock.patch.object(hs, 'R2File', side_effect=AssertionError('r2.env was read')):
+            for argv in (['recover'], ['rotate-due'], ['list'], ['list', '--json'], ['health'], ['policy-dns', '--hour', '4']):
+                self.run_main(*argv)
+        self.assertIsNotNone(self.tree.store().get('pending', 'cloudflare-r2'))
+
+    def test_the_timer_rotates_when_due_and_waits_for_backup_jobs(self):
+        store = self.tree.store()
+        entry = store.get('secret', 'cloudflare-r2')
+        self.assertEqual(self.run_main('rotate-r2', '--due'), (hs.OK, ''))
+        entry.update(rotated=self.host.now - 91 * 86400, hour=time.gmtime(self.host.now).tm_hour)
+        store.put('secret', 'cloudflare-r2', entry)
+        self.host.busy = True
+        self.assertEqual(self.run_main('rotate-r2', '--due')[0], hs.BUSY)
+        self.host.busy = False
+        self.assertIn('waiting for a complete backup', self.run_main('rotate-r2', '--due')[1])
+
+    def test_unsafe_credential_files_are_refused(self):
+        def swap():
+            os.rename(self.path, self.path + '.real')
+            os.symlink(self.path + '.real', self.path)
+        good = self.first
+        for name, change in (
+                ('mode', lambda: os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP)), ('link', swap),
+                ('hard link', lambda: os.link(self.path, self.path + '.x')),
+                ('session token', lambda: self.put(good, tail='AWS_SESSION_TOKEN=x\n')),
+                ('twice', lambda: self.put(good, tail=f'AWS_ACCESS_KEY_ID={good[0]}\n')),
+                ('other key', lambda: self.put(['AKIA' + 'X' * 16, good[1]])), ('missing', lambda: os.unlink(self.path))):
+            with self.subTest(name=name):
+                self.fresh()
+                good = self.first
+                change()
+                self.assertEqual(self.run_main('rotate-r2')[0], hs.REFUSED)
+        # The directory: writable by its group, owned by somebody else, or not a directory.
+        self.fresh()
+        for mode, owner in ((stat.S_IFDIR | 0o770, UID), (stat.S_IFDIR | 0o700, UID + 1), (stat.S_IFLNK | 0o700, UID)):
+            with self.subTest(mode=mode, owner=owner), mock.patch.object(
+                    hs.os, 'lstat', return_value=mock.Mock(st_mode=mode, st_uid=owner)), self.assertRaises(hs.Refusal):
+                hs.R2File().pair()
+        self.assertEqual(hs.R2File().pair(), self.first)
+
+    def test_the_request_signature_matches_the_published_aws_example(self):
+        made = hs.s3_headers('examplebucket.s3.amazonaws.com', '/', 'max-keys=2&prefix=J', 'AKIAIOSFODNN7EXAMPLE',
+                             'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', '20130524T000000Z', 'us-east-1')
+        self.assertTrue(made['Authorization'].endswith(
+            'Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7'))
+
+    def test_the_bucket_request_goes_to_the_one_bucket_and_shows_no_key(self):
+        mock.patch.stopall()
+        seen = []
+        for where, host in (('default', 'a' * 32 + '.r2'), ('eu', 'a' * 32 + '.eu.r2')):
+            provider = hs.R2Tokens('a' * 32, 'b' * 32, where, 'haven-backup')
+            provider.opener = mock.Mock(open=lambda request, timeout: seen.append(request) or _Response(b'<ListBucketResult/>'))
+            provider._list('c' * 32, 'SECRETCANARY')
+            self.assertEqual(seen[-1].full_url, f'https://{host}.cloudflarestorage.com/haven-backup?list-type=2&max-keys=1')
+            self.assertNotIn('CANARY', str(seen[-1].header_items()) + seen[-1].full_url)
+        provider.opener = mock.Mock(open=lambda request, timeout: _Response(b'<html>'))
+        with self.assertRaises(hs.ProviderError):
+            provider._list('c' * 32, 'SECRETCANARY')
+
+    def test_the_unit_states_are_read_from_systemd(self):
+        states = {}
+        def run(argv, **_):
+            self.assertEqual(argv[:3], ['systemctl', '--system', 'show'])
+            text = {'LoadState': 'loaded', 'ActiveState': 'inactive', **states.get(argv[-1], {})}
+            return subprocess.CompletedProcess(argv, 0, ''.join(f'{k}={v}\n' for k, v in text.items()).encode(), b'')
+        host = hs.Host()
+        host.run = run
+        self.assertEqual(host.backup_units(), (False, None))
+        done = {'ExecMainStartTimestamp': '@1800000000'}
+        for extra, want in (({'Result': 'success', 'ExecMainStatus': '0'}, (True, False)),
+                            ({'Result': 'success', 'ExecMainStatus': '3'}, (False, False)),
+                            ({'Result': 'exit-code', 'ExecMainStatus': '1', 'ActiveState': 'failed'}, (False, True))):
+            states[hs.R2_UPLOAD] = dict(done, **extra)
+            self.assertEqual(host.backup_units(), (False, (1800000000, *want)))
+        for unit in hs.R2_UNITS:
+            for state in ('active', 'activating', 'deactivating', ''):
+                states.clear()
+                states[unit] = {'ActiveState': state}
+                self.assertTrue(host.backup_units()[0])
+        states[hs.R2_UNITS[0]] = {'LoadState': 'not-found'}
+        with self.assertRaises(hs.Refusal):
+            host.backup_units()
 
 
 class _Response(io.BytesIO):

@@ -1751,7 +1751,7 @@ install_secrets_timer() {
     event "secrets_timer_failed" "reason=not_root_or_no_systemctl"
     return 0
   fi
-  for unit in haven-secrets.service haven-secrets.timer; do
+  for unit in haven-secrets.service haven-secrets.timer haven-r2-rotation.service haven-r2-rotation.timer; do
     if ! install -m 0644 "${APP_DIR}/deploy/${unit}" "${unit_dir}/${unit}.tmp" ||
        ! mv -f "${unit_dir}/${unit}.tmp" "${unit_dir}/${unit}"; then
       rm -f "${unit_dir}/${unit}.tmp"
@@ -1761,13 +1761,13 @@ install_secrets_timer() {
     fi
   done
   if ! systemctl daemon-reload ||
-     ! systemctl enable haven-secrets.timer >/dev/null 2>&1 ||
-     ! systemctl start haven-secrets.timer >/dev/null 2>&1; then
-    warn "Could not enable haven-secrets.timer; keys are not rotated on a schedule."
+     ! systemctl enable haven-secrets.timer haven-r2-rotation.timer >/dev/null 2>&1 ||
+     ! systemctl start haven-secrets.timer haven-r2-rotation.timer >/dev/null 2>&1; then
+    warn "Could not enable haven-secrets.timer and haven-r2-rotation.timer; keys are not rotated on a schedule."
     event "secrets_timer_failed" "reason=enable"
     return 0
   fi
-  ok "Installed and enabled haven-secrets.timer (hourly check for due key rotations)."
+  ok "Installed and enabled haven-secrets.timer and haven-r2-rotation.timer (hourly checks for due key rotations)."
   event "secrets_timer_installed"
   return 0
 }

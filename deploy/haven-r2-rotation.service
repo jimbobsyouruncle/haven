@@ -1,0 +1,30 @@
+# ---------------------------------------------------------------------------
+# FILE: deploy/haven-r2-rotation.service
+# PURPOSE (plain English):
+#   One run of the R2 backup token's schedule (ADR-0014, #573), as root: settle a
+#   new token that waits for a complete backup, or make one when it is due. It is
+#   the only scheduled job that changes the backup credentials, which is why it is
+#   its own unit. It talks only to api.cloudflare.com and the bucket's own
+#   r2.cloudflarestorage.com host. No key value is printed.
+#
+#   Exit 75 means a persona change or a backup job was running. That is not a
+#   failure: the next hourly run tries again.
+# ---------------------------------------------------------------------------
+[Unit]
+Description=haven R2 backup token rotation
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=|/etc/haven/secrets/cloudflare-r2.secret
+ConditionPathExists=|/etc/haven/secrets/cloudflare-r2.pending
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 -IB /opt/haven/scripts/haven-secrets.py rotate-r2 --due
+SuccessExitStatus=75
+TimeoutStartSec=15min
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+InaccessiblePaths=-/run/docker.sock
+InaccessiblePaths=-/var/run/docker.sock
