@@ -2643,7 +2643,7 @@ class R2Token(unittest.TestCase):
         os.mkdir(folder, 0o700)
         self.path = os.path.join(folder, 'r2.env')
         mock.patch.object(hs, 'R2_ENV', self.path).start()
-        self.put(*api.pairs()[0])
+        self.put(api.pairs()[0])
         self.host = FakeBackups(self.path, api)
         store = self.tree.store()
         store.put('secret', hs.CLOUDFLARE_TARGET, {'account': api.ACCOUNT, 'zone': api.ZONE})
@@ -2655,10 +2655,10 @@ class R2Token(unittest.TestCase):
             self.r2().recover('r2')
             self.first = self.pair()
 
-    def put(self, key, secret, account=None, bucket=None, tail='AWS_DEFAULT_REGION=auto\nRESTIC_HOST=pi\n'):
+    def put(self, pair, account=None, bucket=None, tail='AWS_DEFAULT_REGION=auto\nRESTIC_HOST=pi\n'):
         with open(self.path, 'w') as handle:
             handle.write(self.HEAD.format(account or self.api.ACCOUNT, bucket or self.api.BUCKET)
-                         + f'AWS_ACCESS_KEY_ID={key}\nAWS_SECRET_ACCESS_KEY={secret}\n' + tail)
+                         + 'AWS_ACCESS_KEY_ID={}\nAWS_SECRET_ACCESS_KEY={}\n'.format(*pair) + tail)
         os.chmod(self.path, 0o600)
 
     def pair(self):
@@ -2789,7 +2789,7 @@ class R2Token(unittest.TestCase):
                 elif case == 'gone':
                     self.api.tokens.clear()
                 else:
-                    self.put(*self.first, **case)
+                    self.put(self.first, **case)
                 self.api.requests.clear()
                 self.assertEqual(self.run_main('rotate-r2')[0], hs.REFUSED)
                 self.assertEqual([r for r in self.api.requests if r[0] != 'GET'], [])
@@ -2819,7 +2819,7 @@ class R2Token(unittest.TestCase):
         self.settled()                                   # the hand-made token is gone too
         self.api.tokens['c' * 32] = {'value': self.api.HAND, 'name': 'hand', 'policies': [
             {'effect': 'allow', 'permission_groups': [{'id': f'{20:032x}'}], 'resources': {}}]}
-        self.put(*self.hand)
+        self.put(self.hand)
         self.assertEqual(self.run_main('rotate-r2')[0], hs.EXTERNAL)
         self.assertEqual(self.pair(), self.hand)
         self.assertEqual(self.run_main('rotate-r2', '--take-over')[0], hs.OK)
@@ -2828,7 +2828,7 @@ class R2Token(unittest.TestCase):
         self.settled()                                   # the one Haven held as well
         # A pair that somebody writes while a token waits is kept.
         self.run_main('rotate-r2')
-        self.put('9' * 32, '8' * 64)
+        self.put(['9' * 32, '8' * 64])
         self.assertIn('changed outside', self.run_main('rotate-r2', '--due')[1])
         self.assertEqual(self.pair(), ['9' * 32, '8' * 64])
 
@@ -2858,15 +2858,21 @@ class R2Token(unittest.TestCase):
         for name, change in (
                 ('mode', lambda: os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP)), ('link', swap),
                 ('hard link', lambda: os.link(self.path, self.path + '.x')),
-                ('directory', lambda: os.chmod(os.path.dirname(self.path), OPEN_DIR | stat.S_IWGRP)),
-                ('session token', lambda: self.put(*good, tail='AWS_SESSION_TOKEN=x\n')),
-                ('twice', lambda: self.put(*good, tail=f'AWS_ACCESS_KEY_ID={good[0]}\n')),
-                ('other key', lambda: self.put('AKIA' + 'X' * 16, good[1])), ('missing', lambda: os.unlink(self.path))):
+                ('session token', lambda: self.put(good, tail='AWS_SESSION_TOKEN=x\n')),
+                ('twice', lambda: self.put(good, tail=f'AWS_ACCESS_KEY_ID={good[0]}\n')),
+                ('other key', lambda: self.put(['AKIA' + 'X' * 16, good[1]])), ('missing', lambda: os.unlink(self.path))):
             with self.subTest(name=name):
                 self.fresh()
                 good = self.first
                 change()
                 self.assertEqual(self.run_main('rotate-r2')[0], hs.REFUSED)
+        # The directory: writable by its group, owned by somebody else, or not a directory.
+        self.fresh()
+        for mode, owner in ((stat.S_IFDIR | 0o770, UID), (stat.S_IFDIR | 0o700, UID + 1), (stat.S_IFLNK | 0o700, UID)):
+            with self.subTest(mode=mode, owner=owner), mock.patch.object(
+                    hs.os, 'lstat', return_value=mock.Mock(st_mode=mode, st_uid=owner)), self.assertRaises(hs.Refusal):
+                hs.R2File().pair()
+        self.assertEqual(hs.R2File().pair(), self.first)
 
     def test_the_request_signature_matches_the_published_aws_example(self):
         made = hs.s3_headers('examplebucket.s3.amazonaws.com', '/', 'max-keys=2&prefix=J', 'AKIAIOSFODNN7EXAMPLE',
