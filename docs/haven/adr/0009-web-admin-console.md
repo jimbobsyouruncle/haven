@@ -34,7 +34,7 @@ approved by the owner the same day); see
 2026-12-21 so `archive_persona` accepts an enabled persona and disables it first in the same job
 ([#518](https://github.com/jimbobsyouruncle/haven/issues/518), on the owner's request of the same day); see
 [Archiving a running persona](#archiving-a-running-persona). A Secrets page, a Status page
-section and five operations are approved in [ADR-0014](0014-secret-manager.md) and are source in
+section and five operations (seven since #622) are approved in [ADR-0014](0014-secret-manager.md) and are source in
 [#571](https://github.com/jimbobsyouruncle/haven/issues/571); see [Secret manager operations](#secret-manager-operations).
 They are not deployed or verified until the owner check on Jarvis.
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
@@ -350,7 +350,8 @@ CSRF checks apply.
   account with no network and no credentials, and on success systemd starts the upload
   unit (`OnSuccess=`), which receives the R2 and repository credentials
   through `LoadCredential=`. Besides the backup units, only the secret manager's own
-  `rotate-r2` reads and replaces the R2 pair ([ADR-0014](0014-secret-manager.md#r2-backup-token), #573). **The agent never reads, receives or passes a backup
+  `rotate-r2` reads and replaces the R2 pair ([ADR-0014](0014-secret-manager.md#r2-backup-token), #573). The agent can start
+  that tool as a job (#622) but gets only its fixed result text. **The agent never reads, receives or passes a backup
   credential.** It does not start the per-user backup unit: in per-user mode, or when
   either system unit is not installed, it returns `unavailable` and starts nothing.
 - **One run at a time.** Before starting, the agent asks systemd for the load and
@@ -867,7 +868,8 @@ A universal frontend is still out. The console links to the existing
 
 ### Secret manager operations
 
-Five operations from [ADR-0014](0014-secret-manager.md) ([#571](https://github.com/jimbobsyouruncle/haven/issues/571)).
+Five operations from [ADR-0014](0014-secret-manager.md) ([#571](https://github.com/jimbobsyouruncle/haven/issues/571)), and two from
+[#622](https://github.com/jimbobsyouruncle/haven/issues/622): `key_reminder_done` and `cloudflare_rotate`.
 They use the admin session and the console's exact `Origin` and CSRF checks, and need no re-entry window.
 A pasted secret value is the one input that must reach the root-only tool: it travels in the form body to
 the console, in the agent request, and on a pipe to `scripts/haven-secrets.py`. It is never in a URL, a
@@ -883,6 +885,8 @@ value back.
 | `secret_rotate` | write (job) | `persona`, `mode` (`rotate` or `create`), `take_over`, optional `target` (`canvas`, #600; also on `secret_policy_set`) | One step, `haven-secrets.py rotate\|create PERSONA [--app canvas] [--take-over]`, with the agent's apply lock handed down. `create` with `take_over` is **Manage this key** for a hand-entered key. Refused unless the persona has Hermes and the management key is stored |
 | `secret_policy_set` | secrets | `persona`, any of `interval_days` (7 to 365), `hour` (0 to 23), `limit` (1 to 500), `auto` | Runs `policy`. Whole numbers and a boolean only; out-of-range values are refused. A new limit applies at the next rotation |
 | `key_reminder_set` | secrets | `name`, and `use` with `date` (`YYYY-MM-DD`), or `name` alone to remove | Stores a tracked key's name, use and renew-by date, never a value. Text shaped like a key is refused by the console, the agent and the tool |
+| `key_reminder_done` | secrets | `name` | Runs `reminder-done NAME`, which sets a repeating reminder's next date. Any other reminder is refused |
+| `cloudflare_rotate` | write (job) | `key` (`dns` or `r2`) | One step, `haven-secrets.py rotate-dns` or `rotate-r2` with no argument, with the agent's apply lock handed down. Refused for a key Haven does not manage yet or whose rotation waits. No permission, zone, bucket or take-over field exists ([ADR-0014](0014-secret-manager.md#cloudflare-keys-in-the-console)) |
 
 **Persona lifecycle.** When the management key is stored, creating a persona with Hermes and the Internet
 adds a final `key_create` step, archive adds `key_disable`, restore adds `key_enable`, and a delete adds

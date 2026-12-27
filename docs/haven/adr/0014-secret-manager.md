@@ -14,9 +14,10 @@ checks are source ([#572](https://github.com/jimbobsyouruncle/haven/issues/572))
 until its owner check. The pasted RunPod key (`set-runpod` and its console form) is source and not verified on
 the host. Pasted GitHub tokens (`set-github` and its console form) are source and not verified on the host;
 of part 4
-(Cloudflare), the first DNS token rotation (`rotate-dns`) worked on the host on 2026-12-27, the management token's
-automatic renewal is source and not verified on the host, and the R2 token
-(`rotate-r2`) is source and not verified on the host. *History: until the owner's merge this line read
+(Cloudflare), the owner's checks on the host passed on 2026-12-27
+([#573](https://github.com/jimbobsyouruncle/haven/issues/573)): the first DNS token rotation, a renewal of the management
+token, the first R2 token rotation with a complete backup, and a restore test after it. The console's Cloudflare section
+([#622](https://github.com/jimbobsyouruncle/haven/issues/622)) is source and not verified on the host. *History: until the owner's merge this line read
 "Proposed, 2026-12-22 ... Nothing is implemented, deployed or verified."*
 **Amended 2026-12-26** (owner decision, [#572](https://github.com/jimbobsyouruncle/haven/issues/572)): a persona's
 keys also go to its named Hermes profiles; see [Where values are written](#where-values-are-written).
@@ -25,6 +26,9 @@ with the owner's merge): Haven also manages the OpenRouter key of a persona's Ag
 [Agent Canvas keys](#agent-canvas-keys). It is source and not verified on the host until its owner check.
 **Amended 2026-12-26** ([#573](https://github.com/jimbobsyouruncle/haven/issues/573); in effect with the owner's
 merge): the DNS template also has Zone Read on the same zone; see [DNS token](#dns-token).
+**Amended 2026-12-27** (owner decision, [#622](https://github.com/jimbobsyouruncle/haven/issues/622); in effect with the
+owner's merge): the console shows the Cloudflare keys and can start a rotation of the DNS and R2 keys; see
+[Cloudflare keys in the console](#cloudflare-keys-in-the-console).
 **Amends:** [ADR-0002](0002-persona-credentials.md), which left automatic rotation and credential
 migration unapproved, and [ADR-0009](0009-web-admin-console.md), whose operation allowlist grows.
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md), [ADR-0011](0011-persona-encryption-at-rest.md),
@@ -177,8 +181,8 @@ R2's access key ID is the token's ID and its secret is the SHA-256 of the token'
   token without an expiry date is left alone, and a later date is never brought forward. If a renewal fails, doctor
   warns and the tool tries again daily; the last resort is a new token with `set-management cloudflare`.
   `renew-management cloudflare` renews at once. Delete the token at Cloudflare to stop all of this.
-- **Console.** Storing the management token, the first rotation and the schedule are commands on the host. The
-  console shows only the management token's date, under Keys to renew.
+- **Console.** Storing the management token, the first rotation and the schedule are commands on the host. See
+  [Cloudflare keys in the console](#cloudflare-keys-in-the-console).
 
 First use, on the host as root, with `T=/opt/haven/scripts/haven-secrets.py`:
 
@@ -191,8 +195,8 @@ First use, on the host as root, with `T=/opt/haven/scripts/haven-secrets.py`:
 
 #### R2 backup token
 
-- **Who reads it.** `r2.env` is read and changed only by `rotate-r2`, run by the owner or hourly by its own unit,
-  `haven-r2-rotation.service`. The admin agent never does. This changes ADR-0009's rule that only the backup units
+- **Who reads it.** `r2.env` is read and changed only by `rotate-r2`, run by the owner, hourly by its own unit,
+  `haven-r2-rotation.service`, or as a console job (#622). The admin agent process itself never reads it. This changes ADR-0009's rule that only the backup units
   load the backup credentials. System-mode backups only.
 - **Template.** The bucket and jurisdiction come from `RESTIC_REPOSITORY` in `r2.env`, the account must be the one
   `cloudflare-target` recorded, and a later run refuses another bucket. R2 has no permission to write without
@@ -210,6 +214,22 @@ First use, on the host as root, with `T=/opt/haven/scripts/haven-secrets.py`:
 First use: run `python3 -IB $T rotate-r2 --take-over`. A backup copy outside this Cloudflare account is advised first; on
 2026-12-27 the owner decided to go without one, so R2 holds the only copy off the Pi.
 `policy-r2` sets the schedule (90 days by default).
+
+#### Cloudflare keys in the console
+
+The Secrets page has a **Cloudflare keys** section with the DNS key, the R2 backup key and the management token: state,
+last and next rotation, last result, and whether a rotation waits. A failed or overdue rotation, or a failed renewal of the
+management token, leads **Keys to renew** on the Status page. A repeating reminder gets a **Checked** button (`reminder-done`).
+
+**Rotate now** (owner decision, 2026-12-27) starts `rotate-dns` or `rotate-r2` as a job, after a box is ticked.
+
+- **What changes.** The console could not start a Cloudflare rotation before; that needed root on the host.
+- **Accepted risk.** Whoever controls the console can trigger rotations. They cannot read a key or change its permissions,
+  zone or bucket.
+- **Limits.** The request is one word, `dns` or `r2`. There is no take-over, so a value changed outside Haven stops the
+  rotation. A first rotation is refused. The tool's own rules stay: a new key is tested before use, and an R2 rotation is
+  refused while a backup job runs or another one waits.
+- **Still only on the host:** the management token, the account and zone, the first rotation and the schedule.
 
 Out of scope: the restic repository password (losing it loses every backup), the auth cookie secret,
 deploy and SSH keys, GitHub Actions secrets, and the shared Hermes that #562 retires.
@@ -320,6 +340,8 @@ cannot delete the old hand-made key unless the owner does so at the provider.
 | `secret_rotate` | write | Runs the rotation above for one secret. An optional `target` of `canvas` names the Canvas key |
 | `secret_policy_set` | write | Sets the interval, hour, monthly limit or off switch, within fixed bounds |
 | `key_reminder_set` | write | Adds, changes or removes a tracked key's name, use and date. Refuses text shaped like a key |
+| `key_reminder_done` | write | Sets a repeating reminder's next date (#622) |
+| `cloudflare_rotate` | write (job) | Rotates the DNS or the R2 key with the tool's fixed command (#622) |
 
 They use the existing admin session, exact `Origin` and CSRF checks. The tool calls only fixed
 provider hosts over verified HTTPS and never sends anything but key-management requests.

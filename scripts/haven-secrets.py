@@ -2038,7 +2038,8 @@ class Manager:
                 'result': RESULT_TEXT.get(data.get('result')), 'pending': name in pending,
                 'expiry': data.get('expiry') if data.get('expiry') in ('date', 'never', 'failed') else None,
                 'expires': data.get('expires') if isinstance(data.get('expires'), str)
-                and REMINDER_DATE.fullmatch(data['expires']) else None})
+                and REMINDER_DATE.fullmatch(data['expires']) else None,
+                'renewal': 'failed' if data.get('renewal') == 'failed' else None})
         reminders = []
         for name in self.store.names('reminder'):
             data = self.store.get('reminder', name)
@@ -2046,7 +2047,9 @@ class Manager:
                               'every': data.get('every'),
                               'source': 'provider' if data.get('source') == 'provider' else 'owner',
                               'refreshed': data.get('refreshed', data.get('set'))})
-        return {'secrets': rows, 'reminders': reminders}
+        # A first rotation that has not finished has only a pending record, so no row above shows it.
+        known = {row['name'] for row in rows}
+        return {'secrets': rows, 'reminders': reminders, 'waiting': [name for name in pending if name not in known]}
 
     # -- expiry lookup (#592)
     def look_up_expiry(self, name):
@@ -2195,9 +2198,7 @@ class Manager:
                 date_row(name, reminder['date'], 'the key')
             elif (datetime.date.fromisoformat(reminder['date']) - today).days <= 7:
                 found.append(('warn', f'{name}: due {reminder["date"]}: {reminder["use"]}. Afterwards run reminder-done {name}'))
-        known = {row['name'] for row in data['secrets']}
-        found += [('warn', f'{name}: a first rotation is waiting to finish')
-                  for name in self.store.names('pending') if name not in known]
+        found += [('warn', f'{name}: a first rotation is waiting to finish') for name in data['waiting']]
         if not found and data['secrets']:
             found.append(('pass', 'No key needs renewal and no rotation has failed'))
         return found

@@ -90,7 +90,12 @@ KEY_STEPS = {"token_delete": "delete-github", "key_create": "create", "key_disab
 KEY_APPS = {"hermes": "openrouter-persona-", "canvas": "openrouter-canvas-"}
 # A key step that fails never fails the persona change (ADR-0014): the job is reported as completed.
 SOFT_STEPS = frozenset(KEY_STEPS)
-LOCK_STEPS = SOFT_STEPS | {"rotate", "create", "canvas_rotate", "canvas_create"}
+LOCK_STEPS = SOFT_STEPS | {"rotate", "create", "canvas_rotate", "canvas_create", "cloudflare_dns", "cloudflare_r2"}
+# The Cloudflare keys the console may rotate (#622): the name in the store and the one fixed tool command.
+CLOUDFLARE_KEYS = {"dns": ("cloudflare-dns", "rotate-dns"), "r2": ("cloudflare-r2", "rotate-r2")}
+CLOUDFLARE_MANAGEMENT = "cloudflare-management"
+CLOUDFLARE_USES = {"cloudflare-dns": "Caddy: HTTPS certificates", "cloudflare-r2": "Backups: the R2 bucket",
+                   CLOUDFLARE_MANAGEMENT: "Creates and deletes the other two"}
 STALE_SECONDS = 3 * 86400
 OVERDUE_GRACE = 2 * 86400  # a due key waits for its quiet hour (#572)
 GITHUB_NEW_TOKEN = "https://github.com/settings/personal-access-tokens/new"
@@ -463,6 +468,11 @@ def make_validators(cfg):
             raise Refused("invalid_field", "mode must be rotate or create.")
         return value
 
+    def cloudflare_key(value):
+        if not isinstance(value, str) or value not in CLOUDFLARE_KEYS:
+            raise Refused("invalid_field", "key must be dns or r2.")
+        return value
+
     def target(value):
         if not isinstance(value, str) or value not in KEY_APPS:
             raise Refused("invalid_field", "target must be hermes or canvas.")
@@ -494,7 +504,7 @@ def make_validators(cfg):
             raise Refused("invalid_field", "Use a real date as YYYY-MM-DD.") from None
         return value
 
-    return {"capabilities": capabilities, "secret": secret, "value": secret_value, "preset": preset, "repos": repos, "mode": mode, "target": target, "take_over": flag, "auto": flag,
+    return {"capabilities": capabilities, "secret": secret, "value": secret_value, "preset": preset, "repos": repos, "mode": mode, "key": cloudflare_key, "target": target, "take_over": flag, "auto": flag,
             "interval_days": bounded(*INT_FIELDS["interval_days"]), "hour": bounded(*INT_FIELDS["hour"]),
             "limit": bounded(*INT_FIELDS["limit"]), "name": reminder_name, "use": reminder_use,
             "date": reminder_date, "sha": sha, "phrase": phrase, "password": password, "confirm_archive": confirm_archive, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
@@ -572,6 +582,9 @@ OPERATIONS = {
     "secret_policy_set": ("secrets", frozenset({"persona", "interval_days", "hour", "limit", "auto", "target"}),
                           frozenset({"persona"})),
     "key_reminder_set": ("secrets", frozenset({"name", "use", "date"}), frozenset({"name"})),
+    "key_reminder_done": ("secrets", frozenset({"name"}), frozenset({"name"})),
+    # #622: rotate one Cloudflare key Haven already manages. No permission, zone, bucket or take_over field.
+    "cloudflare_rotate": ("write", frozenset({"key"}), frozenset({"key"})),
 }
 # ADR-0009 "Bulk disable and archive" (#478): these two ops take either one `persona` (with `confirm`
 # for archive) or `personas` (with `confirms`), never both. The batch runs as one job.
@@ -1537,8 +1550,34 @@ def read_secrets(cfg, now=None):
         refreshed = whole(item.get("refreshed")) or whole(item.get("set")) or 0
         stale = source == "provider" and now - refreshed > STALE_SECONDS
         dates[name] = (date, stale)
-        tracked.append({"name": name, "use": use, "date": date, "stale": stale})
+        tracked.append({"name": name, "use": use, "date": date, "stale": stale,
+                        "repeat": source == "owner" and bool(whole(item.get("every"), 1))})
     secrets_out, renew = [], []
+    waiting = data.get("waiting") if isinstance(data.get("waiting"), list) else []
+    for name, use in CLOUDFLARE_USES.items():
+        # #622. A first rotation that waits has no row of its own yet, only its name in "waiting".
+        item = next((i for i in data["secrets"][:200] if isinstance(i, dict) and i.get("name") == name), None)
+        if item is None and name not in waiting:
+            continue
+        item, first = item or {}, item is None
+        result = item.get("result") if isinstance(item.get("result"), str) and len(item["result"]) <= 60 else None
+        auto, due, problem = item.get("auto") is not False, whole(item.get("next")), None
+        if name == CLOUDFLARE_MANAGEMENT:
+            due = None
+            problem = "renewal failed" if item.get("renewal") == "failed" else None
+        elif result and result.startswith(("failed", "stopped")):
+            problem = "rotation failed"
+        elif auto and due is not None and due + OVERDUE_GRACE < now:
+            problem = "rotation overdue"
+        date = dates.get(name, (None, False))[0] if name == CLOUDFLARE_MANAGEMENT else None
+        secrets_out.append({"name": name, "kind": "cloudflare", "provider": "Cloudflare", "persona": None, "use": use,
+                            "state": "active" if item.get("state") == "active" else "stored", "auto": auto,
+                            "rotated": whole(item.get("rotated")), "next": due, "result": result, "expires": date,
+                            "pending": first or item.get("pending") is True, "first": first, "problem": problem})
+        if problem:
+            dates.pop(name, None)      # one row per key: the problem leads instead of the date
+            renew.append({"name": name, "use": use, "date": date, "state": "renew_now", "days": None, "stale": False,
+                          "reason": problem, "link": None})
     for item in data["secrets"][:200]:
         if isinstance(item, dict) and item.get("kind") == "github":
             persona = item.get("persona")
@@ -1787,6 +1826,8 @@ class Agent:
                     argv += [flag, str(args[field])]
             if "auto" in args:
                 argv += ["--auto", "on" if args["auto"] else "off"]
+        elif op == "key_reminder_done":
+            argv = tool_argv(cfg, "reminder-done", args["name"])
         else:
             name = args["name"]
             argv = tool_argv(cfg, "reminder-set", name, args["use"], args["date"]) if "use" in args else \
@@ -1986,6 +2027,14 @@ class Agent:
             return self.plan_restore(args["archive"])
         if op == "secret_rotate":
             return self.plan_secret_rotate(args)
+        if op == "cloudflare_rotate":
+            name, command = CLOUDFLARE_KEYS[args["key"]]
+            if store_has(cfg, name, "pending"):
+                raise Refused("conflict", "A rotation of that key is already waiting to finish.")
+            if not store_has(cfg, name):
+                raise Refused("conflict", "Haven does not manage that key yet. Its first rotation is a command on the host.")
+            # Fixed argv. The tool refuses an R2 rotation while a backup job runs, and never takes over a value here.
+            return {"steps": [(f"cloudflare_{args['key']}", tool_argv(cfg, command), False)], "stage": None, "live": None}
         if op in ENCRYPTION_WRITES:
             return self.plan_encryption(op, args)
         current = read_declaration(cfg, persona)

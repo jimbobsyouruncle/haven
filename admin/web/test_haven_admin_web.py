@@ -38,7 +38,8 @@ JOB = "0123456789abcdef0123456789abcdef"
 WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disable_persona", "enable_persona",
           "archive_persona", "restore_persona", "doctor", "app_credential_reveal", "app_credential_reset",
           "app_credential_set", "enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext",
-          "delete_persona", "backup_run", "secret_set", "github_token_set", "secret_rotate", "secret_policy_set", "key_reminder_set"}
+          "delete_persona", "backup_run", "secret_set", "github_token_set", "secret_rotate", "secret_policy_set", "key_reminder_set",
+          "key_reminder_done", "cloudflare_rotate"}
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
     "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
@@ -3532,6 +3533,74 @@ class ConsoleTests(unittest.TestCase):
                              ("/secret-policy", [("target", "hermes"), ("hour", "1")])):
             self.assertEqual(self.post(path, [("persona", "alpha")] + fields)[0], 400, fields)
         self.assertEqual(self.writes(), [])
+
+    def test_the_cloudflare_section_shows_each_state_and_rotates_only_when_confirmed(self):
+        self.personas(persona("alpha"))
+        now = int(time.time())
+        row = {"kind": "cloudflare", "provider": "Cloudflare", "persona": None, "use": "Backups", "state": "active", "auto": True,
+               "rotated": now - 86400, "next": now + 89 * 86400, "result": "ok", "expires": None, "pending": False, "first": False,
+               "problem": None}
+        dns, r2 = dict(row, name="cloudflare-dns"), dict(row, name="cloudflare-r2")
+        lease = dict(row, name="cloudflare-management", state="stored", rotated=None, next=None, result=None, expires="2027-04-26")
+        due = {"name": "backup-password", "use": "Check the note", "date": "2027-03-27", "state": "renew_now", "days": 3, "repeat": True}
+
+        def section(*rows, renew=()):
+            self.secrets_reply(secrets=list(rows), keys_to_renew=list(renew))
+            page = self.get("/secrets")[2]
+            part = page[page.index('id="s-sec-cloudflare"'):]
+            return part[:part.index("</section>")], page
+
+        part, page = section(dns, r2, lease)
+        self.assertEqual((part.count(">OK<"), part.count("Rotate now</button>"), part.count("not set up")), (3, 2, 0))
+        self.assertIn("renews itself; expires 2027-04-26", part)
+        self.assertNotIn('id="s-sec-other"', page)
+        part, _ = section()
+        self.assertEqual((part.count(">not set up<"), part.count("Rotate now</button>"), part.count(">OK<")), (3, 0, 0))
+        part, _ = section(dict(dns, problem="rotation failed", result="failed: the app did not come back"),
+                          dict(r2, pending=True, first=True, state="stored", rotated=None, next=None, result=None),
+                          dict(lease, problem="renewal failed"))
+        for text in ("rotation failed", "failed: the app did not come back", "waiting for a complete backup", "renewal failed"):
+            self.assertIn(text, part)
+        self.assertEqual((part.count("Rotate now</button>"), part.count(">OK<")), (1, 0))     # a failed key can be tried again
+        part, _ = section(dict(dns, problem=HOSTILE, use=HOSTILE, result=HOSTILE[:60], expires=HOSTILE), dict(r2, name=HOSTILE))
+        self.assertNotIn("<script>", part)
+        # The Status page leads with the problem. A repeating check has its own words and a Checked button.
+        failed = {"name": "cloudflare-dns", "use": "Caddy", "date": None, "state": "renew_now", "days": None, "reason": "rotation failed"}
+        once = {"name": "once", "use": "u", "date": "2027-03-27", "state": "ok", "days": 90}
+        managed = dict(once, name="cloudflare-management")
+        _, page = section(dns, r2, lease, renew=[failed, due, once, managed])
+        status = self.get("/status")[2]
+        self.assertLess(status.index("Section: Cloudflare keys. Caddy; no date set; rotation failed"), status.index("Check due"))
+        self.assertEqual((page.count(">Checked</button>"), page.count('action="/key-reminder-remove"')), (1, 2))
+        self.assertIn('name="name" value="backup-password"', page)
+        # The forms: fixed words only, and the box must be ticked.
+        self.agent.replies["cloudflare_rotate"] = {"ok": True, "result": {"job": JOB}}
+        self.agent.replies["key_reminder_done"] = {"ok": True, "result": {"done": True}}
+        self.agent.requests.clear()
+        for fields in ([("key", "dns")], [("key", "dns"), ("confirm", "no")], [("key", "management"), ("confirm", "yes")], [("confirm", "yes")],
+                       [("key", "r2"), ("confirm", "yes"), ("take_over", "yes")], [("key", "r2"), ("key", "dns"), ("confirm", "yes")]):
+            self.assertEqual(self.post("/cloudflare-rotate", fields)[0], 400, fields)
+        self.assertEqual(self.post("/key-reminder-done", [("name", "Bad")])[0], 400)
+        good = [("key", "r2"), ("confirm", "yes")]
+        self.assertEqual(self.post("/cloudflare-rotate", good, origin="https://evil.example")[0], 403)
+        self.assertEqual(self.post("/cloudflare-rotate", good, token="x" * 43)[0], 403)
+        self.assertEqual(self.writes(), [])
+        status, headers, _ = self.post("/cloudflare-rotate", good)
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        status, _, page = self.post("/key-reminder-done", [("name", "backup-password")])
+        self.assertEqual(status, 200)
+        self.assertIn("Checked. The reminder comes back", page)
+        self.assertEqual(self.writes(), [{"op": "cloudflare_rotate", "key": "r2", "client": "192.0.2.7"},
+                                         {"op": "key_reminder_done", "name": "backup-password", "client": "192.0.2.7"}])
+        self.agent.replies["cloudflare_rotate"] = {"ok": False, "error": "conflict", "message": "Already waiting."}
+        status, _, page = self.post("/cloudflare-rotate", good)
+        self.assertEqual(status, 409)
+        self.assertIn("Already waiting.", page)
+        self.agent.replies["job"] = {"ok": True, "result": {"id": JOB, "op": "cloudflare_rotate", "persona": None, "state": "failed",
+            "message": "A step failed.", "steps": [{"name": "cloudflare_r2", "state": "failed", "output": ["A backup job is running."]}]}}
+        page = self.get(f"/job?id={JOB}")[2]
+        for text in ("the next complete backup decides", "A backup job is running.", "Back to Secrets"):
+            self.assertIn(text, page)
 
     def test_secret_forms_validate_post_once_and_never_echo_or_expose_the_value(self):
         self.personas(persona("alpha"))

@@ -2841,6 +2841,13 @@ class AgentTests(unittest.TestCase):
             {"op": "key_reminder_set", "name": self.CANARY.lower(), "use": "u", "date": "2027-02-01"},
             {"op": "key_reminder_set", "name": "k", "use": "semi;colon", "date": "2027-02-01"},
             {"op": "secrets_list", "persona": "x"},
+            # #622: one fixed word names the key, and nothing can widen or force a rotation.
+            {"op": "cloudflare_rotate"}, {"op": "cloudflare_rotate", "key": "management"}, {"op": "cloudflare_rotate", "key": ["dns"]},
+            {"op": "cloudflare_rotate", "key": "cloudflare-dns"}, {"op": "cloudflare_rotate", "key": "dns --take-over"},
+            *({"op": "cloudflare_rotate", "key": "r2", field: value} for field, value in (
+                ("take_over", True), ("bucket", "b"), ("zone", "z"), ("account", "a"), ("permission", "p"), ("persona", "x"))),
+            {"op": "key_reminder_done"}, {"op": "key_reminder_done", "name": "Bad"}, {"op": "key_reminder_done", "name": "--every"},
+            {"op": "key_reminder_done", "name": "k", "date": "2027-02-01"},
         ]
         for request in bad:
             with self.subTest(request=request):
@@ -3006,6 +3013,75 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(self.call(op="secrets_list")["error"], "failed")
         (self.scripts / "rc-list").write_text("2")
         self.assertEqual(self.call(op="secrets_list")["error"], "failed")
+
+    def test_cloudflare_rows_show_every_state_and_only_fixed_fields(self):
+        day, now = 86400, 1798000000
+        row = {"state": "active", "rotated": now - day, "next": now + 89 * day, "auto": True, "result": "ok", "pending": False,
+               "renewal": None, "value": "LEAKME", "ident": "LEAKME", "bucket": "LEAKME", "account": "LEAKME", "zone": "LEAKME"}
+        dns, r2 = dict(row, name="cloudflare-dns", kind="cloudflare-dns"), dict(row, name="cloudflare-r2", kind="cloudflare-r2")
+        lease = dict(row, name="cloudflare-management", kind="cloudflare-management", state="stored", rotated=None, next=None, result=None)
+        expiry = {"name": "cloudflare-management", "use": "Cloudflare management token", "date": "2027-04-26", "set": now}
+
+        def read(secrets, reminders=(), **more):
+            self.secret_tool(secrets=secrets, reminders=list(reminders), **more)
+            result = agent.read_secrets(self.cfg, now=now)
+            self.assertNotIn("LEAKME", json.dumps(result))
+            return {r["name"]: r for r in result["secrets"]}, result["keys_to_renew"]
+
+        rows, renew = read([dns, r2, lease], [expiry], waiting=[])
+        self.assertEqual({n: (r["state"], r["problem"], r["pending"], r["expires"]) for n, r in rows.items()}, {
+            "cloudflare-dns": ("active", None, False, None), "cloudflare-r2": ("active", None, False, None),
+            "cloudflare-management": ("stored", None, False, "2027-04-26")})
+        self.assertEqual([(r["name"], r["state"]) for r in renew], [("cloudflare-management", "ok")])
+        # Failed, overdue and a failed renewal lead Keys to renew, one row per key.
+        soon = {"name": "soon", "use": "Soon", "date": "2026-12-20", "set": now}
+        rows, renew = read([dict(dns, result="stopped: value changed outside Haven"), dict(r2, next=now - 3 * day),
+                            dict(lease, renewal="failed")], [expiry, soon])
+        self.assertEqual([(r["name"], r["reason"], r["date"]) for r in renew], [
+            ("cloudflare-dns", "rotation failed", None), ("cloudflare-management", "renewal failed", "2027-04-26"),
+            ("cloudflare-r2", "rotation overdue", None), ("soon", None, "2026-12-20")])
+        self.assertIsNone(read([dict(r2, next=now - 3 * day, auto=False)])[0]["cloudflare-r2"]["problem"])
+        # A rotation that waits, and a first one, which the tool names only in "waiting". An unknown name is dropped.
+        rows, _ = read([dict(dns, pending=True)], waiting=["cloudflare-r2", "LEAKME", 7])
+        self.assertEqual({n: (r["pending"], r["first"]) for n, r in rows.items()},
+                         {"cloudflare-dns": (True, False), "cloudflare-r2": (True, True)})
+        # Not set up, an older tool with no "waiting", and values of the wrong type.
+        self.assertEqual(read([]), ({}, []))
+        rows, _ = read([dict(dns, result=["LEAKME"], rotated="LEAKME", next="LEAKME", state="LEAKME")], waiting="LEAKME")
+        self.assertEqual([rows["cloudflare-dns"][k] for k in ("result", "rotated", "next", "state")], [None, None, None, "stored"])
+
+    def test_cloudflare_rotate_runs_one_fixed_command_and_a_check_can_be_marked_done(self):
+        self.secret_tool()
+        for key in ("dns", "r2"):
+            self.assertEqual(self.call(op="cloudflare_rotate", key=key)["error"], "conflict")      # first rotation: on the host
+            (self.cfg.secrets_dir / f"cloudflare-{key}.secret").write_text("x")
+            job = self.wait_job(self.call(op="cloudflare_rotate", key=key, client="192.0.2.9")["result"]["job"])
+            self.assertEqual((job["state"], [s["name"] for s in job["steps"]]), ("succeeded", [f"cloudflare_{key}"]))
+            call = self.tool_calls()[-1]
+            self.assertEqual((call["argv"], call["stdin"], call["lock"]), ([f"rotate-{key}"], "", str(self.cfg.lock_path)))
+        self.assertEqual({json.dumps(l["args"]) for l in self.audit_lines() if l["op"] == "cloudflare_rotate"},
+                         {'{"key": "dns"}', '{"key": "r2"}'})
+        # A backup job is running (75), or the tool refuses: the job fails and says so. Nothing is retried.
+        (self.scripts / "rc-rotate-r2").write_text("75")
+        self.assertEqual(self.wait_job(self.call(op="cloudflare_rotate", key="r2")["result"]["job"])["state"], "failed")
+        before = len(self.tool_calls())
+        (self.cfg.secrets_dir / "cloudflare-r2.pending").write_text("x")
+        self.assertEqual(self.call(op="cloudflare_rotate", key="r2")["error"], "conflict")
+        lock = agent.try_lock(self.cfg.lock_path)
+        try:
+            self.assertEqual(self.call(op="cloudflare_rotate", key="dns")["error"], "busy")
+        finally:
+            os.close(lock)
+        self.assertEqual(len(self.tool_calls()), before)
+        # Checked: only the name goes to the tool, which refuses a reminder that does not repeat.
+        self.assertTrue(self.call(op="key_reminder_done", name="backup-password")["ok"])
+        self.assertEqual(self.tool_calls()[-1]["argv"], ["reminder-done", "backup-password"])
+        (self.scripts / "rc-reminder-done").write_text("2")
+        self.assertEqual(self.call(op="key_reminder_done", name="once")["error"], "failed")
+        reminders = [{"name": n, "use": "u", "date": "2027-03-27", "set": 1798000000, "every": every, "source": source}
+                     for n, every, source in (("a", 90, "owner"), ("b", None, "owner"), ("c", "90", "owner"), ("d", 90, "provider"))]
+        self.secret_tool(secrets=[], reminders=reminders)
+        self.assertEqual([r["name"] for r in agent.read_secrets(self.cfg)["keys_to_renew"] if r["repeat"]], ["a"])
 
     def test_secret_rotate_is_one_job_that_hands_the_tool_the_apply_lock(self):
         self.secret_tool()

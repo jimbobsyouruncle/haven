@@ -107,8 +107,13 @@ FORMS = {
     "/secret-policy": ("secret_policy_set", frozenset({"csrf", "persona", "interval_days", "hour", "limit", "auto", "target"})),
     "/key-reminder": ("key_reminder_set", frozenset({"csrf", "name", "use", "date"})),
     "/key-reminder-remove": ("key_reminder_set", frozenset({"csrf", "name"})),
+    "/key-reminder-done": ("key_reminder_done", frozenset({"csrf", "name"})),
+    # #622: the key is dns or r2, and the box beside the button must be ticked.
+    "/cloudflare-rotate": ("cloudflare_rotate", frozenset({"csrf", "key", "confirm"})),
 }
-SECRET_PATHS = ("/github-token", "/secret-set", "/secret-rotate", "/secret-policy", "/key-reminder", "/key-reminder-remove")
+SECRET_PATHS = ("/github-token", "/secret-set", "/secret-rotate", "/secret-policy", "/key-reminder", "/key-reminder-remove",
+                "/key-reminder-done", "/cloudflare-rotate")
+SECRET_JOB_OPS = ("secret_rotate", "cloudflare_rotate")
 OPENROUTER_KEY = re.compile(r"sk-or-[A-Za-z0-9_-]{16,200}")
 MANAGEMENT_SECRET = "openrouter-management"
 RUNPOD_SECRET = "runpod-api"
@@ -133,7 +138,7 @@ POLICY_RANGES = {"interval_days": (7, 365, "Days between rotations"), "hour": (0
                  "limit": (1, 500, "Monthly limit (USD)")}
 RENEW_STATES = {"expired": ("Expired", "bad"), "renew_now": ("Renew now", "bad"), "renew_soon": ("Renew soon", "warn"),
                 "ok": ("OK", "ok"), "no_date": ("No date set", "warn")}
-RENEW_REASONS = ("rotation failed", "rotation overdue")
+RENEW_REASONS = ("rotation failed", "rotation overdue", "renewal failed")
 RENEW_NOTES = ("never expires", "date lookup failed")
 RENEW_LINK = re.compile(r"https://openrouter\.ai/settings/[a-z-]{1,40}|https://github\.com/settings/personal-access-tokens/new")
 # Bulk forms (#478), posted only from the /bulk confirmation page. The persona field repeats; archive
@@ -199,7 +204,7 @@ DELETE_EFFECT = {
 ENCRYPTION_PATHS = ("/encryption-enable", "/encrypt", "/remove-plaintext")
 ENCRYPTION_OPS = ("enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext")
 # Their jobs have no app links: turn-on has no persona, and remove-plaintext starts nothing.
-NO_APP_LINK_OPS = ("enable_persona_encryption", "remove_persona_plaintext", "secret_rotate")
+NO_APP_LINK_OPS = ("enable_persona_encryption", "remove_persona_plaintext") + SECRET_JOB_OPS
 ENABLE_PHRASE = "encrypt new personas"
 ENCRYPTION_ISSUE = "https://github.com/jimbobsyouruncle/haven/issues/389"
 ENCRYPTION_STATES = ("encrypted", "unencrypted", "locked", "inconsistent", "none")
@@ -235,6 +240,8 @@ STEP_LABELS = {
     "canvas_key_disable": "Disable the persona's Canvas key at the provider",
     "canvas_key_enable": "Enable the persona's Canvas key at the provider",
     "canvas_key_delete": "Delete the persona's Canvas key at the provider",
+    "cloudflare_dns": "Create and test a new DNS key, load it in Caddy, then delete the old key",
+    "cloudflare_r2": "Create and test a new backup key and write it; the next complete backup decides which key stays",
 }
 # The owner-only restore and backup removal steps.
 # Shown wherever an app that needs a model provider meets internet off (#386, #564).
@@ -514,7 +521,8 @@ def build_request(path, fields, catalog, current=None):
     if set(fields) - allowed:
         raise FormError("The form has an unexpected field.")
     if "confirm" in allowed and one(fields, "confirm") != "yes":
-        raise FormError("Confirm the change on its confirmation page.")
+        raise FormError("Tick the box beside Rotate now to confirm." if path == "/cloudflare-rotate" else
+                        "Confirm the change on its confirmation page.")
     request = {"op": op}
     if "persona" in allowed:
         request["persona"] = valid_persona(one(fields, "persona"))
@@ -551,6 +559,10 @@ def build_request(path, fields, catalog, current=None):
         if not pattern.fullmatch(typed):
             raise FormError(f"That is not {label} key.")
         request["secret"], request["value"] = name, typed
+    if "key" in allowed:
+        request["key"] = one(fields, "key")
+        if request["key"] not in ("dns", "r2"):
+            raise FormError("Choose the DNS or the R2 key.")
     if "target" in allowed and fields.get("target"):
         # #600: which app's key. Left out for Hermes.
         if one(fields, "target") != "canvas":
@@ -1861,13 +1873,13 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         back, label = "/archives", "Back to Archived personas"
     if encryption:
         back, label = "/encryption", "Back to Encryption"
-    if job.get("op") == "secret_rotate":
+    if job.get("op") in SECRET_JOB_OPS:
         back, label = "/secrets", "Back to Secrets"
     parts.append(f'<p><a href="{e(back)}">{e(label)}</a></p>')
     if encryption:
         return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
                     active="encryption", personas=nav)
-    if job.get("op") == "secret_rotate":
+    if job.get("op") in SECRET_JOB_OPS:
         return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
                     active="secrets", personas=nav)
     # A persona's job belongs to that persona's sidebar item while it is listed.
@@ -2192,6 +2204,8 @@ def renew_rows(items):
                                              or CANVAS_KEY_NAME.fullmatch(name) or GITHUB_KEY_NAME.fullmatch(name)):
             continue
         label, tone = RENEW_STATES[item["state"]]
+        if item.get("repeat") is True:      # a check that comes back, not a key to replace
+            label, tone = ("Check due", "warn") if item["state"] in ("expired", "renew_now") else ("OK", "ok")
         use = item.get("use") if isinstance(item.get("use"), str) and len(item["use"]) <= 100 else ""
         days, date = item.get("days"), item.get("date")
         has_days = isinstance(days, int) and not isinstance(days, bool)
@@ -2328,6 +2342,43 @@ def render_hermes_section(result, csrf):
             'until the new one is tested and in use. No value is ever shown here.</p>' + manage)
 
 
+CLOUDFLARE_NAMES = {"cloudflare-dns": "dns", "cloudflare-r2": "r2", "cloudflare-management": None}
+
+
+def render_cloudflare_section(result, csrf):
+    """Cloudflare keys (#622): always three rows, so a key that is missing says so. No value, account, zone or bucket."""
+    held = {i["name"]: i for i in result.get("secrets") or [] if isinstance(i, dict) and i.get("kind") == "cloudflare"
+            and isinstance(i.get("name"), str)}
+    rows = []
+    for name, key in CLOUDFLARE_NAMES.items():
+        item = held.get(name) or {}
+        use = item.get("use") if isinstance(item.get("use"), str) and len(item["use"]) <= 100 else "-"
+        pending, problem = item.get("pending") is True, item.get("problem") if item.get("problem") in RENEW_REASONS else None
+        text = item.get("result") if isinstance(item.get("result"), str) and len(item["result"]) <= 60 else ""
+        marks = [badge("not set up", "muted")] if not item else [badge(problem, "bad")] if problem else \
+            [] if item.get("first") is True else [badge("OK", "ok")]
+        if pending:
+            marks.append(badge("waiting for a complete backup" if key == "r2" else "waiting to finish", "warn"))
+        expires = item.get("expires")
+        after = "-" if not item else day_text(item.get("next")) if key and item.get("auto") is True else "off" if key else \
+            f"renews itself; expires {expires}" if isinstance(expires, str) and REMINDER_DATE.fullmatch(expires) else "no expiry date"
+        action = ""
+        if key and item.get("state") == "active" and not pending:
+            action = (f'<form method="post" action="/cloudflare-rotate">{hidden("csrf", csrf)}{hidden("key", key)}'
+                      '<label class="check"><input type="checkbox" name="confirm" value="yes" required> Replace this key now</label>'
+                      '<button type="submit">Rotate now</button></form>')
+        rows.append(f'<tr><th scope="row">{e(name)}</th><td data-label="Provider">Cloudflare</td><td data-label="Where used">{e(use)}</td>'
+                    f'<td data-label="Last rotation">{e(day_text(item.get("rotated")))}</td><td data-label="Next rotation">{e(after)}</td>'
+                    f'<td data-label="Last result">{e(text if text != "ok" else "")} {" ".join(marks)}</td>'
+                    f'<td data-label="Actions">{action}</td></tr>')
+    return (KEY_TABLE.format("".join(rows)) +
+            '<p class="hint">After you rotate the backup key, both keys work until the next complete backup. Haven then deletes '
+            'the old one, or puts it back if that backup fails. A rotation is refused while a backup job runs. This never '
+            'changes the password that encrypts the backups.</p>'
+            '<p class="hint">Setting up a key for the first time, the management token and the schedule are commands on the '
+            'host. No value is ever shown here.</p>')
+
+
 # #572: Haven cannot read Open WebUI's saved settings, so it never reports plain success.
 RUNPOD_NOTICE = ("The key was tested and installed, and Open WebUI was restarted. Check one more thing: if the RunPod "
                  "function's settings (valves) were ever saved, Open WebUI still uses the key saved there. Clear "
@@ -2408,10 +2459,13 @@ def render_tracked_section(result, csrf):
                 'A name of <code>openrouter-management</code> sets that key\'s renew-by date.</p>'
                 '<button type="submit">Save reminder</button></form>')
     tracked = "".join(
-        f'<li><strong>{e(r["name"])}</strong> <form method="post" action="/key-reminder-remove">{hidden("csrf", csrf)}'
+        f'<li><strong>{e(r["name"])}</strong> '
+        + (f'<form method="post" action="/key-reminder-done">{hidden("csrf", csrf)}{hidden("name", r["name"])}'
+           '<button type="submit">Checked</button></form> ' if r.get("repeat") is True else "")
+        + f'<form method="post" action="/key-reminder-remove">{hidden("csrf", csrf)}'
         f'{hidden("name", r["name"])}<button type="submit">Remove</button></form></li>'
         for r in (result.get("keys_to_renew") or []) if isinstance(r, dict) and isinstance(r.get("name"), str)
-        and REMINDER_NAME.fullmatch(r["name"]) and r.get("date") is not None)
+        and REMINDER_NAME.fullmatch(r["name"]) and r.get("date") is not None and r["name"] not in CLOUDFLARE_NAMES)
     return reminder + (f'<h3>Tracked keys</h3><ul class="actions">{tracked}</ul>' if tracked else "")
 
 
@@ -2437,6 +2491,11 @@ SECTIONS = (
      "help": "The OpenRouter key of each persona's Agent Canvas. It is separate from that persona's Hermes key.",
      "used": 'The "Haven OpenRouter" provider connection inside that persona\'s Canvas.',
      "rotation": "Rotating makes a new key, tests it and puts it in Canvas, then deletes the old one. No app is restarted."},
+    {"id": "cloudflare", "title": "Cloudflare keys", "owns": lambda name, item: name in CLOUDFLARE_NAMES, "always": True,
+     "render": render_cloudflare_section,
+     "help": "The keys Haven makes at Cloudflare, and the management token it makes them with.",
+     "used": "Caddy, to renew the HTTPS certificates, and the nightly backup, to reach its storage bucket.",
+     "rotation": "Rotating makes a new key with the same access, tests it and installs it, then deletes the old one."},
     {"id": "runpod", "title": "Pasted keys (RunPod)", "owns": _runpod_owns, "always": True, "render": render_runpod_section,
      "help": "A key you make at the provider and paste here. Haven tests and installs it.",
      "used": "Open WebUI's RunPod function (RUNPOD_API_KEY in the stack env file).",
@@ -3246,7 +3305,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not isinstance(result, dict) or result.get("started") is not True:
                     return self.system(error="The admin agent sent an invalid response.", status=502)
                 return self.system(notice="The backup was started. Its result appears under Latest backup when it finishes.")
-            if path in SECRET_PATHS and path != "/secret-rotate":
+            if path in SECRET_PATHS and FORMS[path][0] not in SECRET_JOB_OPS:
                 if not isinstance(result, dict) or not (result.get("stored") is True or result.get("done") is True):
                     return self.secrets_page(error="The admin agent sent an invalid response.", status=502)
                 stored = (GITHUB_NOTICE if path == "/github-token" else RUNPOD_NOTICE if request.get("secret") == RUNPOD_SECRET else
@@ -3254,7 +3313,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 notice = {"/secret-set": stored, "/github-token": stored,
                           "/secret-policy": "The schedule was saved. A new limit applies at the next rotation.",
                           "/key-reminder": "The reminder was saved.",
-                          "/key-reminder-remove": "The reminder was removed."}[path]
+                          "/key-reminder-remove": "The reminder was removed.",
+                          "/key-reminder-done": "Checked. The reminder comes back on its next date."}[path]
                 return self.secrets_page(notice=notice)
             if path in CREDENTIAL_PATHS:
                 if path == "/credential-set":

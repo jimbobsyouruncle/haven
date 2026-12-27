@@ -260,6 +260,7 @@
 - def secret_row(item, csrf)
 - def render_canvas_section(result, csrf)
 - def render_hermes_section(result, csrf)
+- def render_cloudflare_section(result, csrf)
 - def render_runpod_section(result, csrf)
 - def github_link(preset)
 - def render_github_section(result, csrf)
