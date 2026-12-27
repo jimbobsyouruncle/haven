@@ -163,6 +163,9 @@ def env_value(path, variable='OPENROUTER_API_KEY'):
     return None
 
 
+FAKE_POD = 'runpodCANARY' + '7' * 24
+
+
 class FakeHost:
     """Launcher and Docker stand-in. The app reads its key when it starts."""
 
@@ -182,7 +185,7 @@ class FakeHost:
         path = os.path.join(self.tree.base, 'stack.env')
         if not os.path.exists(path):
             with open(path, 'w') as handle:
-                handle.write('# stack\nRUNPOD_API_KEY=runpodCANARY0123456789abcdefghijkl\nWEBUI_PORT=3000\n')
+                handle.write(f'# stack\n{hs.RUNPOD_VARIABLE}={FAKE_POD}\nWEBUI_PORT=3000\n')
             os.chmod(path, 0o600)
         return hs.StackEnv(path, owner=UID)
 
@@ -1599,7 +1602,7 @@ class KeyCheck(RotationBase):
         store.put('secret', 'cloudflare-r2', {'value': 'cfat_CANARY' + 'r' * 40, 'ident': 'a' * 32})
         half = hs.r2_pair('a' * 32, 'cfat_CANARY' + 'r' * 40)[1]
         self.add('alpha', f'NOTE={MANAGEMENT}\n')
-        self.add('beta', f'AWS_SECRET_ACCESS_KEY={half}\nMY_POD=runpodCANARY0123456789abcdefghijkl\n')
+        self.add('beta', f'AWS_SECRET_ACCESS_KEY={half}\nMY_POD={FAKE_POD}\n')
         self.assertEqual(self.findings()[0], [('infrastructure', 'AWS_SECRET_ACCESS_KEY', ['beta']),
                                               ('infrastructure', 'MY_POD', ['beta']), ('infrastructure', 'NOTE', ['alpha'])])
 
