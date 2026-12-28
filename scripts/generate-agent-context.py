@@ -49,10 +49,10 @@ def main():
 
     original = index.read_text(encoding="utf-8")
     content = reference.sub(strip_pin, original)
-    # Test files keep their heading (and, for Python, class names) but drop
-    # every helper and case name: they are easy to find in the file and crowd
-    # the budget (#549). Production files are never touched; only paths whose
-    # basename is test-*.sh, test-*.py or test_*.py are normalized.
+    # Test files drop every symbol: helpers, cases (#549) and, since #629,
+    # class names too. They are easy to find in the file and crowd the budget.
+    # Production files are never touched; only paths whose basename is
+    # test-*.sh, test-*.py or test_*.py are normalized.
     shell_test = re.compile(
         r"^## (?:[^\n]*/)?test-[^/\n]*\.sh\n(?:- [^\n]*\n)+", re.MULTILINE)
     content = shell_test.sub(lambda match: match[0].partition("\n")[0] + "\n", content)
@@ -60,9 +60,7 @@ def main():
         r"^## (?:[^\n]*/)?(?:test_[^/\n]*|test-[^/\n]*)\.py\n(?:[ ]*- [^\n]*\n)+",
         re.MULTILINE,
     )
-    # Stand-in classes (Fake*, _*) go with the helpers (#625).
-    python_function = re.compile(r"^[ ]*- (?:(?:async )?def |class (?:Fake|_))[^\n]*\n", re.MULTILINE)
-    content = python_test.sub(lambda match: python_function.sub("", match[0]), content)
+    content = python_test.sub(lambda match: match[0].partition("\n")[0] + "\n", content)
     # A test heading with nothing under it says only that the file exists,
     # which REPO_MAP.md already does (#630).
     bare_test = re.compile(

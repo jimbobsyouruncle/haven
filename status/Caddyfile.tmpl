@@ -231,6 +231,17 @@ https://{$TLS_DOMAIN} {
 	import hsts
 	import tls_dns
 
+#@matrix
+	# #629: tells Matrix apps where the server is. No Haven sign-in: they cannot.
+	handle /.well-known/matrix/client {
+		import trusted_only
+		import secure_headers
+		header Access-Control-Allow-Origin *
+		header Content-Type application/json
+		respond `{"m.homeserver":{"base_url":"https://matrix.{$TLS_DOMAIN}"}}` 200
+	}
+
+#@on
 	# #479: the pages live in the admin console. Only the health paths reach
 	# the status service; /status and /hub redirect to the console, built from
 	# the configured TLS domain only (never from the Host header); everything
@@ -393,6 +404,36 @@ https://*.{$TLS_DOMAIN} {
 	}
 }
 
+#@matrix
+# --- Private Matrix server (ADR-0015, #629) --------------------------------
+# No Haven sign-in: Matrix apps cannot complete it, so Synapse's password and
+# rate limits protect this host. Only the client and media paths pass, so
+# /_synapse (the admin API) is never reachable. It is same-site with the other
+# Haven hosts, so the Haven cookie is stripped in both directions. Caddy
+# replaces any X-Forwarded-For the client sent.
+https://matrix.{$TLS_DOMAIN} {
+	import trusted_only
+	import secure_headers
+	import hsts
+	import tls_dns
+
+	route {
+		@matrix_api path_regexp ^/_matrix/(client|media)/
+		handle @matrix_api {
+			request_body {
+				max_size 50MiB
+			}
+			reverse_proxy synapse:8008 {
+				header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""
+				header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""
+				header_down -Clear-Site-Data
+			}
+		}
+		respond 404
+	}
+}
+
+#@on
 # --- HTTP -> HTTPS redirect (port 80 stays open for redirect + HTTP-01) ---
 http://{$TLS_DOMAIN}, http://*.{$TLS_DOMAIN} {
 	import trusted_only

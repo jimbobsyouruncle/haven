@@ -510,6 +510,10 @@ tls_variants() {
   if tls_is_on && tls_auth_is_on; then
     variants="${variants} auth"
   fi
+  # The private Matrix server (#629): install.sh sets this only while it runs.
+  if [[ "$variants" == "on dns"* && "${HAVEN_MATRIX_ACTIVE:-0}" == 1 ]]; then
+    variants="${variants} matrix"
+  fi
   printf '%s\n' "$variants"
 }
 

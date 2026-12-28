@@ -225,7 +225,7 @@
 - hermes/patches/webui/0001-haven-agent-guard.patch
 ## matrix
 
-- matrix/docker-compose.matrix.yml - The private Matrix server (ADR-0015, #629) as a Compose overlay. Nothing
+- matrix/docker-compose.matrix.yml - The private Matrix server (ADR-0015, #629) as a Compose overlay, passed by
 - matrix/homeserver.yaml.tmpl
 - matrix/log.yaml
 - matrix/render_config.py - Print the Matrix server's config for one server name. No secrets (#629).

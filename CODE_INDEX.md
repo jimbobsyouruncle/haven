@@ -140,12 +140,6 @@
 - def serve(cfg, ready)
 - def main(argv)
 
-## admin/agent/test_haven_admin_agent.py
-- class AgentTests(TestCase)
-- class MappedPeerTests(TestCase)
-- class UnitTests(TestCase)
-- class CapabilityTests(AgentTests)
-
 ## admin/docker-compose.admin.yml
 - haven-admin
 - proxy
@@ -339,11 +333,6 @@
 - def proxy_addr(environ)
 - def main()
 
-## admin/web/test_haven_admin_web.py
-- class ConsoleTests(TestCase)
-- class ConfigTests(TestCase)
-- class CapabilityTests(ConsoleTests)
-
 ## auth/Dockerfile
 - FROM python
 
@@ -394,17 +383,6 @@
 - def _check_password(config, password)
 - def build_server(config)
 - def main(argv)
-
-## auth/test_auth.py
-- class ServerCase(TestCase)
-- class VerifyTests(ServerCase)
-- class LoginTests(ServerCase)
-- class RateLimitTests(ServerCase)
-- class ReauthTests(ServerCase)
-- class AdminSessionTests(ServerCase)
-- class FreshSessionsTests(TestCase)
-- class StartupTests(TestCase)
-- class ImageHealthcheckTests(ServerCase)
 
 ## backup/backup-containers.sh
 - log()
@@ -532,18 +510,12 @@
 - def scan(root, repo, revision)
 - def main()
 
-## docs/haven/identity/test_inventory.py
-- class InventoryTests(TestCase)
-
 ## docs/haven/rename/audit.py
 - def git(*args)
 - def has_ghcr_reference(line)
 - def classify(path, line, match, kind)
 - def render()
 - def main()
-
-## docs/haven/rename/test_audit.py
-- class RegistryReferenceTests(TestCase)
 
 ## doctor.sh
 - section()
@@ -632,24 +604,6 @@
 - def verify(install_dir, lock_dir, installed_version)
 - def main(argv)
 
-## hermes/test_dependency_guard.py
-- class DependencyGuardTest(TestCase)
-
-## hermes/test_matrix_guard.py
-- class Server()
-- class World()
-- class GuardTest(IsolatedAsyncioTestCase)
-- class InstallTest(TestCase)
-
-## hermes/test_matrix_lock.py
-- class MatrixLockTest(TestCase)
-
-## hermes/test_verify_pinned_extras.py
-- class VerifyPinnedExtrasTest(TestCase)
-
-## hermes/test_webui_agent_guard.py
-- class HavenAgentGuardTest(TestCase)
-
 ## hermes/verify-pinned-extras.py
 - def _marker_applies(marker)
 - def requirements(pyproject, extra)
@@ -716,13 +670,6 @@
   - async def check_event_allowed(event, state_events)
   - async def on_create_room(requester, config, is_requester_admin)
   - async def check_media(file_wrapper, file_info)
-
-## matrix/test_matrix.py
-- class Refusal(Exception)
-- class Events(TestCase)
-- class Rooms(TestCase)
-- class Uploads(TestCase)
-- class Files(TestCase)
 
 ## openwebui/build_pipe.py
 - def build()
@@ -1718,65 +1665,6 @@
 - die()
 - workspace_git()
 
-## scripts/test-canvas-key.py
-- class Host(Host)
-
-## scripts/test-canvas-retire.py
-- class Host()
-- class Retirement(TestCase)
-- class Doctor(TestCase)
-- class Kernel(TestCase)
-
-## scripts/test-ci-components.py
-- class SelectionTests(TestCase)
-
-## scripts/test-deploy-host.py
-- class DeploymentTests(TestCase)
-
-## scripts/test-haven-secrets.py
-- class Tree()
-- class StoreTests(TestCase)
-- class EnvTests(TestCase)
-- class RotationBase(TestCase)
-- class RotationSteps(RotationBase)
-- class RotationFailures(RotationBase)
-- class Workspaces(RotationBase)
-- class Interruptions(RotationBase)
-- class ExternalChanges(RotationBase)
-- class Lifecycle(RotationBase)
-- class NoLeaks(RotationBase)
-- class ProviderRequests(TestCase)
-- class ExpiryLookup(RotationBase)
-- class Timer(RotationBase)
-- class RunPodKey(RotationBase)
-- class GitHubToken(RotationBase)
-- class KeyCheck(RotationBase)
-- class NamedProfiles(RotationBase)
-- class CanvasKey(RotationBase)
-- class DnsToken(TestCase)
-- class R2Token(TestCase)
-- class Processes(TestCase)
-
-## scripts/test-persona-import-hermes-profile.py
-- class Fixture()
-- class ImportTests(TestCase)
-- class RealLauncherLockTests(TestCase)
-
-## scripts/test-persona-keys.py
-- class DeviceKey(TestCase)
-- class Wrapping(TestCase)
-- class Names(TestCase)
-- class KernelInterface(TestCase)
-- class TestOnlyOverrides(TestCase)
-- class Store(TestCase)
-- class UnprivilegedCaller(TestCase)
-- class CryptoErase(TestCase)
-- class ServiceKeys(TestCase)
-- class BackupStaging(TestCase)
-
-## scripts/test-pr-update-train.py
-- class Harness()
-
 ## scripts/tls-alert.sh
 - usage()
 - die_usage()
@@ -1940,15 +1828,6 @@
   - def server_bind()
 - def prepare(listen)
 - def main()
-
-## status/test_backup_socket.py
-- class BackupSocketTests(TestCase)
-
-## status/test_docker_proxy.py
-- class ProxyTests(TestCase)
-
-## status/test_hub_urls.py
-- class Server()
 
 ## tests/qualification/ollama.sh
 - cleanup()

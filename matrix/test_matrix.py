@@ -141,7 +141,7 @@ EXPECTED = {
     "listeners": [{"port": 8008, "type": "http", "tls": False, "x_forwarded": True, "bind_addresses": ["0.0.0.0"],
                    "resources": [{"names": ["client"], "compress": False}]}],
     "database": {"name": "sqlite3", "args": {"database": "/data/homeserver.db"}},
-    "log_config": "/config/log.yaml", "media_store_path": "/data/media", "signing_key_path": "/data/signing.key",
+    "log_config": "/config/log.yaml", "media_store_path": "/data/media", "signing_key_path": "/config/signing.key",
     "report_stats": False, "trusted_key_servers": [], "federation_domain_whitelist": [], "send_federation": False,
     "allow_public_rooms_over_federation": False, "allow_public_rooms_without_auth": False,
     "enable_registration": False, "allow_guest_access": False, "enable_3pid_changes": False,
@@ -176,7 +176,12 @@ class Files(unittest.TestCase):
             self.assertIn(line, lines)
         for word in ("ports:", "privileged", "cap_add", "docker.sock", "network_mode", "env_file", "secrets:"):
             self.assertFalse([line for line in lines if line.startswith(word)], word)
-        self.assertEqual(lines.count("create_host_path: false"), 3)
+        # Two mounts, both inside the encrypted directory; only /data is writable.
+        self.assertEqual(lines.count("create_host_path: false"), 2)
+        mounts = re.findall(r"source: \S.*?/matrix-server/(\w+)\n\s+target: (\S+)(\n\s+read_only: true)?", text)
+        self.assertEqual([(m[0], m[1], bool(m[2])) for m in mounts],
+                         [("synapse", "/data", False), ("config", "/config", True)])
+        self.assertEqual(text.count("type: bind"), 2)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
-# The private Matrix server (ADR-0015, #629) as a Compose overlay. Nothing
-# passes this file yet, so it runs nowhere. Paths are relative to the project
-# directory. The data directory is the encrypted one and must already exist:
-# a locked or missing directory stops the start instead of writing elsewhere.
+# The private Matrix server (ADR-0015, #629) as a Compose overlay, passed by
+# install.sh only while the owner has Matrix on and its directory is unlocked.
+# Both mounts are inside the encrypted directory and must already exist: a
+# locked or missing directory stops the start instead of writing elsewhere.
 services:
   synapse:
     image: ghcr.io/element-hq/synapse:v1.167.1@sha256:7349ce7195d8154b9aa1ba683cbae695d94b8eae172819bd3b372b94f2eb0550
@@ -9,7 +9,11 @@ services:
     restart: "on-failure:5"
     # Skips the image's start script, which needs root.
     entrypoint: ["python", "-m", "synapse.app.homeserver"]
-    command: ["-c", "/data/homeserver.yaml", "-c", "/data/secrets.yaml"]
+    command: ["-c", "/config/homeserver.yaml", "-c", "/config/secrets.yaml",
+      "-c", "/config/registration.yaml"]
+    # A changed config or module recreates the container.
+    labels:
+      dev.haven.matrix-config: ${HAVEN_MATRIX_CONFIG_HASH:-unset}
     user: "991:991"
     read_only: true
     tmpfs:
@@ -21,7 +25,7 @@ services:
     mem_limit: 512m
     pids_limit: 256
     environment:
-      PYTHONPATH: /modules
+      PYTHONPATH: /config/modules
       PYTHONDONTWRITEBYTECODE: "1"
       # Uploads are spooled here: /tmp is too small for a 50 MB file.
       TMPDIR: /data/tmp
@@ -32,14 +36,8 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: ./matrix/synapse
-        target: /modules
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./matrix/log.yaml
-        target: /config/log.yaml
+        source: ${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/matrix-server/config
+        target: /config
         read_only: true
         bind:
           create_host_path: false

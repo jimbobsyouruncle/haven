@@ -863,6 +863,8 @@ jobs:
           HAVEN_AUTH_USER="$DUMMY_AUTH_USER"
           HAVEN_AUTH_HASH="$DUMMY_AUTH_HASH"
           check_case tls_on_auth_on "on dns auth"
+          # The private Matrix server sites (#629).
+          check_case tls_on_matrix "on dns auth matrix"
 
           # (d) AUTH_ENABLED truthy + TLS off. The variants must be exactly
           # "off" (suppress, not repair), the render must be BYTE-IDENTICAL to

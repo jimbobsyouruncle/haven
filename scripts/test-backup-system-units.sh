@@ -185,6 +185,10 @@ has_line "$CLEAN" 'ReadWritePaths=-/var/lib/haven-backup'        "cleanup may wr
 has_line "$CLEAN" 'ReadWritePaths=-/run/haven-backup-control'    "cleanup may write the control record"
 has_line "$CLEAN" 'InaccessiblePaths=-/etc/credstore/haven-backup' "cleanup cannot open backup credentials"
 has_line "$CLEAN" 'InaccessiblePaths=-/etc/haven/persona-keys'   "cleanup cannot open the persona key store"
+for hidden in /etc/haven/service-keys /var/lib/haven/matrix-server; do
+  has_line "$CAP" "InaccessiblePaths=-$hidden" "capture cannot open $hidden (#629)"
+  has_line "$CLEAN" "InaccessiblePaths=-$hidden" "cleanup cannot open $hidden (#629)"
+done
 has_line "$CLEAN" 'InaccessiblePaths=-/run/docker.sock'          "cleanup cannot reach /run/docker.sock"
 hasnt_regex "$CLEAN" '^(LoadCredential|SetCredential|EnvironmentFile|Restart|OnFailure|OnSuccess)=' "cleanup has no credential, no retry and no chain"
 hasnt_regex "$CLEAN" '^CapabilityBoundingSet=.*CAP_(NET|SYS_(PTRACE|MODULE|RAWIO|BOOT)|SETUID|SETGID|CHOWN|FOWNER)' "cleanup holds no other capability"
