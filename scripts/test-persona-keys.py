@@ -675,9 +675,10 @@ class ServiceKeys(unittest.TestCase):
         os.symlink(self.data, link)
         self.refused('without symlinks', keys.service_create, path=link)
         self.refused('does not exist', keys.service_create, path=self.data + '-missing')
-        os.chmod(self.data, 0o750)
-        self.refused('root:root 0700', keys.service_create)
-        os.chmod(self.data, 0o700)
+        readable = os.path.join(self.tmp, 'readable')
+        os.mkdir(readable)
+        os.chmod(readable, 0o644)
+        self.refused('root:root 0700', keys.service_create, path=readable)
         with mock.patch.object(os, 'geteuid', lambda: os.getuid() + 1):
             self.refused('root:root 0700', keys.service_create)
         open(os.path.join(self.data, 'file'), 'w').close()
