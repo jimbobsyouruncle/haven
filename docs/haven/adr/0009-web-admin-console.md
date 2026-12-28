@@ -36,7 +36,8 @@ approved by the owner the same day); see
 [Archiving a running persona](#archiving-a-running-persona). A Secrets page, a Status page
 section and five operations (seven since #622, nine since #625) are approved in [ADR-0014](0014-secret-manager.md) and are source in
 [#571](https://github.com/jimbobsyouruncle/haven/issues/571); see [Secret manager operations](#secret-manager-operations).
-They are not deployed or verified until the owner check on Jarvis.
+They are not deployed or verified until the owner check on Jarvis. Amended on 2026-12-28 to add the Matrix operations
+(owner request; in effect with the owner's merge, not built); see [Matrix server operations](#matrix-server-operations).
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0006](0006-installation-root.md),
 [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294) and the
@@ -856,11 +857,12 @@ The console must not do any of the following:
   own archive, never a backup;
 - remove a persona identity other than through `archive_persona`;
 - run arbitrary images, commands, mounts, ports or unreviewed apps;
-- create human accounts, RBAC or OIDC;
+- create human accounts, RBAC or OIDC for Haven itself. Accounts on the Matrix server are allowed (see
+  [Matrix server operations](#matrix-server-operations)); they give no access to Haven;
 - read or edit host secrets, `.env` files or credentials;
 - change firewall rules other than through `PERSONA_INTERNET` and
   `archive_persona`;
-- change Haven core services or deployments.
+- change Haven core services or deployments, except restarting the Matrix server.
 
 A universal frontend is still out. The console links to the existing
 `<persona>-<app>.<TLS_DOMAIN>` routes. It does not proxy apps.
@@ -892,6 +894,35 @@ value back.
 adds a final `key_create` step, archive adds `key_disable`, restore adds `key_enable`, and a delete adds
 `key_delete` (for an archive, only when it is the last archive of a persona with no declaration). A key step
 that fails is shown on the job and never fails the persona operation.
+
+### Matrix server operations
+
+*Amendment of 2026-12-28; in effect with the owner's merge. Not built.* [ADR-0015](0015-matrix-chat.md#managing-the-server-from-the-console)
+says what the Matrix section offers, what it leaves out, and the risk the owner accepts.
+
+Every operation runs one root tool with a fixed argument vector. That tool alone holds the Matrix admin token and
+calls the server. Account names are checked by the console, the agent and the tool. The usual `Origin` and CSRF checks apply, with no re-entry window.
+
+| Operation | Kind | Fields | Rule |
+| --- | --- | --- | --- |
+| `matrix_status`, `matrix_accounts`, `matrix_groups` | read | none | Rebuilt from fixed fields. No token, password or message. Names people chose are untrusted text: bounded and escaped |
+| `matrix_devices` | read | `account` | Name and last use of each device; no network address |
+| `matrix_account_create` | secret | `account`, `display_name`, optional `password` | Refused if the name exists, was removed, or belongs to a persona or the service account |
+| `matrix_password_reset` | secret | `account`, optional `password` | Signs out every device |
+| `matrix_account_update` | write | `account`, and `display_name`, `enabled` or `owner` | The owner's account cannot be disabled |
+| `matrix_device_remove` | write | `account`, `device` or all | Signs that device out |
+| `matrix_account_remove` | write | `account`, `confirm` | Typed name. Permanent. Refused for the owner's account |
+| `matrix_group_create` | write | `name`, `admin`, `members` | At most 20 members |
+| `matrix_group_members` | write | `group`, `add` or `remove` | Only groups made by Haven |
+| `matrix_group_delete` | write | `group`, `confirm` | Typed name. Permanent. Shown as done only when the server confirms it |
+| `matrix_restart` | write | none | Runs `matrix-server.sh start`, which refuses a locked directory |
+
+- Every write except `matrix_restart` refuses a persona's account or room and the service account.
+- A password is returned only in the response to the request that set it, as for [App credentials](#app-credentials-reveal-and-reset).
+  It is never in an argument, the environment, a job, a log or an audit line. Audit lines hold account names and room IDs, not display or group names.
+- If Matrix is off, locked or not answering, the page says which, and every change is refused.
+- One Matrix change runs at a time. An interrupted group change is finished or undone by the next run, so the service
+  account never stays in a group.
 
 ## Consequences and verification
 
