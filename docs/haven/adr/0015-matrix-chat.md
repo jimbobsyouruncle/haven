@@ -11,6 +11,8 @@ and the Element X test moves to the first throwaway persona on the Pi; see [What
 backup; see [Backups](#backups).
 **Amended 2026-12-28** (owner decisions for [#629](https://github.com/jimbobsyouruncle/haven/issues/629)): how the server starts,
 its key, and what stays readable; see [Running the server](#running-the-server).
+**Amended 2026-12-28** (owner request: "a matrix section added to the admin webui that enables full management of the matrix
+server"; in effect with the owner's merge): accounts and groups in the console; see [Managing the server](#managing-the-server-from-the-console).
 **Amends:** [ADR-0008](0008-persona-runtime-isolation.md): no Matrix Authentication Service at first, and one narrow
 network path from a connected persona to the Matrix server.
 **Related:** [ADR-0009](0009-web-admin-console.md#matrix), [ADR-0011](0011-persona-encryption-at-rest.md),
@@ -109,6 +111,54 @@ Files are encrypted on the sending device. The key travels inside the encrypted 
 - A new server admin credential stays in the root-only store of ADR-0014. No persona, console or job sees it.
 - Chatting gives no control over Haven. ADR-0009 still requires a separate decision for that.
 
+### Managing the server from the console
+
+*Added 2026-12-28 at the owner's request; in effect with the owner's merge. Nothing here is built.*
+
+The console gets a **Matrix** section with four parts. The operations are in
+[ADR-0009](0009-web-admin-console.md#matrix-server-operations).
+
+| Part | What the owner can do |
+| --- | --- |
+| **Server** | See whether it runs, its version, its storage use, and the fixed settings; restart it |
+| **Accounts** | List, add, rename, reset the password, see and sign out devices, disable and enable, remove for good, and mark which account is the owner's |
+| **Groups** | List every room; create a group; add and remove members of groups made here; delete a group and its messages |
+| **Personas** | Connect, disconnect and unfinished cleanups, as [#632](https://github.com/jimbobsyouruncle/haven/issues/632) already plans |
+
+- **One root tool** does the work. It talks to Synapse's admin API from inside the container, so `/_synapse` stays closed in Caddy
+  and no network path is added. The admin token arrives on standard input. The console and the agent never hold it.
+- **One service account**, `@haven-admin`, is the server admin credential described under
+  [Persona accounts and network](#persona-accounts-and-network). #631 uses the same one; whichever is built first creates it. It
+  has no encryption keys, is hidden in the console, and cannot be changed there.
+- **Adding an account no longer restarts the server**, except the first time, when the service account itself is made with the
+  temporary registration secret.
+- **A name that exists is refused.** Synapse's own call would silently replace that account's password. The names of
+  personas and of the service account are refused too. A removed account's name can never be used again.
+- **Passwords** are generated, or typed with at least 16 characters. They are shown once, in the response only.
+- **A password reset signs out every device.** The person then needs their recovery key to read old messages. Haven cannot
+  recover it, and the page says so.
+- **The owner's account** cannot be disabled or removed, because every persona answers only to it.
+- **Persona accounts and rooms are read-only here.** Only connecting, disconnecting and deleting the persona changes them.
+- **Groups made here** are encrypted and private. New members see no earlier messages. The service account creates the group, gives
+  one chosen person control, and leaves. To change members it rejoins for a moment, which everyone in the group can see.
+  They use room version 11: in version 12 the creator keeps permanent control and could not come back after leaving.
+- **Groups made in an app** are listed and can be deleted. Their members are managed in the app.
+- **People search stays off**, so accounts do not appear in each other's search. Someone who knows a full name can still
+  look it up and see its display name.
+
+**Left out:** turning Matrix on or off, which redeploys all of Haven and stays a root command; settings such as the upload limit,
+which stay in the reviewed files; reading messages, which the server cannot do; pictures and Matrix spaces, which the module refuses;
+and federation, open sign-up and guests.
+
+**What the owner accepts by merging.** Whoever controls a signed-in console could add an account, put it in a group made here and
+read messages sent from then on. Members would see it join. They could also reset a password, delete groups or lock people out.
+They could not read earlier messages or command a persona, because personas accept only the owner's pinned identity.
+
+**Checked on 2026-12-28**, on an x86 computer against Synapse 1.167.1 with Haven's template and server module: adding accounts without
+a restart, the silent password replacement, reset, disable, removal, listing, group creation, adding and removing members, and
+deletion. Rejoining failed in a version 12 group and worked in version 11. **Not tested:** Element X, real encrypted
+messages in such a group, and the Pi.
+
 ### Deletion
 
 Deleting a persona does this, in order:
@@ -195,7 +245,9 @@ Public access, phone push, calls and federation each need a new owner decision. 
 [#629](https://github.com/jimbobsyouruncle/haven/issues/629) server,
 [#630](https://github.com/jimbobsyouruncle/haven/issues/630) Hermes,
 [#631](https://github.com/jimbobsyouruncle/haven/issues/631) persona connection and deletion,
-[#632](https://github.com/jimbobsyouruncle/haven/issues/632) console. Each lists its acceptance. Only a throwaway
+[#632](https://github.com/jimbobsyouruncle/haven/issues/632) console,
+[#645](https://github.com/jimbobsyouruncle/haven/issues/645) management tool and
+[#646](https://github.com/jimbobsyouruncle/haven/issues/646) its console section. Each lists its acceptance. Only a throwaway
 persona is connected until #631's deletion is proven. The first work in #629 and #630 must prove, before the rest is built:
 
 - the module can refuse all three things without breaking key exchange, normal chat or encrypted files;
