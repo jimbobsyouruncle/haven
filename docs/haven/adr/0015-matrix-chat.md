@@ -7,6 +7,8 @@ is implemented, deployed or verified. Epic: [#628](https://github.com/jimbobsyou
 **Amended 2026-12-27** (owner decision after the first tests of [#630](https://github.com/jimbobsyouruncle/haven/issues/630); in
 effect with the owner's merge): a one-time code replaces the comparison on both sides, the server checks uploads by content only,
 and the Element X test moves to the first throwaway persona on the Pi; see [What the first tests showed](#what-the-first-tests-showed).
+**Amended 2026-12-28** (owner decision; in effect with the owner's merge): a persona's Matrix keys also stay out of the nightly
+backup; see [Backups](#backups).
 **Amends:** [ADR-0008](0008-persona-runtime-isolation.md): no Matrix Authentication Service at first, and one narrow
 network path from a connected persona to the Matrix server.
 **Related:** [ADR-0009](0009-web-admin-console.md#matrix), [ADR-0011](0011-persona-encryption-at-rest.md),
@@ -108,6 +110,14 @@ unfinished until the server confirms it. Archiving locks the account; restoring 
 and the server, accounts and connections are set up again. Hermes keeps its own record of each conversation in the
 persona's data, which is backed up and removed as today.
 
+**A persona's Matrix keys are not backed up either.** The nightly backup takes a persona's whole directory today, so it must
+leave out the persona's Matrix key store (`crypto.db` and its companion files), access token and recovery key. Otherwise a
+deleted persona's keys could stay in old backups.
+
+- These live in their own files, apart from the persona's other settings, so that nothing else is left out.
+- The exclusion is in place and tested before the first persona is connected (#631), the throwaway one included.
+- A backup without them counts as complete. After a restore, each persona is connected to Matrix again and gets a new device.
+
 ### Moving off `libolm`
 
 *Added 2026-12-27 at the owner's request; in effect with the owner's merge.*
@@ -120,8 +130,8 @@ last seen (a copy of the page from 2026-12-12). Haven does not carry that change
 - **The conversion is one-way.** As proposed upstream, it rewrites the persona's key store (`crypto.db`) after copying it.
   Going back needs the earlier Hermes and that copy.
 - **The copy is allowed.** "Not backed up" above does not forbid it. It stays in the persona's encrypted directory, never goes
-  to R2, is removed once the chat works on the new library, and is destroyed with the persona. The nightly backup takes a
-  persona's whole directory today, so it must exclude this copy before the move.
+  to R2, is removed once the chat works on the new library, and is destroyed with the persona. The exclusion
+  under [Backups](#backups) must cover this copy before the move.
 - **To prove in #630 before the rest is built:** `libolm` builds and loads in the ARM64 Hermes image. The pinned Hermes selects
   Python 3.14, and `python-olm` 3.2.16 has ready-made ARM64 builds only up to Python 3.12, so it is compiled from source.
   That worked on x86 with Python 3.14.6 on 2026-12-27; ARM64 is untested. If it fails, the work stops and this ADR is revised.
