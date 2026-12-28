@@ -218,7 +218,8 @@ if ! grep -Fxq -- "- FROM --platform=\$BUILDPLATFORM registry.example:5000/libra
   exit 1
 fi
 
-if ! grep -Fxq '## scripts/test-fixture.sh' "$TMP_REPO/CODE_INDEX.md" ||
+if grep -Fxq '## scripts/test-fixture.sh' "$TMP_REPO/CODE_INDEX.md" ||
+   ! grep -Fq -- 'test-fixture.sh' "$TMP_REPO/REPO_MAP.md" ||
    grep -Fxq -- '- fixture_helper()' "$TMP_REPO/CODE_INDEX.md" ||
    grep -Fxq -- '- check()' "$TMP_REPO/CODE_INDEX.md" ||
    ! grep -Fxq -- '- greet()' "$TMP_REPO/CODE_INDEX.md"; then
@@ -227,7 +228,7 @@ if ! grep -Fxq '## scripts/test-fixture.sh' "$TMP_REPO/CODE_INDEX.md" ||
 fi
 
 # Nested test paths are normalized too; production lookalikes are not.
-if ! grep -Fxq '## sub/test-nested.sh' "$TMP_REPO/CODE_INDEX.md" ||
+if grep -Fxq '## sub/test-nested.sh' "$TMP_REPO/CODE_INDEX.md" ||
    ! grep -Fxq '## sub/test_nested.py' "$TMP_REPO/CODE_INDEX.md" ||
    ! grep -Fq -- '- class NestedTests' "$TMP_REPO/CODE_INDEX.md" ||
    grep -Fq -- 'nested_helper' "$TMP_REPO/CODE_INDEX.md" ||

@@ -599,6 +599,32 @@
 - hooks
 - hooks_auto_accept
 
+## hermes/matrix/haven_guard.py
+- class Refused(Exception)
+- class Decrypted()
+  - def __init__(sender_key, forwarded)
+- def _read(path)
+- def _write(path, data)
+- def _digest(code)
+- def new_code(state, now)
+- def pending_code(state, now)
+- def use_code(state, text, now)
+- def record_files(state, content)
+- def thumbnail(data)
+- class Guard()
+  - def __init__(adapter)
+  - def state()
+  - def pin()
+  - async def check_room()
+  - async def owner_master()
+  - async def check_identity()
+  - async def signed_by(device, master)
+  - def attach(client)
+  - async def ready()
+  - async def pair(device, content)
+  - async def accept(event)
+- def install(module)
+
 ## hermes/matrix/verify_lock.py
 - class Mismatch(Exception)
 - def entries(text)
@@ -608,6 +634,12 @@
 
 ## hermes/test_dependency_guard.py
 - class DependencyGuardTest(TestCase)
+
+## hermes/test_matrix_guard.py
+- class Server()
+- class World()
+- class GuardTest(IsolatedAsyncioTestCase)
+- class InstallTest(TestCase)
 
 ## hermes/test_matrix_lock.py
 - class MatrixLockTest(TestCase)
@@ -1636,28 +1668,8 @@
 - die()
 - workspace_git()
 
-## scripts/test-auth-render.sh
-
-## scripts/test-b77-port80-dynamic.sh
-
-## scripts/test-backup-containers.sh
-
-## scripts/test-backup-mode-timers.sh
-
-## scripts/test-backup-staging-fscrypt.sh
-
-## scripts/test-backup-staging.sh
-
-## scripts/test-backup-system-units.sh
-
-## scripts/test-backup.sh
-
-## scripts/test-bootstrap.sh
-
 ## scripts/test-canvas-key.py
 - class Host(Host)
-
-## scripts/test-canvas-persona-smoke.sh
 
 ## scripts/test-canvas-retire.py
 - class Host()
@@ -1665,57 +1677,11 @@
 - class Doctor(TestCase)
 - class Kernel(TestCase)
 
-## scripts/test-check-agent-context.sh
-
-## scripts/test-check-git-remotes.sh
-
-## scripts/test-check-no-ip-literals.sh
-
-## scripts/test-check-no-masked-literals.sh
-
 ## scripts/test-ci-components.py
 - class SelectionTests(TestCase)
 
-## scripts/test-ci-parity.sh
-
-## scripts/test-container-upgrade.sh
-
-## scripts/test-deploy-forced-command.sh
-
 ## scripts/test-deploy-host.py
 - class DeploymentTests(TestCase)
-
-## scripts/test-deploy-provenance.sh
-
-## scripts/test-deploy-trigger.sh
-
-## scripts/test-deploy-wiring-install.sh
-
-## scripts/test-doctor-agent-repos.sh
-
-## scripts/test-doctor-backup-counts.sh
-
-## scripts/test-doctor-backup-probe.sh
-
-## scripts/test-doctor-lease-less.sh
-
-## scripts/test-doctor-personas.sh
-
-## scripts/test-doctor-proxy-b77.sh
-
-## scripts/test-doctor-resolv-conf.sh
-
-## scripts/test-doctor-runpod-key.sh
-
-## scripts/test-doctor-sandbox-firewall.sh
-
-## scripts/test-doctor-webui-agent-guard.sh
-
-## scripts/test-env-pin-migration.sh
-
-## scripts/test-git-reason.sh
-
-## scripts/test-haven-env.sh
 
 ## scripts/test-haven-secrets.py
 - class Tree()
@@ -1741,36 +1707,10 @@
 - class R2Token(TestCase)
 - class Processes(TestCase)
 
-## scripts/test-hermes-capabilities.sh
-
-## scripts/test-install-auth-env-leak.sh
-
-## scripts/test-install-health.sh
-
-## scripts/test-install-tailscale-migration.sh
-
-## scripts/test-persona-archive.sh
-
-## scripts/test-persona-boot-units.sh
-
-## scripts/test-persona-boot-unlock.sh
-
-## scripts/test-persona-delete.sh
-
-## scripts/test-persona-encrypt.sh
-
-## scripts/test-persona-encryption.sh
-
-## scripts/test-persona-hermes.sh
-
-## scripts/test-persona-import-hermes-image.sh
-
 ## scripts/test-persona-import-hermes-profile.py
 - class Fixture()
 - class ImportTests(TestCase)
 - class RealLauncherLockTests(TestCase)
-
-## scripts/test-persona-import-locks.sh
 
 ## scripts/test-persona-keys.py
 - class DeviceKey(TestCase)
@@ -1783,58 +1723,8 @@
 - class CryptoErase(TestCase)
 - class BackupStaging(TestCase)
 
-## scripts/test-persona-launcher.sh
-
-## scripts/test-persona-network.sh
-
-## scripts/test-persona-restore.sh
-
-## scripts/test-persona-routes.sh
-
 ## scripts/test-pr-update-train.py
 - class Harness()
-
-## scripts/test-provision-persona.sh
-
-## scripts/test-prune-conversations.sh
-
-## scripts/test-prune-docker-cache.sh
-
-## scripts/test-read-probe.sh
-
-## scripts/test-rehearsal-userns.sh
-
-## scripts/test-repository-identity.sh
-
-## scripts/test-reset-passwords.sh
-
-## scripts/test-same-origin-guard.sh
-
-## scripts/test-sandbox-firewall.sh
-
-## scripts/test-secret-guard.sh
-
-## scripts/test-status-backup-log-env.sh
-
-## scripts/test-status-backup-probe.sh
-
-## scripts/test-tls-caddy-validation.sh
-
-## scripts/test-tls-check.sh
-
-## scripts/test-tls-dry-run-renewal.sh
-
-## scripts/test-tls-installer-render.sh
-
-## scripts/test-uninstall.sh
-
-## scripts/test-userns-base.sh
-
-## scripts/test-userns-cutover.sh
-
-## scripts/test-userns-root.sh
-
-## scripts/test-userns-setup.sh
 
 ## scripts/tls-alert.sh
 - usage()

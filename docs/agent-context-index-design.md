@@ -439,10 +439,10 @@ pinned generator and then normalizes `CODE_INDEX.md`. When it reached 49145
 bytes, test-file helper names were the cheapest content to drop. The rule is:
 
 * **Test files** are paths whose basename is `test-*.sh`, `test-*.py` or
-  `test_*.py`, at any depth. They keep their `## path` heading. Python test
-  files also keep class names. All function, method and case names under them
-  are omitted. A Python test file left with no class also loses its heading
-  (#630); `REPO_MAP.md` still lists it.
+  `test_*.py`, at any depth. Python test files keep their `## path` heading
+  and class names. All function, method and case names are omitted. A test
+  file left with nothing under its heading, which includes every shell test,
+  also loses the heading (#630); `REPO_MAP.md` still lists it.
 * **Production files are never normalized this way.** That includes files that
   only resemble tests (`attest-tool.sh`, `contest.py`, `test_support/util.py`)
   and production functions named `test_*`. The existing image-pin and

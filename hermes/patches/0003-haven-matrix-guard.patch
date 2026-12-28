@@ -1,0 +1,14 @@
+diff --git a/plugins/platforms/matrix/adapter.py b/plugins/platforms/matrix/adapter.py
+index 1a288fb0..d1b3a36f 100644
+--- a/plugins/platforms/matrix/adapter.py
++++ b/plugins/platforms/matrix/adapter.py
+@@ -3276,3 +3276,9 @@ def register(ctx) -> None:
+         allow_all_env="MATRIX_ALLOW_ALL_USERS", cron_deliver_env_var="MATRIX_HOME_ROOM",
+         standalone_sender_fn=_standalone_send, max_message_length=DEFAULT_MAX_MESSAGE_LENGTH, emoji="🔐",
+         allow_update_command=True)
++
++
++# Haven (ADR-0015, #630): no unencrypted chat. If this import fails, Matrix is unavailable.
++from . import haven_guard  # noqa: E402
++
++haven_guard.install(sys.modules[__name__])
