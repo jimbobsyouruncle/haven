@@ -223,6 +223,16 @@
 ## hermes/patches/webui
 
 - hermes/patches/webui/0001-haven-agent-guard.patch
+## matrix
+
+- matrix/docker-compose.matrix.yml - The private Matrix server (ADR-0015, #629) as a Compose overlay. Nothing
+- matrix/homeserver.yaml.tmpl
+- matrix/log.yaml
+- matrix/render_config.py - Print the Matrix server's config for one server name. No secrets (#629).
+- matrix/test_matrix.py - Offline tests for the Matrix server files (#629). No Synapse, no network.
+## matrix/synapse
+
+- matrix/synapse/haven_guard.py - Haven's refusals for the Matrix server (ADR-0015, #629). A Synapse module.
 ## openhands
 
 - openhands/AGENTS.md - Agent Canvas Maintenance Agent Instructions
