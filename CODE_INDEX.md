@@ -452,6 +452,7 @@
 - _haven_cache_warn_symlinks()
 - prepare_restic_cache()
 - stage_backup()
+- matrix_keys_linked()
 - hermes_rsync_excludes()
 - webui_rsync_excludes()
 - hermes_prune_names()

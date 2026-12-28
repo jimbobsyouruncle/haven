@@ -1008,6 +1008,27 @@ WORKSPACE_REBUILDABLE=('node_modules/' 'venv/' '.venv/' '__pycache__/' '.cache/'
 # (user file names are not restricted), and the legacy webui_data/caddy tree
 # and re-downloadable model caches are left out.
 WEBUI_EXCLUDES=('/uploads/' '/caddy/' '/cache/' '/models/' '__pycache__/' '*.pyc' '*.sock')
+# A persona's Matrix keys stay out of every backup (ADR-0015, #631): the key
+# store directory holds crypto.db and its companions, the access token and the
+# recovery key. Paths are relative to <persona>_data/persona, the Hermes home,
+# with its named profiles and the older matrix/store layout Hermes still reads.
+MATRIX_KEY_DIRS=(platforms/matrix/store matrix/store 'profiles/*/platforms/matrix/store' 'profiles/*/matrix/store')
+
+# A link on the way to a key store, or directly inside one, can put key bytes
+# under a path that the list above does not exclude.
+matrix_keys_linked() {  # <hermes home>
+  (
+    shopt -s nullglob dotglob
+    [[ ! -L "$1/profiles" ]] || exit 0
+    for home in "$1" "$1"/profiles/*; do
+      for p in "$home" "$home"/{platforms,matrix} "$home"/platforms/matrix \
+          "$home"/{platforms/matrix,matrix}/store "$home"/{platforms/matrix,matrix}/store/*; do
+        [[ ! -L "$p" ]] || exit 0
+      done
+    done
+    exit 1
+  )
+}
 
 # rsync arguments for the lists above (null-separated for mapfile). rsync takes
 # the FIRST matching rule, so the workspace rules come before the general list.
@@ -1512,6 +1533,7 @@ fi
 # record restores it. The root helper pauses running persona containers.
 local persona_capture=absent persona_list="" persona_consistency=online
 local persona_name persona_uid persona_gid persona_root persona_child persona_owner
+local persona_excludes=() matrix_dir
 local persona_state persona_state_out persona_skipped="" staging_word staging_gate_marked=0
 if [[ "$identity_capture" == incomplete ]]; then
   persona_capture=incomplete
@@ -1565,13 +1587,24 @@ elif [[ "$identity_capture" == complete ]]; then
       # The root-owned secrets directory (#428) is captured too; other children are persona-owned.
       persona_owner="$(( persona_uid + userns_base )):$(( persona_gid + userns_base ))"
       [[ "$persona_child" != .secrets ]] || persona_owner=0:0
+      persona_excludes=()
+      if [[ "$persona_child" == persona ]]; then
+        # Fail closed: nothing of this Hermes home is copied until the link is gone.
+        if matrix_keys_linked "$persona_root/$persona_child"; then
+          persona_capture=incomplete
+          event "persona_matrix_keys" "status=linked" "persona=$persona_name"
+          warn "Persona $persona_name has a link in its Matrix key store path; its Hermes home was not captured."
+          continue
+        fi
+        for matrix_dir in "${MATRIX_KEY_DIRS[@]}"; do persona_excludes+=("--exclude=/$matrix_dir/"); done
+      fi
       # The provisioner admits only app-shaped, persona-owned private directories.
       if [[ ! "$persona_child" =~ ^[a-z][a-z0-9-]{0,15}$ && "$persona_child" != .secrets || -L "$persona_root/$persona_child" ||
             ! -d "$persona_root/$persona_child" ||
             "$(stat -c '%u:%g:%a' -- "$persona_root/$persona_child" 2>/dev/null)" != "$persona_owner:700" ]] ||
          ! mkdir -p -- "$STAGING_DIR/files/personas/$persona_name/$persona_child" ||
          ! rsync -ax --safe-links --no-devices --no-specials --no-owner --no-group \
-            --exclude='node_modules/' --exclude='__pycache__/' --exclude='.cache/' \
+            --exclude='node_modules/' --exclude='__pycache__/' --exclude='.cache/' "${persona_excludes[@]}" \
             --chmod=Du=rwx,Dgo=,Fu+rw,Fgo= "$persona_root/$persona_child/" \
             "$STAGING_DIR/files/personas/$persona_name/$persona_child/" >/dev/null 2>&1; then
         persona_capture=incomplete

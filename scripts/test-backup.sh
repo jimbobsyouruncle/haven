@@ -1525,6 +1525,73 @@ printf 'alpha=unencrypted\n' > "$PERSONA_STATE_FILE"
 run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only
 check "Canvas cold capture succeeds again without backup credentials" 0 "$RUN_RC"
 
+# ADR-0015 (#631): a persona's Matrix keys never reach staging or the upload.
+# Every key file carries key_marker and every other file kept_marker.
+key_marker="haven-631-key-$RANDOM$RANDOM" kept_marker="haven-631-kept-$RANDOM$RANDOM"
+hermes_home="$PERSONA_FIXTURE_ROOT/persona"
+matrix_upload="$TMPROOT/matrix-upload"
+put() { mkdir -p -- "$(dirname -- "$1")"; printf '%s\n' "$2" > "$1"; }
+for f in platforms/matrix/store/{access-token,recovery-key,crypto.db-wal,crypto.db-shm,crypto.db-journal,crypto.db.bak,crypto_store.pickle} \
+    matrix/store/crypto.db profiles/work/platforms/matrix/store/crypto.db profiles/work/matrix/store/access-token; do
+  put "$hermes_home/$f" "$key_marker"
+done
+sqlite3 "$hermes_home/platforms/matrix/store/crypto.db" "CREATE TABLE k(v); INSERT INTO k VALUES ('$key_marker');"
+# Similar names elsewhere are ordinary data and stay in the backup.
+kept=(persona/platforms/matrix/haven/files.txt persona/platforms/matrix/haven/pin.json
+  persona/platforms/matrix/store-notes/a persona/platforms/matrix/crypto.db
+  persona/skills/platforms/matrix/store/a persona/access-token persona/profiles/work/notes.txt
+  projects/platforms/matrix/store/crypto.db notes/matrix/store/recovery-key)
+for f in "${kept[@]}"; do put "$PERSONA_FIXTURE_ROOT/$f" "$kept_marker"; done
+# A link elsewhere that points into the key store is copied as a link only.
+ln -s platforms/matrix/store "$hermes_home/store-link"
+matrix_backup() {  # a full run; the restic stub copies what would be uploaded
+  rm -rf "$CAPTURE" "$matrix_upload"
+  run_backup_env "${canvas_args[@]}" BACKUP_CONF_DIR="$CONF" -- --non-interactive
+  if [[ -d "$CAPTURE" ]]; then cp -a "$CAPTURE" "$matrix_upload"; fi
+}
+no_key_bytes() { [[ -d "$matrix_upload" ]] && ! grep -rqF -- "$key_marker" "$matrix_upload" "$TMPROOT/out" "$LOG"; }
+matrix_backup
+check "#631: a backup without Matrix keys is complete" 0 "$RUN_RC"
+assert "#631: the run is recorded as a success" log_has 'backup_success'
+assert "#631: the manifest records complete persona data" grep -Eq '^persona_capture +: complete ' "$matrix_upload/MANIFEST.txt"
+assert "#631: no key byte is staged, uploaded or logged" no_key_bytes
+for f in "${kept[@]}"; do
+  assert "#631: $f is still backed up" cmp -s "$PERSONA_FIXTURE_ROOT/$f" "$matrix_upload/files/personas/alpha/$f"
+done
+SNAPSHOT_SRC="$matrix_upload" run_restore_env -- --test
+check "#631: the restore test accepts a snapshot without Matrix keys" 0 "$RUN_RC"
+# Control: with the exclusion removed, the same fixture does leak.
+cp "$BACKUP" "$TMPROOT/backup.sh.real"
+sed -i 's/^MATRIX_KEY_DIRS=(.*)$/MATRIX_KEY_DIRS=()/' "$BACKUP"
+matrix_backup
+assert "#631: control, without the exclusion the key bytes are uploaded" \
+  grep -rqF -- "$key_marker" "$matrix_upload/files/personas/alpha/persona"
+cp "$TMPROOT/backup.sh.real" "$BACKUP"
+# A failure elsewhere still makes the run incomplete.
+mkdir -m 0700 "$PERSONA_FIXTURE_ROOT/stray"
+matrix_backup
+check "#631: a failure on other persona data is still incomplete" 3 "$RUN_RC"
+assert "#631: the incomplete run holds no key byte" no_key_bytes
+rmdir "$PERSONA_FIXTURE_ROOT/stray"
+# A link that would carry key bytes past the exclusion: the Hermes home is not
+# captured at all, the run is incomplete and the other data is still captured.
+for linked in platforms platforms/matrix/store platforms/matrix/store/crypto.db matrix/store profiles profiles/work; do
+  mv "$hermes_home/$linked" "$hermes_home/moved"
+  ln -s "$(realpath --relative-to="$(dirname -- "$hermes_home/$linked")" "$hermes_home/moved")" "$hermes_home/$linked"
+  matrix_backup
+  check "#631 linked $linked: the run is incomplete" 3 "$RUN_RC"
+  assert "#631 linked $linked: a fixed event names the reason" log_has 'persona_matrix_keys status=linked'
+  assert "#631 linked $linked: no key byte is staged or uploaded" no_key_bytes
+  assert "#631 linked $linked: the Hermes home is left out" test ! -e "$matrix_upload/files/personas/alpha/persona"
+  assert "#631 linked $linked: other persona data is uploaded" test -f "$matrix_upload/files/personas/alpha/projects/shared.txt"
+  rm "$hermes_home/$linked"
+  mv "$hermes_home/moved" "$hermes_home/$linked"
+done
+rm -rf "$hermes_home"/{platforms,matrix,profiles,skills} "$hermes_home/store-link" "$hermes_home/access-token" \
+  "$PERSONA_FIXTURE_ROOT/projects/platforms" "$PERSONA_FIXTURE_ROOT/notes/matrix"
+run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only
+check "Capture succeeds after the Matrix fixtures are removed" 0 "$RUN_RC"
+
 # ADR-0013: under userns-remap the captured children belong to base + id. The
 # manifest keeps plain ids, and an owner from the other mode fails closed.
 run_backup_env "${canvas_args[@]}" HAVEN_USERNS_BASE=165536 STUB_BASE=165536 -- --non-interactive --stage-only
