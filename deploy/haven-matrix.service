@@ -1,0 +1,31 @@
+# ---------------------------------------------------------------------------
+# FILE: deploy/haven-matrix.service
+# PURPOSE (plain English):
+#   Starts the private Matrix server at boot (ADR-0015, #629): unlocks its
+#   encrypted directory, removes a registration secret a power cut may have
+#   left, and starts the container the last deploy created. Installed only
+#   once the owner has enabled Matrix, and skipped while it is off.
+#
+#   FAIL CLOSED: a directory that will not unlock leaves Matrix stopped and
+#   this unit failed (`systemctl status haven-matrix`). No other Haven unit
+#   depends on it. NO Restart= AT ALL: a wrong key will not fix itself.
+# ---------------------------------------------------------------------------
+[Unit]
+Description=haven private Matrix server (ADR-0015)
+Documentation=file:///opt/haven/deploy/README.md
+ConditionPathExists=/etc/haven/matrix/enabled
+ConditionPathExists=/opt/haven/scripts/matrix-server.sh
+After=haven-persona-keys.service haven-firewall.service docker.service
+Wants=haven-persona-keys.service
+Requires=haven-firewall.service docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+WorkingDirectory=/opt/haven
+TimeoutStartSec=5min
+ExecStart=/opt/haven/scripts/matrix-server.sh start
+
+[Install]
+WantedBy=multi-user.target

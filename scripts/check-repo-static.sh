@@ -256,7 +256,8 @@ check_webui_pin() {
 }
 
 check_matrix_server() {
-  python3 -B matrix/test_matrix.py
+  python3 -B matrix/test_matrix.py || return
+  bash scripts/test-matrix-server.sh
 }
 
 check_no_tracked_secrets() {

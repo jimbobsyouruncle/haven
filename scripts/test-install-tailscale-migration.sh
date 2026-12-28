@@ -85,6 +85,7 @@ cp "$REPO/scripts/lib/secret-guard-integrity.sh" "$APP/scripts/lib/"
 cp "$REPO/scripts/lib/userns-base.sh" "$APP/scripts/lib/"
 cp "$REPO/scripts/lib/userns-setup.sh" "$APP/scripts/lib/"
 cp "$REPO/scripts/lib/admin-network.sh" "$APP/scripts/lib/"
+cp "$REPO/scripts/lib/matrix.sh" "$APP/scripts/lib/"
 cp "$REPO/status/Caddyfile.tmpl" "$APP/status/Caddyfile.tmpl"
 cp "$REPO/docker-compose.yml.tmpl" "$APP/docker-compose.yml.tmpl"
 # The agent scripts are not under test here; stub them so the run is quiet.

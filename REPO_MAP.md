@@ -101,6 +101,7 @@
 - deploy/haven-docker-prune.service
 - deploy/haven-docker-prune.timer
 - deploy/haven-firewall.service
+- deploy/haven-matrix.service
 - deploy/haven-persona-keys.service
 - deploy/haven-persona-start.service
 - deploy/haven-prune.service
@@ -290,6 +291,7 @@
 - scripts/generate-agent-context.py - Generate Haven's architectural maps with the pinned shared generator.
 - scripts/haven-secrets.py - Root-only secret store and OpenRouter key rotation for personas (ADR-0014, #570).
 - scripts/hermes-capabilities-probe.py - Runs inside a Hermes image built with both Finance capabilities (#602).
+- scripts/matrix-server.sh - FILE: scripts/matrix-server.sh
 - scripts/no-masked-literals-baseline.txt
 - scripts/persona-app-check.py - Check enabled persona app definitions against Haven's persona boundary.
 - scripts/persona-archive.sh - Archive a disabled persona as root (ADR-0009 archive_persona, issue #402).
@@ -355,6 +357,7 @@
 - scripts/test-install-auth-env-leak.sh - FILE: scripts/test-install-auth-env-leak.sh
 - scripts/test-install-health.sh - FILE: scripts/test-install-health.sh
 - scripts/test-install-tailscale-migration.sh - FILE: scripts/test-install-tailscale-migration.sh
+- scripts/test-matrix-server.sh - Offline tests for the Matrix wiring (#629): the owner script, the render
 - scripts/test-persona-app-check.py - Offline checks for persona app declarations (scripts/persona-app-check.py).
 - scripts/test-persona-archive.sh - Offline fixture for persona-archive.sh (#402). Run as root in a disposable
 - scripts/test-persona-boot-units.sh - FILE: scripts/test-persona-boot-units.sh
@@ -410,6 +413,7 @@
 - scripts/lib/haven-env.sh - FILE: scripts/lib/haven-env.sh
 - scripts/lib/hybrid-ai-env.sh - Transitional import for installed legacy callers; no independent defaults.
 - scripts/lib/installer-env-render.sh - Render installer-owned settings to stdout. The installer owns the private
+- scripts/lib/matrix.sh - Shared read-only facts about the private Matrix server (ADR-0015, #629).
 - scripts/lib/persona-reservations.sh - Shared snapshot and provisioner validation. Records are name:uid:gid.
 - scripts/lib/progress.sh - FILE: scripts/lib/progress.sh
 - scripts/lib/read-probe.sh - FILE: scripts/lib/read-probe.sh

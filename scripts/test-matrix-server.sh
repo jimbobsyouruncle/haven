@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# Offline tests for the Matrix wiring (#629): the owner script, the render
+# variants and the install/doctor gates. No root, Docker or network: the key
+# tool, installer, terminal and docker are stubs, and files stay caller-owned.
+set -uo pipefail
+
+REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+W="$(mktemp -d)"
+W="$(realpath -- "$W")"
+trap 'rm -rf -- "$W"' EXIT
+FAILED=0
+ok()  { printf 'ok   %s\n' "$*"; }
+bad() { printf 'FAIL %s\n' "$*" >&2; sed 's/^/     /' "$W/out" >&2 2>/dev/null; FAILED=1; }
+check() { local what="$1"; shift; if "$@"; then ok "$what"; else bad "$what"; fi; }
+not() { ! "$@"; }
+
+mkdir -p "$W/bin" "$W/data" "$W/fake"
+export HAVEN_MATRIX_TEST=1 HAVEN_MATRIX_STATE="$W/state" HAVEN_MATRIX_MARKER="$W/marker"
+export HAVEN_MATRIX_KEYS="$W/bin/keys" HAVEN_MATRIX_INSTALL="$W/bin/install" HAVEN_MATRIX_TTY="$W/tty"
+export HAVEN_MATRIX_WAIT=0 HAVEN_ENV_FILE="$W/haven.env" FAKE="$W/fake" PATH="$W/bin:$PATH"
+unset HAVEN_DATA_DIR HAVEN_STACK_ENV_FILE TLS_DOMAIN TLS_ENABLED TLS_VALIDATION HAVEN_MATRIX_ACTIVE
+: > "$W/marker"
+
+# The key tool: one state word in a file, as persona-keys.py service-status.
+cat > "$W/bin/keys" <<'S'
+#!/usr/bin/env bash
+case "$1" in
+  device) [[ ! -e "$FAKE/no-device" ]] ;;
+  service-status) cat "$FAKE/dir-state" 2>/dev/null || echo absent ;;
+  service-create|service-unlock)
+    echo "$1" >> "$FAKE/keys.log"
+    [[ ! -e "$FAKE/unlock-fails" ]] || exit 1
+    echo encrypted > "$FAKE/dir-state" ;;
+esac
+S
+cat > "$W/bin/install" <<'S'
+#!/usr/bin/env bash
+echo install >> "$FAKE/install.log"
+[[ ! -e "$FAKE/install-fails" ]]
+S
+# Docker: log argv. `exec ... python -c` is the registration: keep its stdin and
+# the config it would have read, then succeed, fail or signal the script.
+cat > "$W/bin/docker" <<'S'
+#!/usr/bin/env bash
+printf '%s\n' "$1 ${2:-} ${3:-}" >> "$FAKE/docker.log"
+printf '%s\n' "$*" >> "$FAKE/docker.argv"
+if [[ "$1" == exec && "$2" == -i ]]; then
+  cat > "$FAKE/stdin"
+  cp "$FAKE/config/registration.yaml" "$FAKE/seen-registration"
+  if [[ -e "$FAKE/signal" ]]; then kill -"$(cat "$FAKE/signal")" "$PPID"; fi
+  [[ ! -e "$FAKE/register-fails" ]]
+fi
+S
+# shellcheck disable=SC2016 # The stubs expand their own variables.
+printf '#!/usr/bin/env bash\nprintf "H\\nfs 0 0 %%s\\n" "$(cat "$FAKE/free" 2>/dev/null || echo 99999999)"\n' > "$W/bin/df"
+chmod +x "$W/bin/"*
+
+env_file() {  # ENABLED VALIDATION DOMAIN
+  printf 'HAVEN_DATA_DIR=%s\nTLS_ENABLED=%s\nTLS_VALIDATION=%s\nTLS_DOMAIN=%s\n' \
+    "$W/data" "$1" "$2" "$3" > "$W/haven.env"
+}
+env_file yes dns example.test
+# A shell started in the background ignores INT, which would hide its trap.
+ms() { env --default-signal=INT,TERM,HUP bash "$REPO/scripts/matrix-server.sh" "$@" > "$W/out" 2>&1; }
+said() { grep -qF -- "$1" "$W/out"; }
+refused() { not ms "${@:2}" && said "$1"; }
+untouched() { [[ ! -e "$W/state/enabled" && ! -e "$W/state/server-name" && ! -e "$W/data/matrix-server" ]]; }
+D="$W/data/matrix-server"
+ln -s "$D/config" "$W/fake/config"
+
+# --- off --------------------------------------------------------------------
+check "never enabled: status says off" ms status
+check "never enabled: boot start does nothing" ms start
+check "never enabled: install is refused a config" refused 'not enabled' prepare
+check "never enabled: nothing was created" untouched
+
+# --- enable refusals ----------------------------------------------------------
+echo example.test > "$W/tty"
+env_file no dns example.test;  check "refuses without TLS" refused 'DNS validation' enable
+env_file yes http example.test; check "refuses HTTP validation" refused 'DNS validation' enable
+env_file yes dns example.test
+rm "$W/marker";          check "refuses without persona encryption" refused 'persona encryption' enable; : > "$W/marker"
+: > "$W/fake/no-device"; check "refuses without the device key" refused 'persona encryption' enable; rm "$W/fake/no-device"
+echo 1000 > "$W/fake/free"; check "refuses a full disk" refused '5 GiB' enable; rm "$W/fake/free"
+echo wrong.test > "$W/tty"; check "needs the name typed" refused 'did not match' enable
+check "refusals create nothing" untouched
+echo example.test > "$W/tty"
+
+# --- enable, interrupted and rerun --------------------------------------------
+: > "$W/fake/install-fails"
+check "a failed deploy is reported" refused 'deploy failed' enable
+rm "$W/fake/install-fails"
+sums() { sha256sum "$D/config/signing.key" "$D/config/secrets.yaml" "$W/state/server-name"; }
+before="$(sums)"
+check "enable finishes when run again" ms enable
+check "rerun keeps the name, signing key and secrets" test "$(sums)" = "$before"
+check "name recorded" grep -qx example.test "$W/state/server-name"
+check "state is readable by the doctor" test "$(stat -c '%a' "$W/state" "$W/state/server-name" | tr '\n' ' ')" = '755 644 '
+check "modes" test "$(stat -c %a "$D" "$D/config" "$D/config/signing.key" "$D/synapse" | tr '\n' ' ')" = '700 750 640 700 '
+check "signing key format" grep -Eqx 'ed25519 a_[0-9a-f]{4} [A-Za-z0-9+/]{43}' "$D/config/signing.key"
+check "config names the server and the read-only key" \
+  grep -q '"server_name": "example.test"' "$D/config/homeserver.yaml"
+check "module copied" cmp -s "$D/config/modules/haven_guard.py" "$REPO/matrix/synapse/haven_guard.py"
+check "registration closed" test "$(cat "$D/config/registration.yaml")" = '{}'
+check "only /data is written by Synapse" test "$(ls "$D")" = $'config\nsynapse'
+
+env_file yes dns other.test; echo other.test > "$W/tty"
+check "another TLS_DOMAIN is refused" refused 'for good' enable
+check "the name is unchanged" grep -qx example.test "$W/state/server-name"
+env_file yes dns example.test; echo example.test > "$W/tty"
+for state in incomplete:service-create locked:service-unlock; do
+  echo "${state%:*}" > "$W/fake/dir-state"; : > "$W/fake/keys.log"
+  check "enable recovers a ${state%:*} directory" ms enable
+  check "  with ${state#*:}" grep -qx "${state#*:}" "$W/fake/keys.log"
+done
+for state in unencrypted mismatch missing-key unverified; do
+  echo "$state" > "$W/fake/dir-state"
+  check "enable stops on $state" refused "directory is $state" enable
+  check "prepare stops on $state" refused "directory is $state" prepare
+done
+echo encrypted > "$W/fake/dir-state"
+mv "$D/config/signing.key" "$W/key"; : > "$D/synapse/homeserver.db"
+check "a lost signing key is never replaced" refused 'never made' prepare
+check "  and none was written" test ! -e "$D/config/signing.key"
+mv "$W/key" "$D/config/signing.key"
+
+# --- prepare, start and leftovers ---------------------------------------------
+check "prepare prints a config hash" ms prepare
+check "  one line, 64 hex" grep -Eqx '[0-9a-f]{64}' "$W/out"
+leftover() { echo '{"registration_shared_secret": "LEFT"}' > "$D/config/registration.yaml"; }
+for command in prepare start; do
+  leftover; : > "$W/fake/docker.log"
+  check "$command clears a leftover secret" ms "$command"
+  check "  registration closed" test "$(cat "$D/config/registration.yaml")" = '{}'
+  check "  server restarted" grep -q '^restart haven-synapse' "$W/fake/docker.log"
+done
+echo locked > "$W/fake/dir-state"; : > "$W/fake/docker.log"; : > "$W/fake/unlock-fails"
+check "boot with a key that will not unlock fails" not ms start
+check "  and starts nothing" not grep -q restart "$W/fake/docker.log"
+rm "$W/fake/unlock-fails"
+check "boot unlocks and starts" ms start
+
+# --- create-owner -------------------------------------------------------------
+PW='correct horse battery staple'
+tty_lines() { printf '%s\n' "$@" > "$W/tty"; }
+tty_lines alice short short;           check "short password refused" refused 'shorter than 16' create-owner
+tty_lines alice "$PW" "${PW}x";        check "mismatch refused" refused 'differ' create-owner
+tty_lines '-x' "$PW" "$PW";            check "bad user name refused" refused 'lower-case' create-owner
+check "refusals never open registration" test ! -e "$W/fake/seen-registration"
+tty_lines alice "$PW" "$PW"; : > "$W/fake/docker.argv"
+check "owner account created" ms create-owner
+check "  password reached the container on stdin" test "$(cat "$W/fake/stdin")" = "alice"$'\n'"$PW"
+check "  registration was open while creating" grep -q registration_shared_secret "$W/fake/seen-registration"
+closed() { [[ "$(cat "$D/config/registration.yaml")" == '{}' ]]; }
+check "  and is closed after" closed
+secret="$(python3 -IB -c 'import json,sys; print(json.load(open(sys.argv[1]))["registration_shared_secret"])' "$W/fake/seen-registration")"
+check "  neither secret is in arguments" not grep -qF -e "$PW" -e "$secret" "$W/fake/docker.argv"
+check "  neither secret is in output" not grep -qF -e "$PW" -e "$secret" "$W/out"
+check "  the password is in no file" not grep -rqF -- "$PW" "$D" "$W/state" "$W/haven.env"
+: > "$W/fake/register-fails"; : > "$W/fake/docker.log"
+check "a refused registration fails" refused 'not created' create-owner
+check "  and closes registration" closed
+check "  with a second restart" test "$(grep -c '^restart' "$W/fake/docker.log")" = 2
+rm "$W/fake/register-fails"
+for signal in INT TERM HUP; do
+  echo "$signal" > "$W/fake/signal"
+  check "$signal during registration fails" not ms create-owner
+  check "  and closes registration" closed
+done
+rm "$W/fake/signal"
+
+# --- disable ------------------------------------------------------------------
+: > "$W/fake/docker.log"
+check "disable" ms disable
+check "  container removed" grep -q '^rm -f haven-synapse' "$W/fake/docker.log"
+check "  off, with data, key and name kept" test ! -e "$W/state/enabled" -a -s "$D/config/signing.key" -a -s "$W/state/server-name"
+exec 8>>"$HAVEN_MATRIX_STATE.lock"; flock -n 8
+check "a running deploy blocks enable" refused 'deploy is running' enable
+exec 8>&-
+
+# --- the name is permanent in install.sh, even while off ------------------------
+mkdir -p "$W/app/scripts/lib"
+cp "$REPO/install.sh" "$W/app/"
+cp "$REPO"/scripts/lib/*.sh "$W/app/scripts/lib/"
+env_file yes dns other.test; cp "$W/haven.env" "$W/before.env"
+HAVEN_APP_DIR="$W/app" HAVEN_INSTALL_LOG="$W/install.log" HAVEN_STACK_ENV_FILE="$W/haven.env" \
+  bash "$W/app/install.sh" --dry-run > "$W/out" 2>&1
+check "install.sh refuses a changed TLS_DOMAIN while off" test "$?" != 0
+check "  and says why" said 'for good'
+check "  and writes nothing" cmp -s "$W/haven.env" "$W/before.env"
+check "  nor renders" test ! -e "$W/app/docker-compose.yml"
+
+# --- what a deploy includes ---------------------------------------------------
+# shellcheck source=scripts/lib/tls.sh
+source "$REPO/scripts/lib/tls.sh"
+# shellcheck source=scripts/lib/matrix.sh
+source "$REPO/scripts/lib/matrix.sh"
+warn() { printf '%s\n' "$*"; }
+event() { printf 'EVENT %s\n' "$*"; }
+env_file yes dns example.test
+gate() {  # TLS VALIDATION -> "ACTIVE HASHLENGTH"
+  ( TLS_ENABLED="$1" TLS_VALIDATION="$2"; matrix_deploy_gate "$REPO" > "$W/out" 2>&1
+    echo "$HAVEN_MATRIX_ACTIVE ${#HAVEN_MATRIX_CONFIG_HASH}" )
+}
+check "a deploy with Matrix off leaves it out, silently" test "$(gate yes dns)$(cat "$W/out")" = '0 0'
+mkdir -p "$W/state"; : > "$W/state/enabled"
+check "enabled and unlocked: included" test "$(gate yes dns)" = '1 64'
+for state in locked unencrypted; do
+  echo "$state" > "$W/fake/dir-state"
+  check "$state: left out, deploy goes on" test "$(gate yes dns)" = '0 0'
+  check "  with a warning" said 'left out of this deploy'
+done
+echo encrypted > "$W/fake/dir-state"
+check "without TLS: left out" test "$(gate no dns)" = '0 0'
+check "with HTTP validation: left out" test "$(gate yes http)" = '0 0'
+check "install.sh adds the overlay only when included" test \
+  "$(grep -B1 'matrix/docker-compose.matrix.yml' "$REPO/install.sh" | head -n1)" = 'if (( HAVEN_MATRIX_ACTIVE )); then'
+
+# --- doctor -------------------------------------------------------------------
+pass() { printf 'PASS %s\n' "$*"; }
+fail() { printf 'FAIL-LINE %s\n' "$*"; }
+info() { printf 'INFO %s\n' "$*"; }
+env_get() { sed -n "s/^$1=//p" "$W/haven.env"; }
+cat > "$W/bin/systemctl" <<'S'
+#!/usr/bin/env bash
+exit 0
+S
+chmod +x "$W/bin/systemctl"
+pinned="$(sed -n 's/^    image: //p' "$REPO/matrix/docker-compose.matrix.yml")"
+# shellcheck disable=SC2016
+printf '#!/usr/bin/env bash\necho "$(cat "%s/fake/health") %s 0"\n' "$W" "$pinned" > "$W/bin/docker"
+doctor() { HAVEN_DATA_DIR="$W/data" matrix_doctor "$REPO" > "$W/out" 2>&1; }
+echo healthy > "$W/fake/health"; : > "$D/synapse/homeserver.db"
+rm "$W/state/enabled"
+rm -rf "$W/snapshot"; cp -a "$W/data" "$W/snapshot"
+doctor; check "doctor: one line while off" test "$(cat "$W/out")" = 'INFO Matrix: off'
+: > "$W/state/enabled"
+doctor; check "doctor: a healthy server has no failure" not grep -q -e FAIL-LINE -e '^warn' "$W/out"
+echo locked > "$W/fake/dir-state"; doctor; check "doctor: a locked directory fails" said 'FAIL-LINE Matrix directory is locked'
+echo encrypted > "$W/fake/dir-state"
+echo unhealthy > "$W/fake/health"; doctor; check "doctor: an unhealthy server fails" said 'FAIL-LINE Matrix server is unhealthy'
+echo healthy > "$W/fake/health"
+env_file yes dns other.test; doctor; check "doctor: a changed domain fails" said 'TLS_DOMAIN disagree'
+env_file yes dns example.test
+echo '{"registration_shared_secret": "LEFT"}' > "$D/config/registration.yaml"
+doctor; check "doctor: a leftover secret fails" said 'registration secret was left behind'
+check "  and is not printed" not grep -q LEFT "$W/out"
+echo '{}' > "$D/config/registration.yaml"
+check "doctor changed nothing" diff -r "$W/data" "$W/snapshot"
+
+# --- renders ------------------------------------------------------------------
+render() {  # VARIANTS
+  tls_prepare_render_values "$1"
+  tls_render_to_file "$REPO/status/Caddyfile.tmpl" "$1" "$W/caddy.$2"
+  tls_render_to_file "$REPO/docker-compose.yml.tmpl" "$1" "$W/compose.$2"
+}
+variants() { ( TLS_ENABLED="$1" TLS_VALIDATION="$2" AUTH_ENABLED="$3" HAVEN_MATRIX_ACTIVE="$4"; tls_variants ); }
+check "no matrix variant while inactive" test "$(variants yes dns on 0)" = 'on dns auth'
+check "matrix variant when active" test "$(variants yes dns on 1)" = 'on dns auth matrix'
+check "never without TLS by DNS" test "$(variants no dns on 1) $(variants yes http off 1)" = 'off on'
+render off off
+render 'on dns auth' on0; render 'on dns auth matrix' on1
+check "TLS off renders no Matrix" not grep -qi matrix "$W/caddy.off"
+check "Matrix off renders no Matrix text" not grep -qi matrix "$W/caddy.on0"
+check "Matrix on only adds lines" test -z "$(diff "$W/caddy.on0" "$W/caddy.on1" | grep '^<')"
+check "Compose is the same either way" cmp -s "$W/compose.on0" "$W/compose.on1"
+site="$(sed -n '/^https:\/\/matrix\./,/^}/p' "$W/caddy.on1")"
+for line in 'import trusted_only' '@matrix_api path_regexp ^/_matrix/(client|media)/' 'max_size 50MiB' \
+  'reverse_proxy synapse:8008 {' 'header_up Cookie' 'header_down Set-Cookie' 'respond 404'; do
+  check "matrix site: $line" grep -qF -- "$line" <<< "$site"
+done
+check "matrix site has no Haven sign-in" not grep -qE 'import auth|forward_auth' <<< "$site"
+check "well-known only when on" grep -qF '/.well-known/matrix/client' "$W/caddy.on1"
+
+(( FAILED )) && { echo 'Matrix server tests FAILED.' >&2; exit 1; }
+echo 'Matrix server tests passed.'

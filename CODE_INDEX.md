@@ -619,6 +619,7 @@
 - die()
 - hr()
 - event()
+- matrix_refuse_domain_change()
 - _apt_install()
 - prompt_secret()
 - query_tailnet()
@@ -1148,6 +1149,15 @@
 ## scripts/lib/installer-env-render.sh
 - installer_render_prune_settings()
 
+## scripts/lib/matrix.sh
+- matrix_state_dir()
+- matrix_server_name()
+- matrix_enabled()
+- matrix_domain_conflict()
+- matrix_data_dir()
+- matrix_deploy_gate()
+- matrix_doctor()
+
 ## scripts/lib/persona-reservations.sh
 - persona_valid_name()
 - persona_validate_reservations()
@@ -1258,6 +1268,29 @@
 - userns_host_fresh()
 - userns_fresh_setup()
 - userns_mkdir_mapped()
+
+## scripts/matrix-server.sh
+- die()
+- note()
+- synapse_id()
+- own()
+- put()
+- directory_state()
+- require_open_directory()
+- secret_left()
+- clear_secret()
+- render()
+- config_hash()
+- deploy_lock()
+- wait_healthy()
+- check_requirements()
+- cmd_enable()
+- cmd_disable()
+- cmd_status()
+- cmd_start()
+- cmd_prepare()
+- drop_secret()
+- cmd_create_owner()
 
 ## scripts/persona-app-check.py
 - class Rejected(ValueError)

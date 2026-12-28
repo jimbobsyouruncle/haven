@@ -144,12 +144,6 @@ before any new persona), `haven-persona-keys.service` unlocks encrypted personas
 persona that cannot unlock stays locked and stopped; check
 `systemctl status haven-persona-keys`.
 
-`persona-keys.py` also holds a separate key for the Matrix server's encrypted
-directory (#629, ADR-0015) in root-only `/etc/haven/service-keys/`; see
-`service-create`, `service-unlock` and `service-status` in its help text.
-Persona unlock never opens it, backups do not include it, and nothing calls it
-yet. Without this Pi's device key and that file the directory cannot be read.
-
 ```bash
 next="$(mktemp ./research.env.XXXXXXXX)"
 if sudo ./scripts/persona-hermes.sh internet-off < research.env > "$next"; then
@@ -159,6 +153,48 @@ else
   rm -- "$next"
 fi
 ```
+
+## Matrix chat (off until you turn it on)
+
+A private chat server for your home network and Tailscale
+([ADR-0015](../docs/haven/adr/0015-matrix-chat.md)). The server cannot read
+your messages.
+
+**Before you start:** HTTPS with DNS validation, persona encryption set up
+(`/etc/haven/persona-encryption` and the device key), and 5 GiB free.
+
+1. In Pi-hole, add a Local DNS record: `matrix.<TLS_DOMAIN>` to the Pi's
+   address, as you did for the other names. Do the same for Tailscale devices if
+   they do not use Pi-hole.
+2. On the Pi, in `/opt/haven`, run `sudo ./scripts/matrix-server.sh enable`.
+   Type the domain when asked. **It can never be changed**: accounts look like
+   `@you:<TLS_DOMAIN>`. The command deploys Haven and waits for the server.
+3. Run `sudo ./scripts/matrix-server.sh create-owner`. Pick a user name and a
+   password of 16 characters or more that you use nowhere else.
+4. In your Matrix app (Element X), sign in with server
+   `https://matrix.<TLS_DOMAIN>`, your user name and that password. Save the
+   app's recovery key in your password manager.
+5. Run `sudo ./doctor.sh`.
+
+If `enable` or `create-owner` is interrupted, run it again. `status` shows the
+state. After a reboot, `haven-matrix.service` unlocks and starts it.
+
+**Not backed up:** messages, files, accounts and the server's keys. If the Pi
+or its disk is lost, the chat history is gone and you set Matrix up again. A
+file nobody opens for 90 days is deleted from the server.
+
+**Turn it off:** `sudo ./scripts/matrix-server.sh disable`. The server and its
+web address go away; the encrypted data, its key and the name stay, and
+`enable` brings them back. Nothing here deletes them. `TLS_DOMAIN` cannot be
+changed afterwards: `install.sh` refuses.
+
+**Going back to an earlier Haven release** removes the server and its address
+and keeps the data.
+
+The data is in `<HAVEN_DATA_DIR>/matrix-server`, under its own key in
+`/etc/haven/service-keys/`; persona unlock never opens it. With a data
+directory other than `/var/lib/haven`, the backup units' `InaccessiblePaths=`
+does not cover it; the backup still never reads it.
 
 ### Persona app HTTPS access
 
