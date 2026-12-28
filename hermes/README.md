@@ -59,7 +59,8 @@ copy of the adapter. Without the layer the adapter is untouched. With it:
 - It needs `MATRIX_E2EE_MODE=required`, exactly one `MATRIX_ALLOWED_USERS` (the owner) and exactly one
   `MATRIX_ALLOWED_ROOMS`. Other rooms and invites are ignored.
 - It answers only events it decrypted itself, from an owner device signed by the pinned identity. Keys go to
-  those devices only. Approvals are typed (`/approve`), and plugin Matrix handlers are not attached.
+  those devices only, and a new session starts when that set changes. Approvals are typed (`!approve`, since
+  clients keep `/` for their own commands), and plugin Matrix handlers are not attached.
 - `python haven_guard.py new-code <persona data>/platforms/matrix/haven` prints a one-time code (10 minutes,
   5 tries) and forgets any earlier pin. The owner sends it from a verified session in the encrypted room.
   If the owner's identity changes, the chat stops until a new code is used.

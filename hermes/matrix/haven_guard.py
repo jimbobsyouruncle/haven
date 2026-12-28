@@ -146,7 +146,8 @@ class Guard:
         (self.owner,), (self.room,) = owners, rooms
         self.adapter = adapter
         self.client = self.olm = None
-        self.lock = asyncio.Lock()
+        self.lock, self.sending = asyncio.Lock(), asyncio.Lock()
+        self.recipients = None  # the signed owner devices at the last send
 
     @property
     def state(self):
@@ -232,8 +233,14 @@ class Guard:
         async def send_message_event(room_id, event_type, content, **_ignored):
             if event_type != EventType.ROOM_MESSAGE or str(room_id) != self.room:
                 raise Refused("only messages to the approved room are sent; reactions are off")
-            await self.ready()
-            encrypted = await client.encrypt(RoomID(self.room), event_type, content)
+            async with self.sending:
+                devices = await self.ready()
+                if devices != self.recipients:
+                    # mautrix misses a device that only lost its signature, and relies on the
+                    # server's room list for removed ones. A new session needs neither.
+                    await olm.crypto_store.remove_outbound_group_sessions([self.room])
+                    self.recipients = devices
+                encrypted = await client.encrypt(RoomID(self.room), event_type, content)
             return await send(RoomID(self.room), EventType.ROOM_ENCRYPTED, encrypted, disable_encryption=True)
 
         async def upload_media(*_args, **_kwargs):
@@ -253,15 +260,15 @@ class Guard:
         self.upload = upload_encrypted
 
     async def ready(self):
-        """Everything that must hold before a byte is sent."""
+        """Everything that must hold before a byte is sent. Returns who may read it."""
         from mautrix.types import UserID
         await self.check_room()
         pinned = await self.check_identity()
         devices = await self.olm.crypto_store.get_devices(UserID(self.owner)) or {}
-        for device in devices.values():
-            if await self.signed_by(device, pinned):
-                return
-        raise Refused("the owner has no device signed by the pinned identity")
+        signed = frozenset([str(d.signing_key) for d in devices.values() if await self.signed_by(d, pinned)])
+        if not signed:
+            raise Refused("the owner has no device signed by the pinned identity")
+        return signed
 
     async def pair(self, device, content):
         """Before a pin exists, the one-time code is the only thing that is read."""
@@ -273,9 +280,10 @@ class Guard:
             return
         if content.get("msgtype") != "m.text" or not use_code(self.state, content.get("body", "")):
             return
-        _write(self.state / "pin.json", {"owner": self.owner, "master_key": master})
-        # A group session shared under an earlier pin must not be used again.
+        # A group session shared under an earlier pin must be gone before this one counts.
         await self.olm.crypto_store.remove_outbound_group_sessions([self.room])
+        self.recipients = None
+        _write(self.state / "pin.json", {"owner": self.owner, "master_key": master})
         log.info("Haven: the one-time code was accepted; the owner's identity is pinned")
         await self.adapter.send(self.room, "Connected. This chat now answers only your verified devices.")
 

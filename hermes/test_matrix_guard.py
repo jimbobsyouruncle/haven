@@ -89,7 +89,9 @@ class World:
                 return NS(sender_key=session, forwarding_chain=world.chain)
 
             async def remove_outbound_group_sessions(self, rooms):
-                world.removed = rooms
+                if world.remove_fails:
+                    raise OSError("store error")
+                world.removed.append((rooms, (Path(state_dir) / "haven" / "pin.json").exists()))
 
         async def fetch(users, include_untracked=False):
             return None
@@ -127,7 +129,7 @@ class World:
                       decrypt_megolm_event=decrypt, get_or_fetch_device_by_key=by_key)
         self.client = NS(crypto=self.olm, query_keys=query, get_state_event=state, encrypt=encrypt,
                          send_message_event=send, upload_media=upload)
-        self.replies, self.chain, self.removed = [], [], None
+        self.replies, self.chain, self.removed, self.remove_fails = [], [], [], False
 
         async def reply(room, text):
             self.replies.append(text)
@@ -203,6 +205,36 @@ class GuardTest(unittest.IsolatedAsyncioTestCase):
         del self.server.devices["phone"]
         await self.refused(self.world.say())  # nobody left who may read it
 
+    async def test_a_changed_set_of_signed_devices_starts_a_new_session(self):
+        self.server.devices["laptop"] = device("laptop")
+        self.server.signed.add(("laptop", "ssk-" + PIN))
+        await self.world.pair()
+
+        async def new_session():
+            del self.world.removed[:]
+            await self.world.say()
+            return bool(self.world.removed)
+
+        await self.world.say()
+        self.assertFalse(await new_session())
+        self.server.signed.discard(("laptop", "ssk-" + PIN))  # still on the account
+        self.assertTrue(await new_session())
+        self.server.signed.add(("laptop", "ssk-" + PIN))
+        self.assertTrue(await new_session())
+        del self.server.devices["laptop"]  # signed out
+        self.assertTrue(await new_session())
+        self.assertFalse(await new_session())
+        self.guard.recipients = None  # as after a restart, with the session still stored
+        self.assertTrue(await new_session())
+
+    async def test_old_sessions_are_dropped_before_the_pin_is_written(self):
+        code = guard_module.new_code(self.guard.state)
+        self.world.remove_fails = True
+        with self.assertRaises(OSError):
+            await self.world.receive(code)
+        self.assertIsNone(self.guard.pin())
+        await self.refused(self.world.say())
+
     async def test_another_member_gets_no_keys(self):
         await self.world.pair()
         await self.world.olm.share_group_session(ROOM, [OWNER, "@intruder:h"])
@@ -254,7 +286,7 @@ class GuardTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(root.setLevel, logging.WARNING)
         await self.world.receive(f" {code.lower()} ")
         self.assertEqual(self.guard.pin(), PIN)
-        self.assertEqual(self.world.removed, [ROOM])
+        self.assertEqual(self.world.removed[0], ([ROOM], False))
         self.assertEqual(len(self.world.replies), 1)
         self.assertNotIn(code, " ".join(records).upper())
         self.assertNotIn(code, (self.guard.state / "pin.json").read_text())
