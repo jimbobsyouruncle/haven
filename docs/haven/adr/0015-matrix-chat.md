@@ -9,6 +9,8 @@ effect with the owner's merge): a one-time code replaces the comparison on both 
 and the Element X test moves to the first throwaway persona on the Pi; see [What the first tests showed](#what-the-first-tests-showed).
 **Amended 2026-12-28** (owner decision; in effect with the owner's merge): a persona's Matrix keys also stay out of the nightly
 backup; see [Backups](#backups).
+**Amended 2026-12-28** (owner decisions for [#629](https://github.com/jimbobsyouruncle/haven/issues/629)): how the server starts,
+its key, and what stays readable; see [Running the server](#running-the-server).
 **Amends:** [ADR-0008](0008-persona-runtime-isolation.md): no Matrix Authentication Service at first, and one narrow
 network path from a connected persona to the Matrix server.
 **Related:** [ADR-0009](0009-web-admin-console.md#matrix), [ADR-0011](0011-persona-encryption-at-rest.md),
@@ -35,6 +37,20 @@ pins has a Matrix adapter, but read at source it does not meet the owner's rule 
   uploads that are recognisably not encrypted (see [Attachments](#attachments)). Synapse's own setting only makes encryption the default, so it is not enough.
 - SQLite, in one directory encrypted with its own fscrypt key. Synapse recommends PostgreSQL for most servers. One
   owner and a few personas do not justify a second database container; Synapse has a tool to move later.
+
+### Running the server
+
+*Added 2026-12-28. The owner approved these five points before the first pull request of #629.*
+
+- **A root service** unlocks the encrypted directory and starts Synapse at boot. A root command turns Matrix on and off and
+  creates accounts. If the directory is locked or not encrypted, Matrix does not start, and the rest of Haven still does.
+- **Its own key store.** The directory's key is a root-only file wrapped with the device key, apart from the persona keys.
+- **Some text stays readable by the server:** room names and topics, display names and other profile fields, account data and
+  device-to-device messages. The module refuses what it can: pictures, the reason given for a join, leave, invite, removal or
+  ban, and state events a chat room does not need. Matrix spaces therefore do not work. If Element X needs a refused type, the list grows.
+- **The registration secret is temporary.** It exists only while an account is created, which restarts Synapse twice.
+- **`matrix.<TLS_DOMAIN>` is same-site with the other Haven pages.** Caddy strips the Haven cookie there and passes only the
+  client and media paths, so a harmful page elsewhere on the domain gains no session.
 
 ### Access and sign-in
 
