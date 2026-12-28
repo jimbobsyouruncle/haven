@@ -1,0 +1,78 @@
+# The private Matrix server (ADR-0015, #629) as a Compose overlay. Nothing
+# passes this file yet, so it runs nowhere. Paths are relative to the project
+# directory. The data directory is the encrypted one and must already exist:
+# a locked or missing directory stops the start instead of writing elsewhere.
+services:
+  synapse:
+    image: ghcr.io/element-hq/synapse:v1.167.1@sha256:7349ce7195d8154b9aa1ba683cbae695d94b8eae172819bd3b372b94f2eb0550
+    container_name: haven-synapse
+    restart: "on-failure:5"
+    # Skips the image's start script, which needs root.
+    entrypoint: ["python", "-m", "synapse.app.homeserver"]
+    command: ["-c", "/data/homeserver.yaml", "-c", "/data/secrets.yaml"]
+    user: "991:991"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 256
+    environment:
+      PYTHONPATH: /modules
+      PYTHONDONTWRITEBYTECODE: "1"
+      # Uploads are spooled here: /tmp is too small for a 50 MB file.
+      TMPDIR: /data/tmp
+    volumes:
+      - type: bind
+        source: ${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/matrix-server/synapse
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./matrix/synapse
+        target: /modules
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./matrix/log.yaml
+        target: /config/log.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      matrix-net:
+        ipv4_address: 172.28.251.2
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8008/health"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Caddy is the only other member.
+  proxy:
+    networks:
+      default: {}
+      matrix-net:
+        ipv4_address: 172.28.251.3
+
+networks:
+  # No route off the host, and no host address on the bridge. No published port.
+  matrix-net:
+    name: haven-matrix
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config:
+        - subnet: 172.28.251.0/28

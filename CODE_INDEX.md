@@ -692,6 +692,38 @@
 - setup_backups()
 - run_backup()
 
+## matrix/docker-compose.matrix.yml
+- synapse
+- proxy
+
+## matrix/log.yaml
+- (no symbols)
+
+## matrix/render_config.py
+- def render(server_name)
+- def main(argv)
+
+## matrix/synapse/haven_guard.py
+- def matches(pattern, value)
+- def encryption_ok(content)
+- def relation_ok(relation)
+- def encrypted_ok(content)
+- def reaction_ok(content)
+- def event_ok(event)
+- def room_request_ok(config)
+- class HavenGuard()
+  - def __init__(config, api)
+  - async def check_event_allowed(event, state_events)
+  - async def on_create_room(requester, config, is_requester_admin)
+  - async def check_media(file_wrapper, file_info)
+
+## matrix/test_matrix.py
+- class Refusal(Exception)
+- class Events(TestCase)
+- class Rooms(TestCase)
+- class Uploads(TestCase)
+- class Files(TestCase)
+
 ## openwebui/build_pipe.py
 - def build()
 - def main()
@@ -847,6 +879,7 @@
 - check_secure_headers()
 - check_hermes_autostart()
 - check_webui_pin()
+- check_matrix_server()
 - check_no_tracked_secrets()
 
 ## scripts/ci-components.py

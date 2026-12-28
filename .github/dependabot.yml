@@ -53,9 +53,10 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
-  # Persona app Compose image pins (tag@sha256). #475
+  # Persona app and Matrix server Compose image pins (tag@sha256). #475, #629
   - package-ecosystem: "docker-compose"
     directories:
+      - "/matrix"
       - "/persona-apps/files"
       - "/persona-apps/sample-web"
     schedule:

@@ -30,6 +30,8 @@
 #                       agent guard patch (#401) is copied and applied; the
 #                       managed secret-guard layer (#365) is copied, installed
 #                       root-owned and checked as the runtime uid at build
+#   matrix-server       the Matrix server's module, config and Compose overlay
+#                       pass their offline tests (matrix/test_matrix.py, #629)
 #   no-tracked-secrets  .env, local data, backup credentials and staging are
 #                       not tracked
 #
@@ -44,6 +46,7 @@ CHECKS=(
   secure-headers
   hermes-autostart
   webui-pin
+  matrix-server
   no-tracked-secrets
 )
 
@@ -250,6 +253,10 @@ check_webui_pin() {
     fi
   done
   return "$fail"
+}
+
+check_matrix_server() {
+  python3 -B matrix/test_matrix.py
 }
 
 check_no_tracked_secrets() {
