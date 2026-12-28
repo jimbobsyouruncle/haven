@@ -47,10 +47,26 @@ only are documented here; see [`../SECURITY.md`](../SECURITY.md#github-credentia
 
 `HAVEN_MATRIX=on` at build time adds the libraries for the Matrix adapter, `libolm` included
 ([ADR-0015](../docs/haven/adr/0015-matrix-chat.md)). The default is empty and any other value fails the build.
-**No Haven path passes this argument, and none may until the adapter patch of #630 lands:** the pinned adapter can
-still send unencrypted messages. The nine packages install from the hashed files in `matrix/`, copied from Hermes'
-`uv.lock` and checked against it during the build; a Hermes pin bump updates them. `python-olm` is compiled during
-that build, and nothing is downloaded at start.
+No Haven path passes this argument yet (#631). The nine packages install from the hashed files in `matrix/`,
+copied from Hermes' `uv.lock` and checked against it during the build; a Hermes pin bump updates them.
+`python-olm` is compiled during that build, and nothing is downloaded at start.
+
+The same layer applies `patches/0003-haven-matrix-guard.patch` and installs `matrix/haven_guard.py` beside every
+copy of the adapter. Without the layer the adapter is untouched. With it:
+
+- Nothing is sent unless the server says, right then, that the approved room is encrypted. Messages and files
+  are always encrypted. Plain-text delivery, reactions and room creation are off.
+- It needs `MATRIX_E2EE_MODE=required`, exactly one `MATRIX_ALLOWED_USERS` (the owner) and exactly one
+  `MATRIX_ALLOWED_ROOMS`. Other rooms and invites are ignored.
+- It answers only events it decrypted itself, from an owner device signed by the pinned identity. Keys go to
+  those devices only. Approvals are typed (`/approve`), and plugin Matrix handlers are not attached.
+- `python haven_guard.py new-code <persona data>/platforms/matrix/haven` prints a one-time code (10 minutes,
+  5 tries) and forgets any earlier pin. The owner sends it from a verified session in the encrypted room.
+  If the owner's identity changes, the chat stops until a new code is used.
+- `platforms/matrix/haven/files.txt` lists the media ID of every file the persona sent or decrypted in the
+  room, for deleting the persona (#631). A file in an event it could not decrypt is not listed.
+
+The persona's own processes can write its data, so the pin and file list are not protected from the persona.
 
 ---
 

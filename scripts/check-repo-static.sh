@@ -25,7 +25,8 @@
 #                       fixtures (hermes/test_dependency_guard.py,
 #                       hermes/test_verify_pinned_extras.py,
 #                       hermes/test_webui_agent_guard.py,
-#                       hermes/test_matrix_lock.py) must pass; the WebUI
+#                       hermes/test_matrix_lock.py,
+#                       hermes/test_matrix_guard.py) must pass; the WebUI
 #                       agent guard patch (#401) is copied and applied; the
 #                       managed secret-guard layer (#365) is copied, installed
 #                       root-owned and checked as the runtime uid at build
@@ -242,7 +243,7 @@ check_webui_pin() {
   # The guard decides whether Hermes starts on data-volume code (#331).
   local fixture
   for fixture in hermes/test_dependency_guard.py hermes/test_verify_pinned_extras.py \
-                 hermes/test_webui_agent_guard.py hermes/test_matrix_lock.py; do
+                 hermes/test_webui_agent_guard.py hermes/test_matrix_lock.py hermes/test_matrix_guard.py; do
     if ! python3 -B "$fixture" >/dev/null 2>&1; then
       echo "::error::${fixture} failed; run it for details"
       fail=1

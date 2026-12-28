@@ -63,11 +63,12 @@ def main():
     # Stand-in classes (Fake*, _*) go with the helpers (#625).
     python_function = re.compile(r"^[ ]*- (?:(?:async )?def |class (?:Fake|_))[^\n]*\n", re.MULTILINE)
     content = python_test.sub(lambda match: python_function.sub("", match[0]), content)
-    # A Python test heading with nothing under it says only that the file
-    # exists, which REPO_MAP.md already does (#630).
-    bare_python_test = re.compile(
-        r"^## (?:[^\n]*/)?(?:test_[^/\n]*|test-[^/\n]*)\.py\n\n*(?=## |\Z)", re.MULTILINE)
-    content = bare_python_test.sub("", content)
+    # A test heading with nothing under it says only that the file exists,
+    # which REPO_MAP.md already does (#630).
+    bare_test = re.compile(
+        r"^## (?:[^\n]*/)?(?:test-[^/\n]*\.sh|(?:test_|test-)[^/\n]*\.py)\n\n*(?=## |\Z)",
+        re.MULTILINE)
+    content = bare_test.sub("", content)
     # Drop the implicit self/cls parameter from method signatures. The class
     # heading above each method already says what it belongs to.
     method = re.compile(r"^([ ]*- (?:async )?def [^\s(]+\()(?:self|cls)(?:, |(?=\)))", re.MULTILINE)

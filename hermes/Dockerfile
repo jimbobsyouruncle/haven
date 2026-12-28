@@ -443,14 +443,15 @@ RUN if [ -n "${HAVEN_CAPABILITIES}" ]; then \
     fi
 
 # --- Optional Matrix libraries (ADR-0015, #630) ------------------------------
-# Off unless HAVEN_MATRIX=on, and no Haven path passes it yet: the adapter patch
-# that makes Matrix safe to use is not written. Installed into the payload venv
+# Off unless HAVEN_MATRIX=on, and no Haven path passes it yet (#631). Installed into the payload venv
 # from the hashed lock files in matrix/, which verify_lock.py checks against the
 # pinned Hermes uv.lock. python-olm has no CPython 3.14 wheel: it is compiled with
 # gcc (the bundled interpreter asks for clang) in a throwaway venv, without build
 # isolation, so only the hashed build tools are used. Nothing installs at start.
+# The layer also patches every copy of the adapter to refuse unencrypted chat
+# (patches/0003 and matrix/haven_guard.py); without the layer it is untouched.
 ARG HAVEN_MATRIX=""
-COPY matrix /usr/local/lib/haven/matrix
+COPY matrix patches/0003-haven-matrix-guard.patch /usr/local/lib/haven/matrix/
 RUN set -eu; \
     case "${HAVEN_MATRIX}" in \
       "") exit 0 ;; \
@@ -476,6 +477,17 @@ RUN set -eu; \
       -r "$lock/requirements.lock"; \
     "$uv" pip install -p "$venv/bin/python" --no-deps --offline --compile-bytecode /tmp/matrix/wheels/python_olm-*.whl; \
     "$uv" pip check -p "$venv/bin/python"; \
+    copies="$(find "${HERMES_INSTALL_DIR}" -path '*/plugins/platforms/matrix/adapter.py' -type f)"; \
+    test -n "$copies"; \
+    for f in $copies; do \
+        d="${f%/plugins/platforms/matrix/adapter.py}"; \
+        git -C "$d" apply --check "$lock/0003-haven-matrix-guard.patch"; \
+        git -C "$d" apply "$lock/0003-haven-matrix-guard.patch"; \
+        install -m 0644 "$lock/haven_guard.py" "${f%adapter.py}haven_guard.py"; \
+        "$venv/bin/python" -m compileall -q "${f%/adapter.py}"; \
+    done; \
+    cd /; \
+    HERMES_HOME=/tmp/matrix/home "$venv/bin/python" -B -c 'from plugins.platforms.matrix import adapter; assert adapter.MatrixAdapter._haven_guarded'; \
     rm -rf /tmp/matrix
 
 EXPOSE 8501 8642

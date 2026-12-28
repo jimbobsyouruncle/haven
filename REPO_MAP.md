@@ -180,6 +180,7 @@
 - hermes/README.md - hermes/ — the Hermes Agent image
 - hermes/dependency-guard.py - Flag (or refuse) a Hermes dependency selection that loads code from the data volume.
 - hermes/test_dependency_guard.py - Offline regression fixtures for hermes/dependency-guard.py (issue #331).
+- hermes/test_matrix_guard.py - Offline negatives for Haven's Matrix guard (ADR-0015, #630), one group per acceptance item.
 - hermes/test_matrix_lock.py - Offline fixtures for the optional Matrix library layer (ADR-0015, #630).
 - hermes/test_verify_pinned_extras.py - Offline fixtures for hermes/verify-pinned-extras.py (issue #331).
 - hermes/test_webui_agent_guard.py - Offline fixtures for the Haven WebUI agent guard (issue #401).
@@ -210,6 +211,7 @@
 ## hermes/matrix
 
 - hermes/matrix/build-requirements.lock
+- hermes/matrix/haven_guard.py - Haven's refusals for the Hermes Matrix adapter (ADR-0015, #630).
 - hermes/matrix/python-olm.lock
 - hermes/matrix/requirements.lock
 - hermes/matrix/verify_lock.py - Fail the image build unless the Matrix lock files agree with the pinned Hermes.
@@ -217,6 +219,7 @@
 
 - hermes/patches/0001-kanban-prompt-body-chars.patch
 - hermes/patches/0002-haven-managed-scope-dir.patch
+- hermes/patches/0003-haven-matrix-guard.patch
 ## hermes/patches/webui
 
 - hermes/patches/webui/0001-haven-agent-guard.patch
