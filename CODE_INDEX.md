@@ -140,12 +140,6 @@
 - def serve(cfg, ready)
 - def main(argv)
 
-## admin/agent/test_haven_admin_agent.py
-- class AgentTests(TestCase)
-- class MappedPeerTests(TestCase)
-- class UnitTests(TestCase)
-- class CapabilityTests(AgentTests)
-
 ## admin/docker-compose.admin.yml
 - haven-admin
 - proxy
@@ -339,11 +333,6 @@
 - def proxy_addr(environ)
 - def main()
 
-## admin/web/test_haven_admin_web.py
-- class ConsoleTests(TestCase)
-- class ConfigTests(TestCase)
-- class CapabilityTests(ConsoleTests)
-
 ## auth/Dockerfile
 - FROM python
 
@@ -394,17 +383,6 @@
 - def _check_password(config, password)
 - def build_server(config)
 - def main(argv)
-
-## auth/test_auth.py
-- class ServerCase(TestCase)
-- class VerifyTests(ServerCase)
-- class LoginTests(ServerCase)
-- class RateLimitTests(ServerCase)
-- class ReauthTests(ServerCase)
-- class AdminSessionTests(ServerCase)
-- class FreshSessionsTests(TestCase)
-- class StartupTests(TestCase)
-- class ImageHealthcheckTests(ServerCase)
 
 ## backup/backup-containers.sh
 - log()
@@ -532,18 +510,12 @@
 - def scan(root, repo, revision)
 - def main()
 
-## docs/haven/identity/test_inventory.py
-- class InventoryTests(TestCase)
-
 ## docs/haven/rename/audit.py
 - def git(*args)
 - def has_ghcr_reference(line)
 - def classify(path, line, match, kind)
 - def render()
 - def main()
-
-## docs/haven/rename/test_audit.py
-- class RegistryReferenceTests(TestCase)
 
 ## doctor.sh
 - section()
@@ -632,24 +604,6 @@
 - def verify(install_dir, lock_dir, installed_version)
 - def main(argv)
 
-## hermes/test_dependency_guard.py
-- class DependencyGuardTest(TestCase)
-
-## hermes/test_matrix_guard.py
-- class Server()
-- class World()
-- class GuardTest(IsolatedAsyncioTestCase)
-- class InstallTest(TestCase)
-
-## hermes/test_matrix_lock.py
-- class MatrixLockTest(TestCase)
-
-## hermes/test_verify_pinned_extras.py
-- class VerifyPinnedExtrasTest(TestCase)
-
-## hermes/test_webui_agent_guard.py
-- class HavenAgentGuardTest(TestCase)
-
 ## hermes/verify-pinned-extras.py
 - def _marker_applies(marker)
 - def requirements(pyproject, extra)
@@ -665,6 +619,7 @@
 - die()
 - hr()
 - event()
+- matrix_refuse_domain_change()
 - _apt_install()
 - prompt_secret()
 - query_tailnet()
@@ -691,6 +646,31 @@
 - install_backup_scheduler()
 - setup_backups()
 - run_backup()
+
+## matrix/docker-compose.matrix.yml
+- synapse
+- proxy
+
+## matrix/log.yaml
+- (no symbols)
+
+## matrix/render_config.py
+- def render(server_name)
+- def main(argv)
+
+## matrix/synapse/haven_guard.py
+- def matches(pattern, value)
+- def encryption_ok(content)
+- def relation_ok(relation)
+- def encrypted_ok(content)
+- def reaction_ok(content)
+- def event_ok(event)
+- def room_request_ok(config)
+- class HavenGuard()
+  - def __init__(config, api)
+  - async def check_event_allowed(event, state_events)
+  - async def on_create_room(requester, config, is_requester_admin)
+  - async def check_media(file_wrapper, file_info)
 
 ## openwebui/build_pipe.py
 - def build()
@@ -847,6 +827,7 @@
 - check_secure_headers()
 - check_hermes_autostart()
 - check_webui_pin()
+- check_matrix_server()
 - check_no_tracked_secrets()
 
 ## scripts/ci-components.py
@@ -1168,6 +1149,15 @@
 ## scripts/lib/installer-env-render.sh
 - installer_render_prune_settings()
 
+## scripts/lib/matrix.sh
+- matrix_state_dir()
+- matrix_server_name()
+- matrix_enabled()
+- matrix_domain_conflict()
+- matrix_data_dir()
+- matrix_deploy_gate()
+- matrix_doctor()
+
 ## scripts/lib/persona-reservations.sh
 - persona_valid_name()
 - persona_validate_reservations()
@@ -1278,6 +1268,29 @@
 - userns_host_fresh()
 - userns_fresh_setup()
 - userns_mkdir_mapped()
+
+## scripts/matrix-server.sh
+- die()
+- note()
+- synapse_id()
+- own()
+- put()
+- directory_state()
+- require_open_directory()
+- secret_left()
+- clear_secret()
+- render()
+- config_hash()
+- deploy_lock()
+- wait_healthy()
+- check_requirements()
+- cmd_enable()
+- cmd_disable()
+- cmd_status()
+- cmd_start()
+- cmd_prepare()
+- drop_secret()
+- cmd_create_owner()
 
 ## scripts/persona-app-check.py
 - class Rejected(ValueError)
@@ -1439,7 +1452,7 @@
 - def check_name(persona)
 - def parse_device_key(output)
 - def read_device_key()
-- def wrapping_key(device_key)
+- def wrapping_key(device_key, info)
 - def associated_data(persona, identifier)
 - def wrap(kek, persona, identifier, key)
 - def parse_record(data)
@@ -1490,6 +1503,23 @@
 - def staging_state(path, record_path)
 - def staging_status(path, record_path)
 - def staging_destroy(path, record_path, sleep)
+- def check_service(name)
+- def service_data(name, identifier)
+- def service_wrap(kek, name, identifier, key)
+- def parse_service_record(data)
+- def service_unwrap(kek, name, data)
+- def private_to_caller(info, mode)
+- def service_store(create)
+- def sync_directory(path)
+- def read_service_record(name)
+- def write_service_record(name, record)
+- def drop_published_stage(name)
+- def require_service_directory(path)
+- def service_policy(path)
+- def service_create(name, path)
+- def service_unlock(name, path)
+- def service_state(name, path)
+- def service_status(name, path)
 - def main(argv)
 
 ## scripts/persona-reconcile.sh
@@ -1668,64 +1698,6 @@
 - die()
 - workspace_git()
 
-## scripts/test-canvas-key.py
-- class Host(Host)
-
-## scripts/test-canvas-retire.py
-- class Host()
-- class Retirement(TestCase)
-- class Doctor(TestCase)
-- class Kernel(TestCase)
-
-## scripts/test-ci-components.py
-- class SelectionTests(TestCase)
-
-## scripts/test-deploy-host.py
-- class DeploymentTests(TestCase)
-
-## scripts/test-haven-secrets.py
-- class Tree()
-- class StoreTests(TestCase)
-- class EnvTests(TestCase)
-- class RotationBase(TestCase)
-- class RotationSteps(RotationBase)
-- class RotationFailures(RotationBase)
-- class Workspaces(RotationBase)
-- class Interruptions(RotationBase)
-- class ExternalChanges(RotationBase)
-- class Lifecycle(RotationBase)
-- class NoLeaks(RotationBase)
-- class ProviderRequests(TestCase)
-- class ExpiryLookup(RotationBase)
-- class Timer(RotationBase)
-- class RunPodKey(RotationBase)
-- class GitHubToken(RotationBase)
-- class KeyCheck(RotationBase)
-- class NamedProfiles(RotationBase)
-- class CanvasKey(RotationBase)
-- class DnsToken(TestCase)
-- class R2Token(TestCase)
-- class Processes(TestCase)
-
-## scripts/test-persona-import-hermes-profile.py
-- class Fixture()
-- class ImportTests(TestCase)
-- class RealLauncherLockTests(TestCase)
-
-## scripts/test-persona-keys.py
-- class DeviceKey(TestCase)
-- class Wrapping(TestCase)
-- class Names(TestCase)
-- class KernelInterface(TestCase)
-- class TestOnlyOverrides(TestCase)
-- class Store(TestCase)
-- class UnprivilegedCaller(TestCase)
-- class CryptoErase(TestCase)
-- class BackupStaging(TestCase)
-
-## scripts/test-pr-update-train.py
-- class Harness()
-
 ## scripts/tls-alert.sh
 - usage()
 - die_usage()
@@ -1889,15 +1861,6 @@
   - def server_bind()
 - def prepare(listen)
 - def main()
-
-## status/test_backup_socket.py
-- class BackupSocketTests(TestCase)
-
-## status/test_docker_proxy.py
-- class ProxyTests(TestCase)
-
-## status/test_hub_urls.py
-- class Server()
 
 ## tests/qualification/ollama.sh
 - cleanup()

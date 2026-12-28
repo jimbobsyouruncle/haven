@@ -117,6 +117,7 @@ cp "$REPO/scripts/lib/secret-guard-integrity.sh" "$APP/scripts/lib/"
 cp "$REPO/scripts/lib/userns-base.sh" "$APP/scripts/lib/"
 cp "$REPO/scripts/lib/userns-setup.sh" "$APP/scripts/lib/"
 cp "$REPO/scripts/lib/admin-network.sh" "$APP/scripts/lib/"
+cp "$REPO/scripts/lib/matrix.sh" "$APP/scripts/lib/"
 cp "$REPO/status/Caddyfile.tmpl" "$APP/status/Caddyfile.tmpl"
 cp "$REPO/docker-compose.yml.tmpl" "$APP/docker-compose.yml.tmpl"
 cp "$UNIT_SRC" "$RULE_SRC" "$APP/deploy/"
@@ -930,6 +931,7 @@ haven-deploy@.service scripts/deploy-instance.sh
 haven-docker-prune.service scripts/prune-docker-cache.sh
 haven-docker-proxy.service status/docker_proxy.py
 haven-firewall.service scripts/sandbox-firewall.sh
+haven-matrix.service scripts/matrix-server.sh
 haven-persona-keys.service scripts/persona-unlock-boot.sh
 haven-persona-start.service scripts/persona-reconcile.sh
 haven-r2-rotation.service scripts/haven-secrets.py

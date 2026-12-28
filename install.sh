@@ -218,6 +218,16 @@ hr
 source "${SCRIPT_DIR}/scripts/lib/tls.sh"
 # shellcheck source=scripts/lib/admin-network.sh
 source "${SCRIPT_DIR}/scripts/lib/admin-network.sh"
+# shellcheck source=scripts/lib/matrix.sh
+source "${SCRIPT_DIR}/scripts/lib/matrix.sh"
+# #629: a Matrix server name is permanent. Refuse another TLS_DOMAIN before
+# anything is written (checked again below, after the prompts).
+matrix_refuse_domain_change() {
+  if matrix_domain_conflict "${TLS_DOMAIN:-}"; then
+    die "TLS_DOMAIN is ${TLS_DOMAIN}, but the Matrix server name is $(matrix_server_name) for good. Set TLS_DOMAIN back."
+  fi
+}
+( tls_load_env_file_values "$ENV_FILE"; tls_apply_flags; matrix_refuse_domain_change ) || exit 1
 
 # --dry-run runs BEFORE the dependency probe and the Docker daemon check: it
 # must work on a host that is not yet provisioned. It writes no host file. On
@@ -663,6 +673,7 @@ prompt_secret PI_HOST            "Raspberry Pi MagicDNS (e.g., jarvis.tailXXXX.t
 # TLS_ENABLED not yes, this block asks one question and stops.
 tls_apply_flags
 tls_prompt_flow
+matrix_refuse_domain_change
 # Under userns-remap the proxy gets a copy of the token that its mapped root can
 # read (ADR-0013). Rootful: no copy, and an old one is removed.
 tls_prepare_token_mount "$USERNS_BASE_VALUE"
@@ -1323,6 +1334,9 @@ canvas_retire() {
 }
 canvas_retire stop
 
+# #629: decides whether this deploy includes the Matrix server.
+matrix_deploy_gate "$APP_DIR"
+
 tls_render_and_install
 
 # Keep an owner's legacy TAILSCALE_IP value byte-for-byte. STEP 2b refused to
@@ -1450,6 +1464,7 @@ install_persona_boot_units() {
   local unit unit_dir="${HAVEN_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
   local source_file target_file
   local units=(haven-persona-keys.service haven-persona-start.service)
+  ! matrix_enabled || units+=(haven-matrix.service)
 
   if [[ "$(id -u)" != "0" ]]; then
     warn "The persona boot units need root to install into ${unit_dir}; not calling sudo."
@@ -2042,6 +2057,13 @@ if tls_is_on && tls_auth_is_on && [[ -n "${HAVEN_ADMIN_UID:-}" && -n "${HAVEN_AD
 else
   log "haven-admin console: not deployed (needs TLS, AUTH_ENABLED=on and the haven-admin identity)."
   event "admin_console_disabled"
+fi
+# The Matrix overlay (#629). Without it `--remove-orphans` below removes the
+# Matrix container and the proxy leaves its network. Its image is pinned by
+# digest, so the pull never moves it.
+if (( HAVEN_MATRIX_ACTIVE )); then
+  COMPOSE+=(-f "$APP_DIR/matrix/docker-compose.matrix.yml")
+  export HAVEN_MATRIX_CONFIG_HASH
 fi
 # No profile is enabled here, whatever the caller's shell exports.
 export COMPOSE_PROFILES=''

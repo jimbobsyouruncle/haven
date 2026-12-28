@@ -16,6 +16,7 @@ FILES = [
     "docker-compose.yml",
     "docker-compose.yml.tmpl",
     "admin/docker-compose.admin.yml",
+    "matrix/docker-compose.matrix.yml",
     "persona-apps/files/compose.yml",
     "persona-apps/hermes/compose.yml",
     "persona-apps/sample-web/compose.yml",

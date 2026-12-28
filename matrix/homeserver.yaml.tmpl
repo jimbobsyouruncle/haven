@@ -1,0 +1,32 @@
+{
+  "server_name": "@SERVER_NAME@",
+  "public_baseurl": "https://matrix.@SERVER_NAME@/",
+  "pid_file": "/tmp/homeserver.pid",
+  "listeners": [
+    {"port": 8008, "type": "http", "tls": false, "x_forwarded": true, "bind_addresses": ["0.0.0.0"],
+     "resources": [{"names": ["client"], "compress": false}]}
+  ],
+  "database": {"name": "sqlite3", "args": {"database": "/data/homeserver.db"}},
+  "log_config": "/config/log.yaml",
+  "media_store_path": "/data/media",
+  "signing_key_path": "/config/signing.key",
+  "report_stats": false,
+  "trusted_key_servers": [],
+  "federation_domain_whitelist": [],
+  "send_federation": false,
+  "allow_public_rooms_over_federation": false,
+  "allow_public_rooms_without_auth": false,
+  "enable_registration": false,
+  "allow_guest_access": false,
+  "enable_3pid_changes": false,
+  "url_preview_enabled": false,
+  "enable_authenticated_media": true,
+  "presence": {"enabled": false},
+  "user_directory": {"enabled": false},
+  "push": {"include_content": false},
+  "encryption_enabled_by_default_for_room_type": "all",
+  "max_upload_size": "50M",
+  "max_avatar_size": 1,
+  "media_retention": {"local_media_lifetime": "90d"},
+  "modules": [{"module": "haven_guard.HavenGuard", "config": {}}]
+}

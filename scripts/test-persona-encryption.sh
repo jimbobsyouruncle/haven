@@ -24,6 +24,7 @@ export HAVEN_ENV_FILE="$scratch/layout.env"
 # The path overrides are honoured only with the test-only flag.
 export HAVEN_PERSONA_ENCRYPTION_TEST=1
 export HAVEN_PERSONA_KEYS="$scratch/etc/persona-keys"
+export HAVEN_SERVICE_KEYS="$scratch/etc/service-keys"
 export HAVEN_PERSONA_ENCRYPTION="$scratch/etc/persona-encryption"
 mkdir "$FIXTURE" "$data" "$scratch/bin" "$scratch/etc"
 chmod 0755 "$scratch/etc"
@@ -273,6 +274,34 @@ keys erase-archive "$stamp" "$data/persona-archive/$stamp/epsilon_data" >/dev/nu
 [[ -d "$data/persona-archive/$stamp" ]]
 [[ "$(raw_key_status "$id_epsilon" "$data")" == Absent ]]
 reject 'archive name' keys erase-archive epsilon "$data/epsilon_data"
+
+# Service key (#629): a real v2 policy under its own store, beside a persona of
+# the same name that the persona boot unlock must not confuse with it.
+provision matrix >/dev/null
+service="$data/matrix-server"
+install -d -m 0700 "$service"
+[[ "$(keys service-status matrix "$service")" == absent ]]
+[[ "$(keys service-create matrix "$service")" == 'service=matrix encrypted' ]]
+[[ "$(stat -c '%u:%g:%a' "$HAVEN_SERVICE_KEYS")" == 0:0:700 ]]
+[[ "$(stat -c '%u:%g:%a:%h' "$HAVEN_SERVICE_KEYS/matrix.key")" == 0:0:600:1 ]]
+id_service="$(cut -d' ' -f3 "$HAVEN_SERVICE_KEYS/matrix.key")"
+[[ "$id_service" != "$(key_id matrix)" ]]
+[[ "$(raw_policy "$service")" == "$(expected_policy "$id_service")" ]]
+printf '%s\n' "$marker_text" > "$service/kept"
+umount -- "$data"
+mount -o loop -- "$scratch/fs.img" "$data"
+keys unlock "$data" >/dev/null
+[[ "$(keys service-status matrix "$service" || true)" == locked ]]
+[[ ! -e "$service/kept" ]]
+reject 'already encrypted' keys service-create matrix "$service"
+set_device "$device_b"
+reject 'could not be unwrapped' keys service-unlock matrix "$service"
+set_device "$device_a"
+keys service-unlock matrix "$service" >/dev/null
+keys service-unlock matrix "$service" >/dev/null
+[[ "$(cat "$service/kept")" == "$marker_text" ]]
+cp -- "$HAVEN_PERSONA_KEYS/matrix.key" "$HAVEN_SERVICE_KEYS/matrix.key"
+reject 'Invalid service key file' keys service-unlock matrix "$service"
 
 # Encrypted backup staging (#561): its own scratch images, same root requirement.
 bash "$scripts/test-backup-staging-fscrypt.sh"

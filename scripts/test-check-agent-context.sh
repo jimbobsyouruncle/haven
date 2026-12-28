@@ -229,8 +229,8 @@ fi
 
 # Nested test paths are normalized too; production lookalikes are not.
 if grep -Fxq '## sub/test-nested.sh' "$TMP_REPO/CODE_INDEX.md" ||
-   ! grep -Fxq '## sub/test_nested.py' "$TMP_REPO/CODE_INDEX.md" ||
-   ! grep -Fq -- '- class NestedTests' "$TMP_REPO/CODE_INDEX.md" ||
+   grep -Fxq '## sub/test_nested.py' "$TMP_REPO/CODE_INDEX.md" ||
+   grep -Fq -- '- class NestedTests' "$TMP_REPO/CODE_INDEX.md" ||
    grep -Fq -- 'nested_helper' "$TMP_REPO/CODE_INDEX.md" ||
    grep -Fq -- 'nested_py_helper' "$TMP_REPO/CODE_INDEX.md" ||
    grep -Fq -- 'module_py_helper' "$TMP_REPO/CODE_INDEX.md" ||
@@ -257,15 +257,16 @@ if ! cmp -s "$TMP_DIR/again/CODE_INDEX.md" "$TMP_REPO/CODE_INDEX.md" ||
   exit 1
 fi
 
-# Python test files keep their path and classes; helper and test case names
-# are omitted. Non-test modules keep every symbol.
-if ! grep -Fxq '## test_module.py' "$TMP_REPO/CODE_INDEX.md" ||
-   ! grep -Fq -- '- class ModuleTests(TestCase)' "$TMP_REPO/CODE_INDEX.md" ||
+# Python test files are left to REPO_MAP, classes and all (#629). Non-test
+# modules keep every symbol.
+if grep -Fxq '## test_module.py' "$TMP_REPO/CODE_INDEX.md" ||
+   ! grep -Fq -- 'test_module.py' "$TMP_REPO/REPO_MAP.md" ||
+   grep -Fq -- '- class ModuleTests(TestCase)' "$TMP_REPO/CODE_INDEX.md" ||
    grep -Fq -- '- class FakeThing' "$TMP_REPO/CODE_INDEX.md" ||
    grep -Fq -- 'fixture_setup' "$TMP_REPO/CODE_INDEX.md" ||
    grep -Fq -- '- def test_add(' "$TMP_REPO/CODE_INDEX.md" ||
    ! grep -Fq -- '- def test_shape(value)' "$TMP_REPO/CODE_INDEX.md"; then
-  echo "FAIL: Python test files must keep classes only, and modules every symbol"
+  echo "FAIL: Python test files must drop every symbol, and modules keep theirs"
   exit 1
 fi
 
@@ -314,7 +315,7 @@ if [ "$raw" -le $((LIMIT + 4096)) ] || [ "$raw" -gt $((2 * LIMIT)) ]; then
 fi
 regen_rc=0
 regen_into_repo 2>"$TMP_DIR/out.txt" || regen_rc=$?
-if [ "$regen_rc" -ne 0 ] || ! grep -Fxq -- '- class BulkTests(TestCase)' "$TMP_REPO/CODE_INDEX.md"; then
+if [ "$regen_rc" -ne 0 ] || grep -Fq -- 'test_case_' "$TMP_REPO/CODE_INDEX.md"; then
   echo "FAIL: a $raw-byte raw map that fits after normalization was rejected"
   sed 's/^/      /' "$TMP_DIR/out.txt" || true
   exit 1

@@ -32,6 +32,8 @@ cd "$SCRIPT_DIR" || exit 1
 source "${SCRIPT_DIR}/scripts/lib/haven-env.sh"
 # shellcheck source=scripts/lib/userns-base.sh
 source "${SCRIPT_DIR}/scripts/lib/userns-base.sh"
+# shellcheck source=scripts/lib/matrix.sh
+source "${SCRIPT_DIR}/scripts/lib/matrix.sh" 2>/dev/null || matrix_doctor() { :; }
 # Resolving the pod's MagicDNS name to an address happens in ONE place, shared
 # with collect-diagnostics.sh and install.sh.
 # shellcheck source=scripts/lib/tailscale-resolve.sh
@@ -1999,6 +2001,10 @@ unset HS_PERSONAS
 # ---------------------------------------------------------------------------
 # 8. Data
 # ---------------------------------------------------------------------------
+# The private Matrix server (#629). One line while off; read-only.
+section "Matrix"
+matrix_doctor "$SCRIPT_DIR"
+
 section "Data"
 
 for d in "$HAVEN_WEBUI_DATA_DIR" "$HAVEN_OLLAMA_DATA_DIR"; do

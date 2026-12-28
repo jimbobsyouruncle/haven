@@ -1614,6 +1614,24 @@ assert "#560 s1: manifest counts the declarations" grep -Eq '^persona_declaratio
 assert "#560 s1: nothing from persona-keys is staged or named" \
   bash -c 'cd "$1" && ! grep -rqF -- "$2" env files databases && [[ -z "$(find env files databases \( -name "*.key" -o -name persona-keys \) | head -n1)" ]]' _ "$STAGE" "$KEY_MARK"
 assert "#560 s1: the key marker is absent from output and log" no_secret_anywhere "$KEY_MARK"
+
+# #629: the Matrix directory and its service key are outside the backup, even
+# when they are readable. Plain sentinels stand in for the unlocked files.
+MATRIX_MARK="SYNTH-MATRIX-$(openssl rand -hex 8)"
+mkdir -p "$ETC_FAKE/service-keys" "$REPO/matrix-server/config" "$REPO/matrix-server/synapse/media"
+for sentinel in "$ETC_FAKE/service-keys/matrix.key" "$REPO/matrix-server/config/signing.key" \
+  "$REPO/matrix-server/synapse/homeserver.db" "$REPO/matrix-server/synapse/media/file"; do
+  printf 'SQLite format 3\0%s\n' "$MATRIX_MARK" > "$sentinel"
+done
+: > "$SQLITE_LOG"
+run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
+check "#629: a run beside Matrix data is complete" 0 "$RUN_RC"
+# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+assert "#629: nothing of Matrix is staged or named" \
+  bash -c 'cd "$1" && ! grep -rqaF -- "$2" env files databases && [[ -z "$(find env files databases -path "*matrix*" -print -quit)" ]]' _ "$STAGE" "$MATRIX_MARK"
+assert "#629: no Matrix database is opened" sqlite_log_lacks matrix-server
+assert "#629: the sentinel is absent from output and log" no_secret_anywhere "$MATRIX_MARK"
+rm -rf "$REPO/matrix-server"
 # A declaration that is a symlink is not followed.
 ln -s "$CONF/repo-password" "$ETC_FAKE/personas/evil.env"
 run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only

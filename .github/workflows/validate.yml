@@ -863,6 +863,8 @@ jobs:
           HAVEN_AUTH_USER="$DUMMY_AUTH_USER"
           HAVEN_AUTH_HASH="$DUMMY_AUTH_HASH"
           check_case tls_on_auth_on "on dns auth"
+          # The private Matrix server sites (#629).
+          check_case tls_on_matrix "on dns auth matrix"
 
           # (d) AUTH_ENABLED truthy + TLS off. The variants must be exactly
           # "off" (suppress, not repair), the render must be BYTE-IDENTICAL to
@@ -1048,6 +1050,11 @@ jobs:
         # silently reintroduce the data-volume path. The smoke job proves the
         # behaviour; this stops the removal from merging in the first place.
         run: bash scripts/check-repo-static.sh webui-pin
+
+      - name: Matrix server file tests
+        if: matrix.group == 'services'
+        # Offline (#629): the refusals, config by value and the overlay.
+        run: bash scripts/check-repo-static.sh matrix-server
 
       - name: Assert no secrets are tracked
         if: matrix.group == 'services'
