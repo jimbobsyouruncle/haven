@@ -561,6 +561,228 @@ class FakeKernel:
         return False
 
 
+class ServiceKeys(unittest.TestCase):
+    """service-create, -unlock and -status (#629) against a fake kernel."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.data = os.path.join(self.tmp, 'matrix-server')
+        os.mkdir(self.data, 0o700)
+        self.store = os.path.join(self.tmp, 'service-keys')
+        self.personas = os.path.join(self.tmp, 'persona-keys')
+        self.record = os.path.join(self.store, 'matrix.key')
+        self.kernel = FakeKernel()
+        self.device = DEVICE
+        for name, value in [('SERVICE_STORE', self.store), ('STORE', self.personas),
+                            ('mount_root', lambda path: path),
+                            ('read_device_key', lambda: self.device)] + [
+                (n, getattr(self.kernel, n)) for n in
+                ('add_key', 'set_policy', 'policy_of_fd', 'key_present', 'remove_key')]:
+            patch = mock.patch.object(keys, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        # The kernel takes a descriptor or a path for set_policy; the fake wants a descriptor.
+        def set_policy(path, identifier):
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                self.kernel.set_policy(fd, identifier)
+            finally:
+                os.close(fd)
+        patch = mock.patch.object(keys, 'set_policy', set_policy)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.output = io.StringIO()
+        redirect = contextlib.redirect_stdout(self.output)
+        redirect.__enter__()
+        self.addCleanup(redirect.__exit__, None, None, None)
+
+    def call(self, command, name='matrix', path=None):
+        return command(name, path or self.data)
+
+    def refused(self, message, command, **where):
+        with self.assertRaisesRegex(keys.KeyError_, message):
+            self.call(command, **where)
+
+    def state(self):
+        self.output.seek(0)
+        self.output.truncate()
+        code = self.call(keys.service_status)
+        return self.output.getvalue().strip(), code
+
+    def stored(self):
+        with open(self.record, 'rb') as handle:
+            return handle.read()
+
+    def reboot(self):
+        self.kernel.present.clear()
+
+    def test_create_stores_a_wrapped_key_privately(self):
+        self.assertEqual(self.state(), ('absent', 0))
+        self.call(keys.service_create)
+        self.assertEqual(stat.S_IMODE(os.stat(self.store).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(self.record).st_mode), 0o600)
+        self.assertEqual(os.listdir(self.store), ['matrix.key'])
+        record = self.stored()
+        self.assertTrue(record.startswith(b'haven-service-key v1 '))
+        kek = keys.wrapping_key(DEVICE, keys.SERVICE_WRAP_INFO)
+        identifier, key = keys.service_unwrap(kek, 'matrix', record)
+        self.assertEqual(self.kernel.policies[os.stat(self.data).st_ino], identifier)
+        self.assertEqual(self.state(), ('encrypted', 0))
+        for secret in (key.hex(), identifier, record.decode().split()[-1]):
+            self.assertNotIn(secret, self.output.getvalue())
+        self.assertFalse(os.path.exists(self.personas))
+
+    def test_persona_and_service_records_cannot_be_swapped(self):
+        persona_kek = keys.wrapping_key(DEVICE)
+        service_kek = keys.wrapping_key(DEVICE, keys.SERVICE_WRAP_INFO)
+        self.assertNotEqual(persona_kek, service_kek)
+        key = os.urandom(keys.MASTER_KEY_BYTES)
+        persona = keys.wrap(persona_kek, 'matrix', IDENTIFIER, key)
+        service = keys.service_wrap(service_kek, 'matrix', IDENTIFIER, key)
+        for data in (persona, persona.replace(b'persona', b'service')):
+            with self.assertRaises(keys.KeyError_):
+                keys.service_unwrap(service_kek, 'matrix', data)
+        for data in (service, service.replace(b'service', b'persona')):
+            with self.assertRaises(keys.KeyError_):
+                keys.unwrap(persona_kek, 'matrix', data)
+        # The associated data alone separates them, even under one wrapping key.
+        with self.assertRaises(keys.KeyError_):
+            keys.service_unwrap(persona_kek, 'matrix', persona.replace(b'persona', b'service'))
+
+    def test_persona_named_matrix_is_separate(self):
+        self.assertNotIn('matrix', keys.RESERVED)
+        keys.check_name('matrix')
+        self.call(keys.service_create)
+        self.assertNotEqual(keys.key_path('matrix'), self.record)
+        self.assertIsNone(keys.read_key_file('matrix'))
+        os.mkdir(self.personas, 0o700)
+        self.assertEqual(os.listdir(self.personas), [])
+        with mock.patch.object(keys, 'check_store', lambda create=False: True):
+            self.assertEqual(keys.unlock(self.tmp), 0)   # persona boot unlock
+        self.assertEqual(self.output.getvalue(), 'service=matrix encrypted\n')
+        self.assertEqual(os.listdir(self.store), ['matrix.key'])
+
+    def test_only_the_allowlisted_service(self):
+        for name in ('alpha', '../matrix', 'matrix.key', ''):
+            for command in (keys.service_create, keys.service_unlock, keys.service_status):
+                with self.subTest(name=name), self.assertRaisesRegex(keys.KeyError_, 'Unknown service'):
+                    command(name, self.data)
+        self.assertFalse(os.path.exists(self.store))
+
+    def test_create_refuses_unsafe_directories(self):
+        link = os.path.join(self.tmp, 'link')
+        os.symlink(self.data, link)
+        self.refused('without symlinks', keys.service_create, path=link)
+        self.refused('does not exist', keys.service_create, path=self.data + '-missing')
+        os.chmod(self.data, 0o750)
+        self.refused('root:root 0700', keys.service_create)
+        os.chmod(self.data, 0o700)
+        with mock.patch.object(os, 'geteuid', lambda: os.getuid() + 1):
+            self.refused('root:root 0700', keys.service_create)
+        open(os.path.join(self.data, 'file'), 'w').close()
+        self.refused('not empty', keys.service_create)
+        self.kernel.policies[os.stat(self.data).st_ino] = IDENTIFIER
+        self.refused('already encrypted', keys.service_create)
+        self.assertFalse(os.path.exists(self.store))
+        self.assertEqual(self.kernel.present, {})
+
+    def test_create_never_replaces_a_key(self):
+        self.call(keys.service_create)
+        record = self.stored()
+        self.refused('already encrypted', keys.service_create)
+        # A replaced, empty directory gets the same key, never a new one.
+        os.rename(self.data, self.data + '-moved')
+        os.mkdir(self.data, 0o700)
+        self.kernel.policies.clear()
+        self.device = OTHER_DEVICE
+        self.refused('could not be unwrapped', keys.service_create)
+        with open(self.record, 'wb') as handle:
+            handle.write(b'junk')
+        self.device = DEVICE
+        self.refused('Invalid service key file', keys.service_create)
+        self.assertEqual(self.stored(), b'junk')
+        with self.assertRaises(FileExistsError):
+            keys.write_service_record('matrix', record)
+        self.assertEqual(self.stored(), b'junk')
+
+    def test_interrupted_create_finishes_with_the_same_key(self):
+        for step in ('policy', 'present'):
+            with self.subTest(step=step):
+                self.kernel.fail_at = step
+                self.refused('injected', keys.service_create)
+                record = self.stored()
+                self.assertEqual(self.kernel.present, {})
+                self.kernel.fail_at = None
+                if step == 'policy':
+                    self.assertEqual(self.state(), ('incomplete', 4))
+                    self.refused('not encrypted', keys.service_unlock)
+                    self.call(keys.service_create)
+                    self.assertEqual(self.state(), ('encrypted', 0))
+                else:   # The policy was set: locked until unlock adds the key.
+                    self.assertEqual(self.state(), ('locked', 3))
+                    self.call(keys.service_unlock)
+                self.assertEqual(self.stored(), record)
+                os.unlink(self.record)
+                self.kernel.policies.clear()
+                self.reboot()
+
+    def test_crash_while_publishing_the_record_is_recoverable(self):
+        self.kernel.fail_at = 'policy'
+        self.refused('injected', keys.service_create)
+        self.kernel.fail_at = None
+        record = self.stored()
+        os.link(self.record, os.path.join(self.store, '.matrix.key.new'))
+        self.call(keys.service_create)
+        self.assertEqual(os.listdir(self.store), ['matrix.key'])
+        self.assertEqual(self.stored(), record)
+
+    def test_unlock_is_idempotent_and_refusals_are_distinct(self):
+        self.refused('key is missing', keys.service_unlock)
+        self.call(keys.service_create)
+        self.reboot()
+        self.assertEqual(self.state(), ('locked', 3))
+        self.device = OTHER_DEVICE
+        self.refused('could not be unwrapped with this device key', keys.service_unlock)
+        self.assertEqual(self.kernel.present, {})
+        self.device = DEVICE
+        self.call(keys.service_unlock)
+        self.call(keys.service_unlock)
+        self.assertEqual(self.state(), ('encrypted', 0))
+        inode = os.stat(self.data).st_ino
+        self.reboot()
+        self.kernel.policies[inode] = 'f' * 32
+        self.refused('does not match', keys.service_unlock)
+        self.assertEqual(self.state(), ('mismatch', 4))
+        del self.kernel.policies[inode]
+        self.refused('not encrypted', keys.service_unlock)
+        self.assertEqual(self.state(), ('incomplete', 4))
+        open(os.path.join(self.data, 'plain'), 'w').close()
+        self.assertEqual(self.state(), ('unencrypted', 4))
+        self.assertEqual(self.kernel.present, {})
+
+    def test_status_reports_damage_without_the_device_key(self):
+        self.call(keys.service_create)
+        with mock.patch.object(keys, 'read_device_key', side_effect=AssertionError):
+            self.assertEqual(self.state(), ('encrypted', 0))
+            os.chmod(self.record, 0o640)
+            self.assertEqual(self.state(), ('unverified', 4))
+            self.refused('Unsafe service key file', keys.service_unlock)
+            os.unlink(self.record)
+            self.assertEqual(self.state(), ('missing-key', 4))
+            os.rmdir(self.data)
+            self.assertEqual(self.state(), ('absent', 0))
+
+    def test_store_default_and_commands_need_root(self):
+        with mock.patch.dict(os.environ, {'HAVEN_SERVICE_KEYS': '/tmp/x'}, clear=True):
+            self.assertEqual(keys.host_path('HAVEN_SERVICE_KEYS', '/etc/haven/service-keys'),
+                             '/etc/haven/service-keys')
+        with mock.patch.object(os, 'geteuid', lambda: 1000):
+            for command in ('service-create', 'service-unlock', 'service-status'):
+                with self.assertRaisesRegex(keys.KeyError_, 'Run as root'):
+                    keys.main([command, 'matrix', self.data])
+
+
 class BackupStaging(unittest.TestCase):
     """staging-create, -status and -destroy (#561) against a fake kernel."""
 

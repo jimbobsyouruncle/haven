@@ -144,6 +144,12 @@ before any new persona), `haven-persona-keys.service` unlocks encrypted personas
 persona that cannot unlock stays locked and stopped; check
 `systemctl status haven-persona-keys`.
 
+`persona-keys.py` also holds a separate key for the Matrix server's encrypted
+directory (#629, ADR-0015) in root-only `/etc/haven/service-keys/`; see
+`service-create`, `service-unlock` and `service-status` in its help text.
+Persona unlock never opens it, backups do not include it, and nothing calls it
+yet. Without this Pi's device key and that file the directory cannot be read.
+
 ```bash
 next="$(mktemp ./research.env.XXXXXXXX)"
 if sudo ./scripts/persona-hermes.sh internet-off < research.env > "$next"; then

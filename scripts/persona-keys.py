@@ -2,6 +2,20 @@
 """Manage per-persona fscrypt keys as root (ADR-0011).
 
 Commands:
+  service-create matrix DIR
+                       Root only (#629, ADR-0015). Encrypt the empty, root:root 0700
+                       DIR under a new key, wrapped with the device key and kept in
+                       /etc/haven/service-keys, apart from persona keys and not in
+                       backups. If interrupted after the key was stored, run it again:
+                       it finishes the still empty DIR with that key. It never
+                       replaces a key, and there is no delete command.
+  service-unlock matrix DIR
+                       Root only. Unwrap the key, check DIR's policy matches it and
+                       add it to the keyring. Safe to repeat.
+  service-status matrix DIR
+                       Root only. Print one word: encrypted or absent (exit 0), locked
+                       (3), or incomplete, unencrypted, missing-key, mismatch or
+                       unverified (4). Never reads the device key.
   create PERSONA DIR   Generate, wrap and store a new key for PERSONA, add it to
                        the filesystem keyring and set a v2 policy on the empty,
                        root-owned DIR. Undone completely if any step fails.
@@ -141,10 +155,10 @@ def read_device_key():
     return parse_device_key(result.stdout.decode('ascii', 'replace'))
 
 
-def wrapping_key(device_key):
+def wrapping_key(device_key, info=WRAP_INFO):
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=WRAP_INFO).derive(device_key)
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(device_key)
 
 
 def associated_data(persona, identifier):
@@ -971,6 +985,247 @@ def staging_destroy(path, record_path, sleep=time.sleep):
     return 0
 
 
+# --- Service keys (#629, ADR-0015) ------------------------------------------
+# One fscrypt key per named Haven service, apart from the persona keys: its own
+# store, HKDF info and associated data, so a record of one kind never unwraps as
+# the other. The persona boot unlock never reads this store. Nothing here
+# deletes or replaces a key.
+
+SERVICES = ('matrix',)
+SERVICE_STORE = host_path('HAVEN_SERVICE_KEYS', '/etc/haven/service-keys')
+SERVICE_FORMAT = 'haven-service-key v1'
+SERVICE_WRAP_INFO = b'haven service key wrap v1'
+
+
+def check_service(name):
+    if name not in SERVICES:
+        fail('Unknown service. The only service is matrix.')
+
+
+def service_data(name, identifier):
+    return f'{SERVICE_FORMAT}\0{name}\0{identifier}'.encode('ascii')
+
+
+def service_wrap(kek, name, identifier, key):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    nonce = os.urandom(NONCE_BYTES)
+    sealed = AESGCM(kek).encrypt(nonce, key, service_data(name, identifier))
+    return f'{SERVICE_FORMAT} {identifier} {nonce.hex()} {sealed.hex()}\n'.encode('ascii')
+
+
+def parse_service_record(data):
+    match = re.fullmatch(re.escape(SERVICE_FORMAT.encode('ascii'))
+                         + rb' ([0-9a-f]{32}) ([0-9a-f]{24}) ([0-9a-f]{160})\n', data)
+    if not match:
+        fail('Invalid service key file.')
+    identifier, nonce, sealed = (group.decode('ascii') for group in match.groups())
+    return identifier, bytes.fromhex(nonce), bytes.fromhex(sealed)
+
+
+def service_unwrap(kek, name, data):
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    identifier, nonce, sealed = parse_service_record(data)
+    try:
+        key = AESGCM(kek).decrypt(nonce, sealed, service_data(name, identifier))
+    except InvalidTag:
+        fail('The service key could not be unwrapped with this device key.')
+    if len(key) != MASTER_KEY_BYTES:
+        fail('Invalid service key file.')
+    return identifier, key
+
+
+def private_to_caller(info, mode):
+    """Owned by the caller, which outside the unit tests is root, with exactly mode."""
+    return (info.st_uid == os.geteuid() and info.st_gid == os.getegid()
+            and stat.S_IMODE(info.st_mode) == mode)
+
+
+def service_store(create=False):
+    """Return True when the store exists. It must be root:root 0700."""
+    try:
+        info = os.lstat(SERVICE_STORE)
+    except FileNotFoundError:
+        if not create:
+            return False
+        parent = os.path.dirname(SERVICE_STORE)
+        pinfo = os.lstat(parent)
+        if not stat.S_ISDIR(pinfo.st_mode) or pinfo.st_uid != os.geteuid() or pinfo.st_mode & 0o022:
+            fail('The service key store parent must be controlled by root.')
+        os.mkdir(SERVICE_STORE, 0o700)
+        sync_directory(parent)
+        info = os.lstat(SERVICE_STORE)
+    if not stat.S_ISDIR(info.st_mode) or not private_to_caller(info, 0o700):
+        fail('The service key store must be a root:root 0700 directory.')
+    return True
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def read_service_record(name):
+    """Return the stored record, or None. Refuse anything but a 0600 root file."""
+    if not service_store():
+        return None
+    try:
+        fd = os.open(os.path.join(SERVICE_STORE, f'{name}.key'),
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        fail('Unsafe service key file.')
+    with os.fdopen(fd, 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or not private_to_caller(info, 0o600) or info.st_nlink != 1:
+            fail('Unsafe service key file.')
+        return handle.read(4096)
+
+
+def write_service_record(name, record):
+    """Publish the record durably. os.link never replaces an existing key."""
+    service_store(create=True)
+    final = os.path.join(SERVICE_STORE, f'{name}.key')
+    stage = os.path.join(SERVICE_STORE, f'.{name}.key.new')
+    if os.path.lexists(stage):
+        os.unlink(stage)
+    fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, record)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.link(stage, final)
+    os.unlink(stage)
+    sync_directory(SERVICE_STORE)
+
+
+def drop_published_stage(name):
+    """A crash between publishing a record and unstaging it leaves two links."""
+    if not service_store():
+        return
+    stage = os.path.join(SERVICE_STORE, f'.{name}.key.new')
+    final = os.path.join(SERVICE_STORE, f'{name}.key')
+    if (os.path.lexists(stage) and os.path.lexists(final)
+            and os.path.samestat(os.lstat(stage), os.lstat(final))):
+        os.unlink(stage)
+        sync_directory(SERVICE_STORE)
+
+
+def require_service_directory(path):
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        fail('The service directory does not exist.')
+    if os.path.realpath(path) != path:
+        fail('The service directory must be an absolute path without symlinks.')
+    if not stat.S_ISDIR(info.st_mode) or not private_to_caller(info, 0o700):
+        fail('The service directory must be a root:root 0700 directory.')
+
+
+def service_policy(path):
+    try:
+        return get_policy(path)
+    except KeyError_:
+        fail('The service directory policy is unexpected or could not be read.')
+
+
+def service_create(name, path):
+    """Encrypt an empty directory under a new key.
+
+    The key is stored durably before the policy is set. A run interrupted in
+    between leaves a stored key and an empty, unencrypted directory; running
+    again encrypts that directory with the same key.
+    """
+    check_service(name)
+    require_service_directory(path)
+    if service_policy(path) is not None:
+        fail('The service directory is already encrypted.')
+    if os.listdir(path):
+        fail('The service directory is not empty.')
+    drop_published_stage(name)
+    record = read_service_record(name)
+    kek = wrapping_key(read_device_key(), SERVICE_WRAP_INFO)
+    mount = mount_root(path)
+    if record is None:
+        identifier, key = None, os.urandom(MASTER_KEY_BYTES)
+    else:
+        identifier, key = service_unwrap(kek, name, record)
+    added = add_key(mount, key)
+    try:
+        if record is None:
+            write_service_record(name, service_wrap(kek, name, added, key))
+        elif added != identifier:
+            fail('The kernel reported a different key identifier.')
+        del key
+        set_policy(path, added)
+        if service_policy(path) != added or not key_present(added, mount):
+            fail('The encryption policy could not be verified.')
+    except BaseException:
+        # The stored key stays: a rerun needs it, and nothing else may make one.
+        try:
+            remove_key(added, mount)
+        except KeyError_:
+            pass
+        raise
+    print(f'service={name} encrypted')
+
+
+def service_unlock(name, path):
+    check_service(name)
+    require_service_directory(path)
+    record = read_service_record(name)
+    if record is None:
+        fail('The service key is missing.')
+    identifier = parse_service_record(record)[0]
+    policy = service_policy(path)
+    if policy is None:
+        fail('The service directory is not encrypted.')
+    if policy != identifier:
+        fail('The service key does not match the service directory.')
+    identifier, key = service_unwrap(wrapping_key(read_device_key(), SERVICE_WRAP_INFO), name, record)
+    mount = mount_root(path)
+    if add_key(mount, key) != identifier:
+        fail('The kernel reported a different key identifier.')
+    del key
+    if not key_present(identifier, mount):
+        fail('The service key is not present after unlock.')
+    print(f'service={name} unlocked')
+
+
+def service_state(name, path):
+    """One word for the doctor checks. Never reads the device key."""
+    try:
+        record = read_service_record(name)
+        if not os.path.lexists(path):
+            return 'absent' if record is None else 'mismatch'
+        require_service_directory(path)
+        policy = service_policy(path)
+        if policy is None:
+            if os.listdir(path):
+                return 'unencrypted'
+            return 'absent' if record is None else 'incomplete'
+        if record is None:
+            return 'missing-key'
+        if parse_service_record(record)[0] != policy:
+            return 'mismatch'
+        return 'encrypted' if key_present(policy, mount_root(path)) else 'locked'
+    except (KeyError_, OSError):
+        return 'unverified'
+
+
+def service_status(name, path):
+    """Exit 0 for encrypted or absent, 3 for locked, 4 for anything to repair."""
+    check_service(name)
+    state = service_state(name, path)
+    print(state)
+    return {'encrypted': 0, 'absent': 0, 'locked': 3}.get(state, 4)
+
+
 # Read-only commands. Backup capture runs as the unprivileged haven-backup
 # account (#509); every command that writes or changes a key stays root-only.
 UNPRIVILEGED = {'status', 'staging-status'}
@@ -985,10 +1240,12 @@ def main(argv):
                 'restore': (restore, 2), 'erase': (erase, 2),
                 'erase-archive': (erase_archive, 2),
                 'staging-create': (staging_create, 2), 'staging-status': (staging_status, 2),
-                'staging-destroy': (staging_destroy, 2)}
+                'staging-destroy': (staging_destroy, 2), 'service-create': (service_create, 2),
+                'service-unlock': (service_unlock, 2), 'service-status': (service_status, 2)}
     if len(argv) < 1 or argv[0] not in commands or len(argv) - 1 != commands[argv[0]][1]:
         fail('Usage: persona-keys.py {create|status|discard|erase} PERSONA DIR | '
-             'erase-archive NAME DIR | staging-create|staging-status|staging-destroy DIR RECORD | archive|restore PERSONA NAME | unlock DATA_DIR | device')
+             'erase-archive NAME DIR | staging-create|staging-status|staging-destroy DIR RECORD | archive|restore PERSONA NAME | unlock DATA_DIR | device | '
+             'service-create|service-unlock|service-status matrix DIR')
     function, _ = commands[argv[0]]
     return function(*argv[1:]) or 0
 
