@@ -67,7 +67,7 @@ JOB_ID = re.compile(r"[0-9a-f]{32}")
 CSRF_COOKIE = "__Host-haven_admin_csrf"
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 MAX_BODY = 4096
-MATRIX_ON_DELETE = ("<p><strong>Matrix accounts, if any:</strong> they, their chats and uploads are removed from the "
+MATRIX_ON_DELETE = ("<p><strong>Matrix accounts of all its profiles, if any:</strong> they, their chats and uploads are removed from the "
                     "Matrix server. Your phone and other devices may keep copies. A file the persona never saw stays "
                     "on the server, encrypted, until it expires (90 days unopened). If the server cannot be reached, "
                     "the delete still happens here and Haven keeps retrying the server part.</p>")
@@ -2172,7 +2172,9 @@ def render_matrix(domain, view, phone, error=None, nav=()):
     parts = [banner_html(error)]
     if state != "ok":
         parts.append(f'<p class="banner" role="alert">{e(MATRIX_OFF[state])}</p>')
-    parts.append('<section aria-labelledby="m-personas"><h2 id="m-personas">Personas</h2>')
+    parts.append('<section aria-labelledby="m-agents"><h2 id="m-agents">Agents</h2>'
+                 '<p>Each line is one Hermes profile. Connect the ones you want to chat with: each gets its own account '
+                 'and chat, up to four per persona.</p>')
     personas, truncated = view if view is not None else ([], False)
     rows = []
     for item in personas:
@@ -2182,14 +2184,14 @@ def render_matrix(domain, view, phone, error=None, nav=()):
             continue
         rows += [matrix_row(item["persona"], row) for row in item["profiles"]]
         if item["truncated"] or not item["profiles"]:
-            note = "Not every profile is listed." if item["truncated"] else "No profile yet. Start Hermes once."
+            note = "Not every profile is listed." if item["truncated"] else "No agent yet. Start Hermes once."
             rows.append(f'<tr><th scope="row">{e(item["persona"])}</th><td colspan="6" data-label="Profiles">{e(note)}</td></tr>')
     if rows:
         heads = "".join(f'<th scope="col">{h}</th>' for h in
                         ("Persona", "Profile", "Account", "State", "Chat", "Paired", "Actions"))
         parts.append(f'<table class="personas matrix"><thead><tr>{heads}</tr></thead><tbody>{"".join(rows)}</tbody></table>')
     elif view is not None:
-        parts.append('<p class="empty">No persona has Hermes.</p>')
+        parts.append('<p class="empty">No agent yet. No persona has Hermes.</p>')
     if truncated:
         parts.append('<p class="hint">Not every persona is listed.</p>')
     parts.append('<p class="hint">"Chat" and "Paired" are what the persona itself reports.</p>'
@@ -2238,7 +2240,7 @@ def render_matrix_form(domain, action, persona, row, others, csrf, nav=(), error
         f'{banner_html(error)}<h2 class="wrap">{e(title)}</h2><div class="callout warn">{text}</div>'
         f'<form method="post" action="/matrix-{e(action)}" class="card">{fields}{restart_box(persona)}'
         f'<p><button type="submit"{extra}>{button}</button> <a href="/matrix">Cancel</a></p></form>'
-        + (f'<p>Other profiles:{links}</p>' if links else "")),
+        + (f'<p>Or choose another profile:{links}</p>' if links else "")),
         heading="Matrix", active="matrix", personas=nav)
 
 

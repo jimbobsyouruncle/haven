@@ -3931,6 +3931,9 @@ class ConsoleTests(unittest.TestCase):
         status, headers, body = self.get("/matrix")
         self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
         self.assertIn('href="/matrix" aria-current="page"', body)
+        self.assertIn('<h2 id="m-agents">Agents</h2>', body)
+        lines = re.findall(r'<th scope="row">assistant</th><td data-label="Profile" class="wrap">([a-z]+)</td>', body)
+        self.assertEqual(lines, [row["profile"] for row in self.ROWS])      # one line per profile, connected or not
         actions = re.findall(r'href="/matrix/([a-z]+)\?persona=assistant&amp;profile=([a-z]+)"', body)
         self.assertEqual(actions, [("code", "default"), ("disconnect", "default"), ("remove", "default"),
                                    ("connect", "work"), ("connect", "half"), ("remove", "half"), ("connect", "off"),

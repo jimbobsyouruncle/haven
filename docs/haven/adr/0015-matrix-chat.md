@@ -131,7 +131,7 @@ The console gets a **Matrix** section with four parts. The operations are in
 | **Server** | See whether it runs, its version, its storage use, and the fixed settings; restart it |
 | **Accounts** | List, add, rename, reset the password, see and sign out devices, disable and enable, remove for good, and mark which account is the owner's |
 | **Groups** | List every room; create a group; add and remove members of groups made here; delete a group and its messages |
-| **Personas** | Every persona's Hermes profiles, with add, disconnect and remove for each one's account, and unfinished cleanups ([#632](https://github.com/jimbobsyouruncle/haven/issues/632)) |
+| **Agents** | One line for each Hermes profile of every persona, with add, disconnect and remove for each one's account, and unfinished cleanups ([#632](https://github.com/jimbobsyouruncle/haven/issues/632)) |
 
 - **One root tool** does the work. It talks to Synapse's admin API from inside the container, so `/_synapse` stays closed in Caddy
   and no network path is added. The admin token arrives on standard input. The console and the agent never hold it.

@@ -286,7 +286,7 @@ style attribute is used.
   secret-shaped values, the console masks them again, and every string is
   HTML-escaped. Doctor output never reaches the audit log. The run uses
   `--no-cloud`, so it skips the R2 checks.
-- **Matrix (#632, ADR-0015).** `GET /matrix` lists every Hermes profile of every persona with its account, state, chat and
+- **Matrix (#632, ADR-0015).** `GET /matrix` lists, under **Agents**, one line for every Hermes profile of every persona with its account, state, chat and
   whether it is paired, then **Add a phone**: a QR code and link for Element X with the server name and the owner's user ID,
   and no password (`qr_code.py` draws it with the standard library only). A persona page with Hermes has **Connect to Matrix**. Connect, disconnect and remove each need a ticked box,
   because the persona's Hermes restarts; remove also needs the account name typed. Each is a job; a removal the server has not
