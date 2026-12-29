@@ -497,3 +497,59 @@ Metadata is not hidden (see above). **Plaintext from backups made before this
 change may survive in flash** (wear levelling) in the old unencrypted staging
 location, and only the key protects data written after it. R2 snapshots are
 unchanged and keep a deleted persona until backup removal or retention expiry.
+
+## Amendment 2026-12-29 — encrypted validation scratch (#667)
+
+Owner request of 2026-12-29: "make all backup checks or test recoveries write
+only to an encrypted location that can be crypto erased after the test
+completes", extended the same day to the restic caches and to every other backup
+validation routine. The text above is kept as written. *Status: decided on the
+owner's request; implemented by #667 and not deployed or verified until the
+owner's check on Jarvis.*
+
+**Problem.** The weekly restore test wrote the restored databases, uploads and
+`env/stack.env` (API keys) as plaintext to `.restore-test-*` and removed them
+with a plain delete. The integrity check left a restic cache folder behind when
+it was interrupted. Both wrote to the persistent restic cache, whose files are
+encrypted with the repository password and so cannot be crypto-erased alone.
+
+**Decision.**
+
+- **One scratch directory**, `/var/lib/haven-backup/.validation`, under the same
+  rules as staging: a new random key for every run, held only in kernel memory,
+  its public identifier in its own root-owned record in
+  `/run/haven-backup-control`. The key tool accepts only the two known directory
+  names. Each record names its kind, so destroying one can never remove the
+  other's key.
+- **Everything a validation run writes goes inside it:** restored files, the
+  restic cache, `TMPDIR` and `SQLITE_TMPDIR`. The only other writes are the
+  result file, the lock and the log. The capture's `quick_check` puts SQLite's
+  temporary files inside staging.
+- **Root prepares and destroys; the routines stay unprivileged.** The restore
+  test and integrity check units run the fixed helper before and after the
+  routine, which keeps running as `haven-backup` with no capability. A run by
+  hand (`restore.sh --test`, `backup.sh --check`) needs root, and the scratch
+  directory then belongs to root alone. One validation run uses it at a time.
+- **Fail closed.** Without an encrypted scratch directory with its recorded key
+  present, a restore test writes nothing and fails
+  (`reason=scratch_not_encrypted`). The integrity check still runs, with
+  `--no-cache` and no scratch files, because skipping it would hide a damaged
+  backup. There is no plaintext or persistent-cache fallback on any host or in
+  user mode.
+- **"Erased" means the key was confirmed absent.** A failed or unknown clean-up
+  is never reported as erased. `--keep` leaves the encrypted copy until
+  `--clean-scratch`, the next validation run or a reboot.
+- **Persistent caches** are used only by backup, upload and backup-removal runs.
+  The check and restore test units no longer get one.
+
+**Privilege.** No new unit, capability, mount, network path or credential. The
+two validation units gain a root `ExecStartPre=+` and `ExecStopPost=+` step
+running one fixed script with a fixed argument, as the capture unit already does
+for staging.
+
+**Still true.** While the key is present, root and `haven-backup` read the
+restored plaintext. A host whose `/var/lib/haven-backup` is not on ext4 with
+`encrypt` can check its repository but cannot run a test restore. A real
+recovery (`restore.sh` without `--test`) is unchanged and needs no encryption.
+**Plaintext from earlier test restores may survive in flash**; this change stops
+new copies and cannot erase old ones.
