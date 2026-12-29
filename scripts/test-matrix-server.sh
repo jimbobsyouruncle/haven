@@ -251,6 +251,29 @@ doctor; check "doctor: a leftover secret fails" said 'registration secret was le
 check "  and is not printed" not grep -q LEFT "$W/out"
 echo '{}' > "$D/config/registration.yaml"
 check "doctor changed nothing" diff -r "$W/data" "$W/snapshot"
+mkdir "$W/state/cleanup"; : > "$W/state/cleanup/helper.json"; : > "$W/state/cleanup/writer.json"
+doctor; check "doctor: unfinished cleanups are named" said 'Matrix account cleanup unfinished: helper writer'
+rm "$W/state/enabled"; doctor; check "doctor: and while off" said 'Matrix account cleanup unfinished'
+: > "$W/state/enabled"; rm -r "$W/state/cleanup"
+
+# --- the cleanup retry timer (#631): install.sh's function against fakes -------
+mkdir -p "$W/units"
+timer() {
+  ( eval "$(sed -n '/^install_matrix_cleanup_timer() {/,/^}/p' "$REPO/install.sh")"
+    # shellcheck disable=SC2034
+    APP_DIR="$REPO" HAVEN_SYSTEMD_UNIT_DIR="$W/units"
+    id() { echo 0; }
+    install() { /usr/bin/install "$@"; }      # a stub of that name is on PATH here
+    systemctl() { echo "$*" >> "$W/units/calls"; }
+    event() { :; }
+    install_matrix_cleanup_timer ) > "$W/out" 2>&1
+}
+rm "$W/state/enabled"; timer
+check "cleanup timer: nothing while Matrix was never on" test -z "$(ls -A "$W/units")"
+: > "$W/state/enabled"; timer
+check "cleanup timer: both units installed" cmp -s "$W/units/haven-matrix-cleanup.service" "$REPO/deploy/haven-matrix-cleanup.service"
+check "cleanup timer: enabled and started" grep -qx 'start haven-matrix-cleanup.timer' "$W/units/calls"
+check "cleanup timer: install.sh calls it" grep -qx 'install_matrix_cleanup_timer || true' "$REPO/install.sh"
 
 # --- renders ------------------------------------------------------------------
 render() {  # VARIANTS

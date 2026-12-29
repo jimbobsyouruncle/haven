@@ -204,6 +204,12 @@ it can only delete the group.
 If `enable` or a command that changes something is interrupted, run it again.
 `status` shows the state. After a reboot, `haven-matrix.service` unlocks and starts it.
 
+**Unfinished cleanups:** when a persona account is removed while the server
+cannot be reached, what it left there stays on a root-only list and is retried
+every 15 minutes. `doctor.sh` names those accounts, and
+`sudo ./scripts/matrix-cleanup.py list` shows why (`run` tries at once).
+An account is off the list only after the server confirmed everything is gone.
+
 **Not backed up:** messages, files, accounts and the server's keys. If the Pi
 or its disk is lost, the chat history is gone and you set Matrix up again. A
 file nobody opens for 90 days is deleted from the server.

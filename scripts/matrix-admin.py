@@ -128,6 +128,22 @@ def root_file(path, limit=64 * 1024):
         return handle.read(limit).decode('utf-8')
 
 
+def save(path, text):
+    """Replace a root-only file (0600) whole, so an interruption leaves the old one or the new one."""
+    folder = os.path.dirname(path)
+    fd, new = tempfile.mkstemp(dir=folder, prefix='.new.')
+    with os.fdopen(fd, 'w') as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(new, path)
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def profile_accounts():
     """The accounts that belong to a persona's Hermes profile (#631 writes this file).
 
@@ -425,12 +441,7 @@ class Accounts:
         if self.target(name).get('locked'):
             raise Refused('disabled_account')
         self.owner()      # a damaged record is not silently replaced
-        fd, new = tempfile.mkstemp(dir=STATE, prefix='.owner.')      # 0600
-        with os.fdopen(fd, 'w') as handle:
-            handle.write(name + '\n')
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(new, os.path.join(STATE, 'owner'))
+        save(os.path.join(STATE, 'owner'), name + '\n')
         return {'name': name}
 
 
@@ -659,11 +670,16 @@ class Groups(Accounts):
                 raise Refused('unknown_group')
             if confirm != (info['name'] or room):
                 raise Refused('not_confirmed')
+        self.purge(room, delete_id)
+        return {'group': room, 'state': 'deleted'}
+
+    def purge(self, room, delete_id=None, block=False):
+        """Purge a room, or follow the purge already running, until the server holds nothing of it."""
         # Synapse's purge sometimes fails on its own database (seen with SQLite). A new one then works.
         for _ in range(PURGE_TRIES):
             if delete_id is None:
                 delete_id = self.ask('DELETE', '/_synapse/admin/v2/rooms/' + segment(room),
-                                     {'purge': True, 'block': False})['delete_id']
+                                     {'purge': True, 'block': block})['delete_id']
             for _ in range(60):
                 state = self.ask('GET', '/_synapse/admin/v2/rooms/delete_status/' + segment(delete_id)).get('status')
                 if state in ('complete', 'failed'):
@@ -672,7 +688,7 @@ class Groups(Accounts):
             else:
                 raise Refused('delete_unfinished')      # the server goes on; the same command picks it up
             if state == 'complete' and self.room(room) is None:
-                return {'group': room, 'state': 'deleted'}
+                return
             delete_id = None
         raise Refused('delete_failed')
 

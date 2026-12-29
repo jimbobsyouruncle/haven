@@ -1784,6 +1784,34 @@ install_secrets_timer() {
   return 0
 }
 
+# Retries unfinished Matrix account cleanups (ADR-0015, #631). Installed only
+# once Matrix has been enabled, like its boot unit; the unit itself does nothing
+# while nothing is pending. Fail-safe like the units above.
+install_matrix_cleanup_timer() {
+  local unit unit_dir="${HAVEN_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
+  matrix_enabled || return 0
+  if [[ "$(id -u)" != "0" ]] || ! command -v systemctl >/dev/null 2>&1; then
+    warn "The Matrix cleanup timer needs root and systemctl. Re-run ./install.sh as root."
+    return 0
+  fi
+  for unit in haven-matrix-cleanup.service haven-matrix-cleanup.timer; do
+    if ! install -m 0644 "${APP_DIR}/deploy/${unit}" "${unit_dir}/${unit}.tmp" ||
+       ! mv -f "${unit_dir}/${unit}.tmp" "${unit_dir}/${unit}"; then
+      rm -f "${unit_dir}/${unit}.tmp"
+      warn "Could not install ${unit}; unfinished Matrix cleanups are not retried."
+      event "matrix_cleanup_timer_failed" "reason=copy_failed"
+      return 0
+    fi
+  done
+  if ! systemctl daemon-reload ||
+     ! systemctl enable haven-matrix-cleanup.timer >/dev/null 2>&1 ||
+     ! systemctl start haven-matrix-cleanup.timer >/dev/null 2>&1; then
+    warn "Could not enable haven-matrix-cleanup.timer; unfinished Matrix cleanups are not retried."
+    event "matrix_cleanup_timer_failed" "reason=enable"
+  fi
+  return 0
+}
+
 # Stop and disable the retired conversation prune timer (ADR-0012) where an
 # earlier deploy installed it, so it can no longer move or delete retained
 # OpenHands conversations. The unit files stay on disk. Like the scheduler
@@ -2020,6 +2048,7 @@ install_deploy_unit || true
 install_deploy_polkit_rule || true
 install_prune_scheduler || true
 install_secrets_timer || true
+install_matrix_cleanup_timer || true
 retire_conversation_prune || true
 install_admin_agent || true
 install_docker_proxy || true
