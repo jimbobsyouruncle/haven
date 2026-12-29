@@ -4,7 +4,7 @@
   list PERSONA
   add PERSONA PROFILE NAME [--restart]           connect, or connect again after disconnect
   code PERSONA PROFILE [--json-code]             show the one-time code, once
-  disconnect PERSONA PROFILE [--restart]         sign out and lock; the chat stays
+  disconnect PERSONA PROFILE [--restart]         sign out and lock; the chat and recovery key stay
   remove PERSONA PROFILE --confirm NAME [--restart]     delete the account and its chat
 
 PROFILE is "default" or a profile made in Hermes; NAME is the Matrix account to make.
@@ -78,6 +78,21 @@ def put(path, data, mode):
         handle.flush()
         os.fsync(fd)
     os.replace(path + ".haven-new", path)
+def private(path):      # what the guard accepts as a key; anything else would stop the connection
+    info = os.lstat(path)
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not info.st_mode & 0o077
+            and 0 < info.st_size <= 4096)
+def empty(store, keep):      # the recovery key can stay: the account's next device is signed with it
+    for name in os.listdir(store) if os.path.lexists(store) else ():
+        path = os.path.join(store, name)
+        if name == "recovery-key" and keep and private(path):
+            continue
+        if stat.S_ISDIR(os.lstat(path).st_mode):
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+    if os.path.lexists(store) and not os.listdir(store):
+        os.rmdir(store)
 try:
     if not (real(home) and os.path.isdir(home)):
         say("missing")
@@ -99,9 +114,9 @@ try:
     if action == "write":
         if os.path.lexists(home + "/matrix/store"):      # the adapter would use it instead
             say("old_store")
-        if os.path.lexists(store):
-            shutil.rmtree(store)      # a new device needs a new key store
-        os.makedirs(store, 0o700)
+        empty(store, ask["keep"])      # a new device needs a new key store
+        os.makedirs(store, 0o700, exist_ok=True)
+        os.chmod(store, 0o700)
         put(store + "/access-token", ask["token"].encode() + b"\n", 0o600)
         put(store + "/profile", profile.encode() + b"\n", 0o600)
         if new and not new.endswith((b"\n", b"\r")):
@@ -110,8 +125,7 @@ try:
     if new != old:
         put(env, new, mode)
     if action != "write":
-        if os.path.lexists(store):
-            shutil.rmtree(store)
+        empty(store, action == "clear")
         # A new connection needs a new code. The file list stays while the room does.
         for name in ("pin.json", "pairing.json", "synced") + (("files.txt",) if action == "purge" else ()):
             try:
@@ -360,6 +374,8 @@ class Connect:
                 self.record(account, persona=name, profile=profile, state='adding')
                 admin.profiles = MA.profile_accounts()
                 token, device = self.sign_in(admin, account, found)
+                # Another account's recovery key would stop a new one from making its own.
+                same = found is not None and not found.get('deactivated')
                 room = self.room(admin, account, owner)
             restarting(lambda: hermes.launch('reconcile'))
             for _ in range(30):      # a named profile is served without another restart once the gateway is up
@@ -367,7 +383,7 @@ class Connect:
                     break
                 self.server.sleep(4)
             user = self.server.user_id(account)
-            self.write(persona, profile, token, {
+            self.write(persona, profile, token, same, {
                 'MATRIX_HOMESERVER': HOMESERVER, 'MATRIX_USER_ID': user, 'MATRIX_DEVICE_ID': device,
                 'MATRIX_ALLOWED_USERS': self.server.user_id(owner), 'MATRIX_ALLOWED_ROOMS': room,
                 'MATRIX_E2EE_MODE': 'required', 'MATRIX_HOME_ROOM': room,
@@ -378,8 +394,8 @@ class Connect:
                 self.record(account, state='connected')
         return {'name': account, 'user_id': user, 'chat': chat}
 
-    def write(self, persona, profile, token, env):
-        word = self.host.files(persona, profile, 'write', token=token, env=env)
+    def write(self, persona, profile, token, keep, env):
+        word = self.host.files(persona, profile, 'write', token=token, keep=keep, env=env)
         if word != 'ok':
             raise Refused({'missing': 'unknown_profile', 'old_store': 'old_store'}.get(word, 'unsafe_files'))
 

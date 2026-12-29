@@ -1583,7 +1583,7 @@
   - def healthy()
   - def listing(name)
   - def add(name, profile, account, restart)
-  - def write(persona, profile, token, env)
+  - def write(persona, profile, token, keep, env)
   - def sign_in(admin, account, found)
   - def unrecorded_room(admin, account)
   - def room(admin, account, owner)
