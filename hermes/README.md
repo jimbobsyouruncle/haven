@@ -56,6 +56,11 @@ copy of the adapter. Without the layer the adapter is untouched. With it:
 
 - Nothing is sent unless the server says, right then, that the approved room is encrypted. Messages and files
   are always encrypted. Plain-text delivery, reactions and room creation are off.
+- Each Hermes profile reads its own credentials from `platforms/matrix/store/` under its home (#631):
+  `access-token`, `profile` (that profile's name) and `recovery-key` (written at first start). Each must be a
+  file of its own with mode `0600`, reached through no link. A token, recovery key or password from the
+  environment or configuration is never used, so a profile without these files has no Matrix. A renamed profile
+  stops. A change to the files takes effect at the next connect.
 - It needs `MATRIX_E2EE_MODE=required`, exactly one `MATRIX_ALLOWED_USERS` (the owner) and exactly one
   `MATRIX_ALLOWED_ROOMS`. Other rooms and invites are ignored.
 - It answers only events it decrypted itself, from an owner device signed by the pinned identity. Keys go to

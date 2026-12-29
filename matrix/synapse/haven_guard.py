@@ -5,6 +5,14 @@ membership reasons and recognisably unencrypted uploads. Anything unexpected,
 including an error in this module, refuses. It is a safety net against
 mistakes: encryption itself is done by the clients.
 
+A persona account (user type "bot") creates no room, invites nobody, changes no
+room state and joins only on an invitation from @haven-admin. Whatever makes a
+persona's account must set the type in the same call that creates it: the admin
+API, PUT /_synapse/admin/v2/users/<id> with {"user_type": "bot", "admin": false}.
+No person or service account may have that type, and nothing may clear it: it is
+the only thing that marks a persona. Only a server admin can set or change it.
+To-device messages between two persona accounts cannot be stopped here.
+
 Still accepted as plain text: room names and topics, display names and other
 profile fields, account data and to-device messages.
 """
@@ -15,6 +23,7 @@ from synapse.api.errors import Codes, SynapseError
 from synapse.module_api import NOT_SPAM
 
 MEGOLM = "m.megolm.v1.aes-sha2"
+PERSONA_TYPE = "bot"  # Synapse's user_type; see the module docstring
 # State events a room needs. No m.room.avatar: pictures are refused.
 ROOM_STATE = {"m.room.power_levels", "m.room.join_rules", "m.room.history_visibility", "m.room.guest_access",
               "m.room.name", "m.room.topic", "m.room.canonical_alias", "m.room.pinned_events", "m.room.server_acl"}
@@ -92,6 +101,28 @@ def event_ok(event):
     return event.type in ROOM_STATE | SERVER_STATE
 
 
+async def sender_is_persona(api, user_id):
+    """Raises if the server cannot say, so that the caller refuses."""
+    info = await api.get_userinfo_by_id(user_id)
+    if info is None:
+        raise LookupError("unknown sender")
+    return info.user_type == PERSONA_TYPE
+
+
+def persona_may_send(event, state_events, inviter):
+    """A persona's only state events: leave, and join after the invitation of `inviter`."""
+    if event.type != "m.room.member" or event.state_key != event.sender:
+        return False
+    membership = event.content.get("membership")
+    if membership == "leave":
+        return True
+    before = state_events.get(("m.room.member", event.sender))
+    if membership != "join" or before is None:
+        return False
+    was = before.content.get("membership")
+    return was == "join" or (was == "invite" and before.sender == inviter)
+
+
 def room_request_ok(config):
     """createRoom is checked before anything exists, so a refusal leaves no half room."""
     encrypted = False
@@ -108,19 +139,26 @@ def room_request_ok(config):
 
 class HavenGuard:
     def __init__(self, config, api):
+        self.api = api
         api.register_third_party_rules_callbacks(
             check_event_allowed=self.check_event_allowed, on_create_room=self.on_create_room)
         api.register_spam_checker_callbacks(check_media_file_for_spam=self.check_media)
 
     async def check_event_allowed(self, event, state_events):
         try:
-            return event_ok(event) is True, None
+            allowed = event_ok(event) is True
+            # Only state events are restricted for personas, so a message costs no lookup.
+            if allowed and event.is_state() and await sender_is_persona(self.api, event.sender):
+                allowed = persona_may_send(event, state_events, f"@haven-admin:{self.api.server_name}")
+            return allowed, None
         except Exception:  # fail closed, and keep the content out of the log
             return False, None
 
     async def on_create_room(self, requester, config, is_requester_admin):
         try:
-            allowed = room_request_ok(config)
+            # Asked here too, so that a persona's request leaves nothing behind.
+            allowed = (not await sender_is_persona(self.api, requester.user.to_string())
+                       and room_request_ok(config))
         except Exception:
             allowed = False
         if not allowed:

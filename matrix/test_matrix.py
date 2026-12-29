@@ -39,10 +39,41 @@ def frozen(value):
     return value
 
 
-def allowed(kind, content, state_key=None):
-    event = types.SimpleNamespace(type=kind, content=frozen(content), state_key=state_key,
+PERSONA, ADMIN = "@p:b.test", "@haven-admin:b.test"
+
+
+class Api:
+    """The two things the module asks Synapse: the server's name and an account's type."""
+
+    server_name = "b.test"
+
+    def __init__(self, types_by_user=None, broken=False):
+        self.types, self.broken, self.asked = types_by_user or {PERSONA: "bot"}, broken, []
+
+    def register_third_party_rules_callbacks(self, **callbacks):
+        pass
+
+    def register_spam_checker_callbacks(self, **callbacks):
+        pass
+
+    async def get_userinfo_by_id(self, user):
+        self.asked.append(user)
+        if self.broken:
+            raise OSError("database gone")
+        return None if user.startswith("@unknown") else types.SimpleNamespace(user_type=self.types.get(user))
+
+
+def allowed(kind, content, state_key=None, sender="@a:b.test", state=None, api=None):
+    event = types.SimpleNamespace(type=kind, content=frozen(content), state_key=state_key, sender=sender,
                                   is_state=lambda: state_key is not None)
-    return asyncio.run(haven_guard.HavenGuard.check_event_allowed(None, event, {}))[0]
+    guard = haven_guard.HavenGuard(None, api or Api())
+    return asyncio.run(guard.check_event_allowed(event, state or {}))[0]
+
+
+def member(membership, target=PERSONA, sender=PERSONA, before=None, inviter=ADMIN, **extra):
+    state = {} if before is None else {("m.room.member", target): types.SimpleNamespace(
+        content=frozen({"membership": before}), sender=inviter)}
+    return allowed("m.room.member", {"membership": membership}, target, sender, state, **extra)
 
 
 def relation(value):
@@ -97,13 +128,55 @@ class Events(unittest.TestCase):
 
     def test_errors_refuse(self):
         broken = types.SimpleNamespace(type="m.room.encrypted")
-        self.assertEqual(asyncio.run(haven_guard.HavenGuard.check_event_allowed(None, broken, {})), (False, None))
+        guard = haven_guard.HavenGuard(None, Api())
+        self.assertEqual(asyncio.run(guard.check_event_allowed(broken, {})), (False, None))
+
+
+class Personas(unittest.TestCase):
+    def test_joins_only_on_the_admins_invitation(self):
+        self.assertTrue(member("join", before="invite"))
+        self.assertTrue(member("join", before="join", inviter=PERSONA))  # a display name change
+        self.assertTrue(member("leave", before="join"))
+        self.assertTrue(member("leave", before="invite"))
+        for before, inviter in (("invite", "@a:b.test"), ("invite", "@p2:b.test"), ("invite", "@haven-admin:evil"),
+                                ("leave", ADMIN), ("knock", ADMIN), ("ban", ADMIN), (None, ADMIN)):
+            self.assertFalse(member("join", before=before, inviter=inviter), (before, inviter))
+
+    def test_invites_knocks_and_acting_on_others(self):
+        for membership in ("invite", "leave", "ban"):
+            self.assertFalse(member(membership, target="@a:b.test", before="join"), membership)
+        self.assertFalse(member("knock"))
+        self.assertFalse(member("invite", before="leave"))
+
+    def test_no_rooms_and_no_room_state(self):
+        for kind, content in (("m.room.create", {}), ("m.room.power_levels", {}), ("m.room.name", {"name": "x"}),
+                              ("m.room.join_rules", {"join_rule": "public"}), ("m.room.tombstone", {}),
+                              ("m.room.encryption", {"algorithm": MEGOLM})):
+            self.assertFalse(allowed(kind, content, "", PERSONA), kind)
+            self.assertTrue(allowed(kind, content, "", ADMIN), kind)
+
+    def test_messages_need_no_lookup(self):
+        api = Api(broken=True)
+        self.assertTrue(allowed("m.room.encrypted", CIPHER, sender=PERSONA, api=api))
+        self.assertEqual(api.asked, [])
+
+    def test_people_and_the_admin_are_unaffected(self):
+        for who in (ADMIN, "@a:b.test"):
+            self.assertTrue(member("invite", sender=who), who)  # also inviting a persona
+            self.assertTrue(member("join", target=who, sender=who), who)
+            self.assertTrue(member("ban", sender=who), who)
+
+    def test_a_failed_lookup_refuses(self):
+        self.assertFalse(member("join", before="invite", api=Api(broken=True)))
+        self.assertFalse(member("join", target="@a:b.test", sender="@a:b.test", api=Api(broken=True)))
+        self.assertFalse(allowed("m.room.create", {}, "", "@unknown:b.test"))
 
 
 class Rooms(unittest.TestCase):
-    def create(self, config):
+    def create(self, config, user="@a:b.test", api=None):
+        requester = types.SimpleNamespace(user=types.SimpleNamespace(to_string=lambda: user))
         try:
-            asyncio.run(haven_guard.HavenGuard.on_create_room(None, None, config, False))
+            asyncio.run(haven_guard.HavenGuard(None, api or Api()).on_create_room(requester, config, False))
         except Refusal as refusal:
             return refusal.args[0] != 403
         return True
@@ -117,6 +190,10 @@ class Rooms(unittest.TestCase):
         for state in refused:
             self.assertFalse(self.create({"initial_state": state}), state)
         self.assertFalse(self.create({}))
+        good = {"initial_state": [ENCRYPTION]}
+        self.assertTrue(self.create(good, ADMIN))
+        self.assertFalse(self.create(good, PERSONA))
+        self.assertFalse(self.create(good, api=Api(broken=True)))
 
 
 class Uploads(unittest.TestCase):
