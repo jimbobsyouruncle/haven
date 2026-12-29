@@ -684,7 +684,7 @@ class ModelKey(Base):
     def setUp(self):
         super().setUp()
         for persona in ('research', 'writer'):      # as on the host: nothing but root writes these
-            os.chmod(W + '/data/%s_data' % persona, 0o755)
+            os.chmod(W + '/data/%s_data' % persona, 0o700)
         self.put('.env', 'OPENROUTER_API_KEY=%s\n' % KEY, 'default')
 
     def put(self, name, text, profile='work', persona='research'):
@@ -873,6 +873,13 @@ class ModelKey(Base):
                 raise OSError
 
         Provider.find_by_label = lambda *_: []
+        # Plain records: this job has no cryptography package, and test-haven-secrets.py covers the encryption.
+        for name, plain in (('derive_store_key', lambda key: key),
+                            ('seal', lambda key, kind, name, data: json.dumps(data).encode()),
+                            ('unseal', lambda key, kind, name, record: json.loads(record))):
+            patch = mock.patch.object(pm.HS, name, plain)
+            patch.start()
+            self.addCleanup(patch.stop)
         store = pm.HS.Store(W + '/secrets', device_key_reader=lambda: b'S' * 32, owner_uid=os.geteuid())
         store.put('secret', 'openrouter-management', {'value': 'synthetic-management'})
         step = None
