@@ -235,6 +235,11 @@ Deleting a persona does this, in order:
 If the server cannot be reached, step 3 still runs. The cleanup stays on the list, is retried, and shows as
 unfinished until the server confirms it. Archiving locks the account; restoring unlocks it.
 
+- **A damaged account record stops the action.** If Haven cannot read its own list of accounts, it cannot tell what to clean up, so
+  delete, archive and restore refuse before changing anything.
+- **An archived persona keeps its accounts.** A new persona with the same name does not get them. If the server is down while
+  archiving, the archive finishes and says that the lock is pending; Haven retries it.
+
 ### Backups
 
 **Matrix data is not backed up.** A deleted chat then has no copy in R2. If the Pi is lost, the Matrix history is lost,

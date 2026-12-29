@@ -15,7 +15,8 @@ OWNER_UID = 0
 
 
 def connected(persona):
-    """Whether the record names an account of this persona.
+    """Whether the record names an account of this live persona. An archived
+    persona's account ("archive") is not one of a new persona with its name.
 
     No file means no account. A file that cannot be read, is not root's alone or
     is malformed raises ValueError or OSError: the record then says nothing.
@@ -37,12 +38,14 @@ def connected(persona):
             raise ValueError("unknown record")
         for name, row in data["accounts"].items():
             if not (re.fullmatch(r"[a-z][a-z0-9._-]{0,31}", name)
-                    and {"persona", "profile"} <= set(row) <= {"persona", "profile", "room", "state"}
+                    and {"persona", "profile"} <= set(row) <= {"persona", "profile", "room", "state", "archive"}
                     and row.get("state", "connected") in ("adding", "connected", "disconnected")
                     and re.fullmatch(r"[a-z][a-z0-9-]{0,25}", row["persona"])
                     and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", row["profile"])
-                    and ("room" not in row or re.fullmatch(r"![!-~]{1,254}", row["room"]))):
+                    and ("room" not in row or re.fullmatch(r"![!-~]{1,254}", row["room"]))
+                    and ("archive" not in row
+                         or re.fullmatch(r"[a-z][a-z0-9-]{0,25}-[0-9]{8}T[0-9]{6}Z", row["archive"]))):
                 raise ValueError("unknown record")
-        return any(row["persona"] == persona for row in data["accounts"].values())
+        return any(row["persona"] == persona and "archive" not in row for row in data["accounts"].values())
     except (TypeError, KeyError, AttributeError, RecursionError):
         raise ValueError("unknown record") from None

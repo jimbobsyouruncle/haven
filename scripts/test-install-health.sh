@@ -1298,6 +1298,8 @@ if grep -q 'EVENT .*event=persona_package_failed' "$INSTALL_LOG"; then ok "failu
 # Not root: nothing is installed and no sudo is used, install exits 0.
 APT_RC=0 enc_install nonroot "$BIN_PY:$BIN:$PATH"
 check "non-root: install exits 0" "0" "$ENC_RC"
+# It failed once in CI without a reason (#631): say why if it does again.
+[ "$ENC_RC" = 0 ] || tail -n 25 "$ENC_LOG"
 check "non-root: apt-get not called" "0" "$(wc -l < "$APT_ARGV" | tr -d ' ')"
 
 # Encryption in use (marker): a failed install stops, a good one continues.

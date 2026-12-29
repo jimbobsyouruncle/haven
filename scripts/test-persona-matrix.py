@@ -298,24 +298,47 @@ class Add(Base):
         self.add('default', 'writer', 'writer')
 
     def test_an_archived_personas_accounts_are_not_this_personas(self):
-        def rows():      # as the reader accepts them once archiving writes "archive"
-            path = W + '/state/profiles.json'
-            return json.loads(self.read(path))['accounts'] if os.path.exists(path) else {}
-
-        old = {'persona': 'research', 'profile': 'default', 'room': '!old:example.test',
+        old = {'persona': 'research', 'profile': 'default', 'room': '!old:example.test', 'state': 'connected',
                'archive': 'research-20260101T000000Z'}
-        kept = dict(old, profile='work')
+        kept = dict(old, profile='work', state='disconnected')
         self.profiles({'research': old, 'research-work': kept, 'a': kept, 'b': kept})
-        with mock.patch.object(pm.MA, 'profile_accounts', rows):
-            self.assertEqual({row['state'] for row in self.tool('list', 'research')['profiles']}, {'none'})
-            self.assertEqual(self.error('add', 'research', 'default', 'research', '--restart'), 'name_taken')
-            for argv in (('code', 'research', 'default'), ('disconnect', 'research', 'default', '--restart'),
-                         ('remove', 'research', 'default', '--confirm', 'research', '--restart')):
-                self.assertEqual(self.error(*argv, *(['--json-code'] if argv[0] == 'code' else [])),
-                                 'unknown_account')
-            self.add('default', 'fresh')      # four archived rows do not count towards the limit
-            self.tool('remove', 'research', 'default', '--confirm', 'fresh', '--restart')
-            self.assertEqual(rows(), {'research': old, 'research-work': kept, 'a': kept, 'b': kept})
+        self.assertEqual({row['state'] for row in self.tool('list', 'research')['profiles']}, {'none'})
+        self.assertEqual(self.error('add', 'research', 'default', 'research', '--restart'), 'name_taken')
+        for argv in (('code', 'research', 'default', '--json-code'),
+                     ('disconnect', 'research', 'default', '--restart'),
+                     ('remove', 'research', 'default', '--confirm', 'research', '--restart')):
+            self.assertEqual(self.error(*argv), 'unknown_account')
+        self.add('default', 'fresh')      # four archived rows do not count towards the limit
+        self.tool('remove', 'research', 'default', '--confirm', 'fresh', '--restart')
+        self.assertEqual(self.rows(), {'research': old, 'research-work': kept, 'a': kept, 'b': kept})
+
+    def persona_script(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(pm.MC.main(list(argv), server=self.server()), 0, out.getvalue())
+        return out.getvalue()
+
+    def test_archive_restore_and_delete_of_connected_accounts(self):
+        archive = 'research-20260101T000000Z'
+        self.add()
+        self.add('work', 'research-work')
+        self.tool('disconnect', 'research', 'work', '--restart')
+        before, devices = self.rows(), dict(self.stub.devices['research'])
+        self.assertIn('locked', self.persona_script('archive', archive, '--data', W + '/data/research_data'))
+        self.assertEqual({row['state'] for row in self.tool('list', 'research')['profiles']}, {'none'})
+        self.assertTrue(self.stub.users['research']['locked'])
+        self.assertIn('unlocked', self.persona_script('restore', archive))
+        self.assertEqual((self.rows(), self.stub.devices['research']), (before, devices))      # same login
+        self.assertFalse(self.stub.users['research']['locked'])
+        self.assertEqual({row['profile']: row['state'] for row in self.tool('list', 'research')['profiles']},
+                         {'default': 'connected', 'work': 'disconnected'})
+        self.add('work', 'research-work')      # a disconnected one connects again
+        self.persona_script('archive', archive, '--data', W + '/data/research_data')
+        tokens = self.persona_script('delete', archive).split()
+        self.assertIn('server cleanup: done (accounts=2', self.persona_script('finish', *tokens))
+        self.assertEqual(self.rows(), {})
+        for name in ('research', 'research-work'):
+            self.assertTrue(self.stub.users[name]['deactivated'])
 
     def test_hostile_profile_names_and_links(self):
         root = self.home() + '/profiles'

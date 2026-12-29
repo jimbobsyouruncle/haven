@@ -258,6 +258,7 @@ rm "$W/state/enabled"; doctor; check "doctor: and while off" said 'Matrix accoun
 
 # --- the cleanup retry timer (#631): install.sh's function against fakes -------
 mkdir -p "$W/units"
+# shellcheck disable=SC2329 # the stubs are called by the function under test
 timer() {
   ( eval "$(sed -n '/^install_matrix_cleanup_timer() {/,/^}/p' "$REPO/install.sh")"
     # shellcheck disable=SC2034

@@ -30,6 +30,31 @@ cp -R "$scripts/../persona-apps" "$tree/persona-apps"
 log="$scratch/calls.log"
 : > "$log"
 
+# Matrix accounts (#631): the real tool; the server is Matrix off, so nothing is reached.
+cp "$scripts/"{matrix-admin.py,haven-secrets.py} "$tree/scripts/"
+cp "$scripts/matrix-cleanup.py" "$tree/scripts/matrix-cleanup-real.py"
+# $CONTROL/stop-VERB stops the persona script once, at that Matrix step.
+cat > "$tree/scripts/matrix-cleanup.py" <<'EOF_MATRIX'
+import os, runpy, sys
+here = os.path.dirname(os.path.abspath(__file__))
+stop = os.path.join(os.path.dirname(os.path.dirname(here)), "stop-" + sys.argv[1])
+if os.path.exists(stop):
+    os.remove(stop)
+    sys.exit(1)
+runpy.run_path(os.path.join(here, "matrix-cleanup-real.py"), run_name="__main__")
+EOF_MATRIX
+export HAVEN_MATRIX_TEST=1 HAVEN_MATRIX_STATE="$scratch/matrix"
+mkdir -m 0700 "$HAVEN_MATRIX_STATE"
+cat > "$tree/scripts/matrix-server.sh" <<'EOF_MATRIX'
+printf 'matrix %s\n' "$1" >> "$CONTROL/calls.log"
+printf 'enabled=no\nname=example.test\n'
+EOF_MATRIX
+accounts() { # NAME=PERSONA...: the account record
+  local pair rows=''
+  for pair in "$@"; do rows+="${rows:+,}\"${pair%%=*}\":{\"persona\":\"${pair#*=}\",\"profile\":\"default\"}"; done
+  printf '{"version":1,"accounts":{%s}}\n' "$rows" > "$HAVEN_MATRIX_STATE/profiles.json"
+}
+
 export FIXTURE="$scratch/nss" CONTROL="$scratch" HAVEN_ENV_FILE="$scratch/layout.env"
 export HAVEN_PERSONA_DECLARATIONS="$scratch/personas"
 export HAVEN_PERSONA_ENCRYPTION_TEST=1
@@ -258,6 +283,38 @@ declare_persona alpha hermes,files
 [[ "$(stat -c '%u:%g' "$data/alpha_data/projects/notes.md")" == "$alpha_uid:$alpha_gid" ]]
 grep -q "^haven-alpha:x:$alpha_uid:$alpha_gid:" "$FIXTURE/passwd"
 printf 'Restore passed.\n'
+
+# --- Matrix accounts (#631) --------------------------------------------------
+! grep -q '^matrix ' "$log" || { echo 'A persona without an account ran a Matrix command.' >&2; exit 1; }
+declare_persona kappa hermes
+provision --declaration < "$scratch/personas/kappa.env" >/dev/null
+declare_persona kappa ''
+list="$data/kappa_data/persona/platforms/matrix/haven"
+mkdir -p "$list"
+printf 'mxc://example.test/kept1\n' > "$list/files.txt"
+printf '20261219T150000Z\n' > "$scratch/now"
+accounts helper=kappa writer=other
+cp -- "$HAVEN_MATRIX_STATE/profiles.json" "$scratch/record.good"
+# An unreadable record: nothing is changed.
+printf '{' > "$HAVEN_MATRIX_STATE/profiles.json"
+reject 'cannot be read safely. Nothing was changed.' kappa
+[[ -d "$data/kappa_data" && -f "$scratch/personas/kappa.env" ]]
+cp -- "$scratch/record.good" "$HAVEN_MATRIX_STATE/profiles.json"
+# Stopped at the Matrix step: a rerun resumes, and keeps the file list.
+: > "$scratch/stop-archive"
+reject "Could not record the persona's Matrix accounts" kappa
+target="$data/persona-archive/kappa-20261219T150000Z"
+[[ -e "$target/.archiving" && -d "$target/kappa_data" ]]
+archive kappa > "$scratch/output"
+grep -qx 'matrix accounts: lock pending, retried while Matrix is on (accounts=1 unread=0)' "$scratch/output"
+[[ ! -e "$target/.archiving" ]]
+grep -q '"helper": {"persona": "kappa", "profile": "default", "archive": "kappa-20261219T150000Z"}' \
+  "$HAVEN_MATRIX_STATE/profiles.json"
+grep -q '"writer": {"persona": "other", "profile": "default"}' "$HAVEN_MATRIX_STATE/profiles.json"
+grep -q '"listed": \["kept1"\]' "$HAVEN_MATRIX_STATE/held/helper.json"
+[[ "$(stat -c '%u:%a' "$HAVEN_MATRIX_STATE/held" "$HAVEN_MATRIX_STATE/held/helper.json")" == $'0:700\n0:600' ]]
+! grep -qE 'kept1|mxc:' "$scratch/output" || { echo 'The archive output names a file.' >&2; exit 1; }
+printf 'Matrix accounts at archive passed.\n'
 
 # No code path deletes persona data: the only removals are stopped containers,
 # the original declaration after a verified copy and the script's own marker.

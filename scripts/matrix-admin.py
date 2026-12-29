@@ -77,6 +77,7 @@ ADMIN = 'haven-admin'
 RECORD = ('service', 'matrix-admin')
 NAME = re.compile(r'[a-z][a-z0-9._-]{0,31}')       # what this tool makes and changes
 ROOM = re.compile(r'![!-~]{1,254}')
+ARCHIVE = re.compile(r'([a-z][a-z0-9-]{0,25})-[0-9]{8}T[0-9]{6}Z')      # persona-archive.sh's names
 MADE_HERE = 'dev.haven.group'       # in the creation event, which nobody can change later
 MAX_MEMBERS, MAX_ROWS = 20, 200
 PURGE_TRIES = 3
@@ -148,8 +149,10 @@ def profile_accounts():
     """The accounts that belong to a persona's Hermes profile (#631 writes this file).
 
     <state>/profiles.json, root 0600:
-      {"version": 1, "accounts": {NAME: {"persona": P, "profile": Q, "room": "!id:server"}}}
-    "room" and "state" (persona-matrix.py) are optional. An entry is written before its account is made and removed
+      {"version": 1, "accounts": {NAME: {"persona": P, "profile": Q, "room": "!id:server", "state": S, "archive": A}}}
+    "room", "state" (persona-matrix.py) and "archive" are optional. "archive" is there
+    while the persona is archived as A: the account is then not the live persona P's,
+    even if a new one took that name. An entry is written before its account is made and removed
     after its removal is complete. No file means none; a bad file refuses.
     """
     try:
@@ -160,10 +163,12 @@ def profile_accounts():
         if set(data) != {'version', 'accounts'} or data['version'] != 1 or not isinstance(data['accounts'], dict):
             raise ValueError
         for name, row in data['accounts'].items():
-            if not (NAME.fullmatch(name) and {'persona', 'profile'} <= set(row) <= {'persona', 'profile', 'room', 'state'}
+            if not (NAME.fullmatch(name)
+                    and {'persona', 'profile'} <= set(row) <= {'persona', 'profile', 'room', 'state', 'archive'}
                     and row.get('state', 'connected') in ('adding', 'connected', 'disconnected')
                     and HS.PERSONA_NAME.fullmatch(row['persona']) and HS.PROFILE_NAME.fullmatch(row['profile'])
-                    and ('room' not in row or ROOM.fullmatch(row['room']))):
+                    and ('room' not in row or ROOM.fullmatch(row['room']))
+                    and ('archive' not in row or ARCHIVE.fullmatch(row['archive']))):
                 raise ValueError
         return data['accounts']
     except (OSError, ValueError, TypeError, KeyError, RecursionError):

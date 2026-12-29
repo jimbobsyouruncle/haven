@@ -5,6 +5,16 @@
   run                         try every recorded cleanup
   list                        show the unfinished ones
 
+For the persona scripts, about every account of one persona. ARCHIVE is the
+archive's directory name. These print plain lines, not JSON, and nothing when the
+persona has no account:
+  check                       refuse if the account record cannot be read
+  archive ARCHIVE --data DIR  keep each files.txt from DIR, the persona's data
+                              directory, mark the accounts as the archive's, lock them
+  delete ARCHIVE              queue them all, before the data is deleted; prints tokens
+  finish TOKEN...             after it: try them, "server cleanup: done" or "pending"
+  restore ARCHIVE             give them back to the persona and unlock them
+
 NAME is an account in <state>/profiles.json. PATH is that profile's
 platforms/matrix/haven/files.txt, read here because it is deleted with the persona.
 
@@ -26,9 +36,13 @@ where server is matrix-admin's Server(). Whoever connects an account must refuse
 NAME that pending() lists, and must unlock a reused one (PUT "locked": false).
 
 <state>/cleanup/NAME.json (root, 0600) holds all a cleanup needs, so it resumes
-after any interruption, without the persona's data.
+after any interruption, without the persona's data. <state>/held/NAME.json is the
+same record for an archived persona's account, whose data is then locked. run also
+retries a lock or unlock that the server has not confirmed; a lock keeps the
+account's device and token, so restore brings it back.
 """
 import argparse
+import contextlib
 import importlib.util
 import json
 import os
@@ -43,23 +57,24 @@ spec.loader.exec_module(MA)
 Refused = MA.Refused
 
 FOLDER = os.path.join(MA.STATE, 'cleanup')
+HELD = os.path.join(MA.STATE, 'held')
 MEDIA_ID = r'[A-Za-z0-9_-]{1,255}'
 MAX_LIST_BYTES, MAX_LINES = 1024 * 1024, 10000
 FIELDS = {'version', 'persona', 'profile', 'room', 'files', 'listed', 'refused', 'other_rooms', 'error', 'confirmed'}
 
 
-def names():
+def names(folder=FOLDER):
     try:
-        found = os.listdir(FOLDER)
+        found = os.listdir(folder)
     except FileNotFoundError:
         return []
     return sorted(file[:-5] for file in found if file.endswith('.json') and MA.NAME.fullmatch(file[:-5]))
 
 
-def load(name):
-    """The cleanup recorded for NAME, or None. A damaged one refuses."""
+def load(name, folder=FOLDER):
+    """The record for NAME, or None. A damaged one refuses."""
     try:
-        text = MA.root_file(os.path.join(FOLDER, name + '.json'), 4 * MAX_LIST_BYTES)
+        text = MA.root_file(os.path.join(folder, name + '.json'), 4 * MAX_LIST_BYTES)
         if text is None:
             return None
         rec = json.loads(text)
@@ -76,8 +91,46 @@ def load(name):
         raise Refused('record_unreadable') from None
 
 
-def store(name, rec):
-    MA.save(os.path.join(FOLDER, name + '.json'), json.dumps(rec) + '\n')
+def store(name, rec, folder=FOLDER):
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    MA.save(os.path.join(folder, name + '.json'), json.dumps(rec) + '\n')
+
+
+def blank(row):
+    return {'version': 1, 'persona': row['persona'], 'profile': row['profile'], 'room': None, 'files': 'none',
+            'listed': [], 'refused': 0, 'other_rooms': 0, 'error': None, 'confirmed': False}
+
+
+def merge(rec, read):
+    """Add what one reading of files.txt found. A later failed reading takes nothing back."""
+    if read is not None:
+        rec.update(files='read', listed=list(dict.fromkeys(rec['listed'] + read[0])),
+                   refused=max(rec['refused'], read[1]))
+    elif rec['files'] == 'none':
+        rec['files'] = 'unread'
+
+
+def drop(name, folder):
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(os.path.join(folder, name + '.json'))
+
+
+def save_accounts(accounts):
+    MA.save(os.path.join(MA.STATE, 'profiles.json'), json.dumps({'version': 1, 'accounts': accounts}) + '\n')
+
+
+@contextlib.contextmanager
+def waited(server):
+    """The Matrix lock, after up to five minutes: a persona script must not fail because a retry is running."""
+    for left in reversed(range(150)):
+        try:
+            with server.lock():
+                yield
+            return
+        except Refused as error:
+            if str(error) != 'busy' or not left:
+                raise
+        server.sleep(2)
 
 
 def shown(name, rec, state='pending'):
@@ -130,30 +183,25 @@ def read_list(path, persona, domain):
     return list(dict.fromkeys(found)), refused
 
 
-def queue(server, name, files=None):
-    with server.lock():
+def queue(server, name, files=None, lock=None):
+    with lock or server.lock():
         admin = MA.Accounts(server)      # a damaged profiles.json refuses
         row = admin.profiles.get(name)
         if row is None:
             raise Refused('unknown_account')
         if name in (MA.ADMIN, admin.owner()):
             raise Refused('not_a_persona_account')
-        os.makedirs(FOLDER, mode=0o700, exist_ok=True)
-        rec = load(name) or {'version': 1, 'persona': row['persona'], 'profile': row['profile'], 'room': None,
-                             'files': 'none', 'listed': [], 'refused': 0, 'other_rooms': 0, 'error': None,
-                             'confirmed': False}
+        rec = load(name)
+        if rec is None:      # what an archive kept, if it did; there "confirmed" was about the lock
+            rec = dict(load(name, HELD) or blank(row), confirmed=False, error=None)
         rec['room'] = row.get('room', rec['room'])
         if files is not None:
             domain = server.facts().get('name')
             if not domain:
                 raise Refused('matrix_off')
-            read = read_list(files, rec['persona'], domain)
-            if read is not None:
-                rec.update(files='read', listed=list(dict.fromkeys(rec['listed'] + read[0])),
-                           refused=max(rec['refused'], read[1]))
-            elif rec['files'] == 'none':
-                rec['files'] = 'unread'
+            merge(rec, read_list(files, rec['persona'], domain))
         store(name, rec)
+        drop(name, HELD)
         return shown(name, rec)
 
 
@@ -248,34 +296,164 @@ def forget(name, rec):
     """A confirmed cleanup: the account leaves profiles.json, then its entry goes."""
     accounts = MA.profile_accounts()
     if accounts.pop(name, None) is not None:
-        MA.save(os.path.join(MA.STATE, 'profiles.json'), json.dumps({'version': 1, 'accounts': accounts}) + '\n')
+        save_accounts(accounts)
+    drop(name, HELD)
     os.remove(os.path.join(FOLDER, name + '.json'))
 
 
-def attempt(server, name):
-    with server.lock():
+def reach(server):
+    """A server that answers, with a token. Never a restart or a new service account."""
+    server.ready()
+    if server.facts().get('health') != 'healthy':
+        raise Refused('not_healthy')
+    server.token()
+
+
+def reason(error):
+    """The fixed word for a failure, so one account never stops the others and no traceback shows."""
+    if isinstance(error, Refused):
+        return str(error)
+    return 'store_unavailable' if isinstance(error, MA.HS.Refusal) else 'internal'
+
+
+def attempt(server, name, lock=None):
+    with lock or server.lock():
         rec = load(name)
         if rec is None:
             return None
         try:
             if not rec['confirmed']:
-                server.ready()
-                if server.facts().get('health') != 'healthy':
-                    raise Refused('not_healthy')
-                server.token()      # signs in if needed; never creates the account
+                reach(server)
                 clean_up(MA.Groups(server), name, rec)
                 rec.update(confirmed=True, error=None)
                 store(name, rec)
             forget(name, rec)
             return shown(name, rec, 'done')
-        except Refused as error:
-            rec['error'] = str(error)
-        except MA.HS.Refusal:
-            rec['error'] = 'store_unavailable'
-        except Exception:  # noqa: BLE001 - one account must not stop the others, and no traceback
-            rec['error'] = 'internal'
+        except Exception as error:  # noqa: BLE001
+            rec['error'] = reason(error)
         store(name, rec)
         return shown(name, rec)
+
+
+def settle(server, name, lock=None):
+    """Lock an archived persona's account, or unlock a restored one's, as profiles.json says.
+
+    None when there is nothing to ask the server. "gone" is a restored persona whose
+    account the server no longer has: it must be connected again.
+    """
+    with lock or server.lock():
+        rec = load(name, HELD)
+        if rec is None:
+            return None
+        row = MA.profile_accounts().get(name)
+        if row is None or load(name):      # the account is being cleaned up instead
+            drop(name, HELD)
+            return None
+        wanted = 'archive' in row
+        if wanted and rec['confirmed']:
+            return None
+        state, error = 'done', None
+        try:
+            reach(server)
+            admin = MA.Accounts(server)
+            found = admin.find(name)
+            if found is not None and not found.get('deactivated'):
+                if found.get('admin') or name == admin.owner():
+                    raise Refused('not_a_persona_account')
+                admin.ask('PUT', admin.path('/_synapse/admin/v2/users/', name), {'locked': wanted})
+                if bool((admin.find(name) or {}).get('locked')) != wanted:
+                    raise Refused('not_confirmed_by_server')
+            elif not wanted:
+                state = 'gone'
+        except Exception as caught:  # noqa: BLE001
+            state, error = 'pending', reason(caught)
+        if wanted or state == 'pending':
+            store(name, dict(rec, confirmed=state == 'done', error=error), HELD)
+        else:
+            drop(name, HELD)
+        return {'name': name, 'state': state, 'lock': 'locked' if wanted else 'unlocked', 'error': error}
+
+
+def hold(server, archive, data):
+    """Archive: keep what a later delete needs, give the accounts to the archive, lock them."""
+    persona = MA.ARCHIVE.fullmatch(archive)[1]
+    with waited(server):
+        accounts = MA.profile_accounts()
+        chosen = sorted(name for name, row in accounts.items()
+                        if row['persona'] == persona and row.get('archive', archive) == archive)
+        if not chosen:
+            return []
+        try:
+            domain = server.facts().get('name')
+        except Refused:
+            domain = None
+        unread = 0
+        for name in chosen:
+            row = accounts[name]
+            row['archive'] = archive
+            if load(name):
+                continue
+            rec = load(name, HELD) or blank(row)
+            rec['room'] = row.get('room', rec['room'])
+            home = data + '/persona' + ('' if row['profile'] == 'default' else '/profiles/' + row['profile'])
+            merge(rec, read_list(home + '/platforms/matrix/haven/files.txt', persona, domain) if domain else None)
+            unread += rec['files'] == 'unread'
+            store(name, dict(rec, confirmed=False), HELD)      # before the mark, so it is never missing
+        save_accounts(accounts)
+    failed = [row for name in chosen if (row := settle(server, name, waited(server))) and row['state'] == 'pending']
+    return ['matrix accounts: %s (accounts=%d unread=%d)' % (
+        'lock pending, retried while Matrix is on' if failed else 'locked', len(chosen), unread)]
+
+
+def discard(server, archive):
+    """Delete: queue every account of the archive. Returns what finish needs to report."""
+    with waited(server):
+        chosen = sorted(name for name, row in MA.profile_accounts().items() if row.get('archive') == archive)
+    rows = [queue(server, name, lock=waited(server)) for name in chosen]
+    return [' '.join('%s:%s:%d' % (row['name'], row['files'], row['refused_files']) for row in rows)] if rows else []
+
+
+def finish(server, tokens):
+    """Try the queued cleanups and say how they went, without ever calling one done early."""
+    state, unread, refused, others = 'done', 0, 0, 0
+    for token in tokens:
+        match = re.fullmatch(r'([a-z][a-z0-9._-]{0,31}):(read|unread|none):([0-9]{1,6})', token)
+        if not match:
+            raise Refused('usage')
+        try:
+            # None: the timer finished it meanwhile.
+            row = attempt(server, match[1], waited(server)) or {'state': 'done'}
+        except Refused:
+            row = {'state': 'pending'}
+        if row['state'] != 'done':
+            state = 'pending'
+        unread += row.get('files', match[2]) == 'unread'
+        refused += max(int(match[3]), row.get('refused_files', 0))
+        others += row.get('other_rooms', 0)
+    return ['server cleanup: %s (accounts=%d unread=%d refused_files=%d other_rooms=%d)' % (
+        state, len(tokens), unread, refused, others)]
+
+
+def unhold(server, archive):
+    """Restore: the archive's accounts are the persona's again, and unlocked."""
+    persona = MA.ARCHIVE.fullmatch(archive)[1]
+    with waited(server):
+        accounts = MA.profile_accounts()
+        chosen = sorted(name for name, row in accounts.items() if row['persona'] == persona and (
+            row.get('archive') == archive or ('archive' not in row and load(name, HELD))))
+        for name in chosen:
+            if accounts[name].pop('archive', None) and not load(name):
+                store(name, dict(load(name, HELD) or blank(accounts[name]), confirmed=False), HELD)
+        if chosen:
+            save_accounts(accounts)
+    rows = [row for name in chosen if (row := settle(server, name, waited(server)))]
+    if not rows:
+        return []
+    gone = [row['name'] for row in rows if row['state'] == 'gone']
+    lines = ['matrix accounts: %s (accounts=%d)' % (
+        'unlock pending, retried while Matrix is on' if any(row['state'] == 'pending' for row in rows)
+        else 'unlocked', len(rows) - len(gone))]
+    return lines + ['matrix accounts: connect again: %s' % ' '.join(gone)] * bool(gone)
 
 
 def run(server):
@@ -287,11 +465,26 @@ def run(server):
             row = {'name': name, 'state': 'pending', 'error': str(error)}
         if row:
             rows.append(row)
+    for name in names(HELD):      # a confirmed lock runs no command either
+        try:
+            row = settle(server, name)
+        except Refused as error:
+            row = {'name': name, 'state': 'pending', 'error': str(error)}
+        if row:
+            rows.append(row)
     return rows
 
 
 def pending():
     return [shown(name, rec) for name in names() if (rec := load(name))]
+
+
+def locks():
+    """Locks and unlocks the server has not confirmed."""
+    accounts = MA.profile_accounts()
+    return [{'name': name, 'lock': 'locked' if 'archive' in accounts[name] else 'unlocked', 'error': rec['error']}
+            for name in names(HELD) if name in accounts and (rec := load(name, HELD))
+            and not ('archive' in accounts[name] and rec['confirmed'])]
 
 
 def main(argv=None, server=None):
@@ -301,18 +494,40 @@ def main(argv=None, server=None):
 
     try:
         parser = Parser(prog='matrix-cleanup.py', add_help=False, allow_abbrev=False)
-        parser.add_argument('command', choices=('queue', 'run', 'list'))
-        parser.add_argument('name', nargs='?')
+        parser.add_argument('command', choices=('queue', 'run', 'list', 'check', 'archive', 'delete', 'finish',
+                                                'restore'))
+        parser.add_argument('name', nargs='*')
         parser.add_argument('--files')
+        parser.add_argument('--data')
         args = parser.parse_args(sys.argv[1:] if argv is None else argv)
-        if (args.name is None) == (args.command == 'queue') or (args.files is not None and args.command != 'queue'):
+        command, given = args.command, args.name
+        wanted = 0 if command in ('run', 'list', 'check') else 1
+        if ((len(given) != wanted and not (command == 'finish' and given))
+                or (args.files is not None and command != 'queue') or (args.data is not None) != (command == 'archive')
+                or (command in ('archive', 'delete', 'restore') and not MA.ARCHIVE.fullmatch(given[0]))):
             raise Refused('usage')
         if os.geteuid() != 0 and not MA.TEST:
             raise Refused('not_root')
-        if args.command == 'queue':
-            result = queue(server or MA.Server(), args.name, args.files)
-        else:
-            result = {'accounts': run(server or MA.Server()) if args.command == 'run' else pending()}
+        server = server or MA.Server()
+        if command == 'queue':
+            result = queue(server, given[0], args.files)
+        elif command == 'run':
+            result = {'accounts': run(server)}
+        elif command == 'list':
+            waiting = locks()
+            result = {'accounts': pending(), **({'locks': waiting} if waiting else {})}
+        else:      # for the persona scripts: plain lines
+            if command == 'check':
+                MA.profile_accounts()
+                lines = []
+            elif command == 'archive':
+                lines = hold(server, given[0], args.data)
+            else:
+                lines = {'delete': discard, 'restore': unhold}.get(command, finish)(
+                    server, given if command == 'finish' else given[0])
+            for line in lines:
+                print(line)
+            return 0
         result, code = dict(result, ok=True), 0
     except Refused as error:
         result, code = {'ok': False, 'error': str(error)}, 1

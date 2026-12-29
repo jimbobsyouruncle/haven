@@ -71,8 +71,9 @@ def main():
     # heading above each method already says what it belongs to.
     method = re.compile(r"^([ ]*- (?:async )?def [^\s(]+\()(?:self|cls)(?:, |(?=\)))", re.MULTILINE)
     content = method.sub(r"\1", content)
-    # Special methods such as __init__ say nothing that the class does not (#631).
-    special = re.compile(r"^[ ]+- (?:async )?def __\w+__\([^\n]*\n", re.MULTILINE)
+    # Special methods such as __init__ say nothing that the class does not, and
+    # a leading underscore marks a function as internal to its file (#631).
+    special = re.compile(r"^[ ]*- (?:async )?def _\w*\([^\n]*\n", re.MULTILINE)
     content = special.sub("", content)
     index.write_text(content, encoding="utf-8")
     # Enforce the published budget after normalization and report headroom.

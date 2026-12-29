@@ -204,6 +204,13 @@ once, removed, and the filesystem trimmed. **On flash storage that is not a
 guarantee** (wear levelling can leave the old cells); only crypto-erase is. **Unless you tick Also remove from backups, backups still hold the
 data** until their retention expires. The job fails, and says why, if a container or its log is left.
 
+For a persona with Matrix accounts, delete also removes each account's room, uploads, devices and login
+from the Matrix server, whether the persona is live or archived. The files are deleted here even if the
+server cannot be reached. The job says `server cleanup: done`, or `server cleanup: pending` and Haven
+retries until the server confirms. `unread` counts accounts whose list of files could not be read, and
+`refused_files` lines Haven would not act on: such files expire on the server after 90 days unopened.
+`other_rooms` counts rooms Haven did not make: the account leaves them and they are not purged.
+
 ### Check system health
 
 Select **System health** in the console header, or open
@@ -638,6 +645,13 @@ keep their owner. The persona comes back disabled. Turn it on in the admin
 console (**Re-enable persona**, then choose its apps): that starts its apps and writes its
 routes. Without the console, restore its app list in the declaration, run
 [step 2](#2-deploy-it) and then `sudo ./scripts/persona-routes.sh research`.
+
+**Matrix accounts** ([ADR-0015](../docs/haven/adr/0015-matrix-chat.md)). If the persona's Hermes has
+Matrix accounts, archiving locks them on the server (they stay signed in, so nothing is lost) and restoring
+unlocks them. A new persona with the same name does not get them. Archive and restore do not wait for the
+Matrix server: they then say `lock pending` or `unlock pending`, and Haven retries every 15 minutes while
+Matrix is on (`sudo ./scripts/matrix-cleanup.py list`). If restore says `connect again`, the server no
+longer has that account. A restore from backup has no Matrix keys: connect the persona again.
 
 **Encrypt an existing persona (opt-in).** New personas are always encrypted
 and need the host marker `/etc/haven/persona-encryption`. An older

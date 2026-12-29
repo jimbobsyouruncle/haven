@@ -34,6 +34,31 @@ cp -R "$scripts/../persona-apps" "$tree/persona-apps"
 log="$scratch/calls.log"
 : > "$log"
 
+# Matrix accounts (#631): the real tool; the server is Matrix off, so nothing is reached.
+cp "$scripts/"{matrix-admin.py,haven-secrets.py} "$tree/scripts/"
+cp "$scripts/matrix-cleanup.py" "$tree/scripts/matrix-cleanup-real.py"
+# $CONTROL/stop-VERB stops the persona script once, at that Matrix step.
+cat > "$tree/scripts/matrix-cleanup.py" <<'EOF_MATRIX'
+import os, runpy, sys
+here = os.path.dirname(os.path.abspath(__file__))
+stop = os.path.join(os.path.dirname(os.path.dirname(here)), "stop-" + sys.argv[1])
+if os.path.exists(stop):
+    os.remove(stop)
+    sys.exit(1)
+runpy.run_path(os.path.join(here, "matrix-cleanup-real.py"), run_name="__main__")
+EOF_MATRIX
+export HAVEN_MATRIX_TEST=1 HAVEN_MATRIX_STATE="$scratch/matrix"
+mkdir -m 0700 "$HAVEN_MATRIX_STATE"
+cat > "$tree/scripts/matrix-server.sh" <<'EOF_MATRIX'
+printf 'matrix %s\n' "$1" >> "$CONTROL/calls.log"
+printf 'enabled=no\nname=example.test\n'
+EOF_MATRIX
+accounts() { # NAME=PERSONA...: the account record
+  local pair rows=''
+  for pair in "$@"; do rows+="${rows:+,}\"${pair%%=*}\":{\"persona\":\"${pair#*=}\",\"profile\":\"default\"}"; done
+  printf '{"version":1,"accounts":{%s}}\n' "$rows" > "$HAVEN_MATRIX_STATE/profiles.json"
+}
+
 export FIXTURE="$scratch/nss" CONTROL="$scratch" HAVEN_ENV_FILE="$scratch/layout.env"
 export HAVEN_PERSONA_DECLARATIONS="$scratch/personas"
 export HAVEN_PERSONA_ENCRYPTION_TEST=1
@@ -372,6 +397,33 @@ chown 999:998 "$archives/$d/delta_data"
 refuse 'Unsafe persona data directory' "$d"
 [[ -d "$archives/$d/delta_data" && ! -e "$data/delta_data" && ! -e "$scratch/personas/delta.env" ]]
 printf 'Restore resume and failure handling passed.\n'
+
+# --- Matrix accounts (#631) --------------------------------------------------
+! grep -q '^matrix ' "$log" || { echo 'A persona without an account ran a Matrix command.' >&2; exit 1; }
+cp "$scripts/persona-keys.py" "$tree/scripts/persona-keys.py"      # the unlock stub above is done with
+declare_persona kappa hermes
+provision --declaration < "$scratch/personas/kappa.env" >/dev/null
+declare_persona kappa ''
+accounts helper=kappa writer=other
+now 20261219T160000Z
+archive kappa > /dev/null
+k=kappa-20261219T160000Z
+cp -- "$HAVEN_MATRIX_STATE/profiles.json" "$scratch/record.good"
+printf '{' > "$HAVEN_MATRIX_STATE/profiles.json"
+refuse 'cannot be read safely. Nothing was changed.' "$k"
+[[ -d "$archives/$k/kappa_data" && ! -e "$data/kappa_data" ]]
+cp -- "$scratch/record.good" "$HAVEN_MATRIX_STATE/profiles.json"
+: > "$scratch/stop-restore"
+refuse 'Could not give the persona its Matrix accounts back' "$k"
+[[ -f "$archives/$k/ARCHIVE" ]]
+grep -q '"archive": "kappa-20261219T160000Z"' "$HAVEN_MATRIX_STATE/profiles.json"
+restore "$k" > "$scratch/output"
+grep -qx 'matrix accounts: unlock pending, retried while Matrix is on (accounts=1)' "$scratch/output"
+gone "$archives/$k"
+if grep -q '"archive"' "$HAVEN_MATRIX_STATE/profiles.json"; then echo 'Still the archive account.' >&2; exit 1; fi
+grep -q '"helper": {"persona": "kappa"' "$HAVEN_MATRIX_STATE/profiles.json"
+[[ -f "$HAVEN_MATRIX_STATE/held/helper.json" && ! -e "$HAVEN_MATRIX_STATE/held/writer.json" ]]
+printf 'Matrix accounts at restore passed.\n'
 
 # Rename only: the script copies nothing but the declaration, and no code path
 # removes persona data, key files or secrets.
