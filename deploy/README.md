@@ -181,7 +181,8 @@ your messages.
 5. Run `sudo ./doctor.sh`.
 
 **After that, use the admin console.** Its **Matrix** page adds, renames and removes accounts, resets passwords, signs
-devices out, disables and enables accounts, shows the server's state and restarts it. Groups still need the command line.
+devices out, disables and enables accounts, lists every room, makes and deletes groups and changes their members, and
+shows the server's state and restarts it.
 The same account changes from the command line: `accounts` lists them, and
 `account-add`, `account-rename`, `password-reset`, `account-disable`,
 `account-enable` and `account-remove NAME --confirm NAME` change them. Each

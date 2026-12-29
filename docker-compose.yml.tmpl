@@ -344,6 +344,8 @@ services:
       RUNPOD_HOST: ${RUNPOD_HOST}
       PI_HOST: ${PI_HOST}
       VLLM_PORT: ${VLLM_PORT:-8000}
+      # off, on or left_out, written by install.sh (#668). Empty: cannot tell.
+      HAVEN_MATRIX_STATUS: ${HAVEN_MATRIX_STATUS:-}
       PYTHONDONTWRITEBYTECODE: "1"
       DO_NOT_TRACK: "true"
     dns:

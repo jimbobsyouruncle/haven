@@ -197,6 +197,22 @@ check "the user-mode backup log path was written" \
 
 # ---------------------------------------------------------------------------
 echo
+check "a deploy with Matrix off records it for the status page (#668)" \
+      "off" "$(env_value "$STACK" HAVEN_MATRIX_STATUS)"
+# Enabled without TLS: the next run must replace the value, not keep or add one.
+mkdir -p "$WORK/matrix"; : > "$WORK/matrix/enabled"
+rc=0
+HAVEN_MATRIX_TEST=1 HAVEN_MATRIX_STATE="$WORK/matrix" run_install "$LOG" || rc=$?
+check "install.sh exits 0 with Matrix left out" "0" "$rc"
+check "a left-out deploy records left_out" \
+      "left_out" "$(env_value "$STACK" HAVEN_MATRIX_STATUS)"
+rc=0
+run_install "$LOG" || rc=$?
+check "the next run with Matrix off records off again, once" \
+      "HAVEN_MATRIX_STATUS=off" "$(grep '^HAVEN_MATRIX_STATUS=' "$STACK")"
+
+# ---------------------------------------------------------------------------
+echo
 echo "== (b) system mode writes the units' LogsDirectory= path =="
 write_layout system
 : > "$LOG"
