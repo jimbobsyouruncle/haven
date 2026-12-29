@@ -1779,15 +1779,15 @@ Treat existing snapshots as suspect until a `--test` restore passes.
 
 Yes. Open WebUI keeps nearly all of its state in SQLite rather than config files, so model connections, functions/pipes (source *and* valve values), tools, knowledge bases, users, groups, API keys and admin settings are all inside `webui.db` and therefore inside every backup.
 
-Verify a snapshot actually contains them:
+Verify a snapshot actually contains them. `--keep` leaves the encrypted scratch copy to read; destroy it when you are done (system mode, as root):
 
 ```bash
-./backup/restore.sh --test
-# then, against the scratch copy:
-sqlite3 .restore-test-*/**/databases/webui.db \
-  "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"
-sqlite3 .restore-test-*/**/databases/webui.db \
-  "SELECT id, is_active FROM function;"
+sudo ./backup/restore.sh --test --keep
+# then, against the kept copy:
+sudo sh -c 'db=$(find /var/lib/haven-backup/.validation -name webui.db | head -n1)
+  sqlite3 "$db" "SELECT name FROM sqlite_master WHERE type=\"table\" ORDER BY name;"
+  sqlite3 "$db" "SELECT id, is_active FROM function;"'
+sudo ./backup/restore.sh --clean-scratch
 ```
 
 Not in the databases, but still captured under `host/`: your Ollama model list, custom Modelfiles, container versions, compose overrides and git state. Only model *weights* and Tailscale machine identity are excluded, and both are handled during restore.
@@ -1795,7 +1795,7 @@ Not in the databases, but still captured under `host/`: your Ollama model list, 
 ### Restoring
 
 ```bash
-./backup/restore.sh --test        # rehearsal, touches nothing live
+sudo ./backup/restore.sh --test   # rehearsal, touches nothing live
 ./backup/restore.sh --list        # choose a snapshot
 ./backup/restore.sh               # interactive restore
 ./backup/restore.sh --latest      # newest snapshot
@@ -1808,10 +1808,10 @@ The restore script verifies recovered databases **before** overwriting anything,
 ### Verified weekly
 
 ```bash
-./backup/restore.sh --test
+sudo ./backup/restore.sh --test
 ```
 
-In system mode `haven-backup-restore-test.timer` runs this weekly and removes the scratch copy (persona data is never restored into it); `--test` by hand also removes it unless you add `--keep`. The monthly timer verifies the *repository*. Only a restore test proves the *data* comes back usable, by running SQLite's own integrity check against every recovered database.
+In system mode `haven-backup-restore-test.timer` runs this weekly. It restores into an encrypted scratch directory and destroys its key afterwards (persona data is never restored into it); `--test` by hand does the same unless you add `--keep`. Without encryption the test writes nothing and fails with `reason=scratch_not_encrypted`. The monthly timer verifies the *repository*. Only a restore test proves the *data* comes back usable, by running SQLite's own integrity check against every recovered database.
 
 ## Routine maintenance
 

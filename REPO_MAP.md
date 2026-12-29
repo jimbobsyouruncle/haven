@@ -79,6 +79,7 @@
 - backup/haven-check.service
 - backup/haven-check.timer
 - backup/restore.sh - FILE: backup/restore.sh
+- backup/validation-scratch.sh - FILE: backup/validation-scratch.sh
 ## backup/system
 
 - backup/system/haven-backup-capture.service

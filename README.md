@@ -516,7 +516,7 @@ cat ~/.config/haven-backup/repo-password
 Put that in a password manager. Rehearse a restore before you need one:
 
 ```bash
-./backup/restore.sh --test
+sudo ./backup/restore.sh --test
 ```
 
 ---
@@ -633,7 +633,7 @@ every path is exactly the default above.
 | `HAVEN_STACK_ENV_FILE` | The stack env file handed to `docker compose --env-file` | the resolved `HAVEN_ENV_FILE` |
 | `HAVEN_DATA_DIR` | Durable data (`webui_data/`, `ollama_data/`, and any retained `hermes_data/`) | the repo directory |
 | `HAVEN_LOG_DIR` | Logs (`install.log`, `backup.log`) | the repo directory |
-| `HAVEN_WORK_DIR` | Backup/restore scratch (`.backup-staging`, `.restore-work`, `.restore-test-*`) | the repo directory |
+| `HAVEN_WORK_DIR` | Backup/restore scratch (`.backup-staging`, `.restore-work`, restore-test result) | the repo directory |
 
 Resolution order is: the process environment, then the env file (parsed line by
 line, **never** sourced), then the default. A set value must be an absolute path
@@ -842,7 +842,7 @@ docker compose --env-file .env logs -f open-webui
 
 # Backups (automatic nightly at 03:15; these are manual controls)
 ./backup/backup.sh                 # run now
-./backup/restore.sh --test         # rehearse a restore; removes its scratch copy (weekly by itself in system mode)
+sudo ./backup/restore.sh --test    # rehearse a restore in encrypted scratch (weekly by itself in system mode)
 ./backup/restore.sh --latest       # full rebuild onto a new Pi
 
 # Manage local models

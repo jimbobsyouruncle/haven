@@ -921,8 +921,10 @@ haven-backup-capture.service backup/backup-containers.sh
 haven-backup-capture.service backup/backup-staging.sh
 haven-backup-capture.service backup/backup.sh
 haven-backup-cleanup.service backup/backup-staging.sh
+haven-backup-check.service backup/backup-staging.sh
 haven-backup-check.service backup/backup.sh
 haven-backup-forget.service backup/backup.sh
+haven-backup-restore-test.service backup/backup-staging.sh
 haven-backup-restore-test.service backup/restore.sh
 haven-backup-upload.service backup/backup.sh
 haven-backup.service backup/backup.sh

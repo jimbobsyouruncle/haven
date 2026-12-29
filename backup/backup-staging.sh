@@ -22,9 +22,18 @@
 #               nothing while a capture or an upload is active, so it keeps the
 #               data between the upload unit's own retries and never touches a
 #               newer run.
+#     prepare-scratch KIND, destroy-scratch KIND (#667)
+#               the same for the validation scratch directory that every backup
+#               check and test restore writes to, with its own record and lock.
+#               KIND is restore-test or check (that unit's ExecStartPre and
+#               ExecStopPost, leading "+") or manual (a run by hand). prepare
+#               refuses while another run is using the directory. For a unit it
+#               then succeeds without a directory, and the routine writes
+#               nothing; by hand it fails. destroy never touches another live
+#               run. Neither touches the staging directory, key or record.
 #
 # WHAT IT WILL NOT DO:
-#   * It takes no path, key, unit or name from its arguments: one fixed verb.
+#   * It takes no path, key, unit or name from its arguments: fixed words only.
 #   * It never reads, prints or stores a key. The record it relies on holds only
 #     the key's public identifier and lives in the root-owned
 #     /run/haven-backup-control; it destroys only the key recorded there, never
@@ -34,18 +43,23 @@
 # USAGE:
 #   backup/backup-staging.sh prepare
 #   backup/backup-staging.sh destroy
+#   backup/backup-staging.sh prepare-scratch restore-test|check|manual
+#   backup/backup-staging.sh destroy-scratch restore-test|check|manual
 #
 # EXIT CODES:
 #   0  done, nothing to do, or (destroy only) deferred because a backup is active
 #   1  refused or failed: an upload is active, a leftover could not be cleared,
 #      or the key could not be removed. The next run retries.
 #   2  usage error
+#   75 manual only: another validation run is using the scratch directory
 # ---------------------------------------------------------------------------
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/haven-env.sh
 source "${SCRIPT_DIR}/../scripts/lib/haven-env.sh"
+# shellcheck source=backup/validation-scratch.sh
+source "${SCRIPT_DIR}/validation-scratch.sh"
 
 STAGING_DIR="$HAVEN_BACKUP_STAGING_DIR"
 CONTROL_RUN_DIR=/run/haven-backup-control
@@ -94,7 +108,7 @@ ensure_run_dir() {
 
 # One decision at a time, so a prepare and a destroy never interleave.
 take_lock() {
-  exec 8>"${CONTROL_RUN_DIR}/staging.lock"
+  exec 8>"${CONTROL_RUN_DIR}/${1:-staging}.lock"
   flock -x -w 120 8 || die "reason=lock_timeout"
 }
 
@@ -149,10 +163,107 @@ cmd_destroy() {
   log "staging_cleanup_done"
 }
 
-if (( $# != 1 )); then
-  printf 'usage: %s prepare|destroy\n' "${0##*/}" >&2
+# --- Validation scratch (#667) ----------------------------------------------
+# validation.owner:   "restore-test|check <invocation>" or "manual <pid> <start>"
+# validation.refused: the invocation a unit's prepare turned away
+# validation.last:    "<kind> <invocation> <encrypted> <erased>" of the last destroy
+_start_time() { # <pid>
+  local stat="" fields
+  IFS= read -r stat 2>/dev/null < "/proc/$1/stat" || return 1
+  read -r -a fields <<< "${stat##*) }"
+  printf '%s' "${fields[19]}"
+}
+_write() { # <suffix> <line>
+  printf '%s\n' "$2" > "${VALIDATION_RECORD}.$1.new"
+  mv -f -- "${VALIDATION_RECORD}.$1.new" "${VALIDATION_RECORD}.$1"
+}
+# True when a run other than the caller still owns the scratch directory. A unit
+# never runs twice at once, so its own earlier record is a leftover.
+_owned_elsewhere() { # <kind>
+  local kind="" a="" b=""
+  read -r kind a b <<< "$(_vs_read "${VALIDATION_RECORD}.owner")" || return 1
+  case "$kind" in
+    "") return 1 ;;
+    restore-test|check) [[ "$kind" != "$1" ]] && unit_busy "haven-backup-${kind}.service" ;;
+    manual) [[ "$1" != manual || "$a" != "$PPID" ]] && [[ "$(_start_time "$a")" == "$b" ]] ;;
+    *) return 0 ;;
+  esac
+}
+
+# A unit's prepare never fails the unit: the integrity check must still run.
+_no_scratch() { # <kind> <reason>
+  log "scratch_unavailable reason=$2"
+  [[ "$1" != manual ]] || exit "${3:-1}"
+  exit 0
+}
+
+cmd_prepare_scratch() {
+  local kind="$1" owner
+  ensure_run_dir
+  take_lock validation
+  if _owned_elsewhere "$kind"; then
+    [[ "$kind" == manual ]] || _write refused "${INVOCATION_ID:-none}"
+    _no_scratch "$kind" in_use 75
+  fi
+  rm -f -- "${VALIDATION_RECORD}.refused" "${VALIDATION_RECORD}.last"
+  owner="${kind} ${INVOCATION_ID:-none}"
+  [[ "$kind" != manual ]] || owner="manual ${PPID} $(_start_time "$PPID")"
+  _write owner "$owner"
+  keys staging-destroy "$VALIDATION_DIR" "$VALIDATION_RECORD" >/dev/null ||
+    _no_scratch "$kind" leftover_not_cleared
+  if ! keys staging-create "$VALIDATION_DIR" "$VALIDATION_RECORD" >/dev/null 2>&1; then
+    keys staging-destroy "$VALIDATION_DIR" "$VALIDATION_RECORD" >/dev/null 2>&1 || true
+    [[ "$kind" != manual ]] || rm -f -- "${VALIDATION_RECORD}.owner"
+    _no_scratch "$kind" encrypt_unavailable
+  fi
+  # By hand the routine runs as root, so the backup account gets no access.
+  if [[ "$kind" == manual ]] && (( EUID == 0 )); then
+    chown --no-dereference 0:0 -- "$VALIDATION_DIR" || _no_scratch "$kind" encrypt_unavailable
+  fi
+  log "scratch_prepared"
+}
+
+cmd_destroy_scratch() {
+  local kind="$1" locked=0 had=no erased=no rc=0
+  if [[ -e "$CONTROL_RUN_DIR" || -L "$CONTROL_RUN_DIR" ]]; then
+    check_run_dir
+    take_lock validation
+    locked=1
+  fi
+  if _owned_elsewhere "$kind"; then
+    log "scratch_cleanup_deferred reason=in_use"
+    [[ "$kind" != manual ]] || exit 75
+    return 0
+  fi
+  [[ ! -e "$VALIDATION_RECORD" && ! -L "$VALIDATION_RECORD" ]] || had=yes
+  # "erased" needs a recorded key that the key tool confirmed absent. With no
+  # directory and no record there is nothing to destroy (a host without the
+  # backup account or its state directory).
+  if [[ "$had" == no && ! -e "$VALIDATION_DIR" && ! -L "$VALIDATION_DIR" ]]; then
+    :
+  elif keys staging-destroy "$VALIDATION_DIR" "$VALIDATION_RECORD" >/dev/null; then
+    erased="$had"
+  else
+    rc=1
+  fi
+  if (( locked )); then
+    (( rc )) || rm -f -- "${VALIDATION_RECORD}.owner"
+    _write last "${kind} ${INVOCATION_ID:-none} ${had} ${erased}"
+  fi
+  log "validation_scratch scratch_encrypted=${had} scratch_erased=${erased}"
+  (( rc == 0 )) || die "scratch_cleanup_failed reason=destroy_failed"
+}
+
+usage() {
+  printf 'usage: %s prepare|destroy|prepare-scratch KIND|destroy-scratch KIND\n' "${0##*/}" >&2
   exit 2
-fi
+}
+case "$#:${1:-}" in
+  1:prepare|1:destroy) ;;
+  2:prepare-scratch|2:destroy-scratch)
+    case "$2" in restore-test|check|manual) ;; *) usage ;; esac ;;
+  *) usage ;;
+esac
 
 [[ "$(id -u)" == "0" || "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]] ||
   die "This helper manages encrypted staging and must run as root."
@@ -160,5 +271,6 @@ fi
 case "$1" in
   prepare) cmd_prepare ;;
   destroy) cmd_destroy ;;
-  *) printf 'usage: %s prepare|destroy\n' "${0##*/}" >&2; exit 2 ;;
+  prepare-scratch) cmd_prepare_scratch "$2" ;;
+  destroy-scratch) cmd_destroy_scratch "$2" ;;
 esac

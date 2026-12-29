@@ -288,7 +288,7 @@ relocation restores into the split layout.
 | `HAVEN_DATA_DIR` | the data being backed up (`webui_data/`, `hermes_data/`, `ollama_data/`) | the repo directory |
 | `HAVEN_LOG_DIR` | the default location of `backup.log` in user mode | the repo directory |
 | `BACKUP_LOG` | the backup log file; in system mode it defaults to the units' `LogsDirectory=` (`/var/log/haven-backup/backup.log`), in user mode to `$HAVEN_LOG_DIR/backup.log` | mode-dependent |
-| `HAVEN_WORK_DIR` | `.backup-staging`, `.restore-work`, `.restore-test-*` | the repo directory |
+| `HAVEN_WORK_DIR` | `.backup-staging`, `.restore-work`, the restore-test result and lock | the repo directory |
 | `HAVEN_ENV_FILE` | the env file, staged as `env/.env` | `$HAVEN_APP_DIR/.env`; if absent, `HAVEN_ENV_FILE_FALLBACK` (default `/etc/haven/haven.env`) when it exists |
 | `BACKUP_GROUP_GID` | the ONE supplementary group the status container is given so it can read `BACKUP_LOG`; `install.sh` resolves the `haven-backup` group's gid by name in system mode, and uses the container's own primary gid in user mode | mode-dependent |
 | `BACKUP_CONF_DIR` | the user-mode credential directory | `~/.config/haven-backup` |
@@ -331,9 +331,9 @@ success. The reader was blind, not the backup.
 ```bash
 ./backup/backup.sh                    # run a backup now
 ./backup/backup.sh --dry-run          # stage, report, upload nothing, pause nothing
-./backup/backup.sh --check            # verify integrity (slow, reads data)
+sudo ./backup/backup.sh --check       # verify integrity (slow, reads data)
 ./backup/restore.sh --list            # list snapshots
-./backup/restore.sh --test            # rehearse a restore (runs weekly by itself in system mode)
+sudo ./backup/restore.sh --test       # rehearse a restore (runs weekly by itself in system mode)
 ./backup/restore.sh                   # real restore, interactive
 ```
 
@@ -447,20 +447,41 @@ In system mode `haven-backup-restore-test.timer` runs `restore.sh --scheduled` e
 
 1. Skips itself, exit 75 "busy", if the capture, upload, check or forget unit (or another restore test) is running. It leaves the previous result alone and tries again next week.
 2. Refuses, with a failed result, if free space is below the snapshot size plus a margin (10%, at least 1 GiB), or if the size cannot be read.
-3. Restores the newest snapshot into `/var/lib/haven-backup/.restore-test-*` and runs SQLite's integrity check on every recovered database.
-4. **Never restores persona data.** The scratch directory is unencrypted storage, so `files/personas` is excluded (ADR-0011, #398). The test lists the persona paths' metadata and reads a rotating 1/20th of the repository's data (`restic check --read-data-subset=N/20`), so all stored data is read within 20 weekly runs. If a persona tree still shows up in the scratch copy, the run fails.
-5. **Removes the scratch copy** on success, failure, TERM and INT, and `ExecStopPost=` (`restore.sh --clean-scratch`) removes any leftover even after a hard kill. It deletes only real `.restore-test-*` directories directly under `/var/lib/haven-backup`, on one filesystem, and never follows a symlink.
-6. Writes `/var/lib/haven-backup/restore-test-result` (fixed words and numbers; never credentials): time, exit code, status, reason, snapshot id, databases checked and passed, persona paths listed, scratch removed yes/no. `doctor.sh` warns when the last test failed or is older than 8 days, and fails when a scratch copy was left on disk.
+3. Restores the newest snapshot into the encrypted scratch directory (below) and runs SQLite's integrity check on every recovered database.
+4. **Never restores persona data.** `files/personas` is excluded (ADR-0011, #398). The test lists the persona paths' metadata and reads a rotating 1/20th of the repository's data (`restic check --read-data-subset=N/20`), so all stored data is read within 20 weekly runs. If a persona tree still shows up in the scratch copy, the run fails.
+5. **Destroys the scratch key** after the run, whatever its result: root's `ExecStopPost=` step runs on success, failure, timeout and kill.
+6. Writes `/var/lib/haven-backup/restore-test-result` (fixed words and numbers; never credentials): time, exit code, status, reason, snapshot id, databases checked and passed, persona paths listed, `scratch_removed`, `scratch_encrypted` and `scratch_erased`. `scratch_erased=yes` means the key was confirmed absent; anything else reads `no`. `doctor.sh` warns when the last test failed or is older than 8 days, and fails on a plaintext leftover, an unconfirmed erasure or a scratch key that outlives its run.
 
 The credentials come from `LoadCredential=`, like the upload unit, and are never printed. A failed run is not retried; see `journalctl -u haven-backup-restore-test.service`.
 
-By hand, the same check removes its scratch copy when it finishes:
+## Encrypted validation scratch
+
+Every backup check and test restore writes only to `/var/lib/haven-backup/.validation`: an fscrypt directory under a new random key for each run, held only in kernel memory (ADR-0011, amendment 2026-12-29). The only other writes are the result file, the lock and the log.
+
+| Routine | What it writes, and where |
+|---|---|
+| Weekly restore test (`restore.sh --scheduled`) | Restored files, restic cache, temporary files: all in the scratch directory |
+| `restore.sh --test [--keep]` by hand | The same. Needs root; the directory is root's alone |
+| Monthly `haven-backup-check.service` and `backup.sh --check` | restic cache, check cache and temporary files in the scratch directory. By hand this needs root |
+| `quick_check` of staged databases during the nightly capture | Copies and SQLite temporary files inside the encrypted `.backup-staging` |
+| Snapshot probe in `doctor.sh` | Nothing (`--no-cache`) |
+| `sqlite3` checks in `restore.sh --test` | SQLite temporary files in the scratch directory |
+
+**Without encryption** (no ext4 `encrypt` on `/var/lib/haven-backup`, a user-mode account without root, or a failed setup) a restore test writes nothing and fails with `reason=scratch_not_encrypted`. The integrity check still runs, with `--no-cache`, so a damaged backup is not hidden. There is no plaintext fallback. One validation run uses the directory at a time: a second restore test reports busy (exit 75), and a second check runs without a cache.
+
+Only backup, upload and backup-removal runs keep a persistent restic cache; `install.sh` empties `/var/cache/haven-backup-root` after its own first runs.
+
+By hand, on a system-mode host:
 
 ```bash
-./backup/restore.sh --test          # restore, verify, remove the scratch copy
-./backup/restore.sh --test --keep   # keep it for inspection; remove it yourself
-./backup/restore.sh --clean-scratch # remove leftover scratch copies
+sudo env HAVEN_ENV_FILE=/etc/haven/haven.env ./backup/restore.sh --test          # restore, verify, destroy the key
+sudo env HAVEN_ENV_FILE=/etc/haven/haven.env ./backup/restore.sh --test --keep   # keep the encrypted copy
+sudo env HAVEN_ENV_FILE=/etc/haven/haven.env ./backup/restore.sh --clean-scratch # destroy it, and remove old leftovers
 ```
+
+A kept copy lasts until `--clean-scratch`, the next validation run or a reboot; each ends its key. `--clean-scratch` also removes plaintext `.restore-test-*` copies left by earlier versions and `restic-check-cache-*` folders. It refuses while a backup unit is active, and never follows a symlink or crosses a mount. Plaintext from earlier test restores may still survive in flash.
+
+A real recovery (`restore.sh` without `--test`) is not a validation run: it needs no encryption, so it works on a new Pi.
 
 An untested backup is a hypothesis. The monthly `--check` timer verifies the *repository*; the weekly restore test proves the *data* comes back usable.
 

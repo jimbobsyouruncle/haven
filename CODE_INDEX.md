@@ -443,6 +443,9 @@
 - unit_busy()
 - cmd_prepare()
 - cmd_destroy()
+- cmd_prepare_scratch()
+- cmd_destroy_scratch()
+- usage()
 
 ## backup/backup.sh
 - path_within()
@@ -469,11 +472,6 @@
 - read_status()
 - staging_state()
 - prepare_staging_dir()
-- _cred_file_mode_ok()
-- _haven_cache_dir_writable()
-- _haven_cache_offender()
-- _haven_cache_writable()
-- _haven_cache_warn_symlinks()
 - prepare_restic_cache()
 - stage_backup()
 - matrix_keys_linked()
@@ -500,6 +498,7 @@
 - event()
 - die()
 - remove_scratch()
+- write_result()
 - test_exit()
 - confirm_yes()
 - verify_databases()
@@ -509,6 +508,8 @@
 - hermes_backup_path()
 - restore_home_dir()
 - restore_hermes_ownership()
+
+## backup/validation-scratch.sh
 
 ## caddy/Dockerfile
 - FROM caddy AS builder
@@ -639,7 +640,6 @@
 - hr()
 - event()
 - matrix_refuse_domain_change()
-- _apt_install()
 - prompt_secret()
 - query_tailnet()
 - mkdir_mapped()
@@ -1116,15 +1116,6 @@
 
 ## scripts/lib/haven-env.sh
 - haven_key()
-- _haven_canon()
-- _haven_expand_tilde()
-- _haven_file_unreadable()
-- _haven_file_get()
-- _haven_file_require_readable()
-- _haven_validate_path()
-- _haven_resolve_path()
-- _haven_resolve_enum()
-- _haven_resolve_scalar()
 - haven_env_dirs()
 - haven_env_load()
 
@@ -1176,14 +1167,6 @@
 - haven_repository_slug()
 
 ## scripts/lib/secret-guard-integrity.sh
-- _sg_safe_name()
-- _sg_join()
-- _sg_running()
-- _sg_exec()
-- _sg_cli_json()
-- _sg_hooks_ok()
-- _sg_layer()
-- _sg_profile()
 - secret_guard_integrity()
 
 ## scripts/lib/tailscale-resolve.sh
@@ -1560,7 +1543,7 @@
 - def discard(persona, path)
 - def archive(persona, name)
 - def restore(persona, name)
-- def remove_tree(parent_fd, name, device, depth)
+- def remove_tree(parent_fd, name, device, depth, limit)
 - def trim(mount)
 - def check_erase_path(path, parent_name, leaf)
 - def crypto_erase(label, persona, path, key_file)
@@ -1570,9 +1553,9 @@
 - def check_staging_path(path)
 - def open_staging_parent(parent)
 - def open_staging(pfd, name)
-- def parse_staging_record(data)
-- def read_staging_record(record_path)
-- def publish_staging_record(record_path, identifier, gid)
+- def parse_staging_record(data, header)
+- def read_staging_record(record_path, header)
+- def publish_staging_record(record_path, identifier, gid, header)
 - def remove_staging_record(record_path)
 - def backup_account()
 - def staging_create(path, record_path)
@@ -1794,11 +1777,6 @@
 - need()
 - generate_password()
 - read_password()
-- _env_rewrite_key()
-- _file_uid()
-- _file_gid()
-- _file_mode()
-- _preserve_owner_mode()
 - auth_hash_program()
 - auth_length_program()
 - webui_admin_list_program()

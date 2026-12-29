@@ -129,7 +129,8 @@
 #
 # USAGE:
 #   ./backup.sh                    run a backup now
-#   ./backup.sh --check            verify repository integrity (slow)
+#   sudo ./backup.sh --check       verify repository integrity (slow); the
+#                                  restic cache goes to the encrypted scratch
 #   ./backup.sh --init             create the repository (first-time setup)
 #   ./backup.sh --dry-run          show what would be backed up, upload nothing
 #   ./backup.sh --non-interactive  compatibility flag used by the systemd timer
@@ -214,6 +215,12 @@ for arg in "$@"; do
     *) echo "Unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
+
+# Only the integrity check uses the encrypted validation scratch (#667).
+if [[ "$MODE" == "check" ]]; then
+  # shellcheck source=backup/validation-scratch.sh
+  source "${HAVEN_LIB_DIR}/../../backup/validation-scratch.sh"
+fi
 
 # --- THE CONTROL: credentials must not sit inside the app/data/work trees ---
 # Backup credentials are the keys to EVERY backup. Kept inside the deploy tree,
@@ -507,9 +514,14 @@ cleanup() {
   local rc=$?
   unpause_webui || rc=1
   restart_stopped
-  rm -rf -- "${STAGING_DIR}.qcheck" "${STAGING_DIR}/.qcheck" 2>/dev/null || true
-  if [[ "$RUN_PHASE" == "both" ]] && [[ -d "$STAGING_DIR" ]]; then
-    rm -rf "$STAGING_DIR" 2>/dev/null || true
+  # An integrity check never touches staging: a capture or upload may own it.
+  if [[ "$MODE" == "check" ]]; then
+    _vs_close || { event "check_scratch" "scratch_erased=no" "severity=high"; rc=1; }
+  else
+    rm -rf -- "${STAGING_DIR}.qcheck" "${STAGING_DIR}/.qcheck" 2>/dev/null || true
+    if [[ "$RUN_PHASE" == "both" ]] && [[ -d "$STAGING_DIR" ]]; then
+      rm -rf "$STAGING_DIR" 2>/dev/null || true
+    fi
   fi
   exit "$rc"
 }
@@ -649,6 +661,8 @@ prepare_staging_dir() {
     rm -rf "$STAGING_DIR"
     mkdir -p "$STAGING_DIR"
   fi
+  # SQLite's temporary files (quick_check) stay inside staging (#667).
+  export SQLITE_TMPDIR="$STAGING_DIR"
   mkdir -p "${STAGING_DIR}/databases" "${STAGING_DIR}/files" "${STAGING_DIR}/env" \
            "${STAGING_DIR}/host" "${STAGING_DIR}/hermes"
   chmod 700 "$STAGING_DIR"
@@ -840,8 +854,9 @@ prepare_restic_cache() {
   event "restic_cache_default" "severity=low"
   return 0
 }
-# The capture phase calls no restic command, so it needs no cache.
-[[ "$RUN_PHASE" == "stage" ]] || prepare_restic_cache
+# The capture phase calls no restic command, so it needs no cache. The integrity
+# check never uses the persistent one (#667).
+[[ "$RUN_PHASE" == "stage" || "$MODE" == "check" ]] || prepare_restic_cache
 
 # ---------------------------------------------------------------------------
 # STEP 2. --init : create the repository
@@ -882,8 +897,21 @@ fi
 # STEP 3. --check : verify integrity
 # ---------------------------------------------------------------------------
 if [[ "$MODE" == "check" ]]; then
+  # restic's cache and temporary files go to the encrypted scratch directory.
+  # Without it the check still runs, with no cache at all: skipping it would
+  # hide a damaged backup.
+  CHECK_RESTIC=(restic)
+  if _vs_open; then
+    event "check_scratch" "scratch_encrypted=yes"
+    (( ! _VS_MANUAL )) || log "The scratch key is destroyed when this check ends."
+  else
+    unset RESTIC_CACHE_DIR
+    CHECK_RESTIC+=(--no-cache)
+    event "check_scratch" "scratch_encrypted=no" "cache=none"
+    warn "No encrypted scratch directory: checking without any cache."
+  fi
   log "Verifying repository integrity (reads ~5% of data; this takes a while)..."
-  if restic check --read-data-subset=5%; then
+  if "${CHECK_RESTIC[@]}" check --read-data-subset=5%; then
     event "check_success" "subset=5%"
     ok "Repository is healthy."
     exit 0

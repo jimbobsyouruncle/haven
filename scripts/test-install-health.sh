@@ -778,6 +778,24 @@ if grep -qF "RESTIC_CACHE_DIR=\"\$BACKUP_ROOT_CACHE_DIR\"" "$REPO/install.sh" \
 else
   bad "run_backup does not isolate the root-invoked backup's cache"
 fi
+# Only the units keep a persistent cache (#667): run_backup empties the root
+# run's cache afterwards, keeps backup.sh's exit code and follows no symlink.
+RB="$WORK/run-backup"; mkdir -p "$RB/app/backup" "$RB/cache/sub" "$RB/outside"
+: > "$RB/outside/keep"; ln -s "$RB/outside" "$RB/cache/link"; : > "$RB/cache/sub/blob"
+printf '#!/usr/bin/env bash\nexit 3\n' > "$RB/app/backup/backup.sh"; chmod +x "$RB/app/backup/backup.sh"
+rc=0
+(
+  set -e
+  BACKUP_MODE=system BACKUP_ROOT_CACHE_DIR="$RB/cache" BACKUP_CRED_DIR="$RB" APP_DIR="$RB/app"
+  warn() { :; }
+  eval "$(sed -n '/^  run_backup() {$/,/^  }$/p' "$REPO/install.sh")"
+  run_backup --init
+) || rc=$?
+if [[ "$rc" == 3 && -d "$RB/cache" && -z "$(ls -A "$RB/cache")" && -e "$RB/outside/keep" ]]; then
+  ok "run_backup empties the root cache, keeps the exit code and follows no symlink"
+else
+  bad "run_backup did not empty the root cache safely (rc=${rc})"
+fi
 if grep -qF 'Environment=RESTIC_CACHE_DIR=/var/cache/haven-backup' "$REPO/backup/system/haven-backup-upload.service"; then
   ok "the upload unit still pins the haven-backup cache"
 else

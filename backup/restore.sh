@@ -33,20 +33,25 @@
 #   ./restore.sh --snapshot <id>     restore a specific snapshot
 #   ./restore.sh --latest            restore the newest snapshot, still prompts
 #   ./restore.sh --list              just list snapshots and exit
-#   ./restore.sh --test              restore to a scratch directory and verify,
-#                                    touching nothing live. The scratch copy is
-#                                    REMOVED afterwards (also on failure or
+#   sudo ./restore.sh --test         restore to the encrypted scratch directory
+#                                    and verify, touching nothing live. Its key
+#                                    is destroyed afterwards (also on failure or
 #                                    interruption). Runs weekly by itself.
-#   ./restore.sh --test --keep       same, but keep the scratch copy for manual
-#                                    inspection; remove it yourself.
+#   sudo ./restore.sh --test --keep  same, but keep the encrypted copy until
+#                                    --clean-scratch, the next run or a reboot.
 #   ./restore.sh --scheduled         what haven-backup-restore-test.service runs:
 #                                    --test plus the busy, disk-space and
 #                                    repository checks, and the result file
 #                                    ${HAVEN_WORK_DIR}/restore-test-result.
-#   ./restore.sh --clean-scratch     remove leftover .restore-test-* copies
+#   sudo ./restore.sh --clean-scratch  crypto-erase the scratch directory and
+#                                    remove leftovers of earlier versions
 #
-# PERSONA DATA IS NEVER RESTORED BY --test (ADR-0011, #398): the scratch copy
-# lives on unencrypted storage, so files/personas is excluded from the restore.
+# EVERYTHING A TEST RESTORE WRITES goes into one fscrypt directory under a new
+# key (#667, ADR-0011): the restored files, the restic cache and temporary
+# files. Without it the test writes nothing (reason=scratch_not_encrypted).
+#
+# PERSONA DATA IS NEVER RESTORED BY --test (ADR-0011, #398): files/personas is
+# excluded from the restore.
 # The scheduled run verifies those paths without writing them: it lists their
 # metadata and reads a rotating share of the repository's data.
 #
@@ -72,6 +77,8 @@ HAVEN_LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../scripts/lib" && pwd
 source "${HAVEN_LIB_DIR}/haven-env.sh"
 # shellcheck source=scripts/lib/userns-base.sh
 source "${HAVEN_LIB_DIR}/userns-base.sh"
+# shellcheck source=backup/validation-scratch.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/validation-scratch.sh"
 cd "$HAVEN_APP_DIR" || exit 1
 
 # Credentials come from HAVEN_BACKUP_CRED_DIR: the ONE setting that resolves
@@ -112,6 +119,7 @@ TEST_RESTORE=0
 KEEP_SCRATCH=0
 SCHEDULED=0
 CLEAN_SCRATCH=0
+RECORD_SCRATCH=0
 STAMP="$(date +%Y%m%d-%H%M%S)"
 SAFETY=""
 
@@ -126,7 +134,9 @@ while [[ $# -gt 0 ]]; do
     --keep)     KEEP_SCRATCH=1; shift ;;
     --scheduled) TEST_RESTORE=1; SCHEDULED=1; shift ;;
     --clean-scratch) CLEAN_SCRATCH=1; shift ;;
-    -h|--help)  sed -n '2,51p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    # The restore-test unit's last step, after root destroyed the scratch key.
+    --record-scratch) RECORD_SCRATCH=1; shift ;;
+    -h|--help)  sed -n '2,56p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -164,28 +174,58 @@ die() {
 }
 trap 'die "Failed at line ${LINENO}: ${BASH_COMMAND}"' ERR
 
-# --- Test-restore scratch handling (weekly restore test, #523) ----------------
+# --- Test-restore scratch handling (#523, #667) -------------------------------
 # remove_scratch <dir>: remove ONLY a directory this script family creates: a
-# real (not symlink) .restore-test-* directory directly under HAVEN_WORK_DIR.
-# --one-file-system and rm's refusal to follow symlinks keep it inside that tree.
+# .restore-test-* copy of an earlier version, directly under the given parents.
 # Returns 0 when nothing is left at the path.
 remove_scratch() {
   local d="$1"
   [[ -n "$d" ]] || return 0
-  if [[ ! -L "$d" && -d "$d" && "$(dirname -- "$d")" == "${HAVEN_WORK_DIR%/}" &&
-        "$(basename -- "$d")" == .restore-test-* ]]; then
-    chmod -R u+rwX -- "$d" 2>/dev/null || true
-    rm -rf --one-file-system -- "$d" 2>/dev/null || true
-  fi
-  [[ ! -e "$d" && ! -L "$d" ]]
+  case "$(basename -- "$d")" in
+    .restore-test-*|restore-*|restic-check-cache-*) _vs_remove_tree "$d" ;;
+    *) return 1 ;;
+  esac
 }
 
+# --clean-scratch: the encrypted directory, then plaintext copies and restic
+# check caches that earlier versions or an interrupted check left behind.
 if (( CLEAN_SCRATCH )); then
   trap - ERR
+  if [[ "$HAVEN_BACKUP_MODE" == system ]]; then
+    units=(haven-backup-capture haven-backup-upload haven-backup-cleanup haven-backup-check
+           haven-backup-forget haven-backup-restore-test)
+  else
+    units=(haven-backup haven-check)
+  fi
+  for _u in "${units[@]}"; do
+    case "$(systemctl "$HAVEN_BACKUP_SYSTEMCTL_SCOPE" show -p ActiveState --value -- "${_u}.service" 2>/dev/null || true)" in
+      inactive|failed) ;;
+      *) event "restore_test_scratch_refused" "reason=backup_unit_active"
+         printf '[ X ] A backup unit is active (or its state is unknown). Nothing was removed.\n' >&2
+         exit 1 ;;
+    esac
+  done
   left=0
+  if [[ -e "$VALIDATION_DIR" || -L "$VALIDATION_DIR" || -e "$VALIDATION_RECORD" ]]; then
+    if _vs_may_prepare; then
+      "$_VS_HELPER" destroy-scratch manual || left=$(( left + 1 ))
+    else
+      warn "The encrypted scratch directory can only be destroyed as root."
+      left=$(( left + 1 ))
+    fi
+  fi
+  caches=("$RESTIC_CACHE_DIR" "${RESTIC_CACHE_DIR}-root")
+  [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]] ||
+    caches+=(/var/cache/haven-backup /var/cache/haven-backup-root)
   shopt -s nullglob
-  for _d in "${HAVEN_WORK_DIR%/}"/.restore-test-*; do
+  for _d in "${HAVEN_WORK_DIR%/}"/.restore-test-* "$(dirname -- "$VALIDATION_DIR")"/.restore-test-*; do
     remove_scratch "$_d" || left=$(( left + 1 ))
+  done
+  for _c in "${caches[@]}"; do
+    for _d in "${_c%/}"/restic-check-cache-*; do
+      # Only real directories; a symlink or a file of that name is not restic's.
+      [[ ! -d "$_d" || -L "$_d" ]] || remove_scratch "$_d" || left=$(( left + 1 ))
+    done
   done
   event "restore_test_scratch_cleaned" "left=${left}"
   exit $(( left > 0 ? 1 : 0 ))
@@ -194,6 +234,29 @@ fi
 # Result of the last scheduled run: fixed words and numbers only, no secrets.
 RT_RESULT="${HAVEN_WORK_DIR}/restore-test-result"
 RT_LOCK="${HAVEN_WORK_DIR}/restore-test.lock"
+
+# Publish a new result file: fixed words and numbers only.
+write_result() { # <text>
+  local tmp
+  tmp="$(mktemp "${RT_RESULT}.XXXXXX" 2>/dev/null)" || return 0
+  printf '%s\n' "$1" > "$tmp"
+  if ! chmod 0644 "$tmp" || ! mv -f -- "$tmp" "$RT_RESULT"; then rm -f -- "$tmp"; fi
+}
+
+# The unit's last step. The result says erased only when root's destroy of THIS
+# invocation confirmed the key absent; anything else stays scratch_erased=no.
+if (( RECORD_SCRATCH )); then
+  trap - ERR
+  read -r _kind _run _enc _erased <<< "$(_vs_read "${VALIDATION_RECORD}.last")" || true
+  if [[ "${_kind:-}" == restore-test && "${_run:-}" == "${INVOCATION_ID:-none}" &&
+        "${_erased:-}" == yes && -f "$RT_RESULT" && ! -L "$RT_RESULT" &&
+        "$(sed -n 3p "$RT_RESULT")" == "run=${_run}" ]]; then
+    write_result "$(sed '2s/ scratch_erased=no$/ scratch_erased=yes/' "$RT_RESULT")"
+    event "restore_test_scratch" "scratch_encrypted=${_enc}" "scratch_erased=yes"
+  fi
+  exit 0
+fi
+
 RT_WRITE=0
 RT_REASON="credentials"
 RT_SNAP="unknown"
@@ -204,26 +267,28 @@ TEST_DIR=""
 # (success, failure, TERM or INT), and a scheduled run records its result.
 # shellcheck disable=SC2329  # invoked by the EXIT trap
 test_exit() {
-  local rc=$? removed=yes status=failed tmp
+  local rc=$? removed=yes status=failed cleaned=yes
   trap - ERR EXIT
   if (( ! KEEP_SCRATCH )); then
     remove_scratch "$TEST_DIR" || removed=no
+    _vs_close || { cleaned=no; removed=no; }
   elif [[ -n "$TEST_DIR" ]]; then
     removed=no
+  else
+    _vs_close || cleaned=no
   fi
   if (( RT_WRITE )); then
     (( rc != 0 )) || { status=success; RT_REASON=ok; }
-    if tmp="$(mktemp "${RT_RESULT}.XXXXXX" 2>/dev/null)"; then
-      {
-        printf 'time=%s exit=%s status=%s reason=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$rc" "$status" "$RT_REASON"
-        printf 'snapshot=%s databases_checked=%s databases_passed=%s persona_paths=%s scratch_removed=%s\n' \
-          "$RT_SNAP" "${TOTAL:-0}" "${GOOD:-0}" "$RT_PERSONA_PATHS" "$removed"
-      } > "$tmp"
-      if ! chmod 0644 "$tmp" || ! mv -f -- "$tmp" "$RT_RESULT"; then rm -f -- "$tmp"; fi
-    fi
-    event "restore_test_result" "status=${status}" "reason=${RT_REASON}" "scratch_removed=${removed}"
+    write_result "$(
+      printf 'time=%s exit=%s status=%s reason=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$rc" "$status" "$RT_REASON"
+      printf 'snapshot=%s databases_checked=%s databases_passed=%s persona_paths=%s scratch_removed=%s scratch_encrypted=%s scratch_erased=%s\n' \
+        "$RT_SNAP" "${TOTAL:-0}" "${GOOD:-0}" "$RT_PERSONA_PATHS" "$removed" "$VALIDATION_ENCRYPTED" "$VALIDATION_ERASED"
+      printf 'run=%s\n' "${INVOCATION_ID:-none}"
+    )"
+    event "restore_test_result" "status=${status}" "reason=${RT_REASON}" "scratch_removed=${removed}" \
+          "scratch_encrypted=${VALIDATION_ENCRYPTED}"
   fi
-  if [[ "$removed" == no ]] && (( ! KEEP_SCRATCH )); then rc=1; fi
+  if [[ "$cleaned" == no ]] || { [[ "$removed" == no ]] && (( ! KEEP_SCRATCH )); }; then rc=1; fi
   exit "$rc"
 }
 if [[ "$MODE" == "test" ]]; then
@@ -259,7 +324,25 @@ if (( SCHEDULED )); then
     exit 75
   fi
   unset _busy _units _u
-  RT_WRITE=1
+fi
+
+# The encrypted scratch directory, before anything restic or this script could
+# write. Another run using it is "busy"; no encryption means no test.
+if [[ "$MODE" == "test" ]]; then
+  _scratch=0
+  _vs_open || _scratch=$?
+  if (( _scratch == 75 )); then
+    _VS_MANUAL=0
+    event "restore_test_busy" "reason=another_validation_run"
+    printf '[ ! ] Restore test skipped: busy (another validation run). Nothing changed.\n' >&2
+    exit 75
+  fi
+  (( ! SCHEDULED )) || RT_WRITE=1
+  if (( _scratch != 0 )); then
+    RT_REASON="scratch_not_encrypted"
+    die "No encrypted scratch directory (reason=scratch_not_encrypted); nothing was restored. Run as root, on ext4 with encryption."
+  fi
+  unset _scratch
 fi
 
 # Ask a y/N question on the terminal. Returns 0 for yes.
@@ -456,17 +539,17 @@ if [[ "$MODE" == "test" ]]; then
   _size="$(restic stats --mode restore-size --json "$TEST_SNAPSHOT" --tag haven --tag hybrid-ai 2>/dev/null \
     | grep -o '"total_size": *[0-9]*' | grep -o '[0-9]*$' | head -n1 || true)"
   [[ "$_size" =~ ^[0-9]+$ ]] || die "Could not determine the restore size; refusing the test restore."
-  _avail="$(df -B1 --output=avail -- "$HAVEN_WORK_DIR" 2>/dev/null | tail -n1 | tr -d '[:space:]' || true)"
+  _avail="$(df -B1 --output=avail -- "$VALIDATION_DIR" 2>/dev/null | tail -n1 | tr -d '[:space:]' || true)"
   [[ "$_avail" =~ ^[0-9]+$ ]] || die "Could not read the free space; refusing the test restore."
   _margin=$(( _size / 10 > 1073741824 ? _size / 10 : 1073741824 ))
   (( _avail >= _size + _margin )) || die "Not enough free space for a test restore (needs the snapshot size plus a margin); refusing."
   unset _size _avail _margin
 
   RT_REASON="restore_failed"
-  TEST_DIR="$(mktemp -d "${HAVEN_WORK_DIR}/.restore-test-XXXXXXXXXX")"
+  TEST_DIR="$(mktemp -d "${VALIDATION_DIR}/restore-XXXXXXXXXX")"
   log "Test restore into ${TEST_DIR} (nothing live is touched)..."
-  # files/personas is never restored: the scratch copy is unencrypted storage
-  # (ADR-0011, #398). The scheduled run verifies those paths below instead.
+  # files/personas is never restored (ADR-0011, #398). The scheduled run
+  # verifies those paths below instead.
   restic restore "$TEST_SNAPSHOT" --tag haven --tag hybrid-ai --target "$TEST_DIR" \
     --exclude '/**/files/personas' || die "Test restore failed."
 
@@ -474,7 +557,7 @@ if [[ "$MODE" == "test" ]]; then
   # by the exit trap and the run is a failure.
   RT_REASON="persona_plaintext"
   if [[ -n "$(find "$TEST_DIR" -path '*/files/personas' -print -quit 2>/dev/null)" ]]; then
-    die "Persona data was restored into unencrypted scratch storage; removing it and failing."
+    die "Persona data was restored into the test scratch; removing it and failing."
   fi
 
   RT_REASON="no_databases"
@@ -524,8 +607,8 @@ if [[ "$MODE" == "test" ]]; then
   fi
 
   if (( KEEP_SCRATCH )); then
-    printf '  Scratch copy kept at %s (persona data excluded)\n' "$TEST_DIR"
-    printf '  Remove it when finished: rm -rf %s\n\n' "$TEST_DIR"
+    printf '  Encrypted scratch copy kept at %s (persona data excluded)\n' "$TEST_DIR"
+    printf '  Destroy it when finished: sudo ./backup/restore.sh --clean-scratch\n\n'
   else
     log "Scratch copy will be removed."
   fi

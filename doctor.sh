@@ -1458,12 +1458,21 @@ if [[ -f "${BACKUP_CONF}/r2.env" && -f "${BACKUP_CONF}/repo-password" ]]; then
     RT_REASON="$(sed -n '1s/.* reason=\([a-z0-9_]*\)$/\1/p' "$RT_FILE" 2>/dev/null | head -c 40)"
     RT_DB="$(sed -n '2s/.* databases_passed=\([0-9]*\) .*/\1/p' "$RT_FILE" 2>/dev/null | head -c 9)"
     RT_DBN="$(sed -n '2s/.* databases_checked=\([0-9]*\) .*/\1/p' "$RT_FILE" 2>/dev/null | head -c 9)"
-    RT_REMOVED="$(sed -n '2s/.* scratch_removed=\(yes\|no\)$/\1/p' "$RT_FILE" 2>/dev/null | head -c 3)"
+    RT_REMOVED="$(sed -n '2s/.* scratch_removed=\(yes\|no\)\( .*\)\?$/\1/p' "$RT_FILE" 2>/dev/null | head -c 3)"
+    RT_ENC="$(sed -n '2s/.* scratch_encrypted=\(yes\|no\) .*/\1/p' "$RT_FILE" 2>/dev/null | head -c 3)"
+    RT_ERASED="$(sed -n '2s/.* scratch_erased=\(yes\|no\)$/\1/p' "$RT_FILE" 2>/dev/null | head -c 3)"
+    # The unit records the erasure in its last step, so wait for it to end.
+    case "$(systemctl "${HAVEN_BACKUP_SYSTEMCTL_SCOPE:---system}" show -p ActiveState --value haven-backup-restore-test.service 2>/dev/null)" in
+      activating|deactivating) RT_RUNNING=1 ;;
+    esac
     RT_EPOCH="$(date -d "${RT_TIME:-@0}" +%s 2>/dev/null || echo 0)"
     RT_SUMMARY="${RT_TIME:-unknown time}: ${RT_STATUS:-unknown}, ${RT_DB:-0}/${RT_DBN:-0} database(s) passed, scratch removed: ${RT_REMOVED:-unknown}"
     if [[ "$RT_REMOVED" != yes ]]; then
       fail "Last weekly restore test (${RT_SUMMARY}) did not remove its scratch copy" \
            "Remove it: sudo /opt/haven/backup/restore.sh --clean-scratch (persona data is never restored into it)."
+    elif [[ "$RT_ENC" == yes && "$RT_ERASED" != yes ]] && (( ! RT_RUNNING )); then
+      fail "Last weekly restore test (${RT_SUMMARY}) did not confirm its scratch key was destroyed" \
+           "Destroy it: sudo /opt/haven/backup/restore.sh --clean-scratch; see journalctl -u haven-backup-restore-test.service -n 30"
     elif [[ "$RT_STATUS" != success ]]; then
       warn "Last weekly restore test FAILED (${RT_SUMMARY}; reason: ${RT_REASON:-unknown})" \
            "See: journalctl -u haven-backup-restore-test.service -n 30"
@@ -1477,8 +1486,53 @@ if [[ -f "${BACKUP_CONF}/r2.env" && -f "${BACKUP_CONF}/repo-password" ]]; then
     # Say so: silence here looked the same as "all good".
     info "No weekly restore test result yet (the first run is scheduled weekly)."
   fi
+  [[ -n "$RT_LEFT" ]] ||
+    RT_LEFT="$(find "$HAVEN_WORK_DIR" -maxdepth 1 -name '.restore-test-*' -print -quit 2>/dev/null || true)"
   if [[ -n "$RT_LEFT" ]] && (( ! RT_RUNNING )); then
     fail "A restore-test scratch copy is still on disk" \
+         "It is plaintext. Remove it: sudo /opt/haven/backup/restore.sh --clean-scratch"
+  fi
+
+  # The encrypted validation scratch (#667): nothing may be left after a run.
+  # Without root the key record (root:haven-backup 2750) is not visible, so then
+  # only the directory is judged. Reads attributes and the record's presence only.
+  VS_DIR="${BACKUP_STATE_DIR}/.validation"
+  VS_CONTROL=/run/haven-backup-control
+  if [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 && -n "${HAVEN_BACKUP_CONTROL_DIR:-}" ]]; then
+    VS_CONTROL="$HAVEN_BACKUP_CONTROL_DIR"
+  fi
+  VS_RUNNING=0
+  for VS_UNIT in haven-backup-restore-test.service haven-backup-check.service; do
+    case "$(systemctl "${HAVEN_BACKUP_SYSTEMCTL_SCOPE:---system}" show -p ActiveState --value "$VS_UNIT" 2>/dev/null)" in
+      inactive|failed|"") ;;
+      *) VS_RUNNING=1 ;;
+    esac
+  done
+  VS_OWNER=""
+  if [[ -r "${VS_CONTROL}/validation.owner" ]]; then read -r VS_KIND VS_PID _ < "${VS_CONTROL}/validation.owner" || true
+    [[ "${VS_KIND:-}" != manual || ! -d "/proc/${VS_PID:-none}" ]] || VS_OWNER=manual
+  fi
+  if (( ! VS_RUNNING )) && [[ -z "$VS_OWNER" ]]; then
+    if [[ -e "${VS_CONTROL}/validation" ]]; then
+      fail "The validation scratch key outlived its run" \
+           "Destroy it: sudo /opt/haven/backup/restore.sh --clean-scratch (a --keep copy is reported here too)."
+    elif [[ -e "$VS_DIR" || -L "$VS_DIR" ]]; then
+      VS_FLAGS="$(lsattr -d -- "$VS_DIR" 2>/dev/null | awk '{print $1}' | head -n1 || true)"
+      if [[ -L "$VS_DIR" || ( -n "$VS_FLAGS" && "$VS_FLAGS" != *E* ) ]]; then
+        fail "A validation scratch directory is left over and is not encrypted" \
+             "Remove it: sudo /opt/haven/backup/restore.sh --clean-scratch"
+      else
+        warn "A validation scratch directory is left over" \
+             "Run doctor as root to check its key; remove it: sudo /opt/haven/backup/restore.sh --clean-scratch"
+      fi
+    fi
+  fi
+  VS_CACHES=("$RESTIC_CACHE_DIR")
+  [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]] ||
+    VS_CACHES+=(/var/cache/haven-backup /var/cache/haven-backup-root)
+  if (( ! VS_RUNNING )) &&
+     [[ -n "$(find "${VS_CACHES[@]}" -maxdepth 1 -type d -name 'restic-check-cache-*' -print -quit 2>/dev/null || true)" ]]; then
+    warn "A restic check cache is left over from an interrupted check" \
          "Remove it: sudo /opt/haven/backup/restore.sh --clean-scratch"
   fi
 
@@ -1571,7 +1625,7 @@ if [[ -f "${BACKUP_CONF}/r2.env" && -f "${BACKUP_CONF}/repo-password" ]]; then
         fi
         [[ -r "$RESTIC_PW_FILE" ]] || { printf "%s" "$RESTIC_PW_FILE"; exit 3; }
         export RESTIC_PASSWORD_FILE="$RESTIC_PW_FILE"
-        out="$(restic snapshots --json --tag haven,complete:true 2>/dev/null)" || exit 4
+        out="$(restic snapshots --no-cache --json --tag haven,complete:true 2>/dev/null)" || exit 4
         newest=0
         while IFS= read -r t; do
           e="$(date -d "$t" +%s 2>/dev/null || echo 0)"

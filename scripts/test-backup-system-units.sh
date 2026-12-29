@@ -273,7 +273,7 @@ has_line "$RT" 'User=haven-backup'                    "restore test runs as have
 has_line "$RT" 'Group=haven-backup'                   "restore test group is haven-backup"
 has_line "$RT" 'Type=oneshot'                         "restore test is Type=oneshot"
 has_line "$RT" 'ExecStart=/opt/haven/backup/restore.sh --scheduled' "restore test runs the scheduled mode"
-has_line "$RT" 'ExecStopPost=/opt/haven/backup/restore.sh --clean-scratch' "restore test removes leftovers after any stop"
+has_line "$RT" 'ExecStopPost=+/opt/haven/backup/backup-staging.sh destroy-scratch restore-test' "restore test destroys the scratch key after any stop (#667)"
 has_line "$RT" 'SuccessExitStatus=75'                 "restore test counts busy (75) as a clean exit"
 has_line "$RT" 'LoadCredential=r2.env:/etc/credstore/haven-backup/r2.env' "restore test loads r2.env itself"
 has_line "$RT" 'LoadCredential=repo-password:/etc/credstore/haven-backup/repo-password' "restore test loads repo-password itself"
@@ -287,7 +287,7 @@ has_line "$RT" 'InaccessiblePaths=-/var/run/docker.sock'  "restore test cannot r
 has_line "$RT" 'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX' "restore test limits address families"
 has_line "$RT" 'MemoryDenyWriteExecute=yes'           "restore test denies writable-executable memory"
 has_line "$RT" 'StateDirectory=haven-backup'          "restore test has the state directory (scratch, result, lock)"
-has_line "$RT" 'CacheDirectory=haven-backup'          "restore test shares the restic cache directory"
+hasnt_regex "$RT" '^(CacheDirectory=|Environment=RESTIC_CACHE_DIR=)' "restore test gets no persistent restic cache (#667)"
 has_line "$RT" 'Environment=HAVEN_WORK_DIR=/var/lib/haven-backup' "restore test scratch lives under the state directory"
 hasnt_regex "$RT" '^(Restart|OnSuccess|WantedBy)='    "restore test is never retried, chained or enabled at boot"
 hasnt_regex "$RT" '^(AmbientCapabilities|CapabilityBoundingSet)=[^ ]' "restore test grants no capability"
@@ -311,9 +311,42 @@ has_line "$CTIMER" 'RandomizedDelaySec=15min'    "capture timer spreads the star
 has_line "$CHECK"  'ExecStart=/opt/haven/backup/backup.sh --check' "check unit runs --check"
 has_line "$CHECK"  'LoadCredential=r2.env:/etc/credstore/haven-backup/r2.env' "check unit loads the same credentials"
 has_line "$CHECK"  'CapabilityBoundingSet='      "check unit has no capability (upload shape)"
-has_line "$CHECK"  'CacheDirectory=haven-backup' "check unit shares the restic cache directory"
+hasnt_regex "$CHECK" '^(CacheDirectory=|Environment=RESTIC_CACHE_DIR=)' "check unit gets no persistent restic cache (#667)"
 has_line "$CHECKTIMER" 'OnCalendar=Sun *-*-01..07 04:30:00' "check timer runs monthly"
 has_line "$CHECKTIMER" 'Persistent=true'         "check timer catches up after downtime"
+
+# ---------------------------------------------------------------------------
+# Encrypted validation scratch (#667): root prepares before the run and destroys
+# after it whatever the result; the routine stays unprivileged. The order in the
+# file is the order systemd runs them: a failed destroy stops the record step.
+# ---------------------------------------------------------------------------
+echo "== validation scratch =="
+H=/opt/haven/backup/backup-staging.sh
+for pair in "$CHECK check" "$RT restore-test"; do
+  read -r unit kind <<< "$pair"
+  name="$(basename -- "$unit")"
+  has_line "$unit" "Environment=HAVEN_VALIDATION_RUN=${kind}" "${name} tells the routine root prepared its scratch"
+  has_line "$unit" "ExecStartPre=+${H} prepare-scratch ${kind}" "${name} prepares the scratch as root"
+  has_line "$unit" "ExecStopPost=+${H} destroy-scratch ${kind}" "${name} destroys the scratch as root after any stop"
+  has_line "$unit" 'User=haven-backup' "${name} routine stays unprivileged"
+  has_line "$unit" 'CapabilityBoundingSet=' "${name} routine keeps an empty capability set"
+  has_line "$unit" 'RestrictSUIDSGID=yes' "${name} keeps RestrictSUIDSGID=yes"
+  has_line "$unit" 'TimeoutStopSec=10min' "${name} allows the destroy time to delete the tree"
+  hasnt_regex "$unit" '^(AmbientCapabilities=|ReadWritePaths=)' "${name} gains no capability or write path"
+done
+if [[ "$(grep -E '^ExecStopPost=' "$RT" | sed 's/.*\///')" == $'backup-staging.sh destroy-scratch restore-test\nrestore.sh --record-scratch' ]]; then
+  ok "restore test records the erasure only after the destroy"
+else
+  bad "restore test must destroy, then record"
+fi
+# destroy-scratch runs no chmod or chgrp (#575: RestrictSUIDSGID refuses them).
+SCRATCH_DESTROY="$(awk '/^cmd_destroy_scratch\(\) \{/,/^\}/' "$STAGING_SH")"
+if [[ -n "$SCRATCH_DESTROY" ]] &&
+   ! grep -Eq '(^|[^_[:alnum:]])(chmod|chgrp|chown|mkdir|ensure_run_dir)([^_[:alnum:]]|$)' <<< "$SCRATCH_DESTROY"; then
+  ok "destroy-scratch never chmods, chowns or creates the control directory"
+else
+  bad "destroy-scratch must not chmod, chgrp, chown, mkdir or call ensure_run_dir (#575)"
+fi
 
 # ---------------------------------------------------------------------------
 # every Exec line: absolute path, and NO '-' prefix
@@ -336,7 +369,7 @@ while IFS= read -r line; do
     /opt/haven/*) ;;
     *) printf 'FAIL exec line is not an absolute /opt/haven path: %s\n' "$line" >&2; EXEC_BAD=1 ;;
   esac
-done < <(grep -E '^Exec(Start|StartPre|StopPost|StartPost|Reload)=' "$CAP" "$UP" "$CHECK")
+done < <(grep -E '^Exec(Start|StartPre|StopPost|StartPost|Reload)=' "$CAP" "$UP" "$CHECK" "$RT")
 if (( EXEC_BAD == 0 )); then ok "every Exec line is absolute and has no '-' prefix"; else bad "one or more Exec lines are malformed"; fi
 
 # ---------------------------------------------------------------------------
