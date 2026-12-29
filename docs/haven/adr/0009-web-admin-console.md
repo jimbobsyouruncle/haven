@@ -34,7 +34,7 @@ approved by the owner the same day); see
 2026-12-21 so `archive_persona` accepts an enabled persona and disables it first in the same job
 ([#518](https://github.com/jimbobsyouruncle/haven/issues/518), on the owner's request of the same day); see
 [Archiving a running persona](#archiving-a-running-persona). A Secrets page, a Status page
-section and five operations (seven since #622, nine since #625) are approved in [ADR-0014](0014-secret-manager.md) and are source in
+section and five operations (seven since #622, nine since #625, ten since #651) are approved in [ADR-0014](0014-secret-manager.md) and are source in
 [#571](https://github.com/jimbobsyouruncle/haven/issues/571); see [Secret manager operations](#secret-manager-operations).
 They are not deployed or verified until the owner check on Jarvis. Amended on 2026-12-28 and 2026-12-29 to add the Matrix operations
 (owner requests; in effect with the owner's merge, not built); see [Matrix server operations](#matrix-server-operations).
@@ -872,6 +872,7 @@ A universal frontend is still out. The console links to the existing
 
 Five operations from [ADR-0014](0014-secret-manager.md) ([#571](https://github.com/jimbobsyouruncle/haven/issues/571)), and two from
 [#622](https://github.com/jimbobsyouruncle/haven/issues/622): `key_reminder_done` and `cloudflare_rotate`. [#625](https://github.com/jimbobsyouruncle/haven/issues/625) adds `secrets_check` (a read) and `rotate_all_keys`; see [ADR-0014](0014-secret-manager.md#key-health-check-and-emergency-rotation).
+[#651](https://github.com/jimbobsyouruncle/haven/issues/651) adds `secrets_test`.
 They use the admin session and the console's exact `Origin` and CSRF checks, and need no re-entry window.
 A pasted secret value is the one input that must reach the root-only tool: it travels in the form body to
 the console, in the agent request, and on a pipe to `scripts/haven-secrets.py`. It is never in a URL, a
@@ -889,6 +890,7 @@ value back.
 | `key_reminder_set` | secrets | `name`, and `use` with `date` (`YYYY-MM-DD`), or `name` alone to remove | Stores a tracked key's name, use and renew-by date, never a value. Text shaped like a key is refused by the console, the agent and the tool |
 | `key_reminder_done` | secrets | `name` | Runs `reminder-done NAME`, which sets a repeating reminder's next date. Any other reminder is refused |
 | `cloudflare_rotate` | write (job) | `key` (`dns` or `r2`) | One step, `haven-secrets.py rotate-dns` or `rotate-r2` with no argument, with the agent's apply lock handed down. Refused for a key Haven does not manage yet or whose rotation waits. No permission, zone, bucket or take-over field exists ([ADR-0014](0014-secret-manager.md#cloudflare-keys-in-the-console)) |
+| `secrets_test` | write (job) | none | `haven-secrets.py test-keys`: asks each key's own provider, read-only, whether it works. One at a time on its own lock, not the persona apply lock. The tool's output is dropped; `secrets_list` reads the results, rebuilt from fixed fields, names and links |
 
 **Persona lifecycle.** When the management key is stored, creating a persona with Hermes and the Internet
 adds a final `key_create` step, archive adds `key_disable`, restore adds `key_enable`, and a delete adds

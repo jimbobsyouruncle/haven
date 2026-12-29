@@ -181,7 +181,9 @@ in this ADR, a persona's Matrix account, room, keys, pin and file list mean thos
   ([hermes-agent#141435](https://github.com/NousResearch/hermes-agent/issues/141435)) does not arise.
 - **The code is asked for, not pushed.** Adding an account runs as a job, because the first one in a persona rebuilds its Hermes with the
   Matrix libraries. When it is done, the owner presses a button to see that account's one-time code. It is shown once, in that response only.
-- **Disconnect** signs the account out and locks it. The chat stays, and connecting again needs a new code. **Remove** also
+- **Disconnect** signs the account out and locks it. The chat stays, and connecting again needs a new code. The
+  recovery key stays too, in the profile's key store (owner, 2026-12-29): with it, Hermes signs the new device as the account's
+  own, so apps need not warn about an unverified one. It is not in the backup, and only the same account gets it. **Remove** also
   purges its room, uploads, listed files and keys. The name can be used again, unlike one removed under Accounts.
 - **Persona actions cover every account it has.** Delete cleans up all of them, and archive locks all.
 - **A profile that was deleted or renamed in Hermes** shows as missing, with Remove as the only action. If its file list is gone, the owner's

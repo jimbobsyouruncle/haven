@@ -222,7 +222,7 @@ minutes: from then on the profile answers only your verified devices. `add`,
 `disconnect` and `remove` answer `restart_needed` when they would interrupt the
 persona's running chats and tasks; add `--restart` to go on. A persona's first
 account rebuilds its Hermes, which takes a while. `disconnect` signs the account
-out and keeps the chat; the same `add` connects it again, with a new code.
+out and keeps the chat and its recovery key; the same `add` connects it again, with a new code.
 `remove` deletes the account, its chat and its uploads, and frees the name. It
 prints `pending` while the server has not confirmed that. If `add`, `disconnect`
 or `remove` is interrupted, run it again. If `add` ends with a `chat` other than

@@ -39,7 +39,7 @@ WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disab
           "archive_persona", "restore_persona", "doctor", "app_credential_reveal", "app_credential_reset",
           "app_credential_set", "enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext",
           "delete_persona", "backup_run", "secret_set", "github_token_set", "secret_rotate", "secret_policy_set", "key_reminder_set",
-          "key_reminder_done", "cloudflare_rotate", "rotate_all_keys"}
+          "key_reminder_done", "cloudflare_rotate", "rotate_all_keys", "secrets_test"}
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
     "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
@@ -124,6 +124,32 @@ class FakeStatus(http.server.ThreadingHTTPServer):
             do_GET = do_POST = answer
 
         super().__init__(("127.0.0.1", 0), Handler)
+
+
+def key_row(name, health="works", **more):
+    handling = "reminder" if name in web.REMINDER_USES else "pasted"
+    row = {"name": name, "credential": "A key", "provider": "Provider", "used": "somewhere", "handling": handling,
+           "link": "https://console.runpod.io/user/settings", "persona": None, "required": True, "health": health,
+           "checked": int(time.time()) if health in ("works", "rejected") else None, "unreachable": False,
+           "date": None, "reminder": None, "disabled": False, "stale": False}
+    row.update(more)
+    return row
+
+
+# One row for every result the page must tell apart.
+KEY_FIXTURES = [
+    key_row("openrouter-management"),
+    key_row("runpod-api", "rejected"),
+    key_row("cloudflare-management", "provider unreachable", required=False),
+    key_row("cloudflare-dns", handling="rotated", unreachable=True),
+    key_row("cloudflare-r2", "cannot be checked", handling="rotated"),
+    key_row("openrouter-persona-alpha", stale=True, checked=1700000000, handling="rotated", persona="alpha"),
+    key_row("openrouter-canvas-alpha", None, handling="rotated", persona="alpha"),
+    key_row("github-persona-alpha", "not set up", persona="alpha", required=False),
+    key_row("openrouter-persona-beta", "cannot be checked", disabled=True, handling="rotated", persona="beta"),
+    key_row("tailscale-auth-key", "cannot be checked", date="2026-01-01", reminder="tailscale-auth-key"),
+    key_row("pr-update-token", "not set up"),
+]
 
 
 class ConsoleTests(unittest.TestCase):
@@ -3498,6 +3524,106 @@ class ConsoleTests(unittest.TestCase):
             self.assertNotIn('id="s-sec-other"', empty)
         finally:
             web.SECTIONS = saved
+
+    # key health (#651)
+
+    def reply(self, keys, renew=()):
+        listing = {"management": True, "secrets": [], "unmanaged": [], "keys_to_renew": list(renew)}
+        if keys is not None:
+            listing["keys"] = keys
+        self.agent.replies["secrets_list"] = {"ok": True, "result": listing}
+
+    @staticmethod
+    def row(page, name):
+        start = page.index(f'id="k-{name}"')
+        return page[start:page.index("</li>", start)]
+
+    def test_every_result_is_shown_problems_first(self):
+        renew = [{"name": "tailscale-auth-key", "use": "Tailscale", "date": "2026-01-01", "state": "expired", "days": -9},
+                 {"name": "own-key", "use": "Mine", "date": "2027-01-01", "state": "renew_soon", "days": 4}]
+        self.reply(KEY_FIXTURES, renew)
+        _, _, page = self.get("/secrets")
+        for name, words in (
+                ("openrouter-management", ("Works", "Pasted here", "Last checked: ", "No expiry date")),
+                ("runpod-api", ("Rejected", "Make a new key", 'href="https://console.runpod.io/user/settings"')),
+                ("cloudflare-management", ("Provider unreachable",)),
+                ("cloudflare-dns", ("No answer last time", "the latest try got no answer", "Rotated by Haven")),
+                ("cloudflare-r2", ("Cannot be checked", "Last checked: never")),
+                ("openrouter-persona-alpha", ("Out of date", "Last checked: 2023-11-14", "more than 3 days")),
+                ("openrouter-canvas-alpha", ("Not checked yet", "alpha: A key")),
+                ("github-persona-alpha", ("Not set up", "paste a token")),
+                ("openrouter-persona-beta", ("Disabled",)),
+                ("tailscale-auth-key", ("Reminder only", "Haven does not hold this key", "Expired", "Expires: 2026-01-01",
+                                        'name="date"', 'action="/key-reminder-remove"')),
+                ("pr-update-token", ("Not set up", 'action="/key-reminder"', 'value="pr-update-token"',
+                                     'value="GitHub Actions PR update token"'))):
+            row = self.row(page, name)
+            for word in words:
+                self.assertIn(word, row, name)
+            self.assertEqual(page.count(f'id="k-{name}"'), 1, name)
+        for name in ("tailscale-auth-key", "pr-update-token"):
+            self.assertNotIn(">Works<", self.row(page, name))
+            self.assertNotIn('type="password"', self.row(page, name))
+        for name in ("openrouter-persona-alpha", "cloudflare-dns"):
+            self.assertNotIn(">Works<", self.row(page, name))
+        self.assertLess(page.index('id="k-tailscale-auth-key"'), page.index('id="s-renew"'))
+        # A reminder that fills a row is not listed again; another of the owner's is, with a place to link to.
+        self.assertEqual(page.count('value="tailscale-auth-key"><button type="submit">Remove'), 1)
+        self.assertIn('id="k-own-key"', page)
+        summary = page[page.index('id="s-health"'):page.index('id="s-check"')]
+        for text in ("1 working<", "1 rejected", "2 to renew", "2 not set up", "Test all keys"):
+            self.assertIn(text, summary)
+        order = [summary.index(f'href="#k-{n}"') for n in ("runpod-api", "own-key", "cloudflare-dns", "pr-update-token")]
+        self.assertEqual(order, sorted(order))
+        self.assertNotIn('href="#k-openrouter-management"', summary)
+        self.assertNotIn('href="#k-github-persona-alpha"', summary, "optional and not set up is no problem")
+        self.assertNotIn("No problem found", summary)
+        self.reply([KEY_FIXTURES[0]])
+        self.assertIn("No problem found", self.get("/secrets")[2])
+        # A rejected key in Keys to renew says why, with its link.
+        self.reply(KEY_FIXTURES, [{"name": "runpod-api", "use": "A key", "date": None, "state": "renew_now", "days": None,
+                                   "reason": "rejected by the provider", "link": "https://console.runpod.io/user/settings"}])
+        status = self.get("/status")[2]
+        section = status[status.index('id="s-renew"'):]
+        for text in ("rejected by the provider", "Make a new key"):
+            self.assertIn(text, section[:section.index("</section>")])
+
+    def test_a_missing_or_odd_key_list_is_unavailable_never_all_good(self):
+        odd = [None, [], "keys", [key_row("runpod-api"), "x"], [key_row("runpod-api", "fine")],
+               [key_row("runpod-api", checked=None)], [key_row("runpod-api", stale="no")],
+               [key_row("runpod-api", used=HOSTILE)], [key_row(HOSTILE)],
+               [key_row("tailscale-auth-key", "works")], [key_row("runpod-api", handling=["pasted"])]]
+        for keys in odd:
+            with self.subTest(keys=keys):
+                self.reply(keys)
+                status, _, page = self.get("/secrets")
+                self.assertEqual(status, 200)
+                self.assertIn("Key health is unavailable", page)
+                for absent in ("No problem found", ">Works<", HOSTILE, 'id="k-runpod-api"'):
+                    self.assertNotIn(absent, page)
+                self.assertIn('action="/secret-set"', page)      # the existing forms still work
+                self.assertIn("Key health is unavailable", self.get("/status")[2])
+
+    def test_the_key_test_takes_nothing_but_the_token(self):
+        self.agent.replies["secrets_test"] = {"ok": True, "result": {"job": JOB}}
+        for fields, more in (([("name", "runpod-api")], {}), ([("value", "x")], {}), ([("url", "https://evil.example")], {}),
+                             ([], {"origin": "https://evil.example"}), ([], {"origin": None}), ([], {"token": None}),
+                             ([], {"token": "u" * 43})):
+            status, _, _ = self.post("/test-keys", fields, **more)
+            self.assertIn(status, (400, 403), (fields, more))
+        self.assertEqual(self.writes(), [])
+        status, headers, _ = self.post("/test-keys", [])
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        self.assertEqual(self.writes(), [{"op": "secrets_test", "client": "192.0.2.7"}])
+        self.agent.replies["job"] = {"ok": True, "result": {"op": "secrets_test", "state": "running", "persona": None,
+                                                            "steps": [{"name": "test_keys", "state": "running", "output": []}]}}
+        page = self.get(f"/job?id={JOB}")[2]
+        self.assertIn("still works", page)
+        self.assertIn("Back to Secrets", page)
+        self.agent.replies["secrets_test"] = {"ok": False, "error": "busy", "message": "A key test is already running."}
+        status, _, page = self.post("/test-keys", [])
+        self.assertEqual(status, 409)
+        self.assertIn("A key test is already running.", page)
 
     def test_the_canvas_section_warns_before_rotating_and_names_its_own_key(self):
         """#600: hidden without Canvas; a persona with both apps gets one row in each section."""

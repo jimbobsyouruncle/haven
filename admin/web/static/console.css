@@ -111,3 +111,7 @@ a.button.danger::before,button.danger::before{content:"\26A0\FE0E"}
 .check:has(input[value="hermes"]:not(:checked)) + .capabilities{display:none}
 .capabilities{margin-left:1.75rem}
 .capabilities>summary::before{content:"\25B8";margin-right:.4rem}.capabilities[open]>summary::before{content:"\25BE"}
+/* #651: key rows. The summary links jump to them. */
+.rows .renew{padding:var(--space-2) var(--space-3);border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.rows .renew:last-child{border-bottom:0}.rows .meta{display:block}.rows+form{margin:var(--space-3) 0 0}.rows .key form{margin:var(--space-2) 0 0}.rows li:target{outline:3px solid var(--accent);outline-offset:-3px}
+.rows code{overflow-wrap:anywhere}

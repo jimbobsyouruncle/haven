@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -307,6 +308,10 @@ class AgentTests(unittest.TestCase):
             response = self.call(op="job", id=job_id)
             self.assertTrue(response["ok"], response)
             if response["result"]["state"] != "running":
+                # The job's thread writes its last audit line after the state: let it end.
+                for thread in threading.enumerate():
+                    if "(run_" in thread.name:
+                        thread.join(2)
                 return response["result"]
             time.sleep(0.05)
         self.fail("job did not finish")
@@ -3015,6 +3020,126 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(self.call(op="secrets_list")["error"], "failed")
         (self.scripts / "rc-list").write_text("2")
         self.assertEqual(self.call(op="secrets_list")["error"], "failed")
+
+    def key(self, name="openrouter-management", **more):
+        row = {"name": name, "credential": "OpenRouter management key", "provider": "OpenRouter",
+               "used": "Creates each persona's key", "handling": "pasted", "link": "https://openrouter.ai/settings/keys",
+               "persona": None, "required": True, "health": "works", "checked": 1798000000, "unreachable": False,
+               "date": None, "reminder": None, "disabled": False}
+        row.update(more)
+        return row
+
+    def test_the_key_list_is_rebuilt_strictly_and_a_rejected_key_leads(self):
+        now = 1798000000
+        rows = [self.key(value="LEAKME", error="LEAKME"),
+                self.key("runpod-api", health="rejected", checked=now - 4 * 86400, link="https://console.runpod.io/user/settings"),
+                self.key("cloudflare-dns", health="rejected", handling="rotated"),
+                self.key("cloudflare-r2", checked=now - 4 * 86400),
+                self.key("openrouter-persona-alpha", persona="alpha", health=None, checked=None),
+                self.key("tailscale-auth-key", handling="reminder", health="cannot be checked", checked=None,
+                         date="2027-03-01", reminder="pod-key")]
+        reminders = [{"name": "pod-key", "use": "Pod", "date": "2026-12-01", "set": now}]
+        self.secret_tool(secrets=[{"name": "cloudflare-dns", "kind": "cloudflare-dns", "state": "active"},
+                                  {"name": "runpod-api", "kind": "pasted"}], reminders=reminders, keys=rows)
+        result = agent.read_secrets(self.cfg, now=now)
+        self.assertNotIn("LEAKME", json.dumps(result))
+        self.assertEqual([(r["name"], r["health"], r["stale"]) for r in result["keys"]][:4], [
+            ("openrouter-management", "works", False), ("runpod-api", "rejected", True),
+            ("cloudflare-dns", "rejected", False), ("cloudflare-r2", "works", True)])
+        renew = [(r["name"], r["reason"]) for r in result["keys_to_renew"]]
+        rejected = "rejected by the provider"
+        self.assertEqual(renew[:2], [("cloudflare-dns", rejected), ("runpod-api", rejected)])
+        self.assertEqual(sorted(name for name, _ in renew), ["cloudflare-dns", "pod-key", "runpod-api"])  # one row each
+        self.assertEqual(result["secrets"][0]["problem"], rejected)
+        # A tool without the list, or with one odd row, gives no list at all, and the rest still works.
+        good = self.key()
+        bad = [self.key(health="fine"), self.key(health="works", checked=None), self.key(checked=True),
+               self.key(name="unknown-key"), self.key("openrouter-persona-alpha", persona="beta"), self.key(persona="alpha"),
+               self.key(handling="magic"), self.key(link="https://evil.example/x"), self.key(link=None),
+               self.key(used="x" * 81), self.key(used="<b>"), self.key(credential="sk-or-v1-0123456789abcdef0123"),
+               self.key(required="yes"), self.key(unreachable=None), self.key(date="2027-02-30"),
+               self.key(reminder="Not A Name"), self.key(handling="reminder"), self.key(health=["works"]), "row", None]
+        for row in bad:
+            with self.subTest(row=row):
+                self.secret_tool(secrets=[], reminders=reminders, keys=[good, row])
+                result = agent.read_secrets(self.cfg, now=now)
+                self.assertIsNone(result["keys"])
+                self.assertEqual([r["name"] for r in result["keys_to_renew"]], ["pod-key"])
+        for listing in ({}, {"keys": []}, {"keys": {}}, {"keys": [good, good]}):
+            self.secret_tool(secrets=[], reminders=[], **listing)
+            self.assertIsNone(agent.read_secrets(self.cfg, now=now)["keys"])
+
+    def test_the_console_accepts_the_real_key_list_and_every_link_in_it(self):
+        """#651: the agent and the web app take what the tool really builds, set up or not."""
+        def load(path):
+            path = Path(__file__).resolve().parents[2] / path
+            found = importlib.util.spec_from_file_location(path.stem.replace("-", "_"), path)
+            module = importlib.util.module_from_spec(found)
+            found.loader.exec_module(module)
+            return module
+
+        hs, web = load("scripts/haven-secrets.py"), load("admin/web/haven_admin_web.py")
+        self.assertEqual(agent.KEY_NAMES, {key[0] for key in hs.KEYS})
+        links = {key[5] for key in hs.KEYS} | {key[-1] for key in hs.PERSONA_KEYS}
+        self.assertEqual(links - agent.KEY_LINKS, set())
+        sent = agent.KEY_LINKS | set(agent.RENEW_LINKS.values()) | {agent.GITHUB_NEW_TOKEN}
+        self.assertEqual(sent - web.RENEW_LINKS, set())
+        records = {("secret", "openrouter-persona-alpha"): {"value": "k", "state": "active"},
+                   ("secret", "github-persona-alpha"): {"value": "k", "expires": "2027-03-01"},
+                   ("secret", "cloudflare-dns"): {"value": "k", "state": "disabled"},
+                   ("reminder", "tailscale-auth-key"): {"use": "Tailscale", "date": "2027-03-01"}}
+        manager = mock.Mock()
+        manager.store.names = lambda kind: [n for k, n in records if k == kind]
+        manager.store.get = lambda kind, name: records.get((kind, name))
+        manager.store.key.return_value = b"k" * 32
+        manager.host.personas.return_value = ["alpha", "research-assistant"]
+        manager.host.apps.return_value = ["hermes", "canvas"]
+        manager.host.stack_env.return_value.read_value.return_value = None
+        now = 1798000000
+        for result, unreachable in ((None, False), ("works", False), ("rejected", False), ("works", True),
+                                    ("provider unreachable", True), ("cannot be checked", False)):
+            for name in ("openrouter-persona-alpha", "github-persona-alpha"):
+                records.pop(("health", name), None)
+                if result:
+                    records["health", name] = {"result": result, "tried": now, "unreachable": unreachable,
+                                               "checked": now if result in ("works", "rejected") else None,
+                                               "mac": hs.key_mac(manager.store, "k")}
+            listed = json.loads(json.dumps(hs.key_rows(manager)))
+            rows = agent.key_list(listed, now)
+            self.assertEqual([row["name"] for row in rows or []], [row["name"] for row in listed])
+            self.assertIsNotNone(web.key_list({"keys": rows}))
+
+    def test_testing_all_keys_is_one_fixed_job_with_no_output(self):
+        self.secret_tool()
+        for extra in ({"name": "runpod-api"}, {"value": "x"}, {"url": "https://evil.example"}):
+            self.assertFalse(self.call(op="secrets_test", **extra)["ok"])
+        self.assertEqual(self.tool_calls(), [])
+        tool = self.scripts / "haven-secrets.py"
+        tool.write_text("import os, sys, time\nhere = os.path.dirname(os.path.abspath(__file__))\n"
+                        "open(os.path.join(here, 'argv'), 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                        "print('LEAKME provider said no', flush=True)\n"
+                        "while os.path.exists(os.path.join(here, 'hold')):\n    time.sleep(0.02)\n")
+        (self.scripts / "hold").touch()
+        apply_lock = agent.try_lock(self.cfg.lock_path)      # a rotation or persona change is running
+        try:
+            first = self.call(op="secrets_test")
+            self.assertTrue(first["ok"], first)
+            self.assertEqual(self.call(op="secrets_test")["error"], "busy")
+        finally:
+            os.close(apply_lock)
+            (self.scripts / "hold").unlink()
+        job = self.wait_job(first["result"]["job"])
+        self.assertEqual((job["state"], job["steps"]), ("succeeded", [{"name": "test_keys", "state": "succeeded", "output": []}]))
+        self.assertEqual((self.scripts / "argv").read_text(), "test-keys\n")
+        self.assertNotIn("LEAKME", json.dumps(job) + self.cfg.audit_log.read_text())
+        # A test that fails or runs out of time says so, and another one can start.
+        for body, limit in (("import sys\nsys.exit(1)\n", 30), ("import time\ntime.sleep(30)\n", 0.5)):
+            tool.write_text(body)
+            with mock.patch.object(agent, "KEY_TEST_TIMEOUT", limit):
+                job = self.wait_job(self.call(op="secrets_test")["result"]["job"])
+            self.assertEqual(job["state"], "failed")
+            self.assertIn("did not finish", job["message"])
+        os.close(agent.try_lock(self.cfg.keys_lock_path))
 
     def test_cloudflare_rows_show_every_state_and_only_fixed_fields(self):
         day, now = 86400, 1798000000
