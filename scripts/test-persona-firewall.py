@@ -5,9 +5,12 @@ Docker and iptables are mocked; the kernel behaviour is covered on a disposable
 runner by test-persona-network.sh. Run from test-persona-launcher.sh.
 """
 import importlib.util
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from unittest.mock import patch
 
 PATH = Path(__file__).with_name("persona-firewall.py")
@@ -23,6 +26,10 @@ CURRENT = {"Internal": False, "IPAM": {"Config": [
 LEGACY = {"Internal": False, "IPAM": {"Config": [
     {"Subnet": "10.231.28.32/29", "IPRange": "10.231.28.36/30"}]}}
 failures = 0
+# No record of connected personas: the checks below must not read the host's.
+STATE = tempfile.TemporaryDirectory()
+firewall.MATRIX_STATE = STATE.name
+firewall.MATRIX_OWNER_UID = os.getuid()
 
 
 def check(label, condition):
@@ -335,6 +342,107 @@ with patch.object(firewall, "network", side_effect=[CURRENT, CURRENT]), \
         check("check reports a missing interface", firewall.check("haven-persona-a", "tailscale", 900, ROUTES) == ["uplink"])
 
 
+
+# The route to Matrix (#631), only for a connected persona's Hermes.
+HERMES = "10.231.120.68"
+record_file = Path(STATE.name) / "profiles.json"
+
+
+def record(*personas, text=None, mode=0o600):
+    record_file.unlink(missing_ok=True)
+    if personas or text is not None:
+        record_file.write_text(text if text is not None else json.dumps({"version": 1, "accounts": {
+            f"acc{number}": {"persona": name, "profile": "default", "room": "!r:haven.test"}
+            for number, name in enumerate(personas)}}))
+        record_file.chmod(mode)
+
+
+def client(routes=ROUTES):
+    return firewall.matrix_client("haven-persona-a", firewall.IPv4Network("10.231.120.64/28"),
+                                  routes)
+
+
+def rules_for():
+    return prepare([CURRENT])[1]
+
+
+without = rules_for()
+record("b")
+check("another persona's account opens nothing", client() == (None, False)
+      and rules_for() == without)
+record("a", "a", "b")
+check("an account opens the route for the Hermes address", client() == (HERMES, False))
+check("a persona without Hermes gets no route", client(ROUTES[:2]) == (None, False)
+      and client([(4, "9999")]) == (None, False) and client([]) == (None, False))
+added = {}
+for before, after in zip(without, rules_for()):
+    family, table, _, hooks, chains = after
+    old = {**before[3], **before[4]}
+    added[family, table] = [" ".join(rule) for name, rules in {**hooks, **chains}.items()
+                            for rule in rules if rule not in old.get(name, [])]
+tag = "-m comment --comment haven-persona -j ACCEPT"
+request = (f"-s {HERMES}/32 -d {firewall.PROXY_IP}/32 -o {firewall.PROXY_BRIDGE} -p tcp -m tcp "
+           f"--dport 8009 -m conntrack --ctstate NEW,ESTABLISHED --ctdir ORIGINAL {tag}")
+reply = (f"-s {firewall.PROXY_IP}/32 -d {HERMES}/32 -i {firewall.PROXY_BRIDGE} -p tcp -m tcp "
+         f"--sport 8009 -m conntrack --ctstate ESTABLISHED --ctdir REPLY {tag}")
+early = (f"-s {HERMES}/32 -d {firewall.PROXY_IP}/32 -i {firewall.bridge_name('haven-persona-a')} "
+         f"-p tcp -m tcp --dport 8009 {tag}")
+check("exactly the request, its replies and the raw accept are added", added == {
+    **{("ip6tables", table): [] for table in ("mangle", "filter")},
+    **{("iptables", table): [request, reply] for table in ("mangle", "filter")},
+    ("iptables", "raw"): [early]})
+check("the request is accepted ahead of every drop, with or without outside access",
+      all(" ".join(firewall.policy("hpx", uplink, (), BACKENDS[:0], matrix=HERMES)[1]["hpx-out"][0])
+          == request for uplink in (None, "eth0")))
+
+
+def connected_tables():
+    tables = {}
+    for family, table, _, hooks, chains in rules_for():
+        tables[family, table] = {**{c: list(r) for c, r in hooks.items()},
+                                 **{c: list(r) for c, r in chains.items()}}
+    return tables
+
+
+installed_tables = connected_tables()
+differs = ["iptables-mangle", "iptables-filter", "iptables-raw"]
+check("check verifies a connected persona's route", run_check(installed_tables)[0] == [])
+check("check reports a missing route",
+      run_check(live_tables(bridge_a, False, BACKENDS))[0] == differs)
+record()
+check("after the last account, check reports the leftover rules",
+      run_check(installed_tables)[0] == differs)
+check("and the policy is the one without a record", rules_for() == without)
+removed, _, state = remove(installed_tables)
+check("removal takes the Matrix rules too", "firewall rules" in removed
+      and not any(HERMES in word for chains in state.values() for rules in chains.values()
+                  for rule in rules for word in rule))
+
+good = {"version": 1, "accounts": {"x": {"persona": "a", "profile": "default"}}}
+bad = {"not JSON": "{", "not an object": "[]", "another version": json.dumps({**good, "version": 2}),
+       "an extra key": json.dumps({**good, "more": 1}),
+       "a row without its fields": json.dumps({**good, "accounts": {**good["accounts"], "y": {}}}),
+       "a row that is a number": json.dumps({**good, "accounts": {"y": 1}}),
+       "a persona that is a list": json.dumps({**good, "accounts": {"x": {"persona": ["a"],
+                                                                         "profile": "d"}}}),
+       "nested too deeply": "[" * 60000, "too large": json.dumps(good) + " " * 70000}
+for label, text in bad.items():
+    record(text=text)
+    check(f"a record that is {label} opens nothing", client() == (None, True))
+record("a", mode=0o620)
+check("a record others can write opens nothing", client() == (None, True))
+record("a")
+with patch.object(firewall, "MATRIX_OWNER_UID", os.getuid() + 1):
+    check("a record that is not root's opens nothing", client() == (None, True))
+record_file.rename(record_file.with_name("elsewhere"))
+record_file.symlink_to("elsewhere")
+check("a linked record opens nothing", client() == (None, True))
+record(text="{")
+check("a bad record installs no route", rules_for() == without)
+check("check names a bad record",
+      run_check(live_tables(bridge_a, False, BACKENDS))[0] == ["matrix-record"])
+record()
+STATE.cleanup()
 
 print("---")
 if failures:

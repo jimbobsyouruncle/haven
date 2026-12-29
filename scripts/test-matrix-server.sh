@@ -256,10 +256,12 @@ render() {  # VARIANTS
 }
 variants() { ( TLS_ENABLED="$1" TLS_VALIDATION="$2" AUTH_ENABLED="$3" HAVEN_MATRIX_ACTIVE="$4"; tls_variants ); }
 check "no matrix variant while inactive" test "$(variants yes dns on 0)" = 'on dns auth'
-check "matrix variant when active" test "$(variants yes dns on 1)" = 'on dns auth matrix'
+check "matrix variant when active" test "$(variants yes dns on 1)" = 'on dns auth matrix matrixroute'
 check "never without TLS by DNS" test "$(variants no dns on 1) $(variants yes http off 1)" = 'off on'
+check "the persona route needs the login render" test "$(variants yes dns off 1)" = 'on dns matrix'
 render off off
 render 'on dns auth' on0; render 'on dns auth matrix' on1
+render 'on dns auth matrix matrixroute' route; render 'on dns matrix' noauth
 check "TLS off renders no Matrix" not grep -qi matrix "$W/caddy.off"
 check "Matrix off renders no Matrix text" not grep -qi matrix "$W/caddy.on0"
 check "Matrix on only adds lines" test -z "$(diff "$W/caddy.on0" "$W/caddy.on1" | grep '^<')"
@@ -271,6 +273,24 @@ for line in 'import trusted_only' '@matrix_api path_regexp ^/_matrix/(client|med
 done
 check "matrix site has no Haven sign-in" not grep -qE 'import auth|forward_auth' <<< "$site"
 check "well-known only when on" grep -qF '/.well-known/matrix/client' "$W/caddy.on1"
+
+# --- the persona route (#631); test-matrix-route.py probes its behaviour ------
+route="$(sed -n '/^http:\/\/:8009 {/,/^}/p' "$W/caddy.route")"
+for line in 'bind 10.231.32.2' 'remote_ip 10.231.32.1 10.231.64.0/18' 'max_size 50MiB' \
+  'reverse_proxy synapse:8008 {' 'header_up -Cookie' 'respond 404'; do
+  check "persona route: $line" grep -qF -- "$line" <<< "$route"
+done
+check "persona route records no requests and needs no sign-in" \
+  not grep -qE '^[[:space:]]*log([[:space:]]|$)|import |forward_auth' <<< "$route"
+check "it binds the address Compose gives Caddy" \
+  grep -qF 'ipv4_address: 10.231.32.2' "$W/compose.route"
+check "the firewall opens the same address" grep -qx 'PROXY_IP = "10.231.32.2"' "$REPO/scripts/persona-firewall.py"
+check "and the same port" grep -qx 'MATRIX_PORT = "8009"' "$REPO/scripts/persona-firewall.py"
+check "the port is never published" \
+  not grep -q 8009 "$W/compose.route" "$REPO/matrix/docker-compose.matrix.yml"
+check "the route only adds lines" test -z "$(diff "$W/caddy.on1" "$W/caddy.route" | grep '^<')"
+check "no persona route without Matrix or without the login render" \
+  not grep -q 8009 "$W/caddy.on0" "$W/caddy.on1" "$W/caddy.noauth" "$W/caddy.off"
 
 (( FAILED )) && { echo 'Matrix server tests FAILED.' >&2; exit 1; }
 echo 'Matrix server tests passed.'
