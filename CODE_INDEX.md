@@ -755,6 +755,9 @@
 ## persona-apps/hermes/compose.yml
 - hermes
 
+## persona-apps/hermes/matrix.yml
+- services
+
 ## persona-apps/sample-web/compose.yml
 - sample-web
 
@@ -1541,6 +1544,19 @@
 - def service_unlock(name, path)
 - def service_state(name, path)
 - def service_status(name, path)
+- def main(argv)
+
+## scripts/persona-matrix-hermes.py
+- def connected(persona)
+- def run(args, stdin, timeout)
+- class Hermes()
+  - def __init__(persona, profile)
+  - def container()
+  - def probe(mode)
+  - def plan(word)
+  - def wait()
+  - def restart_container()
+  - def apply()
 - def main(argv)
 
 ## scripts/persona-reconcile.sh

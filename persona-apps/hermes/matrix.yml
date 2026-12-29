@@ -1,0 +1,9 @@
+# Haven persona app: Hermes with the Matrix libraries (ADR-0015, #631). The
+# launcher adds this file only for a persona with a Matrix account. The image has
+# its own name, so a build with the layer and one without cannot be mixed up.
+services:
+  hermes:
+    image: ${PERSONA_NETWORK:?Prepare the persona firewall first}-hermes-matrix
+    build:
+      args:
+        HAVEN_MATRIX: "on"

@@ -463,7 +463,7 @@ class ConnectTest(unittest.IsolatedAsyncioTestCase):
         names = ("_connect_setup_e2ee", "_on_room_message", "_on_reaction", "_upload_and_send",
                  "_schedule_invite_join", "_join_room_by_id", "_resolve_room_identity", "_get_display_name",
                  "_send_exec_approval_prompt", "send_model_picker", "send_choice_picker", "create_room",
-                 "set_presence", "redact_message", "_wire_plugin_handlers", "_abort_connect", "connect")
+                 "set_presence", "redact_message", "_wire_plugin_handlers", "_abort_connect", "_absorb_sync", "connect")
         base = type("Base", (), {"_send_exec_approval_prompt": None})
         adapter = type("MatrixAdapter", (base,), {name: None for name in names})
         ended = []
@@ -485,6 +485,36 @@ class ConnectTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((ended, instance._access_token), ([True], ""))
 
 
+class SyncMarkTest(unittest.IsolatedAsyncioTestCase):
+    async def test_only_a_sync_that_worked_is_marked(self):
+        names = ("connect", "_connect_setup_e2ee", "_on_room_message", "_on_reaction", "_upload_and_send",
+                 "_schedule_invite_join", "_join_room_by_id", "_resolve_room_identity", "_get_display_name",
+                 "_send_exec_approval_prompt", "send_model_picker", "send_choice_picker", "create_room",
+                 "set_presence", "redact_message", "_wire_plugin_handlers", "_abort_connect",
+                 "_resolve_store_dir", "disconnect")
+
+        async def absorb(self, data):
+            if data is None:
+                raise ValueError("sync failed")
+            return "batch"
+
+        base = type("Base", (), {"_send_exec_approval_prompt": None})
+        adapter = type("MatrixAdapter", (base,), {**{name: None for name in names}, "_absorb_sync": absorb})
+        guard_module.install(NS(MatrixAdapter=adapter, _standalone_send=None, _scoped_recovery_key=None,
+                                _recovery_key_output_path=None))
+        with tempfile.TemporaryDirectory() as tmp:
+            instance = adapter()
+            instance._haven = NS(state=Path(tmp) / "haven")
+            marker = instance._haven.state / "synced"
+            with self.assertRaises(ValueError):
+                await instance._absorb_sync(None)
+            self.assertFalse(marker.exists())
+            self.assertEqual(await instance._absorb_sync({}), "batch")
+            os.utime(marker, (0, 0))
+            await instance._absorb_sync({})
+            self.assertGreater(marker.stat().st_mtime, 0)
+
+
 class InstallTest(unittest.TestCase):
     def test_install_replaces_the_unsafe_paths_or_fails(self):
         base = type("Base", (), {"_send_exec_approval_prompt": lambda self: None})
@@ -492,7 +522,7 @@ class InstallTest(unittest.TestCase):
                  "_schedule_invite_join", "_join_room_by_id", "_resolve_room_identity", "_get_display_name",
                  "_send_exec_approval_prompt", "send_model_picker", "send_choice_picker", "create_room",
                  "set_presence", "redact_message", "_wire_plugin_handlers", "_abort_connect",
-                 "_resolve_store_dir", "disconnect")
+                 "_resolve_store_dir", "disconnect", "_absorb_sync")
         adapter = type("MatrixAdapter", (base,), {name: (lambda self: "upstream") for name in names})
         functions = ("_standalone_send", "_scoped_recovery_key", "_recovery_key_output_path")
         module = NS(MatrixAdapter=adapter, **{name: (lambda: "from env") for name in functions})

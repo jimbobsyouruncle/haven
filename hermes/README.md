@@ -47,7 +47,8 @@ only are documented here; see [`../SECURITY.md`](../SECURITY.md#github-credentia
 
 `HAVEN_MATRIX=on` at build time adds the libraries for the Matrix adapter, `libolm` included
 ([ADR-0015](../docs/haven/adr/0015-matrix-chat.md)). The default is empty and any other value fails the build.
-No Haven path passes this argument yet (#631). The nine packages install from the hashed files in `matrix/`,
+Only the persona launcher passes it, for a
+persona with an account ([below](#starting-a-personas-hermes-with-matrix)). The nine packages install from the hashed files in `matrix/`,
 copied from Hermes' `uv.lock` and checked against it during the build; a Hermes pin bump updates them.
 `python-olm` is compiled during that build, and nothing is downloaded at start.
 
@@ -73,6 +74,25 @@ copy of the adapter. Without the layer the adapter is untouched. With it:
   room, for deleting the persona (#631). A file in an event it could not decrypt is not listed.
 
 The persona's own processes can write its data, so the pin and file list are not protected from the persona.
+
+## Starting a persona's Hermes with Matrix
+
+`persona-hermes.sh` reads `/etc/haven/matrix/profiles.json` (root-only). A persona named there is built from
+`persona-apps/hermes/matrix.yml` too, with the libraries, as the image `haven-persona-<persona>-hermes-matrix`;
+every other persona builds as before. If the record cannot be read or is not root's alone, the launcher warns
+and keeps the variant the persona already has an image for.
+
+`scripts/persona-matrix-hermes.py` (root, under `/run/haven-persona-apply.lock`) is what the connect command
+uses after it has rebuilt (`reconcile`) and written a profile's files:
+
+| Command | Does |
+| --- | --- |
+| `apply PERSONA PROFILE` | For `default`, or a profile the gateway does not serve, restarts the persona's Hermes, which interrupts its chats and tasks. Otherwise waits for the gateway's rescan, then runs `hermes -p PROFILE gateway restart`. A parked profile is not started |
+| `plan PERSONA PROFILE` | `restart`, `rescan`, `parked` or `missing`, so the caller can ask before interrupting |
+| `check PERSONA PROFILE` | `syncing`, `not-syncing`, `not-connected`, `unserved`, `down` (no gateway), `stopped`, `parked`, `missing` or `unknown` |
+
+`syncing` means the gateway reports the account connected and it synced in the last 90 seconds. The check reads
+no token, message or key. It is the persona's own report: the persona could fake it.
 
 ---
 

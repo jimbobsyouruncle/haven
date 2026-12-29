@@ -132,6 +132,20 @@ compose=(
 )
 for app in "${services[@]}"; do compose+=(--file "$apps_dir/$app/compose.yml"); done
 
+# #631: the Matrix libraries go only into the image of a persona with an account,
+# which the root-only record names. Every verb that can build comes through here.
+if [[ "$1" != down && ",$apps," == *,hermes,* ]]; then
+  matrix="$(python3 -IB "$script_dir/persona-matrix-hermes.py" layer "$persona")" || {
+    # An unreadable record says nothing about who is connected. Keep what this
+    # persona last had, so no one loses Matrix or stops; its route stays closed.
+    matrix=''
+    if "${docker_cli[@]}" image inspect "$network-hermes-matrix" >/dev/null 2>&1; then matrix=on; fi
+    printf 'WARNING: the Matrix record is unreadable or unsafe; persona %s is built %s the Matrix libraries, as before.\n' \
+      "$persona" "$([[ -n "$matrix" ]] && printf with || printf without)" >&2
+  }
+  [[ "$matrix" != on ]] || compose+=(--file "$apps_dir/hermes/matrix.yml")
+fi
+
 # Check the effective definitions before touching containers or the firewall.
 "${local_env[@]}" "${compose[@]}" config --format json |
   "${local_env[@]}" python3 -IB "$script_dir/persona-app-check.py" \

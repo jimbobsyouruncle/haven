@@ -262,6 +262,7 @@
 ## persona-apps/hermes
 
 - persona-apps/hermes/compose.yml - Haven persona app: Hermes. Paths are relative to persona-apps/.
+- persona-apps/hermes/matrix.yml - Haven persona app: Hermes with the Matrix libraries (ADR-0015, #631). The
 - persona-apps/hermes/route
 ## persona-apps/sample-web
 
@@ -302,6 +303,7 @@
 - scripts/persona-import-hermes-profile.py - Copy one named Hermes profile from the shared hermes_data into a persona (#563).
 - scripts/persona-import-hermes-profile.sh - Copy one named Hermes profile from the shared hermes_data into an existing,
 - scripts/persona-keys.py - Manage per-persona fscrypt keys as root (ADR-0011).
+- scripts/persona-matrix-hermes.py - Start a persona's Hermes with Matrix (ADR-0015, #631). Run as root, under the persona apply lock.
 - scripts/persona-reconcile.sh - Reconcile every operator-reviewed persona declaration during normal deployment.
 - scripts/persona-reown.py - Ledger-based re-ownership and restore mapping for Docker userns-remap
 - scripts/persona-restore.sh - Restore an archived persona as root (ADR-0009 archive_persona, issue #444).
@@ -372,6 +374,7 @@
 - scripts/test-persona-import-locks.sh - Offline lock checks for scripts/persona-import-hermes-profile.sh (#583).
 - scripts/test-persona-keys.py - Offline unit tests for the persona key wrapping in persona-keys.py (ADR-0011).
 - scripts/test-persona-launcher.sh - Offline launcher and deployment-reconcile checks for declared persona apps.
+- scripts/test-persona-matrix-hermes.py - Offline fixtures for persona-matrix-hermes.py (#631): the restart rules, hostile names and the probe
 - scripts/test-persona-network.sh - Run only on a disposable CI Docker host. The firewall remains until teardown
 - scripts/test-persona-reown.py - Offline tests for scripts/persona-reown.py (ADR-0013 stage 3, #533).
 - scripts/test-persona-restore.sh - Offline fixture for persona-restore.sh (#444). Run as root in a disposable

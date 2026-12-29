@@ -17,6 +17,7 @@ State, in <HERMES_HOME>/platforms/matrix/haven/:
   pairing.json  hash, expiry and attempt count of the one-time code
   pin.json      the owner and their master key, written when the code is accepted
   files.txt     one mxc:// id per line, for deleting the persona (#631)
+  synced        empty; its time is the last sync that worked (persona-matrix-hermes.py)
 
 `haven_guard.py new-code <state dir>` prints a code and forgets the old pin.
 """
@@ -378,7 +379,7 @@ def install(module):
              "_schedule_invite_join", "_join_room_by_id", "_resolve_room_identity", "_get_display_name",
              "_send_exec_approval_prompt", "send_model_picker", "send_choice_picker", "create_room",
              "set_presence", "redact_message", "_wire_plugin_handlers", "_abort_connect",
-             "_resolve_store_dir", "disconnect")
+             "_resolve_store_dir", "disconnect", "_absorb_sync")
     functions = ("_standalone_send", "_scoped_recovery_key", "_recovery_key_output_path")
     missing = [n for n in names if not hasattr(adapter, n)] + [n for n in functions if not hasattr(module, n)]
     if missing:
@@ -397,6 +398,17 @@ def install(module):
         self._reactions_enabled = False
         self._max_media_bytes = min(self._max_media_bytes, MAX_MEDIA_BYTES)
         return await original["connect"](self, *args, **kwargs)
+
+    async def absorb_sync(self, *args, **kwargs):
+        # A dead server or a revoked token leaves Hermes' status at "connected"; this stops moving.
+        result = await original["_absorb_sync"](self, *args, **kwargs)
+        try:
+            self._haven.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+            marker = self._haven.state / "synced"
+            marker.touch(mode=0o600)
+        except OSError as exc:
+            log.warning("Haven: cannot record the sync: %s", exc)
+        return result
 
     async def setup_e2ee(self, client, api, state_store):
         if not await original["_connect_setup_e2ee"](self, client, api, state_store):
@@ -492,6 +504,7 @@ def install(module):
             "_on_reaction": on_reaction, "_upload_and_send": upload_and_send,
             "_schedule_invite_join": schedule_invite_join, "_join_room_by_id": join_room,
             "_resolve_room_identity": room_identity, "_get_display_name": display_name,
+            "_absorb_sync": absorb_sync,
             "create_room": create_room, "set_presence": set_presence, "redact_message": redact_message,
             # Approvals and pickers fall back to typed commands, which arrive encrypted.
             "_send_exec_approval_prompt": base._send_exec_approval_prompt,

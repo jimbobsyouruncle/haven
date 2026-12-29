@@ -17,7 +17,8 @@ scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 root="$scratch/tree"
 mkdir -p "$root/scripts" "$root/hermes" "$scratch/bin"
-cp "$scripts/persona-hermes.sh" "$scripts/persona-reconcile.sh" "$scripts/persona-app-check.py" "$root/scripts/"
+cp "$scripts/persona-hermes.sh" "$scripts/persona-reconcile.sh" "$scripts/persona-app-check.py" \
+  "$scripts/persona-matrix-hermes.py" "$root/scripts/"
 cp -R "$scripts/lib" "$root/scripts/lib"
 cp -R "$scripts/../persona-apps" "$root/persona-apps"
 mkdir "$root/persona-apps/notes"
@@ -68,6 +69,7 @@ if [[ "\$args" == *" config --format json "* ]]; then
   exec python3 -IB "$scratch/bin/compose-config.py" "\$@"
 fi
 if [[ "\$args" == *" ps "* ]]; then printf 'abc123\n'; exit; fi
+if [[ "\$args" == *" image inspect "* ]]; then printf 'docker %s\\n' "\$*" >> "\$log"; [[ -e "$scratch/matrix-image" ]]; exit; fi
 printf 'docker %s\n' "\$*" >> "\$log"
 if [[ "\$args" == *" up "* ]]; then printf 'capabilities=%s\n' "\${PERSONA_CAPABILITIES-unset}" >> "\$log"; fi
 if [[ "\$args" == *" up "* && -e "$scratch/build-fails" ]]; then exit 1; fi
@@ -388,6 +390,58 @@ for verb in lan-only:lan tailscale-only:tailscale internet-off:false internet-on
     test "$(printf 'PERSONA_ID=alpha\nPERSONA_APPS=hermes\n' | "$root/scripts/persona-hermes.sh" "${verb%%:*}" | tail -1)" = "PERSONA_INTERNET=${verb##*:}"
 done
 
+# #631: the Matrix layer follows the root-only record, and only for that persona.
+export HAVEN_MATRIX_TEST=1 HAVEN_MATRIX_STATE="$scratch/matrix"
+mkdir -p "$HAVEN_MATRIX_STATE"
+record="$HAVEN_MATRIX_STATE/profiles.json"
+overlay="--file $root/persona-apps/hermes/matrix.yml"
+matrix='PERSONA_ID=alpha\nPERSONA_APPS=hermes,notes\n'
+account() { # <persona>
+  printf '{"version":1,"accounts":{"bot":{"persona":"%s","profile":"default","room":"!r:example.invalid"}}}' "$1" > "$record"
+  chmod 600 "$record"
+}
+plain_up="$root/persona-apps/notes/compose.yml up --build --detach"
+check "no record builds as before" launch reconcile "$matrix"
+check "no record adds nothing" grep -q -- "$plain_up" "$log"
+check "a good record never asks about images" test "$(calls 'image inspect')" = 0
+account beta
+check "another persona's account reconciles" launch reconcile "$matrix"
+check "another persona's account changes nothing" test "$(calls 'matrix.yml')" = 0
+account alpha
+for verb in up reconcile; do
+  check "$verb with an account" launch "$verb" "$matrix"
+  check "$verb builds with the Matrix layer" grep -q -- "$overlay up --build " "$log"
+done
+check "restart with an account" restart_app hermes "$matrix"
+check "restart uses the Matrix image and does not build" \
+  grep -q -- "$overlay up --detach --no-deps --force-recreate hermes$" "$log"
+check "a persona without Hermes reconciles" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=notes\n'
+check "no layer without Hermes" test "$(calls 'matrix.yml')" = 0
+check "the overlay gives the image its own name" grep -qF -- '}-hermes-matrix' "$root/persona-apps/hermes/matrix.yml"
+check "the overlay builds with the layer" grep -qx '        HAVEN_MATRIX: "on"' "$root/persona-apps/hermes/matrix.yml"
+check "the plain definition never names the layer" test "$(grep -c MATRIX "$root/persona-apps/hermes/compose.yml" || true)" = 0
+account beta
+check "a removed account reconciles" launch reconcile "$matrix"
+check "a removed account builds without the layer" test "$(calls 'matrix.yml')" = 0
+bad_record() { # <label>
+  rm -f "$scratch/matrix-image"
+  check "$1: an unaffected persona still reconciles" launch reconcile "$matrix"
+  check "$1: it stays without the layer" test "$(calls 'matrix.yml')" = 0
+  check "$1: warned" grep -q 'Matrix record is unreadable or unsafe; persona alpha is built without' "$scratch/out"
+  touch "$scratch/matrix-image"
+  check "$1: a persona with a Matrix image still reconciles" launch reconcile "$matrix"
+  check "$1: it keeps the layer" grep -q -- "$overlay up --build " "$log"
+  check "$1: its image is looked up by its own name" grep -q 'image inspect haven-persona-alpha-hermes-matrix' "$log"
+}
+printf '{"version":1,"accounts":' > "$record"; bad_record "a corrupt record"
+printf '{"version":2,"accounts":{}}' > "$record"; bad_record "an unknown version"
+account alpha; chmod 660 "$record"; bad_record "a group-writable record"
+rm "$record"; account alpha; mv "$record" "$scratch/real-record"; ln -s "$scratch/real-record" "$record"
+bad_record "a linked record"
+rm "$record"; mkdir "$record"; bad_record "a directory"
+rmdir "$record"; rm -f "$scratch/matrix-image"; unset HAVEN_MATRIX_TEST HAVEN_MATRIX_STATE
+
+check "the Matrix restart rules and probe" python3 -B "$scripts/test-persona-matrix-hermes.py"
 check "the real firewall derives the same route addresses offline" \
   python3 -B "$scripts/test-persona-firewall.py"
 check "the Caddy route files are regenerated from the reviewed routes" \
