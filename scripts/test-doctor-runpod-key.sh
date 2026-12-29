@@ -609,6 +609,25 @@ else
   fail "curl absent: the check-free baseline printed a RunPod skip note"
 fi
 
+# --- (h) the key list does not repeat a verdict doctor already gave (#650) --
+# A stand-in for the secret tool reports the arguments it got.
+cat > "$APPD/scripts/haven-secrets.py" <<'EOF'
+import sys
+print('warn\tkeys: ' + ' '.join(sys.argv[1:]))
+EOF
+mkdir -p "$WORK/secrets"
+for case in "valid:health --runpod-checked" "unauthorized:health --runpod-checked" "unreachable:health"; do
+  mode="${case%%:*}"
+  HAVEN_PERSONA_ENCRYPTION_TEST=1 HAVEN_SECRETS_DIR="$WORK/secrets" \
+    run_doctor "keys-$mode" runpod-worker.example.test "$mode"
+  if grep -qE "keys: ${case#*:}\$" "$WORK/out.keys-$mode"; then
+    pass "key list after a ${mode} RunPod check: ${case#*:}"
+  else
+    fail "key list after a ${mode} RunPod check: expected ${case#*:}"
+  fi
+done
+rm -f "$APPD/scripts/haven-secrets.py"
+
 echo "---"
 if (( FAILURES != 0 )); then
   echo "FAILURES: ${FAILURES}" >&2
