@@ -58,7 +58,7 @@ matrix_data_dir() {  # HAVEN_DATA_DIR
 # The one fact about Matrix the status container gets (#668): off, on or
 # left_out, kept in the stack env file for later Compose runs. Exported too:
 # install.sh has already exported the file's previous value, and Compose lets
-# the environment win over --env-file.
+# the environment win over the file.
 _matrix_status_flag() {  # off|on|left_out
   export HAVEN_MATRIX_STATUS="$1"
   [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]] || return 0

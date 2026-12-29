@@ -469,11 +469,6 @@
 - read_status()
 - staging_state()
 - prepare_staging_dir()
-- _cred_file_mode_ok()
-- _haven_cache_dir_writable()
-- _haven_cache_offender()
-- _haven_cache_writable()
-- _haven_cache_warn_symlinks()
 - prepare_restic_cache()
 - stage_backup()
 - matrix_keys_linked()
@@ -639,7 +634,6 @@
 - hr()
 - event()
 - matrix_refuse_domain_change()
-- _apt_install()
 - prompt_secret()
 - query_tailnet()
 - mkdir_mapped()
@@ -1116,15 +1110,6 @@
 
 ## scripts/lib/haven-env.sh
 - haven_key()
-- _haven_canon()
-- _haven_expand_tilde()
-- _haven_file_unreadable()
-- _haven_file_get()
-- _haven_file_require_readable()
-- _haven_validate_path()
-- _haven_resolve_path()
-- _haven_resolve_enum()
-- _haven_resolve_scalar()
 - haven_env_dirs()
 - haven_env_load()
 
@@ -1142,7 +1127,6 @@
 - matrix_accounts()
 - matrix_domain_conflict()
 - matrix_data_dir()
-- _matrix_status_flag()
 - matrix_deploy_gate()
 - matrix_doctor()
 
@@ -1177,14 +1161,6 @@
 - haven_repository_slug()
 
 ## scripts/lib/secret-guard-integrity.sh
-- _sg_safe_name()
-- _sg_join()
-- _sg_running()
-- _sg_exec()
-- _sg_cli_json()
-- _sg_hooks_ok()
-- _sg_layer()
-- _sg_profile()
 - secret_guard_integrity()
 
 ## scripts/lib/tailscale-resolve.sh
@@ -1795,11 +1771,6 @@
 - need()
 - generate_password()
 - read_password()
-- _env_rewrite_key()
-- _file_uid()
-- _file_gid()
-- _file_mode()
-- _preserve_owner_mode()
 - auth_hash_program()
 - auth_length_program()
 - webui_admin_list_program()
