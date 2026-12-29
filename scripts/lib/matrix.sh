@@ -63,6 +63,13 @@ matrix_deploy_gate() {  # APP_DIR
 matrix_doctor() {  # APP_DIR
   local app="$1" MX_NAME MX_DOMAIN MX_DIR MX_STATE MX_PINNED MX_RUN MX_HEALTH="" MX_IMAGE="" MX_PORTS=""
   local -a MX_KEYS
+  # Root-only records, shown even while Matrix is off. The names are account names (#631).
+  MX_NAME=""
+  for MX_DIR in "$(matrix_state_dir)"/cleanup/*.json; do      # unmatched without root
+    [[ ! -e "$MX_DIR" ]] || { MX_DIR="${MX_DIR##*/}"; MX_NAME+=" ${MX_DIR%.json}"; }
+  done
+  [[ -z "$MX_NAME" ]] ||
+    warn "Matrix account cleanup unfinished:${MX_NAME}" "See: sudo ./scripts/matrix-cleanup.py list"
   if ! matrix_enabled; then
     info "Matrix: off"
     return 0

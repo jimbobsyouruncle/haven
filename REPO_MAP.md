@@ -101,6 +101,8 @@
 - deploy/haven-docker-prune.service
 - deploy/haven-docker-prune.timer
 - deploy/haven-firewall.service
+- deploy/haven-matrix-cleanup.service
+- deploy/haven-matrix-cleanup.timer
 - deploy/haven-matrix.service
 - deploy/haven-persona-keys.service
 - deploy/haven-persona-start.service
@@ -292,6 +294,8 @@
 - scripts/generate-agent-context.py - Generate Haven's architectural maps with the pinned shared generator.
 - scripts/haven-secrets.py - Root-only secret store and OpenRouter key rotation for personas (ADR-0014, #570).
 - scripts/hermes-capabilities-probe.py - Runs inside a Hermes image built with both Finance capabilities (#602).
+- scripts/matrix-admin.py - Manage the private Matrix server's accounts, devices and groups, as root on the host (ADR-0015, #645
+- scripts/matrix-cleanup.py - Delete a Hermes profile's Matrix account and what it left on the server, as root (ADR-0015, #631).
 - scripts/matrix-server.sh - FILE: scripts/matrix-server.sh
 - scripts/matrix_record.py - The root-only record of connected Matrix accounts (#631).
 - scripts/no-masked-literals-baseline.txt
@@ -360,6 +364,8 @@
 - scripts/test-install-auth-env-leak.sh - FILE: scripts/test-install-auth-env-leak.sh
 - scripts/test-install-health.sh - FILE: scripts/test-install-health.sh
 - scripts/test-install-tailscale-migration.sh - FILE: scripts/test-install-tailscale-migration.sh
+- scripts/test-matrix-admin.py - Offline tests for scripts/matrix-admin.py (#645): a stub server behind the real client code. No root
+- scripts/test-matrix-cleanup.py - Offline tests for scripts/matrix-cleanup.py (#631), on the stub server of test-matrix-admin.py.
 - scripts/test-matrix-route.py - Probe the path rules of the persona route to Matrix (#631) on a live Caddy.
 - scripts/test-matrix-server.sh - Offline tests for the Matrix wiring (#629): the owner script, the render
 - scripts/test-persona-app-check.py - Offline checks for persona app declarations (scripts/persona-app-check.py).
