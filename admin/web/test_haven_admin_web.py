@@ -9,6 +9,10 @@ a temporary directory. No root, Docker, Caddy or network beyond loopback.
 import http.client
 import http.server
 import importlib.machinery
+import hashlib
+import contextlib
+import html
+import io
 import importlib.util
 import json
 import os
@@ -39,7 +43,8 @@ WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disab
           "archive_persona", "restore_persona", "doctor", "app_credential_reveal", "app_credential_reset",
           "app_credential_set", "enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext",
           "delete_persona", "backup_run", "secret_set", "github_token_set", "secret_rotate", "secret_policy_set", "key_reminder_set",
-          "key_reminder_done", "cloudflare_rotate", "rotate_all_keys", "secrets_test"}
+          "key_reminder_done", "cloudflare_rotate", "rotate_all_keys", "secrets_test",
+          "matrix_profile_connect", "matrix_profile_disconnect", "matrix_profile_remove", "matrix_profile_code"}
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
     "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
@@ -2279,7 +2284,7 @@ class ConsoleTests(unittest.TestCase):
                 self.assertNotIn("<button", body)
                 self.assertNotRegex(body, r"(?i)turn off|disable encryption|remove the marker</a>|href=\"/[a-z-]*(tune2fs|otp)")
                 for link in re.findall(r'href="(/[^"]*)"', body):
-                    self.assertRegex(link, r"^/($|static/|encryption|encrypt\?|remove-plaintext\?|persona\?|status|personas|create|archives|hub|system|secrets)")
+                    self.assertRegex(link, r"^/($|static/|encryption|encrypt\?|remove-plaintext\?|persona\?|status|personas|create|archives|hub|system|secrets|matrix)")
         self.assertEqual(self.writes(), [])
 
     def test_encryption_page_marker_states(self):
@@ -3894,6 +3899,276 @@ class ConsoleTests(unittest.TestCase):
         _, _, page = self.get("/secrets")
         self.assertEqual(re.findall(r'<form[^>]*action="([^"]+)"[^>]*>(?:(?!</form>).)*name="value"', page, re.S), ["/secret-set", "/secret-set", "/github-token"])
         self.assertEqual(page.count("<script"), 1)   # only the console's own script file
+
+    # Matrix accounts for Hermes profiles (#632) ---------------------------
+
+    MCODE = "K7QM2PZXAB"
+
+    def matrix_agent(self, rows=None, phone=None, **more):
+        row = {"profile": "default", "account": None, "state": "none", "chat": None, "pinned": False,
+               "suggested": "assistant"}
+        rows = [row] if rows is None else [dict(row, **each) for each in rows]
+        self.personas(persona("assistant"), persona("plain", apps=("files",)))
+        self.agent.replies["matrix_profiles"] = {"ok": True, "result": {"truncated": False, "personas": [
+            {"persona": "assistant", "state": "ok", "profiles": rows, "truncated": False}]}}
+        self.agent.replies["matrix_phone"] = {"ok": True, "result": phone or {
+            "state": "ok", "server": "example.test", "user_id": "@sam:example.test"}}
+        for op in ("matrix_profile_connect", "matrix_profile_disconnect", "matrix_profile_remove"):
+            self.agent.replies[op] = {"ok": True, "result": {"job": JOB}}
+        self.agent.replies["matrix_profile_code"] = {"ok": True, "result": {"code": self.MCODE, "expires_seconds": 600}}
+        self.agent.replies.update(more)
+
+    ROWS = [{"profile": "default", "account": "assistant", "state": "connected", "chat": "syncing", "pinned": True},
+            {"profile": "work", "suggested": "assistant-work"},
+            {"profile": "half", "account": "h1", "state": "adding"},
+            {"profile": "off", "account": "d1", "state": "disconnected"},
+            {"profile": "stuck", "account": "c1", "state": "cleanup_pending"},
+            {"profile": "gone", "account": "m1", "state": "missing"}]
+
+    def test_matrix_page_lists_profiles_with_the_buttons_for_each_state(self):
+        self.matrix_agent(self.ROWS)
+        status, headers, body = self.get("/matrix")
+        self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
+        self.assertIn('href="/matrix" aria-current="page"', body)
+        actions = re.findall(r'href="/matrix/([a-z]+)\?persona=assistant&amp;profile=([a-z]+)"', body)
+        self.assertEqual(actions, [("code", "default"), ("disconnect", "default"), ("remove", "default"),
+                                   ("connect", "work"), ("connect", "half"), ("remove", "half"), ("connect", "off"),
+                                   ("remove", "off"), ("remove", "stuck"), ("remove", "gone")])
+        for words in ("Pair again", "Retry removal", "Profile is gone", "Add a phone", "can read each other"):
+            self.assertIn(words, body)
+        self.assertNotIn("coming soon", body.lower())
+        self.assertEqual(self.writes(), [])
+
+    def test_matrix_phone_link_names_server_and_user_and_nothing_secret(self):
+        self.matrix_agent()
+        body = self.get("/matrix")[2]
+        link = ("https://mobile.element.io/element/?account_provider=example.test"
+                "&login_hint=mxid%3A%40sam%3Aexample.test")
+        self.assertIn(f'href="{html.escape(link)}"', body)
+        parsed = urllib.parse.parse_qs(urllib.parse.urlsplit(link).query)
+        self.assertEqual(parsed, {"account_provider": ["example.test"], "login_hint": ["mxid:@sam:example.test"]})
+        self.assertIn(web.qr_code.svg(link, "QR code of the Add a phone link below"), body)
+        for words in ("does not contain your password", "Element's website", "home network or on Tailscale"):
+            self.assertIn(words, html.unescape(body))
+        self.assertNotIn(self.MCODE, body)
+
+    def test_matrix_page_says_why_matrix_is_unusable_and_one_persona_hides_nothing(self):
+        for state, words in web.MATRIX_OFF.items():
+            self.matrix_agent(phone={"state": state, "server": "canary"})
+            body = html.unescape(self.get("/matrix")[2])
+            self.assertIn(words, body, state)
+            self.assertNotIn("Add a phone", body)
+            self.assertNotIn("canary", body)
+        for phone in ({"state": "ok", "server": "x.test/?a", "user_id": "@s:x.test"},
+                      {"state": "ok", "server": "x.test", "user_id": "@s:other.test"}, {"state": HOSTILE}, ["x"]):
+            self.matrix_agent(phone=phone)
+            self.assertNotIn("Add a phone", self.get("/matrix")[2], phone)
+        self.matrix_agent()
+        self.agent.replies["matrix_profiles"]["result"]["personas"].append(
+            {"persona": "locked-one", "state": "locked", "profiles": []})
+        body = self.get("/matrix")[2]
+        self.assertIn("The persona is locked", body)
+        self.assertIn("persona=assistant&amp;profile=default", body)
+        self.agent.replies["matrix_profiles"] = {"ok": False, "message": "The agent could not complete the request."}
+        status, _, body = self.get("/matrix")
+        self.assertEqual(status, 200)
+        self.assertIn("could not complete", body)
+
+    def test_matrix_hostile_profile_and_account_names_are_dropped(self):
+        self.matrix_agent([{"profile": HOSTILE}, {"profile": "../x"}, {"profile": "ok", "account": HOSTILE, "state": "connected"},
+                           {"profile": "y", "state": HOSTILE}, {"profile": "a" * 64, "chat": HOSTILE, "suggested": HOSTILE}])
+        self.agent.replies["matrix_profiles"]["result"]["personas"].append({"persona": HOSTILE, "state": "ok", "profiles": []})
+        body = self.get("/matrix")[2]
+        self.assertNotIn("<script>alert", body)
+        self.assertEqual(re.findall(r'href="/matrix/[a-z]+\?persona=assistant&amp;profile=([^"]+)"', body), ["a" * 64])
+        self.assertNotIn(HOSTILE, self.get(f"/matrix/connect?persona=assistant&profile={'a' * 64}")[2])
+
+    def test_matrix_connect_form_from_the_persona_page(self):
+        self.matrix_agent([{}, {"profile": "work", "suggested": "assistant-work"}])
+        body = self.get("/persona?name=assistant")[2]
+        self.assertIn('href="/matrix/connect?persona=assistant">Connect to Matrix</a>', body)
+        self.assertNotIn("Connect to Matrix", self.get("/persona?name=plain")[2])
+        status, _, body = self.get("/matrix/connect?persona=assistant")
+        self.assertEqual(status, 200)
+        self.assertIn('name="account" required maxlength="32"', body)
+        self.assertIn('value="assistant"', body)
+        self.assertIn('name="restart" value="yes" required', body)
+        for words in ("interrupts its running chats and tasks", "up to an hour", "profile=work"):
+            self.assertIn(words, html.unescape(body))
+        body = self.get("/matrix/connect?persona=assistant&profile=work")[2]
+        self.assertIn('value="assistant-work"', body)
+        self.assertEqual(self.agent.requests[-2]["persona"], "assistant")      # one persona is read, not all
+        for query in ("persona=../x", "persona=nobody", "persona=assistant&profile=nope", ""):
+            self.assertEqual(self.get("/matrix/connect?" + query)[0], 400, query)
+        self.assertEqual(self.writes(), [])
+        # Nothing left to connect, or no profile yet: the Matrix page, not an error.
+        for rows in (self.ROWS[:1], []):
+            self.matrix_agent(rows)
+            status, headers, _ = self.get("/matrix/connect?persona=assistant")
+            self.assertEqual((status, headers["Location"]), (303, "/matrix"))
+
+    def test_matrix_forms_send_exact_requests(self):
+        self.matrix_agent(self.ROWS)
+        cases = [
+            ("/matrix-connect", [("profile", "work"), ("account", "assistant-work"), ("restart", "yes")],
+             {"op": "matrix_profile_connect", "profile": "work", "account": "assistant-work", "restart": True}),
+            ("/matrix-disconnect", [("profile", "default"), ("restart", "yes")],
+             {"op": "matrix_profile_disconnect", "profile": "default", "restart": True}),
+            ("/matrix-remove", [("profile", "default"), ("account", "assistant"), ("typed", "assistant"), ("restart", "yes")],
+             {"op": "matrix_profile_remove", "profile": "default", "confirm_account": "assistant", "restart": True}),
+        ]
+        for path, fields, request in cases:
+            status, headers, _ = self.post(path, [("persona", "assistant")] + fields)
+            self.assertEqual((status, headers.get("Location")), (303, f"/job?id={JOB}"), path)
+            self.assertEqual(self.writes()[-1], dict(request, persona="assistant", client="192.0.2.7"))
+
+    def test_matrix_forms_refuse_before_any_change(self):
+        self.matrix_agent(self.ROWS)
+        good = {"/matrix-connect": {"persona": "assistant", "profile": "work", "account": "w", "restart": "yes"},
+                "/matrix-disconnect": {"persona": "assistant", "profile": "default", "restart": "yes"},
+                "/matrix-remove": {"persona": "assistant", "profile": "default", "account": "assistant",
+                                   "typed": "assistant", "restart": "yes"},
+                "/matrix-code": {"persona": "assistant", "profile": "default", "once": "o" * 22}}
+        for path, fields in good.items():
+            for kwargs in ({"origin": None}, {"origin": "https://assistant-files.example.test"}, {"origin": "null"},
+                           {"token": None}, {"token": "x" * 43}, {"cookie": ""},
+                           {"extra": {"Sec-Fetch-Site": "cross-site"}}):
+                self.assertEqual(self.post(path, list(fields.items()), **kwargs)[0], 403, (path, kwargs))
+            self.assertEqual(self.agent.requests, [], path)
+        bad = [("persona", "../x"), ("persona", "hermes"), ("profile", "../x"), ("profile", HOSTILE), ("account", "A B"),
+               ("account", "--restart"), ("typed", "other"), ("restart", "no"), ("restart", None), ("once", "short"),
+               ("profile", None), ("extra", "1"), ("confirm", "yes")]
+        for path, fields in good.items():
+            for name, value in bad:
+                if name in ("typed", "restart", "once", "account") and name not in fields:
+                    continue
+                changed = [(k, v) for k, v in dict(fields, **{name: value}).items() if v is not None]
+                status, _, body = self.post(path, changed)
+                self.assertEqual(status, 400, (path, name, value))
+                self.assertNotIn("<script>alert", body)
+        self.assertEqual(self.writes(), [])
+
+    def test_matrix_refusal_from_the_agent_is_shown_on_the_form(self):
+        self.matrix_agent(self.ROWS, matrix_profile_disconnect={"ok": False, "error": "busy",
+                                                                "message": "Another persona change is running."})
+        status, _, body = self.post("/matrix-disconnect", [("persona", "assistant"), ("profile", "default"), ("restart", "yes")])
+        self.assertEqual(status, 409)
+        self.assertIn("Another persona change is running.", body)
+        self.assertIn('action="/matrix-disconnect"', body)
+
+    def test_matrix_remove_page_needs_the_typed_name_and_says_what_stays(self):
+        self.matrix_agent(self.ROWS)
+        body = html.unescape(self.get("/matrix/remove?persona=assistant&profile=default")[2])
+        for words in ("This is permanent", "may keep copies", "until it expires", 'name="typed" required'):
+            self.assertIn(words, body)
+        # A button that no longer fits the profile's state leads back, with nothing sent.
+        self.assertEqual(self.get("/matrix/disconnect?persona=assistant&profile=work")[0], 400)
+        self.assertEqual(self.writes(), [])
+
+    def test_matrix_code_is_shown_once_and_never_from_a_get(self):
+        self.matrix_agent([dict(self.ROWS[0], pinned=False)] + self.ROWS[1:])
+        status, _, body = self.get("/matrix/code?persona=assistant&profile=default")
+        self.assertEqual(status, 200)
+        self.assertNotIn(self.MCODE, body)
+        for words in ("accept the invitation", "within 10 minutes", "Pairing is needed once"):
+            self.assertIn(words, body)
+        once = re.search(r'name="once" value="([^"]+)"', body).group(1)
+        self.assertEqual(self.writes(), [])
+        fields = [("persona", "assistant"), ("profile", "default"), ("once", once)]
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            status, headers, body = self.post("/matrix-code", fields)
+        self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
+        self.assertIn(f'id="matrix-code" data-secret>{self.MCODE}</code>', body)
+        self.assertIn('data-copy="matrix-code" hidden', body)
+        self.assertIn('<meta http-equiv="refresh" content="600;url=/matrix">', body)
+        self.assertIn('data-once="/matrix/code?persona=assistant&amp;profile=default"', body)
+        self.assertIn(web.qr_code.svg(self.MCODE, "QR code of the one-time code shown above"), body)
+        self.assertEqual(body.count(self.MCODE), 1)      # not in a link, an attribute or the QR's label
+        self.assertNotIn(self.MCODE, log.getvalue())
+        self.assertNotIn(self.MCODE, json.dumps(self.agent.requests))
+        self.assertIn("Content-Security-Policy", headers)
+        self.assertNotIn("style=", body)
+        # A reload sends the same form: no new code is made, so the pairing is not reset.
+        status, _, body = self.post("/matrix-code", fields)
+        self.assertEqual(status, 400)
+        self.assertIn("shown once", body)
+        self.assertNotIn(self.MCODE, body)
+        self.assertEqual(len(self.writes()), 1)
+        self.assertNotIn(self.MCODE, self.get("/matrix/code?persona=assistant&profile=default")[2])
+
+    def test_matrix_paired_profile_offers_only_pair_again_behind_a_confirmation(self):
+        self.matrix_agent(self.ROWS)
+        _, _, body = self.get("/matrix")
+        self.assertIn("No code is needed again.", body)
+        _, _, body = self.get("/matrix/code?persona=assistant&profile=default")
+        self.assertIn("Paired. No code is needed again.", body)
+        self.assertIn("The chat stops until you send the new code.", body)
+        self.assertIn('name="pair_again" value="yes" required', body)
+        self.assertNotIn(">Show code</button>", body)
+        fields = [("persona", "assistant"), ("profile", "default")]
+        self.post("/matrix-code", fields + [("once", "p" * 22), ("pair_again", "yes")])
+        sent = [r for r in self.agent.requests if r["op"] == "matrix_profile_code"]
+        self.assertIs(sent[-1]["pair_again"], True)
+        count = len(sent)
+        status, _, _ = self.post("/matrix-code", fields + [("once", "q" * 22), ("pair_again", "no")])
+        self.assertEqual(status, 400)
+        self.assertEqual(len([r for r in self.agent.requests if r["op"] == "matrix_profile_code"]), count)
+
+    def test_matrix_code_refused_or_malformed_shows_no_code(self):
+        for n, reply in enumerate(({"code": HOSTILE, "expires_seconds": 600}, {"code": self.MCODE},
+                                   {"code": self.MCODE, "expires_seconds": "600"})):
+            self.matrix_agent(self.ROWS, matrix_profile_code={"ok": True, "result": reply})
+            status, _, body = self.post("/matrix-code", [("persona", "assistant"), ("profile", "default"), ("once", f"{n:022d}")])
+            self.assertEqual(status, 502, reply)
+            self.assertNotIn(self.MCODE, body)
+        self.matrix_agent(self.ROWS, matrix_profile_code={"ok": False, "error": "not_syncing", "message": "Not syncing yet."})
+        status, _, body = self.post("/matrix-code", [("persona", "assistant"), ("profile", "default"), ("once", "z" * 22)])
+        self.assertEqual(status, 409)
+        self.assertIn("Not syncing yet.", body)
+
+    def matrix_job(self, op, state, **matrix):
+        self.matrix_agent(job={"ok": True, "result": {
+            "op": f"matrix_profile_{op}", "state": state, "persona": "assistant", "message": "Words from the agent.",
+            "matrix": dict({"profile": "default"}, **matrix), "steps": [{"name": f"matrix_{op}", "state": state, "output": []}]}})
+        return self.get(f"/job?id={JOB}")[2]
+
+    def test_matrix_job_pages(self):
+        body = self.matrix_job("connect", "running")
+        self.assertIn("up to an hour", body)
+        self.assertIn('content="2"', body)
+        body = self.matrix_job("connect", "succeeded")
+        self.assertIn('href="/matrix/code?persona=assistant&amp;profile=default">Show code</a>', body)
+        self.assertIn("accept the invitation", body)
+        self.assertNotIn('content="2"', body)
+        body = self.matrix_job("remove", "unfinished")
+        self.assertIn('class="banner" role="alert">Words from the agent.', body)
+        self.assertIn('<span class="badge warn">unfinished</span>', body)
+        self.assertNotIn("succeeded", body)
+        body = self.matrix_job("disconnect", "failed", error="restart_needed")
+        self.assertIn('href="/matrix/disconnect?persona=assistant&amp;profile=default">Confirm the restart</a>', body)
+        self.assertNotIn(HOSTILE, self.matrix_job("connect", "succeeded", profile=HOSTILE))
+
+    def test_qr_matches_an_independent_encoder_and_is_dark_on_white(self):
+        # Made with python-qrcode 8 (level M, byte mode, same version and mask), the encoder this one does not use.
+        rows = ["#######.#..##.#######", "#.....#..#.#..#.....#", "#.###.#.###...#.###.#", "#.###.#..#.##.#.###.#",
+                "#.###.#..##.#.#.###.#", "#.....#.###...#.....#", "#######.#.#.#.#######", "..........##.........",
+                "#.#...##.####..#..#.#", ".#.#...#.#....##.#.##", "..######.##..##.#..##", ".####....##.##..##.##",
+                "..#.#.#...#..###..##.", "........#..#...#.....", "#######.#####.#.#.#.#", "#.....#...##.#...#..#",
+                "#.###.#..#.#########.", "#.###.#..#.....#.##..", "#.###.#.###..#..#.###", "#.....#..##.#...#....",
+                "#######.###..####...#"]
+        self.assertEqual(["".join("#" if d else "." for d in row) for row in web.qr_code.matrix(self.MCODE)], rows)
+        link = ("https://mobile.element.io/element/?account_provider=example.test"
+                "&login_hint=mxid%3A%40sam%3Aexample.test")
+        drawn = "\n".join("".join("#" if d else "." for d in row) for row in web.qr_code.matrix(link))
+        self.assertEqual(hashlib.sha256(drawn.encode()).hexdigest(),
+                         "f8818e1dd839a9fef67a3074722d516043460efb82434632946c03525f4efc9a")
+        svg = web.qr_code.svg(self.MCODE, "label")
+        self.assertIn('viewBox="0 0 29 29"', svg)      # 21 modules and a quiet zone of 4 each side
+        self.assertIn('<rect width="29" height="29" fill="#fff"/><path fill="#000"', svg)
+        self.assertNotIn(self.MCODE, svg)
+        with self.assertRaises(ValueError):
+            web.qr_code.matrix("x" * 667)
 
 
 class ConfigTests(unittest.TestCase):

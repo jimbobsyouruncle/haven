@@ -16,11 +16,13 @@ token matching the console's __Host- cookie, and every field is checked
 against the agent's own rules before anything reaches the agent. The agent
 checks them again. Python standard library only.
 """
+import collections
 import datetime
 import hmac
 import html
 import http.client
 import http.server
+import importlib.util
 import ipaddress
 import json
 import os
@@ -28,9 +30,15 @@ import re
 import secrets
 import socket
 import sys
+import threading
 import time
 import urllib.parse
 from pathlib import Path
+
+# The QR encoder beside this file. Loaded by path: `python -I` keeps the script's directory off sys.path.
+_QR = importlib.util.spec_from_file_location("qr_code", Path(__file__).resolve().parent / "qr_code.py")
+qr_code = importlib.util.module_from_spec(_QR)
+_QR.loader.exec_module(qr_code)
 
 MAX_RESPONSE = 4 * 1024 * 1024
 AGENT_TIMEOUT = 300
@@ -113,6 +121,44 @@ FORMS = {
     # Emergency: every key Haven can make itself. Posted only from its confirmation page, with the phrase typed.
     "/rotate-all": ("rotate_all_keys", frozenset({"csrf", "phrase"})),
     "/test-keys": ("secrets_test", frozenset({"csrf"})),
+    # Matrix accounts for Hermes profiles (#632). "restart" is the ticked box, "typed" the account name typed
+    # again. The code comes back in the answer to /matrix-code only; "once" stops a reload from making another.
+    "/matrix-connect": ("matrix_profile_connect", frozenset({"csrf", "persona", "profile", "account", "restart"})),
+    "/matrix-disconnect": ("matrix_profile_disconnect", frozenset({"csrf", "persona", "profile", "restart"})),
+    "/matrix-remove": ("matrix_profile_remove", frozenset({"csrf", "persona", "profile", "account", "typed", "restart"})),
+    "/matrix-code": ("matrix_profile_code", frozenset({"csrf", "persona", "profile", "once", "pair_again"})),
+}
+# The agent's name rules for Matrix (#632).
+MATRIX_PATHS = ("/matrix-connect", "/matrix-disconnect", "/matrix-remove", "/matrix-code")
+MATRIX_ACCOUNT = re.compile(r"[a-z][a-z0-9._-]{0,31}")
+MATRIX_PROFILE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+MATRIX_CODE = re.compile(r"[ABCDEFGHJKLMNPQRSTUVWXYZ2-9]{10}")
+MATRIX_ONCE = re.compile(r"[A-Za-z0-9_-]{22}")
+MATRIX_CHAT = ("syncing", "not-syncing", "not-connected", "unserved", "down", "stopped", "parked", "missing", "unknown")
+# state -> (words, tone, the actions on the row)
+MATRIX_STATES = {
+    "none": ("No account", "muted", (("connect", "Connect"),)),
+    "adding": ("Not finished", "warn", (("connect", "Finish connecting"), ("remove", "Remove"))),
+    "connected": ("Connected", "ok", (("code", "Show code"), ("disconnect", "Disconnect"), ("remove", "Remove"))),
+    "disconnected": ("Disconnected", "muted", (("connect", "Connect again"), ("remove", "Remove"))),
+    "cleanup_pending": ("Removal not finished", "warn", (("remove", "Retry removal"),)),
+    "missing": ("Profile is gone", "bad", (("remove", "Remove"),)),
+}
+MATRIX_UNREAD = {
+    "locked": "The persona is locked. Unlock it on the Encryption page.",
+    "busy": "Another change was running. Reload in a minute.",
+    "timeout": "It did not answer in time. Reload to try again.",
+    "record_unreadable": "Haven's record of Matrix accounts could not be read.",
+    "unavailable": "Its profiles could not be read.",
+}
+MATRIX_OFF = {
+    "matrix_off": "Matrix is turned off on this host.",
+    "directory_locked": "The Matrix data directory is locked or not encrypted.",
+    "not_answering": "The Matrix server is not answering.",
+    "not_set_up": "The Matrix server has no accounts set up yet.",
+    "busy": "Another Matrix change is running. Reload in a minute.",
+    "owner_not_set": "No Matrix account is marked as the owner's. Mark one on the host before connecting a persona.",
+    "unavailable": "The Matrix server's accounts could not be read.",
 }
 SECRET_PATHS = ("/github-token", "/secret-set", "/secret-rotate", "/secret-policy", "/key-reminder", "/key-reminder-remove",
                 "/key-reminder-done", "/cloudflare-rotate", "/rotate-all", "/test-keys")
@@ -252,6 +298,9 @@ STEP_LABELS = {
     "cloudflare_dns": "Create and test a new DNS key, load it in Caddy, then delete the old key",
     "cloudflare_r2": "Create and test a new backup key and write it; the next complete backup decides which key stays",
     "test_keys": "Ask each key's provider whether it still works (read-only)",
+    "matrix_connect": "Make the account and its private chat, and restart the persona's Hermes",
+    "matrix_disconnect": "Sign the account out, lock it and remove its login from the profile",
+    "matrix_remove": "Delete the account, its chat, its files and its keys",
 }
 # The owner-only restore and backup removal steps.
 # Shown wherever an app that needs a model provider meets internet off (#386, #564).
@@ -522,11 +571,43 @@ def request_names(fields):
     return list(fields.get("persona") or [])
 
 
+def build_matrix_request(path, fields):
+    """The agent request for one Matrix form; or FormError."""
+    op, allowed = FORMS[path]
+    if set(fields) - allowed:
+        raise FormError("The form has an unexpected field.")
+    request = {"op": op, "persona": valid_persona(one(fields, "persona")), "profile": one(fields, "profile")}
+    if not MATRIX_PROFILE.fullmatch(request["profile"]):
+        raise FormError("That is not a profile name Haven accepts.")
+    if "restart" in allowed:
+        if fields.get("restart") != ["yes"]:
+            raise FormError("Tick the box to agree to the restart. Nothing was changed.")
+        request["restart"] = True
+    if "pair_again" in fields:
+        if "pair_again" not in allowed or fields["pair_again"] != ["yes"]:
+            raise FormError("The form has an unexpected field.")
+        request["pair_again"] = True
+    if "account" in allowed:
+        account = one(fields, "account")
+        if not MATRIX_ACCOUNT.fullmatch(account):
+            raise FormError("Use a lowercase account name of up to 32 letters, digits, dots, hyphens and "
+                            "underscores, starting with a letter.")
+        if "typed" not in allowed:
+            request["account"] = account
+        elif one(fields, "typed") != account:
+            raise FormError("The name you typed does not match. Type the account name exactly to remove it.")
+        else:
+            request["confirm_account"] = account
+    return request
+
+
 def build_request(path, fields, catalog, current=None):
     """The agent request for one form, every value validated; or FormError.
 
     current is the persona's app list from the agent, for the one-app forms.
     """
+    if path in MATRIX_PATHS:
+        return build_matrix_request(path, fields)
     op, allowed = FORMS[path]
     if set(fields) - allowed:
         raise FormError("The form has an unexpected field.")
@@ -804,6 +885,16 @@ def capability_names(entry, catalog):
     return [known[c]["label"] if c in known else c for c in saved_capabilities(entry)]
 
 
+def matrix_card(entry):
+    """The way to the Matrix form from a persona's page, only where there is Hermes."""
+    if "hermes" not in (entry.get("apps") or []):
+        return ""
+    link = query_link("/matrix/connect", persona=entry["persona"])
+    return ('<section class="card" aria-labelledby="p-matrix"><h2 id="p-matrix">Matrix chat</h2>'
+            "<p>Chat with this persona's Hermes from a Matrix app. Nothing is connected until you ask.</p>"
+            f'<p><a class="button" href="{e(link)}">Connect to Matrix</a></p></section>')
+
+
 def persona_body(entry, domain, catalog=None, csrf=None):
     """One persona's app tiles, notes and change forms (the persona page body)."""
     tiles, routed = app_tiles(entry, domain)
@@ -825,6 +916,7 @@ def persona_body(entry, domain, catalog=None, csrf=None):
             + (f'<ul class="tiles">{"".join(tiles)}</ul>' if tiles else "")
             + (f'<ul class="notes">{"".join(notes)}</ul>' if notes else "")
             + '</section>'
+            + matrix_card(entry)
             + edit_forms(entry, catalog, csrf))
 
 
@@ -1195,6 +1287,7 @@ ICONS = {
     "trash": '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',
     "lock": '<rect x="5" y="11" width="14" height="9" rx="1"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
     "key": '<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M16 7l3 3M14 9l2 2"/>',
+    "chat": '<path d="M4 5h16v11H9l-5 4z"/>',
 }
 
 
@@ -1228,6 +1321,7 @@ def sidebar(personas, active, selected):
         + item("archives", "/archives", "Archived personas", "archive")
         + item("encryption", "/encryption", "Encryption", "lock")
         + item("secrets", "/secrets", "Secrets", "key")
+        + item("matrix", "/matrix", "Matrix", "chat")
         + item("hub", "/hub", "Hub", "shared")
         + item("system", "/system", "System health", "health")
         + "</ul></nav>")
@@ -1246,7 +1340,7 @@ def page(domain, title, body, refresh=False, heading=None, active="personas", pe
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="same-origin">
-{'<meta http-equiv="refresh" content="2">' if refresh else ""}
+{f'<meta http-equiv="refresh" content="{e(2 if refresh is True else refresh)}">' if refresh else ""}
 <title>{e(title)}</title>
 <link rel="stylesheet" href="/static/console.css">
 <script src="/static/console.js" defer></script>
@@ -1784,6 +1878,8 @@ def render_job(domain, job, entry=None, error=None, nav=()):
     if not isinstance(job, dict):
         return page(domain, "Haven admin: job", f'<p class="banner" role="alert">{e(error or "Unknown job.")}</p>'
                     '<p><a href="/personas">Back to the console</a></p>', heading="Job", personas=nav)
+    if job.get("op") in ("matrix_profile_connect", "matrix_profile_disconnect", "matrix_profile_remove"):
+        return render_matrix_job(domain, job, nav)
     state = job.get("state")
     persona = job.get("persona") if isinstance(job.get("persona"), str) and PERSONA_NAME.fullmatch(job["persona"]) else None
     tone = {"succeeded": "ok", "running": "warn"}.get(state, "bad")
@@ -1913,6 +2009,243 @@ def render_job(domain, job, entry=None, error=None, nav=()):
     listed = persona in nav
     return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
                 active="persona" if listed else "personas", personas=nav, selected=persona if listed else None)
+
+
+# --------------------------------------------------------------------------
+# Matrix accounts for Hermes profiles (ADR-0015, #632)
+# --------------------------------------------------------------------------
+
+def matrix_view(result):
+    """(personas, truncated) from matrix_profiles, every name and word checked again, or None."""
+    if not isinstance(result, dict) or not isinstance(result.get("personas"), list):
+        return None
+    personas = []
+    for item in result["personas"]:
+        name = item.get("persona") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not PERSONA_NAME.fullmatch(name) or name in RESERVED_PERSONAS:
+            continue
+        rows = []
+        for row in item.get("profiles") or []:
+            if not isinstance(row, dict):
+                continue
+            profile, account, state = row.get("profile"), row.get("account"), row.get("state")
+            if (isinstance(profile, str) and MATRIX_PROFILE.fullmatch(profile) and state in MATRIX_STATES
+                    and (account is None or isinstance(account, str) and MATRIX_ACCOUNT.fullmatch(account))):
+                suggested = row.get("suggested")
+                rows.append({"profile": profile, "account": account, "state": state,
+                             "chat": row.get("chat") if row.get("chat") in MATRIX_CHAT else None,
+                             "pinned": row.get("pinned") is True,
+                             "suggested": suggested if isinstance(suggested, str)
+                             and MATRIX_ACCOUNT.fullmatch(suggested) else ""})
+        state = item.get("state")
+        personas.append({"persona": name, "state": state if state == "ok" or state in MATRIX_UNREAD else "unavailable",
+                         "profiles": rows, "truncated": item.get("truncated") is True})
+    return personas, result.get("truncated") is True
+
+
+def phone_view(result):
+    """(state, server, user ID) from matrix_phone, checked again."""
+    result = result if isinstance(result, dict) else {}
+    server, user = result.get("server"), result.get("user_id")
+    if result.get("state") == "ok" and isinstance(server, str) and DOMAIN.fullmatch(server) and isinstance(user, str):
+        name, _, domain = user.partition(":")
+        if domain == server and name.startswith("@") and MATRIX_ACCOUNT.fullmatch(name[1:]):
+            return "ok", server, user
+    state = result.get("state")
+    return (state if state in MATRIX_OFF else "unavailable"), None, None
+
+
+def phone_link(server, user):
+    """Element's documented provisioning link. It names the server and the user, and holds no password."""
+    return "https://mobile.element.io/element/?" + urllib.parse.urlencode(
+        {"account_provider": server, "login_hint": f"mxid:{user}"}, quote_via=urllib.parse.quote)
+
+
+def matrix_link(action, persona, profile):
+    return query_link(f"/matrix/{action}", persona=persona, profile=profile)
+
+
+def render_phone(state, server, user):
+    if state != "ok":
+        return ""
+    link = phone_link(server, user)
+    return ('<section class="card" aria-labelledby="m-phone"><h2 id="m-phone">Add a phone</h2>'
+            "<p>Install Element X, then scan this with the phone's camera, or open the link on the phone.</p>"
+            f'{qr_code.svg(link, "QR code of the Add a phone link below")}'
+            f'<p><a class="wrap" href="{e(link)}" target="_blank" rel="noopener noreferrer">{e(link)}</a></p>'
+            f"<p>Server: <code>{e(server)}</code>. Your user name: <code>{e(user)}</code>. Element X fills in the "
+            "server. On iPhone and iPad it also fills in the user name; on Android, type it.</p>"
+            '<ul class="notes"><li>The link does not contain your password.</li>'
+            "<li>Without the app installed, the link opens Element's website, which then sees the server address "
+            "and your user name.</li>"
+            "<li>The phone must be on your home network or on Tailscale.</li></ul></section>")
+
+
+def matrix_row(persona, row):
+    words, tone, actions = MATRIX_STATES[row["state"]]
+    chat, pairing = "", ""
+    if row["state"] == "connected":
+        chat = badge(row["chat"] or "unknown", "ok" if row["chat"] == "syncing" else "warn")
+        pairing = (badge("paired", "ok") + ' <span class="hint">No code is needed again.</span>' if row["pinned"]
+                   else badge("not paired", "warn"))
+    buttons = " ".join(
+        f'<a class="button{" danger" if action == "remove" else ""}" href="{e(matrix_link(action, persona, row["profile"]))}">'
+        f'{e("Pair again" if action == "code" and row["pinned"] else label)}</a>' for action, label in actions)
+    return (f'<tr><th scope="row">{e(persona)}</th><td data-label="Profile" class="wrap">{e(row["profile"])}</td>'
+            f'<td data-label="Account" class="wrap">{e(row["account"] or "-")}</td>'
+            f'<td data-label="State">{badge(words, tone)}</td><td data-label="Chat">{chat or "-"}</td>'
+            f'<td data-label="Paired">{pairing or "-"}</td><td data-label="Actions"><div class="actions-row">{buttons}</div></td></tr>')
+
+
+def render_matrix(domain, view, phone, error=None, nav=()):
+    """GET /matrix: every persona's Hermes profiles, and the phone's QR code."""
+    state, server, user = phone
+    parts = [banner_html(error)]
+    if state != "ok":
+        parts.append(f'<p class="banner" role="alert">{e(MATRIX_OFF[state])}</p>')
+    parts.append('<section aria-labelledby="m-personas"><h2 id="m-personas">Personas</h2>')
+    personas, truncated = view if view is not None else ([], False)
+    rows = []
+    for item in personas:
+        if item["state"] != "ok":
+            rows.append(f'<tr><th scope="row">{e(item["persona"])}</th><td colspan="6" data-label="Profiles">{badge(item["state"], "warn")} '
+                        f'{e(MATRIX_UNREAD[item["state"]])}</td></tr>')
+            continue
+        rows += [matrix_row(item["persona"], row) for row in item["profiles"]]
+        if item["truncated"] or not item["profiles"]:
+            note = "Not every profile is listed." if item["truncated"] else "No profile yet. Start Hermes once."
+            rows.append(f'<tr><th scope="row">{e(item["persona"])}</th><td colspan="6" data-label="Profiles">{e(note)}</td></tr>')
+    if rows:
+        heads = "".join(f'<th scope="col">{h}</th>' for h in
+                        ("Persona", "Profile", "Account", "State", "Chat", "Paired", "Actions"))
+        parts.append(f'<table class="personas matrix"><thead><tr>{heads}</tr></thead><tbody>{"".join(rows)}</tbody></table>')
+    elif view is not None:
+        parts.append('<p class="empty">No persona has Hermes.</p>')
+    if truncated:
+        parts.append('<p class="hint">Not every persona is listed.</p>')
+    parts.append('<p class="hint">"Chat" and "Paired" are what the persona itself reports.</p>'
+                 '<div class="callout warn"><p>Profiles of one persona can read each other\'s chats and Matrix keys: they '
+                 "share its files. Use another persona to keep secrets apart.</p></div></section>")
+    parts.append(render_phone(state, server, user))
+    return page(domain, "Haven admin: Matrix", "".join(parts), heading="Matrix", active="matrix", personas=nav)
+
+
+def restart_box(persona):
+    return (f'<label class="check"><input type="checkbox" name="restart" value="yes" required> I understand that '
+            f"{e(persona)}'s Hermes restarts, which interrupts its running chats and tasks.</label>")
+
+
+def render_matrix_form(domain, action, persona, row, others, csrf, nav=(), error=None):
+    """GET /matrix/connect, disconnect and remove: one profile, and the box that agrees to the restart."""
+    profile, account = row["profile"], row["account"]
+    fields = hidden("csrf", csrf) + hidden("persona", persona) + hidden("profile", profile)
+    name = f'<code class="wrap">{e(account)}</code>'
+    if action == "connect":
+        title, button, extra = f"Connect {persona} to Matrix", "Connect", ""
+        fields += ('<label for="account">Account name</label>'
+                   f'<input id="account" name="account" required maxlength="32" pattern="[a-z][a-z0-9._\\-]{{0,31}}" '
+                   f'autocomplete="off" autocapitalize="none" spellcheck="false" value="{e(account or row["suggested"])}"'
+                   f'{" readonly" if account else ""}>')
+        text = (f'<p>Makes a Matrix account and a private encrypted chat with you for the profile '
+                f'<strong class="wrap">{e(profile)}</strong> of <strong>{e(persona)}</strong>.</p>'
+                "<p>The first connection of a persona builds Matrix support into its Hermes and can take a long "
+                "time, up to an hour on a Raspberry Pi.</p>"
+                "<p>Profiles of one persona can read each other's chats. A persona can have at most four accounts.</p>")
+    elif action == "disconnect":
+        title, button, extra = f"Disconnect {account}?", "Disconnect", ""
+        text = (f"<p>Signs out and locks {name}. The chat and recovery key are kept, and connecting again needs a new "
+                "code.</p>")
+    else:
+        title, button, extra = f"Remove {account}?", "Remove permanently", ' class="danger"'
+        fields += (hidden("account", account) + '<label for="typed">Type the account name to confirm</label>'
+                   '<input id="typed" name="typed" required maxlength="32" autocomplete="off" autocapitalize="none" '
+                   'spellcheck="false">')
+        text = (f"<p><strong>This is permanent.</strong> It deletes {name}, its chat on the server, the files the "
+                "persona listed in it and its keys.</p><p>Your phone and other devices may keep copies.</p>"
+                "<p>A file the persona never saw stays on the server, encrypted, until it expires.</p>")
+    links = "".join(f' <a href="{e(matrix_link("connect", persona, other["profile"]))}" class="wrap">'
+                    f'{e(other["profile"])}</a>' for other in others)
+    return page(domain, "Haven admin: Matrix", (
+        f'{banner_html(error)}<h2 class="wrap">{e(title)}</h2><div class="callout warn">{text}</div>'
+        f'<form method="post" action="/matrix-{e(action)}" class="card">{fields}{restart_box(persona)}'
+        f'<p><button type="submit"{extra}>{button}</button> <a href="/matrix">Cancel</a></p></form>'
+        + (f'<p>Other profiles:{links}</p>' if links else "")),
+        heading="Matrix", active="matrix", personas=nav)
+
+
+MATRIX_ONCE_ONLY = ("<p>Pairing is needed once. It lasts through restarts, updates and new phones you verify in Element X. "
+                    "You pair again only after disconnecting, restoring from a backup or resetting your Matrix identity.</p>")
+
+
+def matrix_steps():
+    return ('<ol class="steps"><li>Open Element X and accept the invitation to the persona\'s chat.</li>'
+            "<li>Press <strong>Show code</strong>.</li>"
+            f"<li>Send the code as a message in that chat within 10 minutes.</li></ol>{MATRIX_ONCE_ONLY}")
+
+
+def render_matrix_code(domain, persona, row, csrf, once, nav=(), error=None):
+    """GET /matrix/code: the steps and the button. It shows no code."""
+    fields = (hidden("csrf", csrf) + hidden("persona", persona) + hidden("profile", row["profile"])
+              + hidden("once", once))
+    if row["pinned"]:
+        title, button = "Pairing of", "Pair again"
+        intro = ("<p><strong>Paired. No code is needed again.</strong></p>"
+                 '<div class="callout warn"><p>Pair again only if you reset your Matrix identity in Element X, or the '
+                 "persona no longer answers you. <strong>The chat stops until you send the new code.</strong></p></div>")
+        fields += ('<label class="check"><input type="checkbox" name="pair_again" value="yes" required> I understand '
+                   "that the chat stops until I send the new code.</label>")
+    else:
+        title, button, intro = "Pair", "Show code", matrix_steps()
+    return page(domain, "Haven admin: Matrix", (
+        f'{banner_html(error)}<h2 class="wrap">{title} {e(row["account"])}</h2>{intro}'
+        "<p>You send the code yourself: it proves to the persona that the chat server is not posing as you.</p>"
+        f'<form method="post" action="/matrix-code">{fields}<p><button type="submit">{button}</button> '
+        '<a href="/matrix">Back to Matrix</a></p></form>'), heading="Matrix", active="matrix", personas=nav)
+
+
+def render_code(domain, persona, row, code, seconds, nav=()):
+    """The one page that holds a code: the answer to a POST, never cached, gone when the code expires."""
+    again = matrix_link("code", persona, row["profile"])
+    return page(domain, "Haven admin: Matrix code", (
+        f'<div data-once="{e(again)}"><h2 class="wrap">Code for {e(row["account"])}</h2>'
+        f'<p><code class="secret code" id="matrix-code" data-secret>{e(code)}</code></p>'
+        '<p><button type="button" data-copy="matrix-code" hidden>Copy</button></p>'
+        f'<p>Send it as a message in the persona\'s chat within {e(max(1, seconds // 60))} minutes. It works once. '
+        "Or scan it with the phone's camera, copy the text and paste it into the chat.</p>"
+        f'{qr_code.svg(code, "QR code of the one-time code shown above")}'
+        '<p class="hint">Shown once. This page removes it when it expires.</p>'
+        f'<p><a href="/matrix">Back to Matrix</a> <a href="{e(again)}">Make another code</a></p></div>'),
+        refresh=f"{seconds};url=/matrix", heading="Matrix", active="matrix", personas=nav)
+
+
+def render_matrix_job(domain, job, nav=()):
+    """A connect, disconnect or remove job: fixed words, and what to do next."""
+    state = job.get("state")
+    persona = job.get("persona") if isinstance(job.get("persona"), str) and PERSONA_NAME.fullmatch(job["persona"]) else ""
+    found = job.get("matrix") if isinstance(job.get("matrix"), dict) else {}
+    profile = found.get("profile")
+    profile = profile if isinstance(profile, str) and MATRIX_PROFILE.fullmatch(profile) else ""
+    action = job["op"].rsplit("_", 1)[1]
+    tone = {"succeeded": "ok", "running": "warn", "unfinished": "warn"}.get(state, "bad")
+    parts = [f'<h2 class="wrap">{e(action.capitalize())} {e(persona)} {e(profile)} {badge(state, tone)}</h2>']
+    if job.get("message"):
+        role = ' class="banner" role="alert"' if state in ("failed", "unfinished") else ""
+        parts.append(f'<p{role}>{e(job["message"])}</p>')
+    if state == "running":
+        parts.append('<p class="hint">This page refreshes every 2 seconds until the job ends.'
+                     + (" The first connection of a persona can take up to an hour. You can leave this page; the job "
+                        "goes on." if action == "connect" else "") + "</p>")
+    items = "".join(f'<li>{e(step_label(s.get("name")))} {badge(s.get("state"), tone)}</li>'
+                    for s in job.get("steps") or [] if isinstance(s, dict))
+    parts.append(f'<ul class="steps" aria-label="Steps">{items}</ul>')
+    if state == "succeeded" and action == "connect" and persona and profile:
+        parts.append(f'<h3>Next</h3>{matrix_steps()}<p><a class="button" href="{e(matrix_link("code", persona, profile))}">'
+                     'Show code</a></p>')
+    if found.get("error") == "restart_needed" and persona and profile:
+        parts.append(f'<p><a class="button" href="{e(matrix_link(action, persona, profile))}">Confirm the restart</a></p>')
+    parts.append('<p><a href="/matrix">Back to Matrix</a></p>')
+    return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
+                active="matrix", personas=nav)
 
 
 # The agent already masks secret-shaped values in doctor output. This is the
@@ -3447,6 +3780,89 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                                     bool(current) and path == "/archive"),
                             "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
 
+    def matrix_page(self, error=None, status=200):
+        """GET /matrix: two reads. Each failure is said on the page."""
+        view = phone = None
+        try:
+            view = matrix_view(self.agent({"op": "matrix_profiles"}))
+            phone = self.agent({"op": "matrix_phone"})
+        except AgentError as failure:
+            error = error or str(failure)
+        nav = self.nav_names()
+        return self.html(status, lambda _: render_matrix(self.server.domain, view, phone_view(phone), error, nav))
+
+    def matrix_profile(self, persona, profile):
+        """(row or None, the other rows) for one persona's profile as the agent reports it now, or FormError.
+
+        Without a profile (the persona page's button): default if it can connect, else the first that can.
+        """
+        valid_persona(persona or "")
+        view = matrix_view(self.agent({"op": "matrix_profiles", "persona": persona}))
+        item = next((p for p in view[0] if p["persona"] == persona), None) if view else None
+        if item is None:
+            raise FormError("That persona has no Hermes.")
+        if item["state"] != "ok":
+            raise FormError(MATRIX_UNREAD[item["state"]])
+        open_rows = [r for r in item["profiles"] if r["state"] in ("none", "adding", "disconnected")]
+        if profile is None:
+            open_rows.sort(key=lambda r: r["profile"] != "default")
+            row = open_rows[0] if open_rows else None
+        else:
+            row = next((r for r in item["profiles"] if r["profile"] == profile), None)
+        return row, [r for r in open_rows if r is not row]
+
+    def matrix_form(self, action, persona, profile, error=None, status=200):
+        """One profile's page. The action must still fit its state."""
+        try:
+            row, others = self.matrix_profile(persona, profile)
+            if row is None and profile is None:      # the persona page's button, with nothing left to connect
+                return self.respond(303, "See the Matrix page.\n", extra=[("Location", "/matrix")])
+            if row is None:
+                raise FormError("That profile is gone. See the Matrix page.")
+            if action not in [name for name, _ in MATRIX_STATES[row["state"]][2]]:
+                raise FormError("That profile has changed since the page was loaded.")
+        except FormError as failure:
+            return self.matrix_page(error or str(failure), 400)
+        except AgentError as failure:
+            return self.matrix_page(error or str(failure), failure.status)
+        nav = self.nav_names()
+        if action == "code":
+            once = secrets.token_urlsafe(16)
+            return self.html(status, lambda token: render_matrix_code(self.server.domain, persona, row, token, once,
+                                                                      nav, error))
+        return self.html(status, lambda token: render_matrix_form(
+            self.server.domain, action, persona, row, others if action == "connect" else [], token, nav, error))
+
+    def matrix_post(self, path, fields):
+        action = path.rsplit("-", 1)[1]
+        persona, profile = (fields.get("persona") or [""])[0], (fields.get("profile") or [""])[0]
+        try:
+            request = build_matrix_request(path, fields)
+            if action == "code":
+                once = one(fields, "once")
+                if not MATRIX_ONCE.fullmatch(once) or not self.server.first_use(once):
+                    raise FormError("That code was shown once and is not shown again. Press Show code for a new one.")
+                row, _ = self.matrix_profile(persona, profile)
+                if row is None or row["state"] != "connected":
+                    raise FormError("That profile has changed since the page was loaded.")
+            result = self.agent(request)
+        except FormError as error:
+            return self.matrix_form(action, persona, profile, str(error), 400)
+        except AgentError as failure:
+            return self.matrix_form(action, persona, profile, str(failure), failure.status)
+        result = result if isinstance(result, dict) else {}
+        if action == "code":
+            code, seconds = result.get("code"), result.get("expires_seconds")
+            if not isinstance(code, str) or not MATRIX_CODE.fullmatch(code) or type(seconds) is not int \
+                    or not 0 < seconds <= 3600:
+                return self.matrix_page("The admin agent sent an invalid response.", 502)
+            return self.respond(200, render_code(self.server.domain, persona, row, code, seconds, self.nav_names()),
+                                "text/html; charset=utf-8")
+        job_id = result.get("job")
+        if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
+            return self.matrix_page("The admin agent sent an invalid response.", 502)
+        return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
+
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/healthz":
@@ -3473,6 +3889,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.encryption_page()
         if parsed.path in ENCRYPTION_PATHS:
             return self.encryption_confirm(parsed.path, parsed.query)
+        if parsed.path == "/matrix":
+            return self.matrix_page()
+        if parsed.path in ("/matrix/connect", "/matrix/disconnect", "/matrix/remove", "/matrix/code"):
+            return self.matrix_form(parsed.path.rsplit("/", 1)[1], self.single(parsed.query, "persona"),
+                                    self.single(parsed.query, "profile"))
         if parsed.path == "/secrets":
             return self.secrets_page(check=parsed.query == "check=1")
         if parsed.path == "/rotate-all":
@@ -3569,6 +3990,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if set(fields) != {"csrf"}:
                 return self.respond(400, "The form has an unexpected field.\n")
             return self.diagnostic()
+        if path in MATRIX_PATHS:
+            return self.matrix_post(path, fields)
         if path in BULK_PATHS:
             return self.bulk_post(path, fields)
         if path in ARCHIVE_BULK_PATHS:
@@ -3720,7 +4143,19 @@ class Server(http.server.ThreadingHTTPServer):
         self.domain = domain
         self.agent_socket = agent_socket
         self.status_target = status_target
+        # The "once" values of Show code forms already sent, so a reload never makes another code.
+        self.used = collections.OrderedDict()
+        self.used_lock = threading.Lock()
         super().__init__(address, Handler)
+
+    def first_use(self, value):
+        with self.used_lock:
+            if value in self.used:
+                return False
+            self.used[value] = None
+            while len(self.used) > 256:
+                self.used.popitem(last=False)
+            return True
 
 
 def config(environ):

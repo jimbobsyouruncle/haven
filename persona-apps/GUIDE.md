@@ -651,7 +651,8 @@ Matrix accounts, archiving locks them on the server (they stay signed in, so not
 unlocks them. A new persona with the same name does not get them. Archive and restore do not wait for the
 Matrix server: they then say `lock pending` or `unlock pending`, and Haven retries every 15 minutes while
 Matrix is on (`sudo ./scripts/matrix-cleanup.py list`). If restore says `connect again`, the server no
-longer has that account. A restore from backup has no Matrix keys: connect the persona again.
+longer has that account. A restore from backup has no Matrix keys: connect the persona again (**Matrix** in the
+admin console).
 
 **Encrypt an existing persona (opt-in).** New personas are always encrypted
 and need the host marker `/etc/haven/persona-encryption`. An older

@@ -174,9 +174,10 @@ your messages.
    `sudo ./scripts/matrix-admin.py owner NAME`. Use a password of 16 characters
    or more that you use nowhere else. If you already made your account with the
    old `create-owner` command, run only `owner NAME`.
-4. In your Matrix app (Element X), sign in with server
-   `https://matrix.<TLS_DOMAIN>`, your user name and that password. Save the
-   app's recovery key in your password manager.
+4. Sign in with Element X. The admin console's **Matrix** page has a QR code and
+   a link under **Add a phone** that fill in the server (on iPhone also your user
+   name). Or enter server `https://matrix.<TLS_DOMAIN>`, your user name and that
+   password. Save the app's recovery key in your password manager.
 5. Run `sudo ./doctor.sh`.
 
 **Other accounts** use the same tool: `accounts` lists them, and
@@ -207,6 +208,12 @@ If `enable` or a command that changes something is interrupted, run it again.
 **Persona accounts:** each Hermes profile of an encrypted persona can have its
 own account and private chat with you, at most four per persona. None is made
 by default.
+
+Do this in the admin console, with no command line: **Matrix** in the sidebar, or
+**Connect to Matrix** on the persona's page. After connecting, accept the chat in
+Element X, press **Show code** and send the code in the chat within 10 minutes.
+Pairing is needed once: again only after a disconnect,
+a restore from backup or a reset of your Matrix identity. Disconnect and Remove are on the same page. The same from the command line:
 
 ```bash
 sudo ./scripts/persona-matrix.py list PERSONA
