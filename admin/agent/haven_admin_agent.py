@@ -136,7 +136,7 @@ MATRIX_MODEL_DONE = {
     "unknown": (" Haven could not tell whether the profile has a model key, so it copied none. If its chats fail, "
                 "set a key or a provider for it in Hermes."),
 }
-MATRIX_PHONE_STATES = ("matrix_off", "directory_locked", "not_answering", "not_set_up", "busy")
+MATRIX_DOWN_STATES = ("matrix_off", "directory_locked", "not_answering", "not_set_up", "busy")
 MATRIX_STEPS = {"matrix_profile_connect": "matrix_connect", "matrix_profile_disconnect": "matrix_disconnect",
                 "matrix_profile_remove": "matrix_remove"}
 MATRIX_MAX_PERSONAS = 50
@@ -169,6 +169,16 @@ MATRIX_ERRORS = {
     "unknown_device": "That device is already signed out.",
     "bad_display_name": "That display name cannot be used.",
     "bad_password": "Use a password of 16 to 128 printable characters.",
+    "bad_group_name": "That group name cannot be used.",
+    "too_many_members": "A group can have at most 20 members.",
+    "unknown_group": "There is no such group.",
+    "persona_room": "That chat belongs to an agent. Manage it under Agents.",
+    "not_haven_group": "That group was made in an app: its members are managed there.",
+    "group_has_no_admin": "Every admin has left the group. It can only be deleted.",
+    "group_admin": "The group's admin cannot be removed.",
+    "banned_from_group": "That person is banned from the group. Lift the ban in the app first.",
+    "delete_unfinished": "The server is still deleting it. Delete it again later to check.",
+    "delete_failed": "The server did not delete it. Delete it again.",
     "unknown_persona": "There is no such persona.",
     "no_hermes": "The persona does not have Hermes.",
     "persona_locked": "The persona is locked. Unlock it on the Encryption page.",
@@ -202,9 +212,12 @@ MATRIX_ERRORS = {
     "interrupted": "It was interrupted. Run it again.",
 }
 MATRIX_FAILED = "The Matrix command failed."
-# Server and Accounts (#646), over matrix-admin.py. It alone holds the admin token.
+# Server, Accounts and Groups (#646), over matrix-admin.py. It alone holds the admin token.
 MATRIX_ACCOUNT_CHANGES = ("matrix_account_create", "matrix_password_reset", "matrix_account_update",
                           "matrix_device_remove", "matrix_account_remove")
+MATRIX_GROUP_CHANGES = ("matrix_group_create", "matrix_group_members", "matrix_group_delete")
+MATRIX_ROOM = re.compile(r"![!-~]{1,254}")
+MATRIX_MAX_MEMBERS = 20
 MATRIX_UNSURE = frozenset({"timeout", "failed", "not_answering", "server_error", "interrupted", "not_confirmed_by_server"})
 MATRIX_MAY_HAVE = " It may have happened: check the list before trying again."
 MATRIX_DEVICE = re.compile(r"[ -~]{1,255}")
@@ -214,7 +227,8 @@ MATRIX_MAX_ACCOUNTS, MATRIX_MAX_DEVICES = 200, 100
 MATRIX_CHANGE_TIMEOUT = 900      # the first change after `enable` restarts the server twice
 MATRIX_HEALTH_TRIES, MATRIX_HEALTH_WAIT = 60, 3
 MATRIX_DONE = {"matrix_account_update": "Saved.", "matrix_device_remove": "Signed out.",
-               "matrix_account_remove": "Removed. The name can never be used again."}
+               "matrix_account_remove": "Removed. The name can never be used again.",
+               "matrix_group_create": "Group made.", "matrix_group_delete": "Deleted. Phones may keep copies."}
 INT_FIELDS = {"interval_days": (7, 365), "hour": (0, 23), "limit": (1, 500)}
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 # Archive directory names, as persona-archive.sh creates them (#445): <persona>-<UTC time>.
@@ -749,9 +763,8 @@ OPERATIONS = {
     # Emergency: rotate every key Haven can make itself, one after the other. The typed phrase is the only field.
     "rotate_all_keys": ("write", frozenset({"rotate_phrase"}), frozenset({"rotate_phrase"})),
     # ADR-0009 "Matrix server operations" (#632): one profile's account, through persona-matrix.py. The reads
-    # answer from fixed fields; matrix_phone gives the server name and the owner's user ID, nothing else.
+    # answer from fixed fields.
     "matrix_profiles": ("read", frozenset({"persona"}), frozenset()),
-    "matrix_phone": ("read", frozenset(), frozenset()),
     "matrix_cleanups": ("read", frozenset(), frozenset()),
     "matrix_profile_connect": ("write", frozenset({"persona", "profile", "account", "restart"}),
                                frozenset({"persona", "profile", "account"})),
@@ -770,6 +783,10 @@ OPERATIONS = {
     "matrix_device_remove": ("write", frozenset({"account", "device", "all"}), frozenset({"account"})),
     "matrix_account_remove": ("write", frozenset({"account", "confirm"}), frozenset({"account", "confirm"})),
     "matrix_restart": ("write", frozenset(), frozenset()),
+    "matrix_groups": ("read", frozenset(), frozenset()),
+    "matrix_group_create": ("write", frozenset({"name", "admin", "members"}), frozenset({"name", "admin", "members"})),
+    "matrix_group_members": ("write", frozenset({"group", "add", "remove"}), frozenset({"group"})),
+    "matrix_group_delete": ("write", frozenset({"group", "confirm"}), frozenset({"group", "confirm"})),
 }
 # ADR-0009 "Bulk disable and archive" (#478): these two ops take either one `persona` (with `confirm`
 # for archive) or `personas` (with `confirms`), never both. The batch runs as one job.
@@ -849,11 +866,23 @@ def parse_request(cfg, raw):
     validators = make_validators(cfg)
     if op in MATRIX_ACCOUNT_CHANGES:      # the same field names, with an account's rules
         validators.update(confirm=validators["account"], password=validators["matrix_password"])
+    elif op in MATRIX_GROUP_CHANGES:
+        account = validators["account"]
+        validators.update(name=_group_name, admin=account, members=_members(account), group=_room, add=account,
+                          remove=account, confirm=_typed)
     args = {name: validators[name](request[name]) for name in sorted(fields)}
-    if "confirm" in args and args["confirm"] != args.get("persona", args.get("account")):
+    if op != "matrix_group_delete" and "confirm" in args and args["confirm"] != args.get("persona", args.get("account")):
         raise Refused("invalid_field", "The typed name does not match.")
     if args.get("account") == "haven-admin" and (op in MATRIX_ACCOUNT_CHANGES or op == "matrix_devices"):
         raise Refused("conflict", MATRIX_ERRORS["service_account"])
+    if op in MATRIX_GROUP_CHANGES:
+        named = [args.get("admin"), args.get("add"), args.get("remove"), *args.get("members", ())]
+        if "haven-admin" in named:
+            raise Refused("conflict", MATRIX_ERRORS["service_account"])
+        if op == "matrix_group_create" and len({args["admin"], *args["members"]}) > MATRIX_MAX_MEMBERS:
+            raise Refused("invalid_field", MATRIX_ERRORS["too_many_members"])
+        if op == "matrix_group_members" and len(fields) != 2:
+            raise Refused("bad_request", "Give one of add or remove.")
     if op == "matrix_account_update" and (len(fields) != 2 or args.get("owner") is False):
         raise Refused("bad_request", "Give one of display_name, enabled or owner.")
     if op == "matrix_device_remove" and (len(fields) != 2 or args.get("all") is False):
@@ -1604,6 +1633,75 @@ def encryption_status(cfg):
 # Matrix accounts for Hermes profiles (ADR-0015, #632)
 # --------------------------------------------------------------------------
 
+def _group_name(value):
+    if not isinstance(value, str) or not value.strip() or matrix_text(value) != value:
+        raise Refused("invalid_field", "Use a group name of up to 100 visible characters.")
+    return value
+
+
+def _room(value):
+    if not isinstance(value, str) or not MATRIX_ROOM.fullmatch(value):
+        raise Refused("invalid_field", "That is not a group Haven accepts.")
+    return value
+
+
+def _typed(value):
+    """The typed group name or room ID. The tool compares it; a name may hold any visible text."""
+    if not isinstance(value, str) or not 0 < len(value) <= 255 or any(unicodedata.category(c).startswith("C") for c in value):
+        raise Refused("invalid_field", "The typed name does not match.")
+    return value
+
+
+def _members(account):
+    def check(value):
+        if not isinstance(value, list) or len(value) > MATRIX_MAX_MEMBERS:
+            raise Refused("invalid_field", MATRIX_ERRORS["too_many_members"])
+        return [account(name) for name in value]
+    return check
+
+
+def _group_rows(found):
+    """The rooms from `matrix-admin.py groups`, each rebuilt. What cannot be told apart gets no buttons."""
+    rows = []
+    for row in found[:MATRIX_MAX_ACCOUNTS]:
+        if not isinstance(row, dict) or not matrix_name(row.get("group"), MATRIX_ROOM):
+            continue
+        members = row.get("members") if isinstance(row.get("members"), list) else []
+        rows.append({
+            "group": row["group"], "name": matrix_text(row.get("name")), "encrypted": row.get("encrypted") is True,
+            "kind": row.get("kind") if row.get("kind") in ("haven", "app") else "persona",
+            "members": [{"name": matrix_text(each.get("name")), "admin": each.get("admin") is True,
+                         "invited": each.get("invited") is True} for each in members[:100] if isinstance(each, dict)],
+            "member_count": row["member_count"] if type(row.get("member_count")) is int else len(members),
+            "deleting": row.get("deleting") is True, "delete_failed": row.get("delete_failed") is True})
+    return rows
+
+
+def _group_check(cfg, op, args):
+    """Refuse here too what the console never offers, before the tool is started."""
+    def read(what):
+        found = matrix_server_read(cfg, what)
+        if found["state"] != "ok":
+            raise Refused("conflict", MATRIX_ERRORS.get(found["state"], MATRIX_FAILED))
+        return found
+
+    people = {row["name"]: row for row in read("matrix_accounts")["accounts"]}
+    joining = [args[key] for key in ("admin", "add") if key in args] + args.get("members", [])
+    for name in joining + ([args["remove"]] if "remove" in args else []):
+        row = people.get(name)
+        code = ("unknown_account" if row is None else "persona_account" if row["kind"] == "persona" else
+                None if name not in joining or row["state"] == "active" else f"{row['state']}_account")
+        if code:
+            raise Refused("conflict", "There is no such account." if row is None else MATRIX_ERRORS[code])
+    if "group" in args:
+        # A room that is not listed is left to the tool: a finished deletion is not listed either.
+        found = next((row for row in read("matrix_groups")["groups"] if row["group"] == args["group"]), None)
+        if found and found["kind"] == "persona":
+            raise Refused("conflict", MATRIX_ERRORS["persona_room"])
+        if found and op == "matrix_group_members" and found["kind"] != "haven":
+            raise Refused("conflict", MATRIX_ERRORS["not_haven_group"])
+
+
 def matrix_argv(cfg, script, *args):
     """The fixed command for one of the two root tools. Arguments are validated words."""
     return ["python3", "-IB", str(cfg.scripts / script), *args]
@@ -1644,14 +1742,17 @@ def matrix_text(value):
 
 
 def matrix_server_read(cfg, op, account=None):
-    """The Server and Accounts reads (#646), each rebuilt field by field from one matrix-admin.py command."""
+    """The Server, Accounts and Groups reads (#646), each rebuilt field by field from one matrix-admin.py command."""
     command = {"matrix_status": ["status"], "matrix_accounts": ["accounts"],
-               "matrix_devices": ["account-devices", account]}[op]
-    rc, out = run(cfg, matrix_argv(cfg, "matrix-admin.py", *command), timeout=READ_TIMEOUT)
+               "matrix_devices": ["account-devices", account], "matrix_groups": ["groups"]}[op]
+    # `status` asks a server that may hang for 60 s before it gives up, and must still answer then.
+    timeout = READ_TIMEOUT + 30 if op == "matrix_status" else READ_TIMEOUT
+    rc, out = run(cfg, matrix_argv(cfg, "matrix-admin.py", *command), timeout=timeout)
     answer = matrix_answer(out)
     if rc != 0 or not answer or answer.get("ok") is not True:
         code, _ = matrix_error(rc, answer)
-        return {"state": code if code in MATRIX_PHONE_STATES + ("unknown_account", "persona_account",
+        code = "not_answering" if code == "timeout" else code      # a hung server keeps the command waiting
+        return {"state": code if code in MATRIX_DOWN_STATES + ("unknown_account", "persona_account",
                                                                 "removed_account") else "unavailable"}
 
     def version(value):
@@ -1674,9 +1775,12 @@ def matrix_server_read(cfg, op, account=None):
                              max_upload=version(str(settings.get("max_upload"))),
                              media_expires_after=version(str(settings.get("media_expires_after"))))
             if isinstance(settings, dict) else None}
-    found = answer.get("accounts" if op == "matrix_accounts" else "devices")
+    found = answer.get(op.partition("_")[2])
     if not isinstance(found, list):
         return {"state": "unavailable"}
+    if op == "matrix_groups":
+        return {"state": "ok", "groups": _group_rows(found),
+                "truncated": len(found) > MATRIX_MAX_ACCOUNTS or answer.get("truncated") is True}
     most = MATRIX_MAX_ACCOUNTS if op == "matrix_accounts" else MATRIX_MAX_DEVICES
     rows = []
     for row in found[:most]:
@@ -1727,10 +1831,17 @@ def matrix_admin_report(cfg, op, rc, out):
             time.sleep(MATRIX_HEALTH_WAIT)
         return "unfinished", "Restarted, but the server is not healthy yet. Check the Matrix page in a few minutes.", {}
     answer = matrix_answer(out)
-    if rc == 0 and answer and answer.get("ok") is True:
+    if rc == 0 and answer and answer.get("ok") is True and (op != "matrix_group_delete"
+                                                            or answer.get("state") == "deleted"):
+        if op == "matrix_group_members" and answer.get("changed") is False:
+            return "succeeded", "Nothing changed: it was already so.", {}
         return "succeeded", MATRIX_DONE.get(op, "Done."), {}
     code, message = matrix_error(rc, answer)
+    if code in ("delete_unfinished", "delete_failed"):
+        return "unfinished", message, {"error": code}
     message = {"unknown_account": "There is no such account.", "timeout": "It did not finish in time."}.get(code, message)
+    if op == "matrix_group_delete" and code == "not_confirmed":
+        message = "The typed name is not this group's name. Nothing was changed."
     unsure = code in MATRIX_UNSURE
     return "unfinished" if unsure else "failed", message + (MATRIX_MAY_HAVE if unsure else ""), {"error": code}
 
@@ -1860,21 +1971,6 @@ def matrix_profiles(cfg, only=None):
     rows += [{"persona": name, "state": "unavailable", "profiles": [], "truncated": False}
              for name in unreadable[:MATRIX_MAX_PERSONAS - len(rows)]]
     return {"personas": sorted(rows, key=lambda row: row["persona"]), "truncated": truncated}
-
-
-def matrix_phone(cfg):
-    """What the Add a phone link needs: the server name and the owner's user ID, from `matrix-admin.py accounts`."""
-    rc, out = run(cfg, matrix_argv(cfg, "matrix-admin.py", "accounts"), timeout=READ_TIMEOUT)
-    answer = matrix_answer(out)
-    if rc != 0 or not answer or answer.get("ok") is not True or not isinstance(answer.get("accounts"), list):
-        code, _ = matrix_error(rc, answer)
-        return {"state": code if code in MATRIX_PHONE_STATES else "unavailable"}
-    for row in answer["accounts"]:
-        if isinstance(row, dict) and row.get("kind") == "owner" and row.get("state") == "active":
-            name, _, server = str(row.get("user_id")).partition(":")
-            if name.startswith("@") and MATRIX_ACCOUNT.fullmatch(name[1:]) and MATRIX_SERVER.fullmatch(server):
-                return {"state": "ok", "server": server, "user_id": f"{name}:{server}"}
-    return {"state": "owner_not_set"}
 
 
 def matrix_report(op, rc, out):
@@ -2273,7 +2369,9 @@ class Agent:
         else:
             try:
                 op, kind, args, client = parse_request(self.cfg, raw)
-                record.update(op=op, args={k: v for k, v in args.items() if k not in SECRET_FIELDS}, client=client)
+                # ADR-0009: audit lines hold account names and room IDs, never a group's name.
+                hidden = SECRET_FIELDS | ({"name", "confirm"} if op in MATRIX_GROUP_CHANGES else set())
+                record.update(op=op, args={k: v for k, v in args.items() if k not in hidden}, client=client)
                 if kind == "read":
                     response = {"ok": True, "result": self.read(op, args)}
                 elif kind == "secret":
@@ -2339,9 +2437,7 @@ class Agent:
             return self.secrets_list()
         if op == "matrix_profiles":
             return matrix_profiles(self.cfg, args.get("persona"))
-        if op == "matrix_phone":
-            return matrix_phone(self.cfg)
-        if op in ("matrix_status", "matrix_accounts", "matrix_devices"):
+        if op in ("matrix_status", "matrix_accounts", "matrix_devices", "matrix_groups"):
             return matrix_server_read(self.cfg, op, args.get("account"))
         if op == "matrix_cleanups":
             return matrix_cleanups(self.cfg)
@@ -2542,8 +2638,9 @@ class Agent:
                                    [name for name, _, _ in plan["steps"]],
                                    personas=[group["persona"] for group in bulk] if bulk and not by_archive and not by_key else None,
                                    archives=[group["archive"] for group in bulk] if bulk and by_archive else None)
-            if op in MATRIX_STEPS or op in MATRIX_ACCOUNT_CHANGES:
-                self.jobs.set(job, matrix={key: args[key] for key in ("profile", "account", "confirm_account") if key in args})
+            if op in MATRIX_STEPS or op in MATRIX_ACCOUNT_CHANGES or op in MATRIX_GROUP_CHANGES:
+                self.jobs.set(job, matrix={key: args[key] for key in ("profile", "account", "confirm_account", "group")
+                                           if key in args})
             if by_key:
                 self.jobs.set(job, results=[{"key": group["key"], "state": "pending"} for group in bulk]
                               + [{"key": name, "state": "skipped"} for name in plan["skipped"]])
@@ -2702,7 +2799,7 @@ class Agent:
             return self.plan_bulk_archives(op, args["archives"])
         if op == "delete_persona":
             return self.plan_delete(args)
-        if op in MATRIX_STEPS or op in MATRIX_ACCOUNT_CHANGES or op == "matrix_restart":
+        if op.startswith("matrix_"):
             return self.plan_matrix(op, args)
         persona = args.get("persona")
         routes = [str(cfg.scripts / "persona-routes.sh")] + ([persona] if persona else [])
@@ -2923,15 +3020,25 @@ class Agent:
         """One fixed command: persona-matrix.py with this agent's apply lock handed down, or (#646)
         matrix-admin.py or matrix-server.sh, refused here first where it can be."""
         cfg, account = self.cfg, args.get("account")
-        if op == "matrix_restart" or op in MATRIX_ACCOUNT_CHANGES:
+        if op == "matrix_restart" or op in MATRIX_ACCOUNT_CHANGES + MATRIX_GROUP_CHANGES:
             if op == "matrix_restart":
                 found = matrix_server_read(cfg, "matrix_status")
-                # ADR-0009: off, locked or not answering refuses every change. `start` would unlock a locked directory.
-                # A stopped server can still carry its last health, so the accounts must answer too.
-                if (found.get("enabled"), found.get("directory"), found.get("container")) != (True, "encrypted", "healthy") \
-                        or matrix_server_read(cfg, "matrix_accounts")["state"] != "ok":
-                    raise Refused("conflict", "Matrix is off, locked or not answering. Nothing was restarted.")
+                # Owner decision of 2026-12-29: an unhealthy, stopped or silent server may be restarted. Never
+                # when Matrix is off or the directory is not unlocked: `start` would unlock it.
+                if (found.get("enabled"), found.get("directory")) != (True, "encrypted"):
+                    raise Refused("conflict", "Matrix is off, or its directory is not unlocked. Nothing was restarted.")
                 step = ["bash", str(cfg.scripts / "matrix-server.sh"), "start"]
+            elif op in MATRIX_GROUP_CHANGES:
+                _group_check(cfg, op, args)
+                if op == "matrix_group_create":
+                    members = [f"--member={name}" for name in args["members"]]
+                    argv = ["group-create", f"--admin={args['admin']}", *members, "--", args["name"]]
+                elif op == "matrix_group_delete":
+                    argv = ["group-delete", f"--confirm={args['confirm']}", "--", args["group"]]
+                else:
+                    how = "add" if "add" in args else "remove"
+                    argv = [f"group-{how}", args["group"], args[how]]
+                step = matrix_argv(cfg, "matrix-admin.py", *argv)
             else:
                 disable = args.get("enabled") is False
                 matrix_changeable(cfg, account, keep_owner=disable or op == "matrix_account_remove")

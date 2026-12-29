@@ -30,7 +30,7 @@ td::before{content:attr(data-label) ": ";color:var(--muted)}td.select{padding-bo
 .panel,.card{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.75rem;margin:0 0 .75rem}
 fieldset{border:1px solid var(--line);border-radius:.4rem;margin:.75rem 0;padding:.5rem .75rem}
 label{display:block;font-weight:600}.check{font-weight:400;padding:.35rem 0;min-height:2.25rem}
-input[type=text],input[type=password],input:not([type]){font:inherit;width:100%;max-width:20rem;padding:.45rem;border:1px solid var(--line);
+input[type=text],input[type=password],input:not([type]),select{font:inherit;width:100%;max-width:20rem;padding:.45rem;border:1px solid var(--line);
 border-radius:.35rem;background:var(--bg);color:var(--fg)}
 input[type=checkbox],input[type=radio]{width:1.1rem;height:1.1rem;vertical-align:middle}
 button{font:inherit;padding:.5rem 1rem;border-radius:.4rem;border:1px solid var(--accent);background:var(--accent);
@@ -122,3 +122,4 @@ border:1px solid var(--line);border-radius:var(--radius-s);background:var(--card
 .wrap{overflow-wrap:anywhere}.actions-row{display:flex;flex-wrap:wrap;gap:var(--space-2)}
 table.matrix{font-size:.92rem}
 .facts{display:grid;grid-template-columns:max-content 1fr;gap:var(--space-1) var(--space-4)}.facts dd{margin:0}
+.pre{white-space:pre-wrap}fieldset{border:1px solid var(--line);border-radius:.35rem;margin:var(--space-3) 0}

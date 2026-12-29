@@ -144,11 +144,16 @@ FORMS = {
     "/matrix-device-remove": ("matrix_device_remove", frozenset({"csrf", "account", "device", "all"})),
     "/matrix-account-remove": ("matrix_account_remove", frozenset({"csrf", "account", "typed"})),
     "/matrix-restart": ("matrix_restart", frozenset({"csrf", "restart"})),
+    "/matrix-group-create": ("matrix_group_create", frozenset({"csrf", "name", "admin", "member"})),
+    "/matrix-group-member": ("matrix_group_members", frozenset({"csrf", "group", "add", "remove"})),
+    "/matrix-group-delete": ("matrix_group_delete", frozenset({"csrf", "group", "typed"})),
 }
 # The agent's name rules for Matrix (#632).
 MATRIX_PATHS = ("/matrix-connect", "/matrix-disconnect", "/matrix-remove", "/matrix-code")
 MATRIX_ADMIN_PATHS = ("/matrix-account-add", "/matrix-account-reset", "/matrix-account-update", "/matrix-device-remove",
-                      "/matrix-account-remove", "/matrix-restart")
+                      "/matrix-account-remove", "/matrix-restart",
+                      "/matrix-group-create", "/matrix-group-member", "/matrix-group-delete")
+MATRIX_ROOM = re.compile(r"![!-~]{1,254}")
 MATRIX_MAY_HAVE = " It may have happened: check the list before trying again."
 MATRIX_ACCOUNT = re.compile(r"[a-z][a-z0-9._-]{0,31}")
 MATRIX_PROFILE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -172,7 +177,8 @@ MATRIX_UNREAD = {
     "unavailable": "Its profiles could not be read.",
 }
 MATRIX_JOB_TITLES = {"matrix_account_update": "Change account", "matrix_device_remove": "Sign out",
-                     "matrix_account_remove": "Remove account", "matrix_restart": "Restart the Matrix server"}
+                     "matrix_account_remove": "Remove account", "matrix_group_create": "Make group",
+                     "matrix_group_members": "Change group members", "matrix_group_delete": "Delete group", "matrix_restart": "Restart the Matrix server"}
 MATRIX_OFF = {
     "matrix_off": "Matrix is turned off on this host.",
     "directory_locked": "The Matrix data directory is locked or not encrypted.",
@@ -325,6 +331,9 @@ STEP_LABELS = {
     "matrix_device_remove": "Sign the device out",
     "matrix_account_remove": "Remove the account",
     "matrix_restart": "Restart the server",
+    "matrix_group_create": "Make the group",
+    "matrix_group_members": "Change the members",
+    "matrix_group_delete": "Delete the group",
     "matrix_disconnect": "Sign the account out, lock it and remove its login from the profile",
     "matrix_remove": "Delete the account, its chat, its files and its keys",
 }
@@ -627,12 +636,44 @@ def build_matrix_request(path, fields):
     return request
 
 
+def _build_group(op, fields, request):
+    """The agent request for one Groups form; or FormError."""
+    def account(value):
+        if not MATRIX_ACCOUNT.fullmatch(value):
+            raise FormError("Choose an account from the list.")
+        return value
+
+    if op == "matrix_group_create":
+        name = one(fields, "name")
+        if not name.strip() or len(name) > 100 or not name.isprintable():
+            raise FormError("Use a group name of up to 100 visible characters.")
+        admin = account(one(fields, "admin"))
+        members = [account(value) for value in dict.fromkeys(fields.get("member", [])) if value != admin]
+        if len(members) > 19:
+            raise FormError("A group can have at most 20 members.")
+        return dict(request, name=name, admin=admin, members=members)
+    request["group"] = one(fields, "group")
+    if not MATRIX_ROOM.fullmatch(request["group"]):
+        raise FormError("That is not a group Haven accepts.")
+    if op == "matrix_group_members":
+        if ("add" in fields) == ("remove" in fields):
+            raise FormError("The form could not be read.")
+        how = "add" if "add" in fields else "remove"
+        return dict(request, **{how: account(one(fields, how))})
+    typed = one(fields, "typed")
+    if not typed or len(typed) > 255:
+        raise FormError("Type the name to delete the group.")
+    return dict(request, confirm=typed)
+
+
 def build_matrix_admin(path, fields):
     """The agent request for one Server or Accounts form; or FormError. A password is never echoed."""
     op, allowed = FORMS[path]
     if set(fields) - allowed:
         raise FormError("The form has an unexpected field.")
     request = {"op": op}
+    if op.startswith("matrix_group"):
+        return _build_group(op, fields, request)
     if op == "matrix_restart":
         if fields.get("restart") != ["yes"]:
             raise FormError("Tick the box to agree to the restart. Nothing was changed.")
@@ -2170,7 +2211,7 @@ def matrix_view(result):
 
 
 def phone_view(result):
-    """(state, server, user ID) from matrix_phone, checked again."""
+    """(state, server, user ID) of the owner's account, checked again."""
     result = result if isinstance(result, dict) else {}
     server, user = result.get("server"), result.get("user_id")
     if result.get("state") == "ok" and isinstance(server, str) and DOMAIN.fullmatch(server) and isinstance(user, str):
@@ -2239,7 +2280,7 @@ def matrix_text(value):
     return "".join(c for c in value if c.isprintable())[:100] if isinstance(value, str) else ""
 
 
-def matrix_password_fields(prefix):
+def _matrix_password_fields(prefix):
     attrs = 'type="password" maxlength="128" autocomplete="new-password" autocapitalize="none" spellcheck="false"'
     return (f'<label for="{prefix}pw">Password</label><input id="{prefix}pw" name="password" {attrs}>'
             f'<label for="{prefix}pw2">Type it again</label><input id="{prefix}pw2" name="again" {attrs}>'
@@ -2247,8 +2288,8 @@ def matrix_password_fields(prefix):
             "It is shown or set once: Haven does not keep it.</p>")
 
 
-def render_matrix_admin(accounts, status, csrf, once):
-    """The Accounts and Server parts of GET /matrix. Without a working read there is nothing to change."""
+def _render_matrix_admin(accounts, status, csrf, once, groups=""):
+    """The Accounts, Groups and Server parts of GET /matrix. Without a working read there is nothing to change."""
     accounts = accounts if isinstance(accounts, dict) else {}
     status = status if isinstance(status, dict) else {}
     token = hidden("csrf", csrf)
@@ -2282,8 +2323,9 @@ def render_matrix_admin(accounts, status, csrf, once):
             'autocomplete="off" autocapitalize="none" spellcheck="false">'
             '<label for="new-display">Display name</label>'
             '<input id="new-display" name="display_name" required maxlength="100" autocomplete="off">'
-            f'{matrix_password_fields("new-")}<p><button type="submit">Add account</button></p></form></section>')
+            f'{_matrix_password_fields("new-")}<p><button type="submit">Add account</button></p></form></section>')
 
+    parts.append(groups)
     parts.append('<section aria-labelledby="m-server"><h2 id="m-server">Server</h2>')
     if status.get("state") != "ok":
         parts.append("<p class=\"banner\" role=\"alert\">The server's state could not be read.</p></section>")
@@ -2308,7 +2350,8 @@ def render_matrix_admin(accounts, status, csrf, once):
             facts.append((label, {True: "on", False: "off"}.get(settings.get(key), "-")))
     parts.append('<dl class="card facts">' + "".join(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in facts)
                  + "</dl><p class=\"hint\">These settings are fixed. Turning Matrix on or off is done on the host.</p>")
-    if running and accounts.get("state") == "ok":
+    # Owner decision of 2026-12-29: also offered when the server does not answer. Never off or locked.
+    if enabled is True and directory == "encrypted":
         parts.append(f'<form method="post" action="/matrix-restart" class="card">{token}<label class="check">'
                      '<input type="checkbox" name="restart" value="yes" required> I understand that chats stop for '
                      'about a minute while the server restarts.</label><p><button type="submit">Restart the server'
@@ -2316,7 +2359,128 @@ def render_matrix_admin(accounts, status, csrf, once):
     return "".join(parts) + "</section>"
 
 
-def render_matrix_account(domain, row, devices, csrf, once, remove=False, nav=(), error=None):
+def _room_words(row, people):
+    """(title, what it is, members as list items) for one room, everything escaped."""
+    title = f'<bdi class="wrap">{e(matrix_text(row.get("name")))}</bdi>' if matrix_text(row.get("name")) else "No name"
+    members = [m for m in row.get("members") or [] if isinstance(m, dict)]
+    items = "".join(f'<li><bdi class="wrap">{e(matrix_text(m.get("name")))}</bdi>{" (admin)" if m.get("admin") else ""}'
+                    f'{" (invited)" if m.get("invited") else ""}</li>' for m in members)
+    if type(row.get("member_count")) is int and row["member_count"] > len(members):
+        items += "<li>and more</li>"
+    what = {"haven": "Group made here", "app": "Group made in an app"}.get(row.get("kind"))
+    if what is None:
+        agents = [people[m["name"]] for m in members if people.get(m.get("name"), {}).get("persona")]
+        who = ", ".join(f'{a["persona"]} / {a.get("profile") or "?"}' for a in agents)
+        what = f"Chat with the agent {e(who)}" if who else "Chat with an agent"
+    elif not members:      # the server then forgets its name and who made it
+        what = "Empty room"
+    badges = badge("encrypted", "ok") if row.get("encrypted") else badge("not encrypted", "warn")
+    if row.get("deleting"):
+        badges += " " + badge("being deleted", "warn")
+    elif row.get("delete_failed"):
+        badges += " " + badge("deletion failed: delete it again", "bad")
+    return title, f"{what} {badges}", f"<ul>{items}</ul>" if items else '<p class="hint">Everyone has left.</p>'
+
+
+def _people(accounts):
+    return {row.get("name"): row for row in (accounts or {}).get("accounts") or []}
+
+
+def _choices(people, leave_out=()):
+    return [name for name, row in people.items() if row.get("kind") in ("owner", "person") and row.get("state") == "active"
+            and MATRIX_ACCOUNT.fullmatch(str(name)) and name not in leave_out]
+
+
+def _render_groups(found, accounts, csrf):
+    """The Groups part of GET /matrix: every room, and the form for a new group."""
+    parts = ['<section aria-labelledby="m-groups"><h2 id="m-groups">Groups</h2>']
+    found = found if isinstance(found, dict) else {}
+    if found.get("state") != "ok":
+        if isinstance(accounts, dict) and accounts.get("state") == found.get("state") != "busy":
+            return f'{parts[0]}<p class="empty">Not shown: see the message at the top.</p></section>'
+        why = MATRIX_OFF.get(found.get("state")) if found.get("state") != "unavailable" else None
+        return f'{parts[0]}<p class="banner" role="alert">{e(why or "The groups could not be read.")}</p></section>'
+    people = _people(accounts if isinstance(accounts, dict) and accounts.get("state") == "ok" else None)
+    parts.append("<p>Every room on the server. Haven and the server cannot read the messages in an encrypted room.</p>")
+    for row in found.get("groups") or []:
+        title, what, members = _room_words(row, people)
+        room = str(row.get("group"))
+        if row.get("kind") in ("haven", "app") and MATRIX_ROOM.fullmatch(room):
+            action = f'<a class="button" href="{e(query_link("/matrix/group", id=room))}">Manage</a>'
+        else:
+            action = '<span class="hint">Managed under Agents, where Remove deletes this chat.</span>'
+        parts.append(f'<div class="card"><h3>{title}</h3><p>{what}</p>{members}'
+                     f'<p class="hint wrap">{e(room)}</p><p>{action}</p></div>')
+    if not found.get("groups"):
+        parts.append('<p class="empty">No rooms yet.</p>')
+    if found.get("truncated"):
+        parts.append('<p class="hint">Not every room is listed.</p>')
+    names = _choices(people)
+    if names:
+        options = "".join(f'<option value="{e(name)}">{e(name)}</option>' for name in names)
+        boxes = "".join(f'<label class="check"><input type="checkbox" name="member" value="{e(name)}"> {e(name)}</label>'
+                        for name in names)
+        parts.append(f'<form method="post" action="/matrix-group-create" class="card"><h3>Make a group</h3>'
+                     f'{hidden("csrf", csrf)}<label for="group-name">Group name</label><input id="group-name" name="name" '
+                     'required maxlength="100" autocomplete="off"><label for="group-admin">Admin</label>'
+                     f'<select id="group-admin" name="admin">{options}</select><fieldset><legend>Members (20 at most, '
+                     f"with the admin)</legend>{boxes}</fieldset><p class=\"hint\">The group is private and encrypted. "
+                     'Only a person can be in it.</p><p><button type="submit">Make group</button></p></form>')
+    return "".join(parts) + "</section>"
+
+
+def _render_group(domain, row, accounts, csrf, remove=False, nav=(), error=None):
+    """GET /matrix/group and /matrix/group-delete: one group made here or in an app."""
+    room, name, people = row["group"], matrix_text(row.get("name")), _people(accounts)
+    title, what, members = _room_words(row, people)
+    fields = hidden("csrf", csrf) + hidden("group", room)
+    head = f'<h2 class="wrap">{"Delete " if remove else ""}{title}{"?" if remove else ""}</h2><p>{what}</p>'
+
+    def form(action, body, button, extra="", box="card"):
+        return (f'<form method="post" action="/matrix-group-{action}" class="{box}">{fields}{body}'
+                f'<p><button type="submit"{extra}>{button}</button></p></form>')
+
+    if row.get("kind") not in ("haven", "app"):
+        parts = [head, "<p>That chat belongs to an agent. Manage it under Agents.</p>"]
+    elif remove:
+        wanted = "group's name" if name else "room ID"
+        parts = [head, '<div class="callout warn"><p><strong>This is permanent.</strong> The group and its messages are '
+                 "deleted from the server. Phones and apps may keep copies of what they received.</p></div>",
+                 form("delete", f'<p>Type the {wanted}: <code class="wrap pre">{e(name or room)}</code></p>'
+                      '<label for="typed">Type it here</label><input id="typed" name="typed" required maxlength="255" '
+                      'autocomplete="off" autocapitalize="none" spellcheck="false">', "Delete the group",
+                      ' class="danger"')]
+    else:
+        parts = [head, f'<p class="hint wrap">{e(room)}</p>']
+        joined = [m for m in row.get("members") or [] if isinstance(m, dict)]
+        if not joined:
+            parts += [members, "<p>It can only be deleted.</p>"]
+        elif row["kind"] == "app":
+            parts += [members, "<p>Its members are managed in the app. Here it can only be deleted.</p>"]
+        elif not any(m.get("admin") and not m.get("invited") for m in joined):
+            parts += [members, '<div class="callout warn"><p><strong>Every admin has left.</strong> Members can no longer '
+                      "be changed. The group can only be deleted.</p></div>"]
+        else:
+            parts.append("<h3>Members</h3><p>A removed person keeps what they already received.</p>")
+            for member in joined:
+                who = matrix_text(member.get("name"))
+                button = ("" if member.get("admin") or people.get(who, {}).get("kind") not in ("owner", "person") else
+                          form("member", hidden("remove", who), "Remove", box=""))
+                role = " (admin, cannot be removed)" if member.get("admin") else " (invited)" if member.get("invited") else ""
+                parts.append(f'<div class="card"><p><bdi class="wrap">{e(who)}</bdi>{role}</p>{button}</div>')
+            names = _choices(people, [m.get("name") for m in joined])
+            if names:
+                options = "".join(f'<option value="{e(n)}">{e(n)}</option>' for n in names)
+                parts.append(form("member", '<h3>Add a member</h3><p>They can read messages from now on, not earlier '
+                                  'ones.</p><label for="add">Person</label><select id="add" name="add">'
+                                  f"{options}</select>", "Add"))
+        parts.append(f'<p><a class="button danger" href="{e(query_link("/matrix/group-delete", id=room))}">Delete</a></p>')
+    parts.append('<p><a href="/matrix">Back to Matrix</a></p>')
+    return page(domain, "Haven admin: Matrix group", banner_html(error) + "".join(parts), heading="Matrix",
+                active="matrix", personas=nav)
+
+
+def _render_matrix_account(domain, row, devices, csrf, once, remove=False, nav=(), error=None):
     """GET /matrix/account and /matrix/account-remove: one person's account."""
     name, owner, state = row["name"], row["kind"] == "owner", row["state"]
     fields = hidden("csrf", csrf) + hidden("account", name)
@@ -2346,7 +2510,7 @@ def render_matrix_account(domain, row, devices, csrf, once, remove=False, nav=()
                       f'name="display_name" required maxlength="100" autocomplete="off" value="{e(shown)}">', "Rename"),
                  form("account-reset", '<h3>Reset the password</h3><div class="callout warn"><p><strong>Every device is '
                       "signed out.</strong> To read old messages again the person needs their recovery key. Haven cannot "
-                      f'recover it.</p></div>{matrix_password_fields("reset-")}', "Reset the password",
+                      f'recover it.</p></div>{_matrix_password_fields("reset-")}', "Reset the password",
                       more=hidden("once", once)),
                  '<h3>Devices</h3>']
         if devices.get("state") != "ok":
@@ -2382,7 +2546,7 @@ def render_matrix_account(domain, row, devices, csrf, once, remove=False, nav=()
                 active="matrix", personas=nav)
 
 
-def render_matrix_password(domain, account, password, nav=()):
+def _render_matrix_password(domain, account, password, nav=()):
     """The one page that holds a new password: the answer to a POST, never cached."""
     again = query_link("/matrix/account", name=account)
     if password:
@@ -2551,6 +2715,8 @@ def render_matrix_job(domain, job, nav=()):
         parts.append(f'<p><a class="button" href="{e(matrix_link(action, persona, profile))}">Confirm the restart</a></p>')
     if title and account and job["op"] != "matrix_account_remove":
         parts.append(f'<p><a href="{e(query_link("/matrix/account", name=account))}">Back to {e(account)}</a></p>')
+    if job["op"] == "matrix_group_members" and MATRIX_ROOM.fullmatch(str(found.get("group"))):
+        parts.append(f'<p><a href="{e(query_link("/matrix/group", id=found["group"]))}">Back to the group</a></p>')
     parts.append('<p><a href="/matrix">Back to Matrix</a></p>')
     return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
                 active="matrix", personas=nav)
@@ -2567,7 +2733,7 @@ _URL_CREDENTIAL = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@")
 _PEM_PRIVATE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 STATE_TONES = {"ok": "ok", "pass": "ok", "succeeded": "ok", "warn": "warn", "fail": "bad", "failed": "bad",
-               "error": "bad", "unknown": "muted"}
+               "error": "bad", "info": "muted", "unknown": "muted"}
 MAX_SHOWN = 400
 
 
@@ -2749,7 +2915,8 @@ def status_rows(items):
     for item in (items if isinstance(items, list) else [])[:MAX_ROWS]:
         if not isinstance(item, dict):
             continue
-        state = item.get("state") if item.get("state") in ("ok", "warn", "fail") else "unknown"
+        # "info" is a plain fact, such as Matrix being off: neither a fault nor unknown.
+        state = item.get("state") if item.get("state") in ("ok", "warn", "fail", "info") else "unknown"
         hint = shown(item.get("hint"), 300) if isinstance(item.get("hint"), str) and item["hint"] else ""
         rows.append(f'<li class="row">{badge(state, STATE_TONES[state])} <strong>{shown(item.get("name"), 80)}</strong> '
                     f'<span class="detail">{shown(item.get("detail"), 300)}</span>'
@@ -4127,8 +4294,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
 
     def matrix_page(self, error=None, status=200):
-        """GET /matrix: three reads, the two without the Matrix lock at the same time. Each failure is said
-        on the page and blanks only its own part."""
+        """GET /matrix: four reads. The two that take the Matrix lock follow each other, the other two run
+        beside them. Each failure is said on the page and blanks only its own part."""
         found, failed = {}, []
 
         def read(op):
@@ -4141,6 +4308,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for thread in others:
             thread.start()
         read("matrix_accounts")
+        down = found.get("matrix_accounts", {}).get("state") if isinstance(found.get("matrix_accounts"), dict) else None
+        if down in ("matrix_off", "directory_locked", "not_answering", "not_set_up", "unavailable"):
+            found["matrix_groups"] = {"state": down}      # it would fail the same way, after as long a wait
+        else:
+            read("matrix_groups")
         for thread in others:
             thread.join()
         error = error or (failed[0] if failed else None)
@@ -4158,7 +4330,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
         once = secrets.token_urlsafe(16)
         return self.html(status, lambda token: render_matrix(
             self.server.domain, view, phone_view(phone), error, nav,
-            render_matrix_admin(accounts, found.get("matrix_status"), token, once)))
+            _render_matrix_admin(accounts, found.get("matrix_status"), token, once,
+                                _render_groups(found.get("matrix_groups"), accounts, token))))
+
+    def _group_page(self, room, remove=False, error=None, status=200):
+        try:
+            accounts = self.agent({"op": "matrix_accounts"})
+            if not isinstance(accounts, dict) or accounts.get("state") != "ok":
+                raise FormError(MATRIX_OFF.get((accounts or {}).get("state"), "The group could not be read."))
+            groups = self.agent({"op": "matrix_groups"})
+            if not isinstance(groups, dict) or groups.get("state") != "ok":
+                raise FormError(MATRIX_OFF.get((groups or {}).get("state"), "The group could not be read."))
+            row = next((r for r in groups.get("groups") or [] if r.get("group") == room), None)
+            if row is None or not MATRIX_ROOM.fullmatch(room or ""):
+                raise FormError("There is no such group.")
+        except FormError as failure:
+            return self.matrix_page(error or str(failure), status if status != 200 else 400)
+        except AgentError as failure:
+            return self.matrix_page(error or str(failure), failure.status)
+        nav = self.nav_names()
+        return self.html(status, lambda token: _render_group(self.server.domain, row, accounts, token, remove, nav, error))
 
     def matrix_account_page(self, name, remove=False, error=None, status=200):
         """One account. The two reads follow each other: both take the Matrix lock."""
@@ -4178,13 +4369,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if row is None:
                 return self.matrix_page(error or str(failure), failure.status)
         nav, once = self.nav_names(), secrets.token_urlsafe(16)
-        return self.html(status, lambda token: render_matrix_account(
+        return self.html(status, lambda token: _render_matrix_account(
             self.server.domain, row, devices if isinstance(devices, dict) else {}, token, once, remove, nav, error))
 
     def matrix_admin_post(self, path, fields):
         account = (fields.get("account") or [""])[0]
 
         def again(message, status):
+            if path in ("/matrix-group-member", "/matrix-group-delete"):
+                return self._group_page((fields.get("group") or [""])[0], path.endswith("delete"), message, status)
+            if path == "/matrix-group-create":
+                return self.matrix_page(message, status)
             if path in ("/matrix-account-add", "/matrix-restart"):
                 return self.matrix_page(message, status)
             return self.matrix_account_page(account, path == "/matrix-account-remove", message, status)
@@ -4207,7 +4402,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if result.get("account") != request["account"] or ("password" not in request and not (
                     isinstance(password, str) and re.fullmatch(r"[A-Za-z0-9_-]{24}", password))):
                 return self.matrix_page("The admin agent sent an invalid response." + MATRIX_MAY_HAVE, 502)
-            return self.respond(200, render_matrix_password(
+            return self.respond(200, _render_matrix_password(
                 self.server.domain, request["account"], None if "password" in request else password,
                 self.nav_names()), "text/html; charset=utf-8")
         job_id = result.get("job")
@@ -4315,6 +4510,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.encryption_confirm(parsed.path, parsed.query)
         if parsed.path == "/matrix":
             return self.matrix_page()
+        if parsed.path in ("/matrix/group", "/matrix/group-delete"):
+            return self._group_page(self.single(parsed.query, "id"), parsed.path.endswith("-delete"))
         if parsed.path in ("/matrix/account", "/matrix/account-remove"):
             return self.matrix_account_page(self.single(parsed.query, "name"), parsed.path.endswith("-remove"))
         if parsed.path in ("/matrix/connect", "/matrix/disconnect", "/matrix/remove", "/matrix/code"):
@@ -4407,7 +4604,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if failure:
             return self.respond(*failure)
         try:
-            fields = parse_form(body, 2 * MAX_BULK + 4 if path in BULK_PATHS + ARCHIVE_BULK_PATHS else MAX_APPS + 8)
+            fields = parse_form(body, 2 * MAX_BULK + 4 if path in BULK_PATHS + ARCHIVE_BULK_PATHS else 64 if path == "/matrix-group-create" else MAX_APPS + 8)
         except FormError as error:
             return self.respond(400, f"{error}\n")
         if not self.csrf_valid(fields):
