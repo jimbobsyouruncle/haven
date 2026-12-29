@@ -134,7 +134,8 @@ only for it are gone with it:
 The app's host Docker socket mount went with the container. The workspace clone and
 `OPENHANDS_STATE_DIR` (which holds the LLM provider key entered in the old UI) stay on the
 host as retained data, `0700`; nothing mounts them, and new backups no longer capture the
-state directory. Deleting them is a separate, owner-approved step.
+state directory. The owner approved deleting the state directory by hand (#650), and
+`./doctor.sh` warns while it exists. Deleting the clone is a separate, owner-approved step.
 
 ### Pre-existing gaps, flagged but not fixed here
 

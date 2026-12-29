@@ -63,7 +63,7 @@ fail() { echo "FAIL: $1" >&2; FAILURES=$((FAILURES + 1)); }
 BIN="$WORK/bin"
 APPD="$WORK/app"
 CRED="$WORK/cred"
-mkdir -p "$BIN" "$APPD/scripts/lib" "$CRED" "$WORK/home" "$WORK/ws" "$WORK/ohstate"
+mkdir -p "$BIN" "$APPD/scripts/lib" "$CRED" "$WORK/home" "$WORK/ws"
 
 # --- PATH stubs -------------------------------------------------------------
 # One dispatcher, linked under every name doctor.sh probes. Each branch pins a
@@ -164,7 +164,6 @@ printf 'ACCOUNT_ID=fixture\n' > "$CRED/r2.env"
 printf 'fixture\n' > "$CRED/repo-password"
 chmod 600 "$CRED/r2.env" "$CRED/repo-password"
 
-chmod 700 "$WORK/ohstate"
 ( cd "$WORK/ws" && git init -q && touch .keep ) >/dev/null 2>&1
 
 # Minimal env so the Configuration checks pass rather than fail. Placeholders
@@ -174,7 +173,6 @@ WEBUI_SECRET_KEY=fixture
 RUNPOD_API_KEY=fixture
 RUNPOD_POD_ID=fixture
 PEER_HOSTNAME=fixture
-OPENROUTER_API_KEY=fixture
 OPENHANDS_WORKSPACE=$WORK/ws
 OPENHANDS_STATE_DIR=$WORK/ohstate
 EOF

@@ -661,7 +661,6 @@ prompt_secret() {
 
 log "Configuring local network and API credentials..."
 prompt_secret LOCAL_DOMAIN       "Local DNS Domain Name (e.g. yourhostname.com)" 0
-prompt_secret OPENROUTER_API_KEY "OpenRouter API key" 1
 prompt_secret RUNPOD_API_KEY     "RunPod API key" 1
 prompt_secret RUNPOD_POD_ID      "RunPod pod ID"  0
 prompt_secret RUNPOD_HOST        "RunPod MagicDNS (e.g., runpod-worker.tailXXXX.ts.net)" 0
@@ -916,8 +915,9 @@ else
   install -d -m 0700 "$DOCKER_PROXY_DIR"
 fi
 
-mkdir -p "$OPENHANDS_STATE_DIR"
-chmod 700 "$OPENHANDS_STATE_DIR"
+# The retired OpenHands state folder is never created or deleted (#650). One
+# that is still there holds a provider key, so it stays private.
+if [[ -d "$OPENHANDS_STATE_DIR" ]]; then chmod 700 "$OPENHANDS_STATE_DIR"; fi
 
 mkdir -p "$RESTIC_CACHE_DIR"
 # A root-invoked backup.sh -- the --init below and the first-backup prompt -- must
@@ -1149,8 +1149,7 @@ WEBUI_AUTH=${WEBUI_AUTH:-true}
 RAG_EMBEDDING_MODEL=${RAG_EMBEDDING_MODEL:-sentence-transformers/all-MiniLM-L6-v2}
 ENABLE_OPENAI_API=${ENABLE_OPENAI_API:-false}
 
-# --- OpenRouter API --------------------------------------------------------
-OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+# --- OpenRouter ------------------------------------------------------------
 OPENROUTER_MODEL=${OPENROUTER_MODEL:-qwen/qwen-2.5-coder-32b-instruct}
 
 # --- Cloud inference plane -------------------------------------------------
@@ -1210,11 +1209,9 @@ AGENT_REPOS_DIR=${AGENT_REPOS_DIR}
 OPENHANDS_STATE_DIR=${OPENHANDS_STATE_DIR}
 
 # --- Retired standalone Canvas (#566) ----------------------------------------
-# Kept while canvas_data exists: the ids stay reserved and the key decrypts the
-# saved settings. Nothing runs them; Canvas runs only as a persona app.
+# The ids stay reserved. Nothing runs them; Canvas runs only as a persona app.
 CANVAS_UID=${CANVAS_UID:-}
 CANVAS_GID=${CANVAS_GID:-}
-CANVAS_STATE_KEY=${CANVAS_STATE_KEY:-}
 
 # --- haven-admin web console (ADR-0009, #378) --------------------------------
 # The dedicated haven-admin account, validated by install.sh on every run (not

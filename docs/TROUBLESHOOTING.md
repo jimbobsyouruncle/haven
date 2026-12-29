@@ -893,9 +893,9 @@ sets conservatively and deliberately. Use a smaller model rather than raising it
 The legacy OpenHands 1.10 service, its compose overlay, control script and derived
 agent-server image are retired ([ADR-0012](haven/adr/0012-retire-legacy-openhands.md)).
 Nothing in this repository starts them. Authenticated Agent Canvas is the coding path; see
-[`openhands/README.md`](../openhands/README.md). `OPENHANDS_STATE_DIR` and the conversations
-under `${OPENHANDS_WORKSPACE}/conversations/` stay on the host until a separately approved
-deletion. If `./doctor.sh` warns that `haven-openhands` or an `oh-agent-server*` sandbox is
+[`openhands/README.md`](../openhands/README.md). The conversations under
+`${OPENHANDS_WORKSPACE}/conversations/` stay on the host until a separately approved
+deletion. `./doctor.sh` warns about a leftover `OPENHANDS_STATE_DIR` and says how to delete it. If `./doctor.sh` warns that `haven-openhands` or an `oh-agent-server*` sandbox is
 still running, re-run `./install.sh`: its `compose up --remove-orphans` removes the service
 and it stops any leftover sandbox container.
 
