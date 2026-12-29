@@ -45,6 +45,10 @@ use that overlay, that image or that controller.
 4. **Sequencing.** The runtime retirement waits for lane A's active work
    (#383) to merge, because most edits are in lane A files.
 
+**Update (2026-12-29, #650).** The owner approved deleting `OPENHANDS_STATE_DIR`, by hand
+([ADR-0014](0014-secret-manager.md#key-list-and-daily-health-checks-650)). The installer no longer
+creates it. Decision 2 still holds for the conversations under `${OPENHANDS_WORKSPACE}/conversations/`.
+
 ## Rollback disposition
 
 ADR-0006 has no automatic rollback. The supported rollback for this

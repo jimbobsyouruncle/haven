@@ -460,15 +460,15 @@ class ImportTests(unittest.TestCase):
         self.assertNotIn('DEFAULT_KEY', env)
         self.assertNotIn(CANARIES['default_profile_value'], env)
 
-    def test_stack_environment_key_is_copied_when_the_profile_uses_the_default_provider(self):
+    def test_leftover_stack_key_is_never_copied(self):
         fx = self.fixture(provider=None, root_auth=False, stack_env=True)
-        out = fx.run('--check', 'ciso', 'ciso', expect=0).stdout
-        self.assertIn('stack environment OPENROUTER_API_KEY', out)
-        self.assertIn('assumed', out)
-        fx.run('--apply', 'ciso', 'ciso', expect=0)
-        env = (fx.imported / '.env').read_text()
-        self.assertIn(f'OPENROUTER_API_KEY={CANARIES["stack_value"]}', env)
-        self.assertNotIn('POSTGRES_PASSWORD', env + ''.join(p.read_text(errors='ignore') for p in fx.imported.rglob('*') if p.is_file()))
+        before, stack = tree_state(fx.data), fx.stack_env.read_bytes()
+        result = fx.run('--check', 'ciso', 'ciso', expect=2)
+        self.assertNotIn('stack environment', result.stdout)
+        self.assertNotIn(CANARIES['stack_value'], result.stdout + result.stderr)
+        fx.run('--apply', 'ciso', 'ciso', expect=2)
+        self.assertEqual(tree_state(fx.data), before)
+        self.assertEqual(fx.stack_env.read_bytes(), stack)
 
     def test_unresolved_credential_stops_by_name_and_changes_nothing(self):
         fx = self.fixture(root_auth=False)

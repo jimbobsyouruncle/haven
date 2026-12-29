@@ -372,7 +372,7 @@ PATH_IS_EXPLICIT=" ${HAVEN_EXPLICIT_SETTINGS:-} "
 for _name in HAVEN_APP_DIR HAVEN_ENV_FILE HAVEN_STACK_ENV_FILE \
              HAVEN_DATA_DIR \
              HAVEN_LOG_DIR HAVEN_WORK_DIR OPENHANDS_WORKSPACE \
-             AGENT_REPOS_DIR OPENHANDS_STATE_DIR BACKUP_CONF_DIR \
+             AGENT_REPOS_DIR BACKUP_CONF_DIR \
              HAVEN_BACKUP_CRED_DIR \
              RESTIC_CACHE_DIR BACKUP_LOG; do
   _p="${!_name}"
@@ -556,17 +556,6 @@ if [[ -f "$ENV_FILE" ]]; then
     fi
   done
 
-  # Open WebUI falls back to OpenRouter when no GPU pod is warm. Presence only
-  # -- the value is never printed.
-  OR_KEY="$(env_get OPENROUTER_API_KEY)"
-  if [[ -n "$OR_KEY" ]]; then
-    pass "OPENROUTER_API_KEY is set in the env file"
-  else
-    warn "OPENROUTER_API_KEY is empty in the env file" \
-         "Open WebUI's OpenRouter fallback needs it. Set it (see .env.example), then: ${COMPOSE_CMD} up -d"
-  fi
-  unset OR_KEY
-
   # --- GPU pod MagicDNS name resolves inside the mesh ----------------------
   # The deployment stores the pod's MagicDNS NAME (RUNPOD_HOST), never an
   # address: a pod address changes whenever the pod is recreated, so a stored
@@ -641,10 +630,28 @@ if [[ -f "$ENV_FILE" ]]; then
   fi
   unset RUNPOD_KEY RUNPOD_POD
 
-  # --- Legacy agent state directory (retained, ADR-0012) -------------------
-  # Holds the provider key entered in the retired 1.10 UI. Outside the repo
-  # so it is never committed and never visible to an agent workspace.
+  # --- Leftover keys nothing uses (#650) -----------------------------------
+  # Presence only, never a value. Haven deletes none of them: the owner does.
+  LEFTOVER_ENV="${HAVEN_STACK_ENV_FILE:-$ENV_FILE}"
+  if [[ -n "$(env_get OPENROUTER_API_KEY)" ]]; then
+    warn "Leftover key nothing uses: OPENROUTER_API_KEY in ${LEFTOVER_ENV}" \
+         "In this order: (1) on the Secrets page, confirm ciso has rotated its key; (2) confirm Open WebUI's own settings do not use the old key; (3) sudo sed -i '/^OPENROUTER_API_KEY=/d' '${LEFTOVER_ENV}'; (4) last, revoke the old key at openrouter.ai."
+  fi
+  if [[ -n "$(env_get CANVAS_STATE_KEY)" ]]; then
+    CANVAS_STEP=""
+    if [[ -e "$HAVEN_DATA_DIR/canvas_data" || -L "$HAVEN_DATA_DIR/canvas_data" ]]; then
+      CANVAS_STEP="Backups still need this key: first keep what you need from ${HAVEN_DATA_DIR}/canvas_data and delete that folder. Then: "
+    fi
+    warn "Leftover key nothing uses: CANVAS_STATE_KEY in ${LEFTOVER_ENV}" \
+         "${CANVAS_STEP}sudo sed -i '/^CANVAS_STATE_KEY=/d' '${LEFTOVER_ENV}'"
+    unset CANVAS_STEP
+  fi
+  unset LEFTOVER_ENV
+
+  # The retired 1.10 UI kept the provider key typed into it in this folder.
   if [[ -d "$OPENHANDS_STATE_DIR" ]]; then
+    warn "Leftover folder with a stored key nothing uses: ${OPENHANDS_STATE_DIR}" \
+         "It can also hold old OpenHands conversations (v1_conversations) that were never backed up: copy out anything you want first, because deleting is permanent. Confirm ciso has rotated its key on the Secrets page, then: sudo rm -rf -- '${OPENHANDS_STATE_DIR}' . Last, revoke at the provider any key that only the old app used (the old stack OpenRouter key too)."
     OH_PERMS="$(stat -c '%a' "$OPENHANDS_STATE_DIR" 2>/dev/null)"
     if [[ "$OH_PERMS" == "700" ]]; then
       pass "${OPENHANDS_STATE_DIR} permissions correct (700)"

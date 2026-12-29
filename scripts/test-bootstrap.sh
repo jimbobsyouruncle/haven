@@ -364,7 +364,7 @@ check "agent workspace is a SIBLING of the data dir" "yes" "$([[ -d "$R1/var/lib
 check "agent repos is a SIBLING of the data dir" "yes" "$([[ -d "$R1/var/lib/haven-repos" ]] && echo yes)"
 check "no agent-workspace child under the data dir" "no" "$([[ -e "$R1/var/lib/haven/agent-workspace" ]] && echo yes || echo no)"
 check "no agent-repos child under the data dir" "no" "$([[ -e "$R1/var/lib/haven/agent-repos" ]] && echo yes || echo no)"
-check "data subdir openhands" "yes" "$([[ -d "$R1/var/lib/haven/openhands" ]] && echo yes)"
+check "no retired OpenHands state folder" "no" "$([[ -e "$R1/var/lib/haven/openhands" ]] && echo yes || echo no)"
 check "log dir" "yes" "$([[ -d "$R1/var/log/haven" ]] && echo yes)"
 check "etc dir mode" "755" "$(stat -c '%a' "$R1/etc/haven" 2>/dev/null)"
 check "credstore mode" "700" "$(stat -c '%a' "$R1/etc/credstore/haven-backup" 2>/dev/null)"
