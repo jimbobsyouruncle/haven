@@ -75,6 +75,7 @@ class FakeAgent(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         # Replies for other operations; "list" (and anything unset) gets self.reply.
         # Encryption is on by default (#504): without the marker a persona cannot be created.
         self.replies = {"catalog": {"ok": True, "result": CATALOG},
+                        "matrix_cleanups": {"ok": True, "result": {"state": "ok", "open": [], "truncated": False}},
                         "encryption_status": {"ok": True, "result": {
                             "ready": True, "personas": [],
                             "host": {"cryptography": True, "boot_units": True, "filesystem": True,
@@ -1888,7 +1889,7 @@ class ConsoleTests(unittest.TestCase):
             self.status.requests.clear()
             self.get(path)
             self.assertEqual(self.status_calls(), [("GET", "/status/full")], path)
-            self.assertEqual(sorted(self.agent_ops()), ["backup_status", "deploy_status", "list", "secrets_list"], path)
+            self.assertEqual(sorted(self.agent_ops()), ["backup_status", "deploy_status", "list", "matrix_cleanups", "secrets_list"], path)
 
     def test_status_page_when_the_status_service_is_down(self):
         self.personas(persona("assistant"))
@@ -1987,7 +1988,7 @@ class ConsoleTests(unittest.TestCase):
         self.personas(persona("assistant"))
         self.get("/status")
         self.assertEqual(self.writes(), [])
-        self.assertTrue(set(self.agent_ops()) <= {"list", "deploy_status", "backup_status", "secrets_list"})
+        self.assertTrue(set(self.agent_ops()) <= {"list", "deploy_status", "backup_status", "secrets_list", "matrix_cleanups"})
 
     def test_old_dashboard_bookmarks_redirect_to_the_new_pages(self):
         self.personas(persona("assistant"))
@@ -3930,6 +3931,9 @@ class ConsoleTests(unittest.TestCase):
         status, headers, body = self.get("/matrix")
         self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
         self.assertIn('href="/matrix" aria-current="page"', body)
+        self.assertIn('<h2 id="m-agents">Agents</h2>', body)
+        lines = re.findall(r'<th scope="row">assistant</th><td data-label="Profile" class="wrap">([a-z]+)</td>', body)
+        self.assertEqual(lines, [row["profile"] for row in self.ROWS])      # one line per profile, connected or not
         actions = re.findall(r'href="/matrix/([a-z]+)\?persona=assistant&amp;profile=([a-z]+)"', body)
         self.assertEqual(actions, [("code", "default"), ("disconnect", "default"), ("remove", "default"),
                                    ("connect", "work"), ("connect", "half"), ("remove", "half"), ("connect", "off"),
@@ -4083,8 +4087,8 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('data-copy="matrix-code" hidden', body)
         self.assertIn('<meta http-equiv="refresh" content="600;url=/matrix">', body)
         self.assertIn('data-once="/matrix/code?persona=assistant&amp;profile=default"', body)
-        self.assertIn(web.qr_code.svg(self.MCODE, "QR code of the one-time code shown above"), body)
-        self.assertEqual(body.count(self.MCODE), 1)      # not in a link, an attribute or the QR's label
+        self.assertNotIn('class="qr"', body)             # no QR code: Element X has no link that fills in a message
+        self.assertEqual(body.count(self.MCODE), 1)      # not in a link or an attribute
         self.assertNotIn(self.MCODE, log.getvalue())
         self.assertNotIn(self.MCODE, json.dumps(self.agent.requests))
         self.assertIn("Content-Security-Policy", headers)
@@ -4233,6 +4237,69 @@ class CapabilityTests(ConsoleTests):
         for bad in ([("capabilities", "nope")], [("capabilities", "finance-calc")] * 2):
             self.assertEqual(self.post("/apps", base + bad)[0], 400)
         self.assertEqual(self.writes(), [])
+
+
+    def test_delete_archive_and_rehydrate_pages_say_what_happens_to_matrix_accounts(self):
+        self.bulk_agent()
+        self.agent.replies["status"] = {"ok": True, "result": persona("one", apps=())}
+        for path, words in (("/delete?persona=one", web.MATRIX_ON_DELETE), ("/archive?persona=one", web.MATRIX_ON_ARCHIVE),
+                            ("/bulk?action=delete&persona=one", web.MATRIX_ON_DELETE)):
+            self.assertIn(words, self.get(path, headers={"Cookie": f"__Host-haven_admin_csrf={TOKEN}"})[2], path)
+        for page_body, words in (
+                (web.render_delete_archive_confirm("example.test", "one-20261201T000000Z", True, TOKEN), web.MATRIX_ON_DELETE),
+                (web.render_restore_confirm("example.test", "one-20261201T000000Z", TOKEN), web.MATRIX_ON_RESTORE),
+                *((web.render_archive_bulk("example.test", action, [{"archive": "one-20261201T000000Z", "encrypted": True}],
+                                           [], TOKEN), text)
+                  for action, text in (("rehydrate", web.MATRIX_ON_RESTORE), ("delete", web.MATRIX_ON_DELETE)))):
+            self.assertIn(words, page_body)
+
+    def test_matrix_job_notes_never_call_a_pending_part_done(self):
+        def notes(*steps):
+            return web.render_matrix_notes({"steps": [{"name": name, "matrix": note} for name, note in steps]})
+        out = notes(("alpha/delete", {"state": "pending", "accounts": 1}),
+                    ("beta/delete", {"state": "done", "accounts": 2, "unread": 1, "refused_files": 3, "other_rooms": 4}))
+        first, second = out.split("</div>")[:2]
+        self.assertIn('class="callout warn"', first)
+        self.assertIn("NOT finished", first)
+        self.assertNotIn("confirmed", first)
+        for words in ("Matrix, beta", "confirmed", "file list of 1", "3 listed", "4 room"):
+            self.assertIn(words, second)
+        out = notes(("restore", {"state": "unlock_pending", "accounts": 1, "connect_again": ["a", HOSTILE]}))
+        self.assertIn("NOT unlocked", out)
+        self.assertIn("connect again", out)
+        self.assertNotIn(HOSTILE, out)
+        for note in (None, "done", {"state": "canary"}, {"state": ["done"]}, {"state": "done", "accounts": True},
+                     {"state": "done", "accounts": 10**9}, {"state": "unlocked", "accounts": 0}):
+            self.assertEqual(notes(("delete", note)), "", note)
+        self.assertEqual(web.render_matrix_notes({"steps": [{"name": "delete"}]}), "")
+
+    def test_status_page_shows_open_matrix_work_only_when_there_is_some(self):
+        self.personas(persona("assistant"))
+        def page(result):
+            self.agent.replies["matrix_cleanups"] = {"ok": True, "result": result}
+            return self.get("/status")[2]
+        self.assertNotIn("Matrix still open", page({"state": "ok", "open": [], "truncated": False}))
+        body = page({"state": "ok", "truncated": True, "open": [
+            {"name": "work", "what": "cleanup", "reason": "not_answering"}, {"name": HOSTILE, "what": "lock", "reason": "waiting"}]})
+        for words in ("Matrix still open", "work</strong>: removal from the server is not finished",
+                      "did not answer", "Not every one is shown", "every 15 minutes"):
+            self.assertIn(words, body)
+        self.assertNotIn(HOSTILE, body)
+        self.assertIn("record of Matrix cleanups cannot be read", page({"state": "record_unreadable"}))
+        for result in ({"state": "timeout"}, {}, None):
+            self.assertIn("could not be checked", page(result))
+        self.agent.replies["matrix_cleanups"] = {"ok": False, "error": "x", "message": "no"}
+        self.assertIn("could not be checked", self.get("/status")[2])
+
+    def test_matrix_page_keeps_accounts_of_a_persona_with_hermes_off(self):
+        self.matrix_agent(self.ROWS)
+        self.agent.replies["matrix_profiles"]["result"]["personas"][0]["hermes"] = False
+        body = self.get("/matrix")[2]
+        self.assertIn("(Hermes is off)", body)
+        self.assertIn('href="/matrix/remove?persona=assistant', body)
+        for action in ("connect", "code"):
+            self.assertNotIn(f'href="/matrix/{action}?persona=assistant', body)
+        self.assertEqual(self.get("/matrix/code?persona=assistant&profile=default")[0], 400)
 
 
 if __name__ == "__main__":

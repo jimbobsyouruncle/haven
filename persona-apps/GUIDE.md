@@ -650,7 +650,8 @@ routes. Without the console, restore its app list in the declaration, run
 Matrix accounts, archiving locks them on the server (they stay signed in, so nothing is lost) and restoring
 unlocks them. A new persona with the same name does not get them. Archive and restore do not wait for the
 Matrix server: they then say `lock pending` or `unlock pending`, and Haven retries every 15 minutes while
-Matrix is on (`sudo ./scripts/matrix-cleanup.py list`). If restore says `connect again`, the server no
+Matrix is on. The admin console shows these words on the job, and what is still open on **Status**
+(`sudo ./scripts/matrix-cleanup.py list`). If restore says `connect again`, the server no
 longer has that account. A restore from backup has no Matrix keys: connect the persona again (**Matrix** in the
 admin console).
 

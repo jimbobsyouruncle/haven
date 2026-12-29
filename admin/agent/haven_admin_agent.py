@@ -128,6 +128,11 @@ MATRIX_PHONE_STATES = ("matrix_off", "directory_locked", "not_answering", "not_s
 MATRIX_STEPS = {"matrix_profile_connect": "matrix_connect", "matrix_profile_disconnect": "matrix_disconnect",
                 "matrix_profile_remove": "matrix_remove"}
 MATRIX_MAX_PERSONAS = 50
+MATRIX_CLEANUP_TIMEOUT = 15      # the Status page waits for it
+# Why matrix-cleanup.py says an account is still open. Anything else is "other".
+MATRIX_REASONS = frozenset({"busy", "matrix_off", "directory_locked", "not_healthy", "not_answering", "rate_limited",
+                            "server_error", "owner_not_set", "not_a_persona_account", "room_shared", "file_left",
+                            "still_active", "devices_left", "uploads_left", "room_left", "not_confirmed_by_server", "host_command_failed"})
 MATRIX_MAX_ROWS = 60  # the tool's 50 profiles, default and accounts whose profile is gone
 MATRIX_LIST_TIMEOUT = 60  # one persona; its list asks each connected profile's container
 MATRIX_LIST_BUDGET = 150  # every persona together, inside the console's 300 s wait
@@ -695,6 +700,7 @@ OPERATIONS = {
     # answer from fixed fields; matrix_phone gives the server name and the owner's user ID, nothing else.
     "matrix_profiles": ("read", frozenset({"persona"}), frozenset()),
     "matrix_phone": ("read", frozenset(), frozenset()),
+    "matrix_cleanups": ("read", frozenset(), frozenset()),
     "matrix_profile_connect": ("write", frozenset({"persona", "profile", "account", "restart"}),
                                frozenset({"persona", "profile", "account"})),
     "matrix_profile_disconnect": ("write", frozenset({"persona", "profile", "restart"}), frozenset({"persona", "profile"})),
@@ -1558,6 +1564,58 @@ def matrix_name(value, pattern):
     return value if isinstance(value, str) and pattern.fullmatch(value) else None
 
 
+# What persona-delete.sh, -archive.sh and -restore.sh print about Matrix accounts (scripts/matrix-cleanup.py).
+MATRIX_SCRIPTS = ("persona-delete.sh", "persona-archive.sh", "persona-restore.sh")
+MATRIX_CLEANUP_LINE = re.compile(r"server cleanup: (done|pending) \(accounts=([0-9]{1,6})"
+                                 r"(?: unread=([0-9]{1,6}) refused_files=([0-9]{1,6}) other_rooms=([0-9]{1,6}))?\)")
+MATRIX_LOCK_LINE = re.compile(r"matrix accounts: (locked|unlocked|lock pending|unlock pending)"
+                              r"(?:, retried while Matrix is on)? \(accounts=([0-9]{1,6})(?: unread=([0-9]{1,6}))?\)")
+MATRIX_AGAIN = "matrix accounts: connect again: "
+
+
+def matrix_note(rc, out):
+    """Fixed fields from a persona script's Matrix lines, or None. The last complete line of a kind wins."""
+    if rc == 124:
+        out = out.rsplit(b"\nhaven-admin-agent: step timed out.\n", 1)[0]
+    note = {}
+    for line in out.decode("utf-8", errors="replace").split("\n")[:-1]:      # an unended line is cut off
+        cleanup, lock = MATRIX_CLEANUP_LINE.fullmatch(line), MATRIX_LOCK_LINE.fullmatch(line)
+        if cleanup and (cleanup[1] == "pending" or cleanup[3] is not None):
+            fields = zip(("accounts", "unread", "refused_files", "other_rooms"), cleanup.groups()[1:])
+            note.update({key: int(value or 0) for key, value in fields}, state=cleanup[1])
+        elif lock:
+            note.update(state=lock[1].replace(" ", "_"), accounts=int(lock[2]), unread=int(lock[3] or 0))
+        elif line.startswith(MATRIX_AGAIN):
+            names = line[len(MATRIX_AGAIN):].split(" ", MATRIX_MAX_ROWS)
+            if len(names) <= MATRIX_MAX_ROWS and all(MATRIX_ACCOUNT.fullmatch(name) for name in names):
+                note["connect_again"] = names
+    return note or None
+
+
+def matrix_cleanups(cfg):
+    """Unfinished cleanups, locks and unlocks. `list` reads root-only records and needs no server."""
+    rc, out = run(cfg, matrix_argv(cfg, "matrix-cleanup.py", "list"), timeout=MATRIX_CLEANUP_TIMEOUT)
+    answer = matrix_answer(out)
+    if rc != 0 or not answer or answer.get("ok") is not True or not isinstance(answer.get("accounts"), list) \
+            or not isinstance(answer.get("locks", []), list):
+        code, _ = matrix_error(rc, answer)
+        return {"state": code if code in ("record_unreadable", "timeout") else "unavailable",
+                "open": [], "truncated": False}
+    found = [("cleanup", row) for row in answer["accounts"]]
+    found += [({"locked": "lock", "unlocked": "unlock"}.get(str(row.get("lock"))) if isinstance(row, dict) else None, row)
+              for row in answer.get("locks", [])]
+    rows = []
+    for what, row in found[:MATRIX_MAX_ROWS]:
+        name = matrix_name(row.get("name"), MATRIX_ACCOUNT) if isinstance(row, dict) else None
+        if what is None or name is None:
+            continue
+        error = row.get("error")
+        rows.append({"name": name, "what": what,
+                     "reason": "waiting" if error is None else error if str(error) in MATRIX_REASONS else "other"})
+    # A row left out, for any reason, is said: silence would read as finished.
+    return {"state": "ok", "open": rows, "truncated": len(rows) < len(found)}
+
+
 def matrix_rows(answer):
     """(rows, truncated) from `list`, each field checked; the persona picks the profile names."""
     found = answer.get("profiles")
@@ -1602,7 +1660,7 @@ def matrix_listing(cfg, persona, deadline):
 def matrix_profiles(cfg, only=None):
     """Every declared persona with Hermes (or one), each with its profiles."""
     names = [only] if only else sorted(entry[:-4] for entry in os.listdir(declarations_dir(cfg)) if entry.endswith(".env"))
-    wanted, unreadable = [], []
+    wanted, unreadable, off = [], [], []
     for name in names:
         if not PERSONA_NAME.fullmatch(name) or name in RESERVED_PERSONAS:
             continue
@@ -1613,13 +1671,20 @@ def matrix_profiles(cfg, only=None):
             continue
         if found is None and only:
             raise Refused("not_found", "No declaration for that persona.")
-        if found and "hermes" in found[2]["apps"]:
-            wanted.append(name)
+        if found:
+            (wanted if "hermes" in found[2]["apps"] else off).append(name)
     truncated = len(wanted) + len(unreadable) > MATRIX_MAX_PERSONAS
     wanted = wanted[:MATRIX_MAX_PERSONAS]
+    off = off[:MATRIX_MAX_PERSONAS - len(wanted)]
     deadline = time.monotonic() + MATRIX_LIST_BUDGET
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        rows = list(pool.map(lambda name: matrix_listing(cfg, name, deadline), wanted))
+        rows = list(pool.map(lambda name: matrix_listing(cfg, name, deadline), wanted + off))
+    # With Hermes off, only its accounts are of interest; an unreadable one stays unlisted, as before.
+    rows, others = rows[:len(wanted)], rows[len(wanted):]
+    for item in others:
+        held = [row for row in item["profiles"] if row["account"]]
+        if item["state"] == "ok" and held:
+            rows.append(dict(item, profiles=held, hermes=False))
     rows += [{"persona": name, "state": "unavailable", "profiles": [], "truncated": False}
              for name in unreadable[:MATRIX_MAX_PERSONAS - len(rows)]]
     return {"personas": sorted(rows, key=lambda row: row["persona"]), "truncated": truncated}
@@ -2103,6 +2168,8 @@ class Agent:
             return matrix_profiles(self.cfg, args.get("persona"))
         if op == "matrix_phone":
             return matrix_phone(self.cfg)
+        if op == "matrix_cleanups":
+            return matrix_cleanups(self.cfg)
         if op == "secrets_check":
             return read_check(self.cfg)
         if op == "job":
@@ -2768,6 +2835,9 @@ class Agent:
                     self.jobs.set(job, report=(state, message), matrix=dict(job["matrix"], **more))
                     failed = state != "succeeded"
                     continue
+                note = matrix_note(rc, out) if Path(argv[0]).name in MATRIX_SCRIPTS else None
+                if note:
+                    self.jobs.set(job["steps"][step], matrix=note)
                 self.jobs.set(job["steps"][step], state="succeeded" if rc == 0 else "failed", output=redact(out))
                 if rc != 0 and soft:
                     # A provider failure never blocks a persona operation: it is reported and the job goes on.
@@ -2834,6 +2904,8 @@ class Agent:
                     started = False
                 self.jobs.set(job, backup_started=started)
         state = "failed" if failed else "succeeded"
+        if not failed and any(step.get("matrix", {}).get("state", "").endswith("pending") for step in job["steps"]):
+            message = "Done, except the Matrix server part, which is still open."
         if job.get("report"):
             state, message = job["report"]      # "unfinished" is a removal the server has not confirmed
         # A backup removal keeps the job running until it ends, but never changes its own state (#508).
