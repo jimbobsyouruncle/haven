@@ -112,10 +112,11 @@ FORMS = {
     "/cloudflare-rotate": ("cloudflare_rotate", frozenset({"csrf", "key", "confirm"})),
     # Emergency: every key Haven can make itself. Posted only from its confirmation page, with the phrase typed.
     "/rotate-all": ("rotate_all_keys", frozenset({"csrf", "phrase"})),
+    "/test-keys": ("secrets_test", frozenset({"csrf"})),
 }
 SECRET_PATHS = ("/github-token", "/secret-set", "/secret-rotate", "/secret-policy", "/key-reminder", "/key-reminder-remove",
-                "/key-reminder-done", "/cloudflare-rotate", "/rotate-all")
-SECRET_JOB_OPS = ("secret_rotate", "cloudflare_rotate", "rotate_all_keys")
+                "/key-reminder-done", "/cloudflare-rotate", "/rotate-all", "/test-keys")
+SECRET_JOB_OPS = ("secret_rotate", "cloudflare_rotate", "rotate_all_keys", "secrets_test")
 ROTATE_ALL_PHRASE = "rotate everything"
 OPENROUTER_KEY = re.compile(r"sk-or-[A-Za-z0-9_-]{16,200}")
 MANAGEMENT_SECRET = "openrouter-management"
@@ -141,9 +142,14 @@ POLICY_RANGES = {"interval_days": (7, 365, "Days between rotations"), "hour": (0
                  "limit": (1, 500, "Monthly limit (USD)")}
 RENEW_STATES = {"expired": ("Expired", "bad"), "renew_now": ("Renew now", "bad"), "renew_soon": ("Renew soon", "warn"),
                 "ok": ("OK", "ok"), "no_date": ("No date set", "warn")}
-RENEW_REASONS = ("rotation failed", "rotation overdue", "renewal failed")
+RENEW_REASONS = ("rotation failed", "rotation overdue", "renewal failed", "rejected by the provider")
 RENEW_NOTES = ("never expires", "date lookup failed")
-RENEW_LINK = re.compile(r"https://openrouter\.ai/settings/[a-z-]{1,40}|https://github\.com/settings/personal-access-tokens/new")
+# The only addresses a "Make a new key" link may point at: the fixed ones the agent knows.
+RENEW_LINKS = frozenset({
+    "https://openrouter.ai/settings/management-keys", "https://openrouter.ai/settings/keys",
+    "https://github.com/settings/personal-access-tokens/new", "https://console.runpod.io/user/settings",
+    "https://dash.cloudflare.com/?to=/:account/api-tokens", "https://dash.cloudflare.com/?to=/:account/r2/api-tokens",
+    "https://login.tailscale.com/admin/settings/keys"})
 # Bulk forms (#478), posted only from the /bulk confirmation page. The persona field repeats; archive
 # also sends one "typed.<persona>" field per persona. No password re-entry (owner decision, #492).
 FORMS["/bulk-disable"] = ("disable_persona", frozenset({"csrf", "persona", "confirm"}))
@@ -245,6 +251,7 @@ STEP_LABELS = {
     "canvas_key_delete": "Delete the persona's Canvas key at the provider",
     "cloudflare_dns": "Create and test a new DNS key, load it in Caddy, then delete the old key",
     "cloudflare_r2": "Create and test a new backup key and write it; the next complete backup decides which key stays",
+    "test_keys": "Ask each key's provider whether it still works (read-only)",
 }
 # The owner-only restore and backup removal steps.
 # Shown wherever an app that needs a model provider meets internet off (#386, #564).
@@ -2206,7 +2213,8 @@ ROTATE_BY_HAND = (
     '<li><strong>OpenRouter management key:</strong> make a new one at OpenRouter, paste it on the Secrets page, then delete the old one.</li>'
     '<li><strong>Cloudflare management token:</strong> make a new one at Cloudflare, run '
     '<code>sudo python3 -IB /opt/haven/scripts/haven-secrets.py set-management cloudflare</code> on the host, then delete the old one.</li>'
-    '<li><strong>RunPod key and GitHub tokens:</strong> make new ones, paste them on the Secrets page, then delete the old ones.</li>'
+    '<li><strong>RunPod key and GitHub tokens:</strong> make new ones, paste them on the Secrets page, then delete the old ones. '
+    'The RunPod pod template has its own copy of the RunPod key: replace it there before you delete the old one.</li>'
     '<li><strong>Keys you typed into an app yourself</strong>, the Haven sign-in password, SSH keys and Tailscale keys.</li></ul>'
     '<p>The password that encrypts the backups is never changed.</p></div>')
 
@@ -2252,12 +2260,186 @@ def render_key_check(check):
                 f'<span class="meta">{e(", ".join(n for n in i.get("personas") or [] if isinstance(n, str)) or "Haven")}. '
                 f'{e(CHECK_FINDINGS[i["code"]][1])}</span></li>' for i in items)
             out = f'<ul class="rows" role="status">{rows}</ul>'
-    return ('<section aria-labelledby="s-check"><h2 id="s-check">Key health</h2>'
-            '<p class="hint">Checks that no two personas hold the same key, that none holds one of Haven\'s own keys, and that '
+    return ('<section aria-labelledby="s-check"><h2 id="s-check">Compare persona keys</h2>'
+            '<p class="hint">This does not ask a provider whether a key works. It checks that no two personas hold the same key, that none holds one of Haven\'s own keys, and that '
             'managed keys were not changed. It reads each persona\'s Hermes env files; keys saved inside other apps are not '
             f'checked. Doctor runs the same check.</p>{out}<form method="get" action="/secrets"><input type="hidden" name="check" value="1">'
-            '<button type="submit">Check now</button></form>'
+            '<button type="submit">Compare keys: Check now</button></form>'
             '<p><a class="button danger" href="/rotate-all">Rotate everything (emergency)</a></p></section>')
+
+
+# Key health (#651). The rows are the agent's `keys` list; every field is checked again here.
+KEY_HANDLING = {"rotated": "Rotated by Haven", "pasted": "Pasted here", "reminder": "Haven does not hold this key"}
+KEY_HEALTH = ("works", "rejected", "provider unreachable", "cannot be checked", "not set up", None)
+KEY_TEXT = re.compile(r"[A-Za-z0-9 _'().,:/-]{1,80}")
+# Fixed reminder text for the keys used elsewhere, within the rules for a reminder's use.
+REMINDER_USES = {"tailscale-auth-key": "Tailscale auth key in the RunPod pod template",
+                 "pr-update-token": "GitHub Actions PR update token"}
+HOST_TOOL = "sudo python3 -IB /opt/haven/scripts/haven-secrets.py "
+# What to do about a key that is not set up: words, then a host command if setup stays there.
+NEXT_STEPS = {
+    MANAGEMENT_SECRET: ("Paste it in the form below.", ""),
+    RUNPOD_SECRET: ("Paste it in the form below.", ""),
+    "cloudflare-management": ("Set it up on the host: name the account and zone, then store the token.",
+                              "cloudflare-target ACCOUNT_ID ZONE_ID, then set-management cloudflare"),
+    "cloudflare-dns": ("After the management token is set up, run its first rotation on the host.", "rotate-dns --take-over"),
+    "cloudflare-r2": ("After the management token is set up, run its first rotation on the host.", "rotate-r2 --take-over"),
+}
+
+
+def key_list(result):
+    """The key rows, or None when they are missing or anything in them is not as expected."""
+    rows = result.get("keys") if isinstance(result, dict) else None
+    if not isinstance(rows, list) or not 0 < len(rows) <= 300:
+        return None
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        name, health, date = row.get("name"), row.get("health"), row.get("date")
+        persona, reminder, checked = row.get("persona"), row.get("reminder"), row.get("checked")
+        if not (isinstance(name, str) and (REMINDER_NAME.fullmatch(name) or PERSONA_KEY_NAME.fullmatch(name)
+                                           or CANVAS_KEY_NAME.fullmatch(name) or GITHUB_KEY_NAME.fullmatch(name))
+                and health in KEY_HEALTH and row.get("handling") in tuple(KEY_HANDLING)
+                and all(isinstance(row.get(k), str) and KEY_TEXT.fullmatch(row[k]) for k in ("credential", "provider", "used"))
+                and all(isinstance(row.get(k), bool) for k in ("required", "unreachable", "disabled", "stale"))
+                and (persona is None or (isinstance(persona, str) and PERSONA_NAME.fullmatch(persona)))
+                and (reminder is None or (isinstance(reminder, str) and REMINDER_NAME.fullmatch(reminder)))
+                and (checked is None or day_text(checked) != "-")
+                and (checked is not None or health not in ("works", "rejected"))
+                and (row["handling"] != "reminder" or health in ("cannot be checked", "not set up"))
+                and (date is None or (isinstance(date, str) and REMINDER_DATE.fullmatch(date)))):
+            return None
+    return rows
+
+
+def key_state(row):
+    """(word, tone) for one key. Old or unanswered never reads as current."""
+    if row["handling"] == "reminder":
+        return ("Not set up", "muted") if row["health"] == "not set up" else ("Reminder only", "muted")
+    if row["disabled"]:
+        return "Disabled", "muted"
+    if row["health"] == "rejected":
+        return "Rejected", "bad"
+    if row["health"] == "works":
+        return ("Out of date", "warn") if row["stale"] else \
+            ("No answer last time", "warn") if row["unreachable"] else ("Works", "ok")
+    return {"provider unreachable": ("Provider unreachable", "warn"), "cannot be checked": ("Cannot be checked", "warn"),
+            "not set up": ("Not set up", "muted"), None: ("Not checked yet", "warn")}[row["health"]]
+
+
+def due_keys(result):
+    """{name: (label, tone)} for every Keys to renew entry that needs action now or soon."""
+    due = {}
+    for item in result.get("keys_to_renew") or []:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) \
+                or item.get("state") not in ("expired", "renew_now", "renew_soon"):
+            continue
+        if item.get("repeat") is True:
+            if item["state"] != "renew_soon":
+                due[item["name"]] = ("Check due", "warn")
+            continue
+        reason = item.get("reason")
+        label, tone = RENEW_STATES[item["state"]]
+        due[item["name"]] = (reason.capitalize(), "bad") if reason in RENEW_REASONS else (label, tone)
+    return due
+
+
+def key_due(row, due):
+    return None if row["health"] == "rejected" else due.get(row["name"]) or due.get(row["reminder"])
+
+
+def next_step(row, csrf):
+    name = row["name"]
+    if row["handling"] == "reminder":
+        use = REMINDER_USES.get(name)
+        if not use:
+            return ""
+        return (f'<form method="post" action="/key-reminder" autocomplete="off">{hidden("csrf", csrf)}'
+                f'{hidden("name", name)}{hidden("use", use)}<label for="rd-{e(name)}">When does it expire? (YYYY-MM-DD)</label>'
+                f'<input id="rd-{e(name)}" name="date" required maxlength="10" pattern="20[2-9][0-9]-[01][0-9]-[0-3][0-9]">'
+                '<button type="submit">Save date</button></form>')
+    if name.startswith("openrouter-persona-"):
+        text, command = "Use Manage this key or create a key below (needs the management key).", ""
+    elif name.startswith("openrouter-canvas-"):
+        text, command = "Use Create a key below (needs the management key).", ""
+    elif name.startswith("github-persona-"):
+        text, command = "Optional. To give this persona GitHub access, paste a token in the form below.", ""
+    else:
+        text, command = NEXT_STEPS.get(name, ("", ""))
+    shown_command = " <code>" + e(HOST_TOOL + command) + "</code>" if command else ""
+    return f'<span class="meta">Next: {e(text)}{shown_command}</span>' if text else ""
+
+
+def key_item(row, due, reminders, csrf):
+    """One key's row in its section."""
+    word, tone = key_state(row)
+    marks = [badge(word, tone)]
+    if key_due(row, due):
+        marks.append(badge(*key_due(row, due)))
+    who = f'{row["persona"]}: ' if row["persona"] else ""
+    facts = [KEY_HANDLING[row["handling"]]]
+    absent = row["health"] == "not set up"
+    if row["handling"] != "reminder" and not absent:
+        facts.append(f'Last checked: {day_text(row["checked"]) if row["checked"] is not None else "never"}')
+        if row["stale"]:
+            facts.append("that is more than 3 days ago, run Test all keys")
+        if row["unreachable"]:
+            facts.append("the latest try got no answer")
+    if row["date"]:
+        facts.append(f'Expires: {row["date"]}')
+    elif not absent:
+        facts.append("No expiry date")
+    if row["reminder"] and row["reminder"] != row["name"]:
+        facts.append(f'Date from reminder {row["reminder"]}')
+    buttons = "".join(reminder_buttons(r, csrf, "Remove this date") for r in reminders if r["name"] == row["reminder"])
+    make = "" if row["health"] != "rejected" and not key_due(row, due) else \
+        "".join(f' <a href="{e(link)}" target="_blank" rel="noopener noreferrer">Make a new key</a>'
+                for link in [row.get("link")] if isinstance(link, str) and link in RENEW_LINKS)
+    return (f'<li class="renew key" id="k-{e(row["name"])}"><strong>{e(row["name"])}</strong> {" ".join(marks)}'
+            f'<span class="meta">{e(who + row["credential"])}. Used by: {e(row["used"])}.</span>'
+            f'<span class="meta">{e("; ".join(facts))}.{make}</span>'
+            # A reminder that is due gets its date form back, to enter the new key's date.
+            f'{next_step(row, csrf) if absent or (row["reminder"] == row["name"] and key_due(row, due)) else ""}{buttons}</li>')
+
+
+def render_key_health(result, csrf):
+    """The summary at the top: counts, then every problem, worst first, each linking to its row."""
+    rows = key_list(result)
+    if rows is None:
+        body = ('<p class="banner" role="alert">Key health is unavailable. This does not mean that the keys work.</p>')
+    else:
+        due = due_keys(result)
+        states = {row["name"]: key_state(row) for row in rows}
+        counts = (("working", "ok", sum(1 for s in states.values() if s[0] == "Works")),
+                  ("rejected", "bad", sum(1 for s in states.values() if s[0] == "Rejected")))
+        names = {n for row in rows for n in (row["name"], row["reminder"])}
+        others = [r for r in dated_reminders(result) if r["name"] in due and r["name"] not in names]
+        renew = sum(1 for row in rows if key_due(row, due)) + len(others)
+        absent = sum(1 for row in rows if row["health"] == "not set up")
+        counts += (("to renew", "warn", renew), ("not set up", "muted", absent))
+        problems = []      # (order, name, marks)
+        for row in rows:
+            word, tone = states[row["name"]]
+            marks = [] if word in ("Works", "Reminder only", "Disabled") else [(word, tone)]
+            if key_due(row, due):
+                marks.append(key_due(row, due))
+            if word == "Not set up" and not row["required"] and not key_due(row, due):
+                continue        # optional: counted above and listed in its section, but no problem
+            if marks:
+                order = 0 if word == "Rejected" else 1 if key_due(row, due) else 3 if word == "Not set up" else 2
+                problems.append((order, row["name"], marks))
+        problems += [(1, r["name"], [due[r["name"]]]) for r in others]
+        items = "".join(f'<li class="renew"><a href="#k-{e(name)}">{e(name)}</a> '
+                        f'{" ".join(badge(*mark) for mark in marks)}</li>' for _, name, marks in sorted(problems, key=lambda p: p[:2]))
+        body = ('<p class="chips">' + "".join(badge(f"{number} {label}", tone if number else "muted")
+                                             for label, tone, number in counts) + '</p>'
+                + (f'<ul class="rows">{items}</ul>' if items else
+                   '<p class="callout ok" role="status">No problem found.</p>'))
+    return (f'<section aria-labelledby="s-health"><h2 id="s-health">Key health</h2>{body}'
+            f'<form method="post" action="/test-keys">{hidden("csrf", csrf)}<button type="submit">Test all keys</button></form>'
+            '<p class="hint">Asks each key\'s own provider, read-only, whether it still works. Haven also does this once a day. '
+            'It can take a minute. Haven does not see keys you typed into an app\'s own settings, except the Canvas key '
+            'it manages.</p></section>')
 
 
 SECTIONS = ()  # filled in below, after the render functions the entries point at
@@ -2290,7 +2472,7 @@ def renew_rows(items):
         has_days = isinstance(days, int) and not isinstance(days, bool)
         left = f"{days} days left" if has_days and days >= 0 else f"{-days} days ago" if has_days else \
             item["reason"] if item.get("reason") in RENEW_REASONS else ""
-        link = item.get("link") if isinstance(item.get("link"), str) and RENEW_LINK.fullmatch(item["link"]) else None
+        link = item.get("link") if isinstance(item.get("link"), str) and item["link"] in RENEW_LINKS else None
         stale = ' <span class="badge warn">date not refreshed for 3 days</span>' if item.get("stale") is True else ""
         where = (f'<a href="{e(link)}" target="_blank" rel="noopener noreferrer">Make a new key</a>' if link else "")
         when = date if isinstance(date, str) and REMINDER_DATE.fullmatch(date) else "no date set"
@@ -2312,6 +2494,9 @@ def render_keys_to_renew(result, heading_id="s-renew"):
         body = (f'<ul class="rows">{"".join(rows)}</ul>' if rows else
                 '<p class="empty">No keys are tracked yet. Store the management key or add a tracked key on '
                 '<a href="/secrets">Secrets</a>.</p>')
+    if isinstance(result, dict) and key_list(result) is None:
+        body = ('<p class="hint warn">Key health is unavailable, so a rejected key may be missing from this list.</p>'
+                + body)
     return (f'<section aria-labelledby="{heading_id}"><h2 id="{heading_id}">Keys to renew</h2>{body}'
             '<p class="hint">Every key Haven does not rotate, soonest first. A failed or overdue automatic '
             'rotation shows here too. Dates come from OpenRouter where it reports one, otherwise from you; no date is shown as a warning, never as OK.</p></section>')
@@ -2461,7 +2646,9 @@ def render_cloudflare_section(result, csrf):
 # #572: Haven cannot read Open WebUI's saved settings, so it never reports plain success.
 RUNPOD_NOTICE = ("The key was tested and installed, and Open WebUI was restarted. Check one more thing: if the RunPod "
                  "function's settings (valves) were ever saved, Open WebUI still uses the key saved there. Clear "
-                 "RUNPOD_API_KEY in those settings, send one message, then delete the old key at RunPod.")
+                 "RUNPOD_API_KEY in those settings and send one message. The RunPod pod template has its own copy of "
+                 "the key: replace it there too, before you delete the old key at RunPod, or the pod cannot shut "
+                 "itself down and keeps billing.")
 
 
 def render_runpod_section(result, csrf):
@@ -2477,7 +2664,7 @@ def render_runpod_section(result, csrf):
             'autocapitalize="none" spellcheck="false">'
             '<p class="hint">It is tested against your pod, written to the stack env file, and Open WebUI is restarted. '
             'If Open WebUI does not come back, the old key is put back. This console cannot show it again.</p>'
-            f'<p class="hint">{e(RUNPOD_NOTICE.split(": ", 1)[1])}</p>'
+            f'<p class="hint">{e("If " + RUNPOD_NOTICE.split(": if ", 1)[1])}</p>'
             '<button type="submit">Test and install</button></form>')
 
 
@@ -2525,6 +2712,19 @@ def render_github_section(result, csrf):
             '<button type="submit">Test and install</button></form>')
 
 
+def reminder_buttons(item, csrf, remove="Remove"):
+    """Checked and Remove for one owner reminder of the Keys to renew list."""
+    done = (f'<form method="post" action="/key-reminder-done">{hidden("csrf", csrf)}{hidden("name", item["name"])}'
+            '<button type="submit">Checked</button></form> ' if item.get("repeat") is True else "")
+    return (done + f'<form method="post" action="/key-reminder-remove">{hidden("csrf", csrf)}'
+            f'{hidden("name", item["name"])}<button type="submit">{remove}</button></form>')
+
+
+def dated_reminders(result):
+    return [r for r in result.get("keys_to_renew") or [] if isinstance(r, dict) and isinstance(r.get("name"), str)
+            and REMINDER_NAME.fullmatch(r["name"]) and r.get("date") is not None and r["name"] not in CLOUDFLARE_NAMES]
+
+
 def render_tracked_section(result, csrf):
     """Tracked keys: a name, a use and a date only. Haven holds no value."""
     reminder = (f'<form method="post" action="/key-reminder" class="panel" autocomplete="off">{hidden("csrf", csrf)}'
@@ -2537,14 +2737,10 @@ def render_tracked_section(result, csrf):
                 '<p class="hint">Only a name, a use and a date. Never paste the key here: text shaped like a key is refused. '
                 'A name of <code>openrouter-management</code> sets that key\'s renew-by date.</p>'
                 '<button type="submit">Save reminder</button></form>')
-    tracked = "".join(
-        f'<li><strong>{e(r["name"])}</strong> '
-        + (f'<form method="post" action="/key-reminder-done">{hidden("csrf", csrf)}{hidden("name", r["name"])}'
-           '<button type="submit">Checked</button></form> ' if r.get("repeat") is True else "")
-        + f'<form method="post" action="/key-reminder-remove">{hidden("csrf", csrf)}'
-        f'{hidden("name", r["name"])}<button type="submit">Remove</button></form></li>'
-        for r in (result.get("keys_to_renew") or []) if isinstance(r, dict) and isinstance(r.get("name"), str)
-        and REMINDER_NAME.fullmatch(r["name"]) and r.get("date") is not None and r["name"] not in CLOUDFLARE_NAMES)
+    # A reminder that fills a key's row above has its buttons there.
+    filled = {n for row in key_list(result) or [] for n in (row["name"], row["reminder"])}
+    tracked = "".join(f'<li id="k-{e(r["name"])}"><strong>{e(r["name"])}</strong> {reminder_buttons(r, csrf)}</li>'
+                      for r in dated_reminders(result) if r["name"] not in filled)
     return reminder + (f'<h3>Tracked keys</h3><ul class="actions">{tracked}</ul>' if tracked else "")
 
 
@@ -2593,9 +2789,14 @@ SECTIONS = (
 def render_sections(result, csrf):
     """One block per section that has keys (or is always shown), described by SECTIONS."""
     out = []
+    rows, due, reminders = key_list(result) or [], due_keys(result), dated_reminders(result)
     for section in SECTIONS + (OTHER_SECTION,):
         render = section.get("render") or render_other_section
         inner = render(result, csrf)
+        held = "".join(key_item(row, due, reminders, csrf) for row in rows
+                       if (row["handling"] == "reminder" and section["id"] == "tracked")
+                       or (row["handling"] != "reminder" and section_for(row["name"]) is section))
+        inner = (f'<ul class="rows">{held}</ul>' if held else "") + inner
         if not inner and not section.get("always"):
             continue
         sid = f's-sec-{section["id"]}'
@@ -2613,7 +2814,8 @@ def render_secrets(domain, result, csrf, error=None, notice=None, nav=(), check=
     if not isinstance(result, dict):
         return page(domain, "Haven admin: secrets", banner + '<p class="banner" role="alert">The admin agent did not answer.</p>',
                     heading="Secrets", active="secrets", personas=nav)
-    body = banner + render_key_check(check) + render_sections(result, csrf) + render_keys_to_renew(result)
+    body = (banner + render_key_health(result, csrf) + render_key_check(check) + render_sections(result, csrf)
+            + render_keys_to_renew(result))
     return page(domain, "Haven admin: secrets", body, heading="Secrets", active="secrets", personas=nav)
 
 

@@ -104,6 +104,18 @@ OVERDUE_GRACE = 2 * 86400  # a due key waits for its quiet hour (#572)
 GITHUB_NEW_TOKEN = "https://github.com/settings/personal-access-tokens/new"
 RENEW_LINKS = {MANAGEMENT_SECRET: "https://openrouter.ai/settings/management-keys",
                RUNPOD_SECRET: "https://console.runpod.io/user/settings"}
+# The key list and health results of the tool (#650, #651). Only these names, words and links pass on.
+KEY_NAMES = frozenset({MANAGEMENT_SECRET, RUNPOD_SECRET, "cloudflare-management", "cloudflare-dns", "cloudflare-r2",
+                       "tailscale-auth-key", "pr-update-token"})
+PERSONA_KEY_PREFIXES = tuple(KEY_APPS.values()) + ("github-persona-",)
+KEY_TEXT = re.compile(r"[A-Za-z0-9 _'().,:/-]{1,80}")
+KEY_LINKS = frozenset(RENEW_LINKS.values()) | {
+    GITHUB_NEW_TOKEN, "https://openrouter.ai/settings/keys", "https://dash.cloudflare.com/?to=/:account/api-tokens",
+    "https://dash.cloudflare.com/?to=/:account/r2/api-tokens", "https://login.tailscale.com/admin/settings/keys"}
+KEY_HEALTH = ("works", "rejected", "provider unreachable", "cannot be checked", "not set up", None)
+KEY_HANDLING = ("rotated", "pasted", "reminder")
+REJECTED_REASON = "rejected by the provider"
+KEY_TEST_TIMEOUT = 600  # each provider call gives up after 10 s, and a silent provider is asked only once
 INT_FIELDS = {"interval_days": (7, 365), "hour": (0, 23), "limit": (1, 500)}
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 # Archive directory names, as persona-archive.sh creates them (#445): <persona>-<UTC time>.
@@ -201,6 +213,8 @@ class Config:
         self.crypto_check = list(more.pop("crypto_check", None) or ["python3", "-I", "-c", "import cryptography"])
         self.install = list(more.pop("install", None) or ["/usr/bin/install"])
         # One doctor run at a time, on its own lock so it never blocks persona changes.
+        keys_lock = more.pop("keys_lock_path", None)
+        self.keys_lock_path = Path(keys_lock) if keys_lock else self.lock_path.with_name("haven-admin-keys.lock")
         doctor_lock = more.pop("doctor_lock_path", None)
         self.doctor_lock_path = Path(doctor_lock) if doctor_lock else self.lock_path.with_name("haven-admin-doctor.lock")
         # One manual backup start at a time, on its own lock (#429).
@@ -585,6 +599,8 @@ OPERATIONS = {
     "secrets_list": ("read", frozenset(), frozenset()),
     # Compares the keys in the persona env files. Answers with fixed codes and names, never a value.
     "secrets_check": ("read", frozenset(), frozenset()),
+    # #651: asks every provider whether its key works, as a job. No field: nothing names a key or an address.
+    "secrets_test": ("keytest", frozenset(), frozenset()),
     "secret_set": ("secrets", frozenset({"secret", "value"}), frozenset({"secret", "value"})),
     "github_token_set": ("secrets", frozenset({"persona", "preset", "repos", "value", "take_over"}),
                          frozenset({"persona", "preset", "repos", "value"})),
@@ -1536,6 +1552,50 @@ def renew_state(date, now):
     return ("renew_soon" if days <= 30 else "ok"), days
 
 
+def key_row(item, now):
+    """One row of the tool's key list rebuilt from fixed fields, or None if any field is not as expected."""
+    if not isinstance(item, dict):
+        return None
+    name, persona, health = item.get("name"), item.get("persona"), item.get("health")
+    checked, date, reminder = item.get("checked"), item.get("date"), item.get("reminder")
+    if persona is None:
+        known = isinstance(name, str) and name in KEY_NAMES
+    else:
+        known = (isinstance(persona, str) and bool(PERSONA_NAME.fullmatch(persona))
+                 and name in [prefix + persona for prefix in PERSONA_KEY_PREFIXES])
+    words = [item.get(k) for k in ("credential", "provider", "used")]
+    if not (known and health in KEY_HEALTH and item.get("handling") in KEY_HANDLING
+            and isinstance(item.get("link"), str) and item["link"] in KEY_LINKS
+            and all(isinstance(w, str) and KEY_TEXT.fullmatch(w) and not KEY_SHAPED.search(w) for w in words)
+            and all(isinstance(item.get(k), bool) for k in ("required", "unreachable", "disabled"))
+            and (checked is None or (whole(checked, 1) is not None and checked < 4102444800))
+            and (checked is not None or health not in ("works", "rejected"))
+            and (reminder is None or (isinstance(reminder, str) and bool(REMINDER_NAME.fullmatch(reminder))))
+            and (item["handling"] != "reminder" or health in ("cannot be checked", "not set up"))):
+        return None
+    if date is not None:
+        if not (isinstance(date, str) and REMINDER_DATE.fullmatch(date)):
+            return None
+        try:
+            datetime.date.fromisoformat(date)
+        except ValueError:
+            return None
+    row = {k: item.get(k) for k in ("name", "credential", "provider", "used", "handling", "link", "persona",
+                                    "required", "health", "checked", "unreachable", "date", "reminder", "disabled")}
+    row["stale"] = health in ("works", "rejected") and now - checked > STALE_SECONDS
+    return row
+
+
+def key_list(items, now):
+    """Every row, or None: a list with one odd row is unavailable, never shorter than it is."""
+    if not isinstance(items, list) or not 0 < len(items) <= 300:
+        return None
+    rows = [key_row(item, now) for item in items]
+    if None in rows or len({row["name"] for row in rows}) != len(rows):
+        return None
+    return rows
+
+
 def read_secrets(cfg, now=None):
     """The tool's JSON listing, rebuilt field by field, with the Keys to renew section. Never a value."""
     now = time.time() if now is None else now
@@ -1654,11 +1714,24 @@ def read_secrets(cfg, now=None):
         if item["name"] in dates:
             state, days = renew_state(item["date"], now)
             renew.append(dict(item, state=state, days=days, reason=None, link=RENEW_LINKS.get(item["name"])))
-    # Soonest first: a failed rotation or an expired key leads, then by days left, and no date last.
-    renew.sort(key=lambda r: (r["days"] if r["days"] is not None else
+    # A rejected key is one row, in place of anything else said about it, and leads the list.
+    keys = key_list(data.get("keys"), now)
+    for row in keys or []:
+        if row["health"] != "rejected":
+            continue
+        renew = [r for r in renew if r["name"] not in (row["name"], row["reminder"])]
+        use = f'{row["persona"]}: {row["credential"]}' if row["persona"] else row["credential"]
+        renew.append({"name": row["name"], "use": use, "date": None, "state": "renew_now", "days": None,
+                      "stale": False, "reason": REJECTED_REASON, "link": row["link"]})
+        for item in secrets_out:
+            if item["name"] == row["name"] and item["kind"] == "cloudflare":
+                item["problem"] = REJECTED_REASON
+    # Soonest first: a rejected key, then a failed rotation or an expired key, then by days left, and no date last.
+    renew.sort(key=lambda r: (-10 ** 7 if r["reason"] == REJECTED_REASON else
+                              r["days"] if r["days"] is not None else
                               (10 ** 6 if r["state"] == "no_date" else 10 ** 6 + 1 if r["state"] == "ok" else -10 ** 6), r["name"]))
     return {"management": any(r["kind"] == "management" for r in secrets_out), "secrets": secrets_out,
-            "keys_to_renew": renew, "unmanaged": [], "unmanaged_canvas": []}
+            "keys_to_renew": renew, "keys": keys, "unmanaged": [], "unmanaged_canvas": []}
 
 
 def read_check(cfg):
@@ -1745,6 +1818,9 @@ class Agent:
                 elif kind == "backup":
                     # start_backup audits the accepted request before the unit is started.
                     return self.start_backup(record)
+                elif kind == "keytest":
+                    # start_key_test audits the accepted request before the job starts.
+                    return self.start_key_test(op, args, record)
                 elif kind == "doctor":
                     # start_doctor audits the accepted request before the job starts.
                     return self.start_doctor(op, args, record)
@@ -2019,6 +2095,44 @@ class Agent:
             raise
         threading.Thread(target=self.run_doctor, args=(job, lock, dict(record)), daemon=True).start()
         return {"ok": True, "result": {"job": job["id"]}}
+
+    def start_key_test(self, op, args, record):
+        """Run the tool's test-keys as a job, one at a time.
+
+        It takes its own lock, not the persona-change lock: the test writes only health results, drops
+        the answer for a key that was replaced during the call, and may run beside a rotation.
+        """
+        lock = try_lock(self.cfg.keys_lock_path)
+        if lock is None:
+            raise Refused("busy", "A key test is already running. Try again when it finishes.")
+        try:
+            job = self.jobs.create(op, args, ["test_keys"])
+            record["result"] = f"accepted job={job['id']}"
+            self.audit(record)
+        except BaseException:
+            os.close(lock)
+            raise
+        threading.Thread(target=self.run_key_test, args=(job, lock, dict(record)), daemon=True).start()
+        return {"ok": True, "result": {"job": job["id"]}}
+
+    def run_key_test(self, job, lock, record):
+        rc = 1
+        try:
+            self.jobs.set(job["steps"][0], state="running")
+            # The output is dropped: the results are read again by secrets_list, from fixed fields.
+            rc, _ = run(self.cfg, tool_argv(self.cfg, "test-keys"), timeout=KEY_TEST_TIMEOUT)
+        finally:
+            os.close(lock)
+            state = "succeeded" if rc == 0 else "failed"
+            self.jobs.set(job["steps"][0], state=state)
+            self.jobs.set(job, state=state, finished=time.strftime(UTCNOW, time.gmtime()), message=
+                          "The test finished. The Secrets page has each result." if rc == 0 else
+                          "The test did not finish. Results on the Secrets page may be old or missing.")
+        record.update(time=time.strftime(UTCNOW, time.gmtime()), result=f"{state} job={job['id']} exit={rc}")
+        try:
+            self.audit(record)
+        except Exception:
+            print("haven-admin-agent: could not write a job result to the audit log", file=sys.stderr, flush=True)
 
     def run_doctor(self, job, lock, record):
         # Fixed argv. --no-cloud skips the R2 checks, so the agent never needs
