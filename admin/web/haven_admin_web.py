@@ -2279,9 +2279,7 @@ def render_code(domain, persona, row, code, seconds, nav=()):
         f'<div data-once="{e(again)}"><h2 class="wrap">Code for {e(row["account"])}</h2>'
         f'<p><code class="secret code" id="matrix-code" data-secret>{e(code)}</code></p>'
         '<p><button type="button" data-copy="matrix-code" hidden>Copy</button></p>'
-        f'<p>Send it as a message in the persona\'s chat within {e(max(1, seconds // 60))} minutes. It works once. '
-        "Or scan it with the phone's camera, copy the text and paste it into the chat.</p>"
-        f'{qr_code.svg(code, "QR code of the one-time code shown above")}'
+        f'<p>Send it as a message in the persona\'s chat within {e(max(1, seconds // 60))} minutes. It works once.</p>'
         '<p class="hint">Shown once. This page removes it when it expires.</p>'
         f'<p><a href="/matrix">Back to Matrix</a> <a href="{e(again)}">Make another code</a></p></div>'),
         refresh=f"{seconds};url=/matrix", heading="Matrix", active="matrix", personas=nav)

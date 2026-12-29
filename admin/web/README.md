@@ -288,17 +288,15 @@ style attribute is used.
   `--no-cloud`, so it skips the R2 checks.
 - **Matrix (#632, ADR-0015).** `GET /matrix` lists every Hermes profile of every persona with its account, state, chat and
   whether it is paired, then **Add a phone**: a QR code and link for Element X with the server name and the owner's user ID,
-  and no password. A persona page with Hermes has **Connect to Matrix**. Connect, disconnect and remove each need a ticked box,
+  and no password (`qr_code.py` draws it with the standard library only). A persona page with Hermes has **Connect to Matrix**. Connect, disconnect and remove each need a ticked box,
   because the persona's Hermes restarts; remove also needs the account name typed. Each is a job; a removal the server has not
-  confirmed shows as **unfinished**. **Show code** is a `POST` that answers with the one-time code, a Copy button and a QR
-  code of the code's text. A new code ends the
+  confirmed shows as **unfinished**. **Show code** is a `POST` that answers with the one-time code and a Copy button. A new code ends the
   pairing, so a paired profile offers only **Pair again**, with a ticked box. It is never in a URL, a job or a log; reload and Back do not show it again. The console keeps at
   most 256 used form tokens in memory so that a resent form makes no new code (which would unpair the device).
   An account of a persona whose Hermes is off is still listed, with only Disconnect and Remove.
 - **Matrix on other pages (#632).** The delete, archive and rehydrate confirmations say what happens to Matrix accounts, without
   any read. Their jobs show what the scripts report, and a part the server has not confirmed reads **NOT finished**. Status shows
   **Matrix still open** (`matrix_cleanups`) only when something is, or the record cannot be read.
-  `qr_code.py` draws the codes (byte mode, level M, at most 666 bytes) with the standard library only.
 
 ## Tests
 

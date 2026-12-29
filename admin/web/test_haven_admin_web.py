@@ -4084,8 +4084,8 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('data-copy="matrix-code" hidden', body)
         self.assertIn('<meta http-equiv="refresh" content="600;url=/matrix">', body)
         self.assertIn('data-once="/matrix/code?persona=assistant&amp;profile=default"', body)
-        self.assertIn(web.qr_code.svg(self.MCODE, "QR code of the one-time code shown above"), body)
-        self.assertEqual(body.count(self.MCODE), 1)      # not in a link, an attribute or the QR's label
+        self.assertNotIn('class="qr"', body)             # no QR code: Element X has no link that fills in a message
+        self.assertEqual(body.count(self.MCODE), 1)      # not in a link or an attribute
         self.assertNotIn(self.MCODE, log.getvalue())
         self.assertNotIn(self.MCODE, json.dumps(self.agent.requests))
         self.assertIn("Content-Security-Policy", headers)

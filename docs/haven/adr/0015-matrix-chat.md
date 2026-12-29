@@ -18,8 +18,8 @@ owner's merge): accounts belong to Hermes profiles, not personas; see [Accounts 
 **Amended 2026-12-28** (owner decisions for [#631](https://github.com/jimbobsyouruncle/haven/issues/631) after its first test; in
 effect with the owner's merge): the path to the server, limits on persona accounts and restarts; see
 [How profiles connect](#how-profiles-connect).
-**Amended 2026-12-29** (owner request approved that day: connect from the console, with QR codes; in effect with the owner's
-merge): see [QR codes](#qr-codes).
+**Amended 2026-12-29** (owner request approved that day: connect from the console, with a QR code to add a phone; in effect with the owner's
+merge): see [QR code](#qr-code).
 **Amends:** [ADR-0008](0008-persona-runtime-isolation.md): no Matrix Authentication Service at first, and one narrow
 network path from a connected persona to the Matrix server.
 **Related:** [ADR-0009](0009-web-admin-console.md#matrix), [ADR-0011](0011-persona-encryption-at-rest.md),
@@ -202,17 +202,18 @@ without an account never used another's. A persona with only `default` did take 
 guard must read each profile's own files instead. With that change it refused. **Not tested:** the Pi, Element X, memory use with several
 accounts, and the network path.
 
-### QR codes
+### QR code
 
-*Added 2026-12-29 (owner request, approved that day).*
+*Added 2026-12-29 (owner request, approved that day). The owner had the QR code of the one-time code removed the same day.*
 
-The console draws two QR codes itself; nothing is sent to another service to make them.
+The console draws one QR code itself; nothing is sent to another service to make it.
 
 - **Add a phone** holds `https://mobile.element.io/element/?account_provider=<server name>&login_hint=mxid:<owner's user ID>`
   ([Element's link format](https://docs.element.io/latest/element-server-suite-pro/administration/mobile-client-provisioning/)),
   and no password, token or code. Element X fills in the server. With password sign-in only its iOS app fills in the user name.
   **Privacy:** on a phone without the app, the link opens Element's website, which then sees the server name and the user name.
-- **The one-time code** holds the code's text and nothing else. The owner still sends it by hand in the persona's chat: that
+- **The one-time code** has no QR code: Element X accepts no link that fills in a message (its iOS and Android source, read
+  2026-12-29), so scanning only gave text to copy. The page shows the code with a Copy button. The owner sends it by hand in the persona's chat: that
   message, from a verified device, proves to the persona that the chat server is not posing as the owner. Haven must not send it
   for them.
 
