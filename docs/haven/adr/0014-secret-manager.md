@@ -487,3 +487,14 @@ rotated is *not set up* in Haven and is not checked.
 `keys`. Doctor fails on a rejected key and warns about a key with no check for 3 days, one that cannot
 be checked, an expected key that is not set up and a reminder with no date. Each result is a record
 in the encrypted store, tied to the key by a keyed hash, so a replaced key starts unchecked.
+
+**Keys nothing uses (#650).** No service receives the stack-wide `OPENROUTER_API_KEY`, the retired
+Canvas state key `CANVAS_STATE_KEY` only matters while `canvas_data` exists, and the retired
+OpenHands state folder (`OPENHANDS_STATE_DIR`) holds a key typed into the old app. The installer no
+longer asks for, writes or creates any of them, and the profile import
+([ADR-0003](0003-ciso-persona.md)) no longer copies the stack key. Haven deletes nothing: doctor
+warns about each leftover until the owner removes it. Deleting the folder is the owner's decision of
+2026-12-29, the approval that [ADR-0012](0012-retire-legacy-openhands.md) asked for. The
+folder can also hold old conversations in `v1_conversations/`, which no backup ever captured, so doctor
+says to copy out anything wanted first. The decision does not cover the conversations under
+`${OPENHANDS_WORKSPACE}/conversations/`.

@@ -76,8 +76,9 @@ PROVIDER_ENV = {
     'minimax': ('MINIMAX_API_KEY',),
 }
 NO_KEY_PROVIDERS = {'ollama', 'lmstudio', 'vllm', 'llamacpp', 'local', 'custom'}
-# The shared container gets exactly these from the stack environment (compose).
-STACK_ENV_NAMES = ('OPENROUTER_API_KEY',)
+# Stack-environment names a profile may take over. Empty: no service receives a
+# shared provider key any more, and a leftover one is never copied (#650).
+STACK_ENV_NAMES = ()
 DEFAULT_PROVIDER = 'openrouter'
 NO_DELIVERY = {'', 'local', 'none', 'file', 'null'}
 # Platforms Hermes accepts as a job's origin but never delivers to, and that need no credential.
