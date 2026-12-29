@@ -276,8 +276,8 @@ printf 'Backup staging fscrypt fixtures passed.\n'
 # --- Validation scratch (#667) ----------------------------------------------------------
 app="$scratch/app"
 mkdir -p "$app/scripts" "$scratch/bin" "$scratch/creds" "$scratch/log" "$scratch/snapshot/databases" "$scratch/snapshot/env"
-cp -r "$scripts/lib" "$scripts/persona-keys.py" "$app/scripts/"
-cp -r "$scripts/../backup" "$app/"
+cp -R "$scripts/lib" "$scripts/persona-keys.py" "$app/scripts/"
+cp -R "$scripts/../backup" "$app/"
 : > "$app/.env"
 scratch_text="haven-validation-content-$RANDOM$RANDOM"
 sqlite3 "$scratch/snapshot/databases/webui.db" "create table t(v); insert into t values('$scratch_text');"
@@ -461,7 +461,8 @@ if grep -aqF "$scratch_text" "$scratch/fs.img"; then
   echo 'Validation plaintext is readable on disk without its key.' >&2; exit 1
 fi
 [[ -d "$work/validation/.validation" && ! -e "$work/validation/.validation/cache" ]]
-HAVEN_PERSONA_ENCRYPTION_TEST=1 HAVEN_BACKUP_ACCOUNT=nobody HAVEN_APP_DIR="$app" HAVEN_ENV_FILE="$app/.env" \
+# The real id again, not the stub test-persona-encryption.sh puts on PATH.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin HAVEN_PERSONA_ENCRYPTION_TEST=1 HAVEN_BACKUP_ACCOUNT=nobody HAVEN_APP_DIR="$app" HAVEN_ENV_FILE="$app/.env" \
   HAVEN_VALIDATION_DIR="$work/validation/.validation" HAVEN_BACKUP_CONTROL_DIR="$control" \
   bash "$app/backup/backup-staging.sh" destroy-scratch manual
 [[ ! -e "$work/validation/.validation" ]]

@@ -786,7 +786,9 @@ printf '#!/usr/bin/env bash\nexit 3\n' > "$RB/app/backup/backup.sh"; chmod +x "$
 rc=0
 (
   set -e
+  # shellcheck disable=SC2034 # Read by run_backup, which eval defines.
   BACKUP_MODE=system BACKUP_ROOT_CACHE_DIR="$RB/cache" BACKUP_CRED_DIR="$RB" APP_DIR="$RB/app"
+  # shellcheck disable=SC2329 # Called by run_backup.
   warn() { :; }
   eval "$(sed -n '/^  run_backup() {$/,/^  }$/p' "$REPO/install.sh")"
   run_backup --init
