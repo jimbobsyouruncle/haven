@@ -213,7 +213,8 @@ tool = os.path.basename(__file__)[:-3]
 fd = os.environ.get("HAVEN_APPLY_LOCK_FD", "none")
 with open(os.path.join(here, "matrix.log"), "a") as log:
     log.write(json.dumps({"tool": tool, "argv": sys.argv[1:], "env": sorted(os.environ),
-                          "lock": os.readlink("/proc/self/fd/" + fd) if fd != "none" else None}) + "\\n")
+                          "lock": os.readlink("/proc/self/fd/" + fd) if fd != "none" else None,
+                          "stdin": sys.stdin.read() if "--password-stdin" in sys.argv else None}) + "\\n")
 if os.path.exists(os.path.join(here, "matrix-slow")):
     time.sleep(3)
 print("Restarting this persona's Hermes. token=BUILD-OUTPUT-CANARY", file=sys.stderr)
@@ -3777,6 +3778,186 @@ class AgentTests(unittest.TestCase):
         with mock.patch.object(self.server.agent, "audit", side_effect=OSError):
             self.assertFalse(self.call(op="matrix_profile_code", persona="alpha", profile="default")["ok"])
         self.assertEqual(len(self.matrix_calls()), before)
+
+    # Matrix Server and Accounts (#646) ------------------------------------
+
+    MTYPED, MADE = "typed Passw0rd canary!", "Gen3rated_canary-Passw0r"
+
+    def matrix_accounts_setup(self, **status):
+        self.matrix_setup()
+        rows = [{"name": name, "user_id": f"@{name}:x.test", "display_name": name, "state": state, "kind": kind,
+                 "persona": None, "profile": None} for name, kind, state in
+                (("sam", "owner", "active"), ("kim", "person", "active"), ("bot", "persona", "active"),
+                 ("old", "person", "removed"))]
+        self.matrix_answer("matrix-admin-accounts", accounts=rows, truncated=False)
+        self.matrix_answer("matrix-admin-status", **dict(
+            {"enabled": True, "server_name": "x.test", "directory": "encrypted", "container": "healthy",
+             "version": "1.167.1", "storage": {"database_bytes": 1, "media_bytes": 2, "free_bytes": 3},
+             "settings": {"max_upload": "50M", "media_expires_after": None, "federation": False, "registration": False,
+                          "guests": False, "url_previews": False, "people_search": True}}, **status))
+        (self.scripts / "matrix-server.sh").write_text('echo "server $*" >> "$(dirname "$0")/calls.log"\n')
+
+    def matrix_changes(self):
+        reads = ("status", "accounts", "account-devices")
+        return [c["argv"] for c in self.matrix_calls() if c["argv"][0] not in reads]
+
+    def test_matrix_server_reads_are_rebuilt_from_fixed_fields(self):
+        self.matrix_accounts_setup(container="weird", directory="?", version="<b>", extra="canary",
+                                   storage={"database_bytes": "1"})
+        found = self.call(op="matrix_status")["result"]
+        self.assertEqual((found["container"], found["directory"], found["version"], found["storage"]),
+                         ("unknown", "unreadable", None, None))
+        self.assertNotIn("canary", json.dumps(found))
+        self.matrix_answer("matrix-admin-accounts", accounts=[
+            {"name": "a\u202eb", "display_name": "x\x00\u2066y" + "z" * 200, "kind": "root", "state": "?",
+             "password": "canary", "persona": "../x"}, "junk", {"name": 1}] + [{"name": "n"}] * 300)
+        found = self.call(op="matrix_accounts")["result"]
+        self.assertEqual(found["accounts"][0], {
+            "name": "ab", "user_id": "", "display_name": ("xy" + "z" * 200)[:100], "kind": "persona",
+            "state": "removed", "persona": None, "profile": None})
+        self.assertTrue(found["truncated"] and len(found["accounts"]) <= 200)
+        self.matrix_answer("matrix-admin-account-devices", name="kim", devices=[
+            {"device": "A B", "name": "p\u202ehone", "last_seen": True, "ip": "canary"}, {"device": "\u00e9"}])
+        self.assertEqual(self.call(op="matrix_devices", account="kim")["result"]["devices"],
+                         [{"device": "A B", "name": "phone", "last_seen": None},
+                          {"device": None, "name": "", "last_seen": None}])
+        for code, state in (("matrix_off", "matrix_off"), ("not_set_up", "not_set_up"), ("busy", "busy"),
+                            ("<canary>", "unavailable")):
+            self.matrix_answer("matrix-admin-accounts", ok=False, error=code)
+            self.assertEqual(self.call(op="matrix_accounts")["result"], {"state": state})
+        self.assertEqual(self.matrix_changes(), [])
+
+    def test_matrix_account_changes_send_exact_argv(self):
+        self.matrix_accounts_setup()
+        cases = [({"op": "matrix_account_update", "account": "kim", "display_name": "--all x"},
+                  ["account-rename", "kim", "--", "--all x"]),
+                 ({"op": "matrix_account_update", "account": "sam", "display_name": "Sam"},
+                  ["account-rename", "sam", "--", "Sam"]),
+                 ({"op": "matrix_account_update", "account": "kim", "enabled": False}, ["account-disable", "kim"]),
+                 ({"op": "matrix_account_update", "account": "kim", "enabled": True}, ["account-enable", "kim"]),
+                 ({"op": "matrix_account_update", "account": "kim", "owner": True}, ["owner", "kim"]),
+                 ({"op": "matrix_device_remove", "account": "kim", "device": "-a b"},
+                  ["device-remove", "kim", "--", "-a b"]),
+                 ({"op": "matrix_device_remove", "account": "sam", "all": True}, ["device-remove", "sam", "--all"]),
+                 ({"op": "matrix_account_remove", "account": "kim", "confirm": "kim"},
+                  ["account-remove", "kim", "--confirm", "kim"])]
+        for request, argv in cases:
+            job = self.matrix_job(**request)
+            self.assertEqual((job["state"], job["matrix"]["account"]), ("succeeded", request["account"]), job)
+            self.assertEqual((self.matrix_changes()[-1], self.matrix_calls()[-1]["lock"]), (argv, None), request)
+        self.assertNotIn("--all x", self.cfg.audit_log.read_text())
+
+    def test_matrix_account_changes_are_refused_before_the_tool(self):
+        self.matrix_accounts_setup()
+        bad = []
+        for account in ("bot", "old", "nobody", "haven-admin", "A", "-a", "kim\n", 1):
+            bad += [{"op": "matrix_account_update", "account": account, "enabled": False},
+                    {"op": "matrix_password_reset", "account": account},
+                    {"op": "matrix_device_remove", "account": account, "all": True},
+                    {"op": "matrix_account_remove", "account": account, "confirm": account}]
+        bad += [{"op": "matrix_account_update", "account": "sam", "enabled": False},
+                {"op": "matrix_account_remove", "account": "sam", "confirm": "sam"},
+                {"op": "matrix_account_remove", "account": "kim", "confirm": "sam"},
+                {"op": "matrix_account_remove", "account": "kim"},
+                {"op": "matrix_account_update", "account": "kim"},
+                {"op": "matrix_account_update", "account": "kim", "enabled": True, "owner": True},
+                {"op": "matrix_account_update", "account": "kim", "owner": False},
+                {"op": "matrix_account_update", "account": "kim", "enabled": "no"},
+                {"op": "matrix_account_update", "account": "kim", "display_name": "a\u202eb"},
+                {"op": "matrix_account_update", "account": "kim", "display_name": ""},
+                {"op": "matrix_device_remove", "account": "kim"},
+                {"op": "matrix_device_remove", "account": "kim", "all": False},
+                {"op": "matrix_device_remove", "account": "kim", "device": "a", "all": True},
+                {"op": "matrix_device_remove", "account": "kim", "device": "a\nb"},
+                {"op": "matrix_account_create", "account": "new"},
+                {"op": "matrix_account_create", "account": "new", "display_name": "N", "password": "short canary"},
+                {"op": "matrix_password_reset", "account": "kim", "password": "x" * 129},
+                {"op": "matrix_password_reset", "account": "kim", "extra": 1},
+                {"op": "matrix_restart", "account": "kim"}]
+        for request in bad:
+            response = self.call(**request)
+            self.assertFalse(response["ok"], request)
+            self.assertNotIn("short canary", json.dumps(response))
+        self.assertEqual(self.matrix_changes(), [])
+        # Without a readable list nothing is changed.
+        self.matrix_answer("matrix-admin-accounts", ok=False, error="not_answering")
+        for request in ({"op": "matrix_account_update", "account": "kim", "enabled": False},
+                        {"op": "matrix_password_reset", "account": "kim"}):
+            self.assertIn("did not answer", self.call(**request)["message"])
+        self.assertEqual(self.matrix_changes(), [])
+
+    def test_matrix_password_is_in_that_response_and_nowhere_else(self):
+        self.matrix_accounts_setup()
+        self.matrix_answer("matrix-admin-account-add", name="new", password=self.MADE)
+        self.matrix_answer("matrix-admin-password-reset", name="kim")
+        response = self.call(op="matrix_account_create", account="new", display_name="-N n", client="192.0.2.9")
+        self.assertEqual(response["result"], {"account": "new", "password": self.MADE})
+        self.assertEqual((self.matrix_changes()[-1], self.matrix_calls()[-1]["stdin"]),
+                         (["account-add", "new", "--display-name=-N n"], None))
+        response = self.call(op="matrix_password_reset", account="kim", password=self.MTYPED)
+        self.assertEqual(response["result"], {"account": "kim"})
+        call = self.matrix_calls()[-1]
+        self.assertEqual((call["argv"], call["stdin"], call["lock"]),
+                         (["password-reset", "kim", "--password-stdin"], self.MTYPED + "\n", None))
+        self.assertNotIn(self.MTYPED, json.dumps([call["argv"], call["env"]]))
+        log = self.cfg.audit_log.read_text()
+        for secret in (self.MADE, self.MTYPED, "-N n"):
+            self.assertNotIn(secret, log)
+        self.assertIn('"account":"kim"', log)
+        self.assertEqual(self.server.agent.jobs._jobs, {})
+        # No audit record, no change.
+        before = len(self.matrix_calls())
+        with mock.patch.object(self.server.agent, "audit", side_effect=OSError):
+            self.assertFalse(self.call(op="matrix_password_reset", account="kim")["ok"])
+        self.assertEqual(len(self.matrix_calls()), before)
+
+    def test_matrix_account_failures_never_read_as_done(self):
+        self.matrix_accounts_setup()
+        may = agent.MATRIX_MAY_HAVE
+        for code, unsure in (("name_taken", False), ("name_removed", False), ("server_error", True),
+                             ("interrupted", True), ("<canary>", True)):
+            self.matrix_answer("matrix-admin-account-add", ok=False, error=code, password=self.MADE)
+            self.matrix_answer("matrix-admin-account-rename", ok=False, error=code)
+            response = self.call(op="matrix_account_create", account="new", display_name="N")
+            job = self.matrix_job(op="matrix_account_update", account="kim", display_name="K")
+            self.assertFalse(response["ok"], code)
+            self.assertEqual(job["state"], "unfinished" if unsure else "failed", code)
+            for said in (response["message"], job["message"]):
+                self.assertEqual(may in said, unsure, code)
+                self.assertNotIn("canary", said)
+            self.assertNotIn(self.MADE, json.dumps([response, job]))
+        # An answer that says ok without a password, and a command that never ends.
+        self.matrix_answer("matrix-admin-account-add", name="new")
+        self.assertFalse(self.call(op="matrix_account_create", account="new", display_name="N")["ok"])
+        (self.scripts / "matrix-slow").touch()
+        with mock.patch.object(agent, "MATRIX_CHANGE_TIMEOUT", 1):
+            self.assertIn(may, self.call(op="matrix_password_reset", account="kim")["message"])
+            job = self.matrix_job(op="matrix_account_update", account="kim", enabled=False)
+        self.assertEqual(job["state"], "unfinished")
+        self.assertIn(may, job["message"])
+
+    def test_matrix_restart(self):
+        self.matrix_accounts_setup()
+        job = self.matrix_job(op="matrix_restart")
+        self.assertEqual((job["state"], self.calls()), ("succeeded", ["server start"]), job)
+        self.matrix_answer("matrix-admin-status", enabled=True, directory="encrypted", container="starting")
+        with mock.patch.object(agent, "MATRIX_HEALTH_WAIT", 0):
+            self.assertEqual(self.call(op="matrix_restart")["error"], "conflict")
+        for found in ({"enabled": False}, {"directory": "locked"}, {"container": "none"}, {"ok": False, "error": "failed"}):
+            self.matrix_answer("matrix-admin-status", **dict(
+                {"enabled": True, "directory": "encrypted", "container": "healthy"}, **found))
+            self.assertFalse(self.call(op="matrix_restart")["ok"], found)
+        # A server that still says healthy but does not answer is not restarted.
+        self.matrix_answer("matrix-admin-status", enabled=True, directory="encrypted", container="healthy")
+        self.matrix_answer("matrix-admin-accounts", ok=False, error="not_answering")
+        self.assertEqual(self.call(op="matrix_restart")["error"], "conflict")
+        self.assertEqual(self.calls(), ["server start"])
+        # Restarted but not healthy again is not done.
+        healthy = {"state": "ok", "enabled": True, "directory": "encrypted", "container": "healthy"}
+        answers = [healthy] + [dict(healthy, container="starting")] * 2
+        with mock.patch.object(agent, "matrix_server_read", side_effect=[healthy, {"state": "ok"}] + answers[1:]), \
+                mock.patch.object(agent, "MATRIX_HEALTH_TRIES", 2), mock.patch.object(agent, "MATRIX_HEALTH_WAIT", 0):
+            self.assertEqual(self.matrix_job(op="matrix_restart")["state"], "unfinished")
 
 
 class MappedPeerTests(unittest.TestCase):

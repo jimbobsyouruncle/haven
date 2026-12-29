@@ -180,7 +180,9 @@ your messages.
    password. Save the app's recovery key in your password manager.
 5. Run `sudo ./doctor.sh`.
 
-**Other accounts** use the same tool: `accounts` lists them, and
+**After that, use the admin console.** Its **Matrix** page adds, renames and removes accounts, resets passwords, signs
+devices out, disables and enables accounts, shows the server's state and restarts it. Groups still need the command line.
+The same account changes from the command line: `accounts` lists them, and
 `account-add`, `account-rename`, `password-reset`, `account-disable`,
 `account-enable` and `account-remove NAME --confirm NAME` change them. Each
 prints one line of JSON. Without `--password-stdin` a password is generated and

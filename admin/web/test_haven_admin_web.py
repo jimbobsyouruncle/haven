@@ -17,6 +17,7 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import socket
 import socketserver
 import sys
@@ -44,7 +45,9 @@ WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disab
           "app_credential_set", "enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext",
           "delete_persona", "backup_run", "secret_set", "github_token_set", "secret_rotate", "secret_policy_set", "key_reminder_set",
           "key_reminder_done", "cloudflare_rotate", "rotate_all_keys", "secrets_test",
-          "matrix_profile_connect", "matrix_profile_disconnect", "matrix_profile_remove", "matrix_profile_code"}
+          "matrix_profile_connect", "matrix_profile_disconnect", "matrix_profile_remove", "matrix_profile_code",
+          "matrix_account_create", "matrix_password_reset", "matrix_account_update", "matrix_device_remove",
+          "matrix_account_remove", "matrix_restart"}
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
     "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
@@ -3901,19 +3904,216 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(re.findall(r'<form[^>]*action="([^"]+)"[^>]*>(?:(?!</form>).)*name="value"', page, re.S), ["/secret-set", "/secret-set", "/github-token"])
         self.assertEqual(page.count("<script"), 1)   # only the console's own script file
 
+    # Matrix Server and Accounts (#646) ------------------------------------
+
+    MPASS, MTYPED = "Gen3rated_canary-Passw0r", "typed Passw0rd canary!"
+    EVIL = "<script>alert(1)</script>\u202e\u0007x"
+
+    def matrix_server_agent(self, **more):
+        person = dict(self.OWNER, name="kim", user_id="@kim:example.test", display_name=self.EVIL, kind="person")
+        rows = [self.OWNER, person, dict(person, name="bot", kind="persona"), dict(person, name="old", state="removed"),
+                dict(person, name="<b>", display_name="x")]
+        status = {"state": "ok", "enabled": True, "server_name": "example.test", "directory": "encrypted",
+                  "container": "healthy", "version": "1.167.1",
+                  "storage": {"database_bytes": 2048, "media_bytes": 1, "free_bytes": 3},
+                  "settings": {"max_upload": "50M", "media_expires_after": None, "federation": False,
+                               "registration": False, "guests": False, "url_previews": False, "people_search": True}}
+        self.matrix_agent(accounts={"state": "ok", "accounts": rows, "truncated": False}, **more)
+        self.agent.replies["matrix_status"] = {"ok": True, "result": status}
+        self.agent.replies["matrix_devices"] = {"ok": True, "result": {"state": "ok", "truncated": False, "devices": [
+            {"device": 'A"B', "name": self.EVIL, "last_seen": 1798000000}, {"device": None, "name": "", "last_seen": None}]}}
+        for op in ("matrix_account_update", "matrix_device_remove", "matrix_account_remove", "matrix_restart"):
+            self.agent.replies.setdefault(op, {"ok": True, "result": {"job": JOB}})
+        self.agent.replies.setdefault("matrix_account_create",
+                                      {"ok": True, "result": {"account": "new", "password": self.MPASS}})
+        self.agent.replies.setdefault("matrix_password_reset",
+                                      {"ok": True, "result": {"account": "kim", "password": self.MPASS}})
+
+    def matrix_forms(self):
+        return {"/matrix-account-add": {"once": "a" * 22, "account": "new", "display_name": "New", "password": "",
+                                        "again": ""},
+                "/matrix-account-reset": {"once": "b" * 22, "account": "kim", "password": "", "again": ""},
+                "/matrix-account-update": {"account": "kim", "enabled": "no"},
+                "/matrix-device-remove": {"account": "kim", "device": "-a b"},
+                "/matrix-account-remove": {"account": "kim", "typed": "kim"},
+                "/matrix-restart": {"restart": "yes"}}
+
+    def test_matrix_accounts_and_server_are_shown_with_buttons_only_for_people(self):
+        self.matrix_server_agent()
+        status, headers, body = self.get("/matrix")
+        self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
+        order = [body.index(f'id="m-{part}"') for part in ("agents", "accounts", "server", "phone")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(re.findall(r'href="/matrix/account\?name=([^"]+)"', body), ["sam", "kim"])
+        for words in ("Under Agents", "database 2.0 KiB", "1.167.1", "Open sign-up", "Restart the server",
+                      "&lt;script&gt;alert(1)"):
+            self.assertIn(words, body)
+        for never in ("<script>alert", "\u202e", "\u0007", "<b>"):
+            self.assertNotIn(never, body)
+        self.assertEqual(self.writes(), [])
+
+    def test_matrix_account_page(self):
+        self.matrix_server_agent()
+        status, _, body = self.get("/matrix/account?name=kim")
+        self.assertEqual(status, 200)
+        self.assertLess(body.index("Every device is signed out"), body.index("Reset the password</button>"))
+        for words in ("recovery key", ">Disable</button>", "owner's account</button>", "account-remove?name=kim",
+                      "2026-12-23", "Unnamed device", "Sign out every device", 'value="A&quot;B"'):
+            self.assertIn(words, body)
+        self.assertNotIn("<script>alert", body)
+        self.assertNotIn("\u202e", body)
+        body = self.get("/matrix/account?name=sam")[2]
+        for never in (">Disable</button>", "account-remove?name", "Make this"):
+            self.assertNotIn(never, body)
+        self.assertIn("Reset the password", body)
+        self.assertNotIn('type="submit" class="danger"', self.get("/matrix/account-remove?name=sam")[2])
+        for name in ("bot", "old"):
+            for path in ("account", "account-remove"):
+                self.assertNotIn('method="post" action="/matrix', self.get(f"/matrix/{path}?name={name}")[2], name)
+        for query in ("name=nobody", "name=../x", "name=%3Cb%3E", ""):
+            self.assertEqual(self.get("/matrix/account?" + query)[0], 400, query)
+        body = self.get("/matrix/account-remove?name=kim")[2]
+        self.assertIn("The name can never be used again", body)
+        self.agent.replies["matrix_devices"] = {"ok": False, "message": "slow"}
+        self.assertIn("The devices could not be read", self.get("/matrix/account?name=kim")[2])
+
+    def test_matrix_reads_fail_apart_and_offer_no_changes(self):
+        forms = r'action="(/matrix-(?:account|restart|device)[a-z-]*)"'
+        self.matrix_server_agent()
+        for op in ("matrix_profiles", "matrix_status", "matrix_accounts"):
+            self.matrix_server_agent()
+            self.agent.replies[op] = {"ok": False, "message": "canary slow"}
+            status, _, body = self.get("/matrix")
+            self.assertEqual(status, 200)
+            self.assertIn("canary slow", body)
+            found = re.findall(forms, body)
+            self.assertEqual(found, {"matrix_profiles": ["/matrix-account-add", "/matrix-restart"],
+                                     "matrix_status": ["/matrix-account-add"],
+                                     "matrix_accounts": []}[op], op)
+            self.assertEqual('data-label="Profile"' in body, op != "matrix_profiles", op)
+        for state in ("matrix_off", "directory_locked", "not_answering", "not_set_up", "busy"):
+            self.matrix_server_agent()
+            self.agent.replies["matrix_accounts"] = {"ok": True, "result": {"state": state}}
+            body = html.unescape(self.get("/matrix")[2])
+            self.assertIn(web.MATRIX_OFF[state], body)
+            self.assertIn('id="m-agents"', body)
+            self.assertEqual(re.findall(forms, body), [], state)
+
+    def test_matrix_admin_forms_send_exact_requests(self):
+        self.matrix_server_agent()
+        forms = self.matrix_forms()
+        sent = {"/matrix-account-add": {"op": "matrix_account_create", "account": "new", "display_name": "New"},
+                "/matrix-account-reset": {"op": "matrix_password_reset", "account": "kim"},
+                "/matrix-account-update": {"op": "matrix_account_update", "account": "kim", "enabled": False},
+                "/matrix-device-remove": {"op": "matrix_device_remove", "account": "kim", "device": "-a b"},
+                "/matrix-account-remove": {"op": "matrix_account_remove", "account": "kim", "confirm": "kim"},
+                "/matrix-restart": {"op": "matrix_restart"}}
+        for path, request in sent.items():
+            status, headers, _ = self.post(path, list(forms[path].items()))
+            self.assertEqual(status, 200 if "once" in forms[path] else 303, path)
+            self.assertEqual(self.writes()[-1], dict(request, client="192.0.2.7"), path)
+        for fields, request in (({"display_name": "K"}, {"display_name": "K"}), ({"owner": "yes"}, {"owner": True}),
+                                ({"enabled": "yes"}, {"enabled": True})):
+            self.post("/matrix-account-update", list(dict(fields, account="kim").items()))
+            self.assertEqual(self.writes()[-1], dict(request, op="matrix_account_update", account="kim",
+                                                     client="192.0.2.7"))
+        self.post("/matrix-device-remove", [("account", "kim"), ("all", "yes")])
+        self.assertEqual(self.writes()[-1]["all"], True)
+
+    def test_matrix_admin_forms_refuse_before_any_change(self):
+        self.matrix_server_agent()
+        for path, fields in self.matrix_forms().items():
+            for kwargs in ({"origin": None}, {"origin": "https://assistant-files.example.test"}, {"origin": "null"},
+                           {"token": None}, {"token": "x" * 43}, {"cookie": ""},
+                           {"extra": {"Sec-Fetch-Site": "cross-site"}}):
+                self.assertEqual(self.post(path, list(fields.items()), **kwargs)[0], 403, (path, kwargs))
+        self.assertEqual(self.agent.requests, [])
+        for path, fields in self.matrix_forms().items():
+            bad = [dict(fields, extra="1"), dict(fields, account="A B")] if "account" in fields else [{}, {"restart": "no"}]
+            if "password" in fields:
+                bad += [dict(fields, password="short canary", again="short canary"),
+                        dict(fields, password=self.MTYPED, again=self.MTYPED + "x"), dict(fields, once="x")]
+            if path == "/matrix-account-add":
+                bad += [dict(fields, display_name=""), dict(fields, display_name="a\u202eb")]
+            if path == "/matrix-account-remove":
+                bad += [dict(fields, typed="sam"), {"account": "kim"}]
+            if path == "/matrix-account-update":
+                bad += [{"account": "kim"}, dict(fields, owner="yes")]
+            for each in bad:
+                status, _, body = self.post(path, list(each.items()))
+                self.assertEqual(status, 400, (path, each))
+                self.assertNotIn("canary", body)
+        self.assertEqual(self.writes(), [])
+
+    def test_matrix_password_is_shown_once_and_a_reload_changes_nothing(self):
+        self.matrix_server_agent()
+        for path in ("/matrix-account-add", "/matrix-account-reset"):
+            fields = list(self.matrix_forms()[path].items())
+            status, headers, body = self.post(path, fields)
+            self.assertEqual((status, headers["Cache-Control"], body.count(self.MPASS)), (200, "no-store", 1))
+            self.assertIn('data-once="/matrix/account?name=', body)
+            sent = len(self.writes())
+            status, _, body = self.post(path, fields)
+            self.assertEqual((status, len(self.writes())), (400, sent), path)
+            self.assertNotIn(self.MPASS, body)
+        self.agent.replies["matrix_password_reset"] = {"ok": True, "result": {"account": "kim"}}
+        status, headers, body = self.post("/matrix-account-reset", [
+            ("once", "c" * 22), ("account", "kim"), ("password", self.MTYPED), ("again", self.MTYPED)])
+        self.assertEqual((status, self.writes()[-1]["password"]), (200, self.MTYPED))
+        self.assertNotIn(self.MTYPED, body)
+        self.assertNotIn(self.MTYPED, json.dumps(headers))
+        for path in ("/matrix", "/matrix/account?name=kim"):
+            body = self.get(path)[2]
+            self.assertNotIn(self.MPASS, body)
+            self.assertNotIn(self.MTYPED, body)
+
+    def test_matrix_failures_never_read_as_done(self):
+        fields = self.matrix_forms()
+        refused = {"ok": False, "message": "That name is taken."}
+        self.matrix_server_agent(matrix_account_create=refused)
+        status, _, body = self.post("/matrix-account-add", list(fields["/matrix-account-add"].items()))
+        self.assertEqual(status, 409)
+        self.assertIn("That name is taken.", body)
+        self.assertNotIn("may have happened", body)
+        # A lost or unreadable answer: it may have happened.
+        for reply in (b"junk", {"ok": True, "result": {}}, {"ok": True, "result": {"account": "kim", "password": "x"}},
+                      {"ok": True, "result": {"account": "sam", "password": self.MPASS}}):
+            for path in ("/matrix-account-reset", "/matrix-account-update"):
+                self.matrix_server_agent()
+                self.agent.replies[web.FORMS[path][0]] = reply
+                each = dict(fields[path], **({"once": secrets.token_urlsafe(16)} if "once" in fields[path] else {}))
+                status, _, body = self.post(path, list(each.items()))
+                self.assertGreaterEqual(status, 500, (path, reply))
+                self.assertIn("It may have happened", body)
+                self.assertNotIn(self.MPASS, body)
+
+    def test_matrix_account_job_page(self):
+        self.matrix_server_agent(job={"ok": True, "result": {
+            "id": JOB, "op": "matrix_account_update", "persona": None, "state": "unfinished",
+            "message": "It did not finish in time.", "matrix": {"account": "kim", "error": "timeout"},
+            "steps": [{"name": "matrix_account_update", "state": "unfinished", "output": []}]}})
+        body = self.get(f"/job?id={JOB}")[2]
+        for words in ("Change account kim", "unfinished", "It did not finish in time.", "Change the account",
+                      'href="/matrix/account?name=kim"'):
+            self.assertIn(words, body)
+
     # Matrix accounts for Hermes profiles (#632) ---------------------------
 
     MCODE = "K7QM2PZXAB"
 
-    def matrix_agent(self, rows=None, phone=None, **more):
+    OWNER = {"name": "sam", "user_id": "@sam:example.test", "display_name": "Sam", "state": "active",
+             "kind": "owner", "persona": None, "profile": None}
+
+    def matrix_agent(self, rows=None, accounts=None, **more):
         row = {"profile": "default", "account": None, "state": "none", "chat": None, "pinned": False,
                "suggested": "assistant"}
         rows = [row] if rows is None else [dict(row, **each) for each in rows]
         self.personas(persona("assistant"), persona("plain", apps=("files",)))
         self.agent.replies["matrix_profiles"] = {"ok": True, "result": {"truncated": False, "personas": [
             {"persona": "assistant", "state": "ok", "profiles": rows, "truncated": False}]}}
-        self.agent.replies["matrix_phone"] = {"ok": True, "result": phone or {
-            "state": "ok", "server": "example.test", "user_id": "@sam:example.test"}}
+        self.agent.replies["matrix_accounts"] = {"ok": True, "result": accounts or {
+            "state": "ok", "accounts": [self.OWNER], "truncated": False}}
+        self.agent.replies.setdefault("matrix_status", {"ok": True, "result": {"state": "unavailable"}})
         for op in ("matrix_profile_connect", "matrix_profile_disconnect", "matrix_profile_remove"):
             self.agent.replies[op] = {"ok": True, "result": {"job": JOB}}
         self.agent.replies["matrix_profile_code"] = {"ok": True, "result": {"code": self.MCODE, "expires_seconds": 600}}
@@ -3972,15 +4172,17 @@ class ConsoleTests(unittest.TestCase):
 
     def test_matrix_page_says_why_matrix_is_unusable_and_one_persona_hides_nothing(self):
         for state, words in web.MATRIX_OFF.items():
-            self.matrix_agent(phone={"state": state, "server": "canary"})
+            self.matrix_agent(accounts={"state": state, "server": "canary"} if state != "owner_not_set" else
+                              {"state": "ok", "accounts": [dict(self.OWNER, kind="person")]})
             body = html.unescape(self.get("/matrix")[2])
             self.assertIn(words, body, state)
             self.assertNotIn("Add a phone", body)
             self.assertNotIn("canary", body)
-        for phone in ({"state": "ok", "server": "x.test/?a", "user_id": "@s:x.test"},
-                      {"state": "ok", "server": "x.test", "user_id": "@s:other.test"}, {"state": HOSTILE}, ["x"]):
-            self.matrix_agent(phone=phone)
-            self.assertNotIn("Add a phone", self.get("/matrix")[2], phone)
+        for accounts in ({"state": "ok", "accounts": [dict(self.OWNER, user_id="@s:x.test/?a")]},
+                         {"state": "ok", "accounts": [dict(self.OWNER, user_id=HOSTILE)]},
+                         {"state": "ok", "accounts": [dict(self.OWNER, state="disabled")]}, {"state": HOSTILE}, ["x"]):
+            self.matrix_agent(accounts=accounts)
+            self.assertNotIn("Add a phone", self.get("/matrix")[2], accounts)
         self.matrix_agent()
         self.agent.replies["matrix_profiles"]["result"]["personas"].append(
             {"persona": "locked-one", "state": "locked", "profiles": []})
