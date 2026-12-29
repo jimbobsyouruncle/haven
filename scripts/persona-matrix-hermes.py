@@ -121,7 +121,8 @@ class Hermes:
                 break
         return word
 
-    def restart_container(self):
+    def launch(self, *verb):
+        """persona-hermes.sh with this persona's declaration, which only root may write."""
         folder = os.environ.get("HAVEN_PERSONA_DECLARATIONS", "/etc/haven/personas")
         try:
             fd = os.open(os.path.join(folder, self.persona + ".env"), os.O_RDONLY | os.O_NOFOLLOW)
@@ -133,8 +134,24 @@ class Hermes:
         except OSError:
             raise SystemExit("no root-controlled declaration for this persona") from None
         # The launcher checks the firewall, which opens the Matrix route, before it starts.
-        if run(["bash", os.path.join(HERE, "persona-hermes.sh"), "restart", "hermes"], declaration, 600) is None:
+        # A first Matrix image build on the Pi compiles libolm, so it may take long.
+        if run(["bash", os.path.join(HERE, "persona-hermes.sh"), *verb], declaration, 3600) is None:
             raise SystemExit("the persona's Hermes could not be restarted")
+
+    def restart_container(self):
+        self.launch("restart", "hermes")
+
+    def drop(self):
+        """After a profile's settings are removed: make the gateway let go of its connection."""
+        word = self.probe()
+        if word in ("stopped", "parked", "missing"):
+            return
+        print("Restarting; running chats and tasks are interrupted.", file=sys.stderr)
+        cid = self.container()
+        if self.profile == "default" or word in ("unserved", "down") or cid is None:
+            self.restart_container()
+        elif run([*DOCKER, "exec", cid, "hermes", "-p", self.profile, "gateway", "restart"], timeout=120) is None:
+            self.restart_container()
 
     def apply(self):
         word = self.probe()

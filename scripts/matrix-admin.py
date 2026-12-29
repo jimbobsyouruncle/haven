@@ -149,7 +149,7 @@ def profile_accounts():
 
     <state>/profiles.json, root 0600:
       {"version": 1, "accounts": {NAME: {"persona": P, "profile": Q, "room": "!id:server"}}}
-    "room" is optional. An entry is written before its account is made and removed
+    "room" and "state" (persona-matrix.py) are optional. An entry is written before its account is made and removed
     after its removal is complete. No file means none; a bad file refuses.
     """
     try:
@@ -160,7 +160,8 @@ def profile_accounts():
         if set(data) != {'version', 'accounts'} or data['version'] != 1 or not isinstance(data['accounts'], dict):
             raise ValueError
         for name, row in data['accounts'].items():
-            if not (NAME.fullmatch(name) and {'persona', 'profile'} <= set(row) <= {'persona', 'profile', 'room'}
+            if not (NAME.fullmatch(name) and {'persona', 'profile'} <= set(row) <= {'persona', 'profile', 'room', 'state'}
+                    and row.get('state', 'connected') in ('adding', 'connected', 'disconnected')
                     and HS.PERSONA_NAME.fullmatch(row['persona']) and HS.PROFILE_NAME.fullmatch(row['profile'])
                     and ('room' not in row or ROOM.fullmatch(row['room']))):
                 raise ValueError

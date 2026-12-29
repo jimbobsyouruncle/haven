@@ -9,7 +9,8 @@
 #     sudo ./scripts/matrix-server.sh status
 #     sudo ./scripts/matrix-server.sh disable        turn it off, keep the data
 #
-#   Accounts are managed with scripts/matrix-admin.py (#645).
+#   Accounts are managed with scripts/matrix-admin.py (#645), and those of persona
+#   profiles with scripts/persona-matrix.py (#631).
 #
 #   Used by Haven itself:
 #     start     the boot unit: unlock the directory and start the container

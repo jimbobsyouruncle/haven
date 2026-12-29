@@ -37,7 +37,8 @@ def connected(persona):
             raise ValueError("unknown record")
         for name, row in data["accounts"].items():
             if not (re.fullmatch(r"[a-z][a-z0-9._-]{0,31}", name)
-                    and {"persona", "profile"} <= set(row) <= {"persona", "profile", "room"}
+                    and {"persona", "profile"} <= set(row) <= {"persona", "profile", "room", "state"}
+                    and row.get("state", "connected") in ("adding", "connected", "disconnected")
                     and re.fullmatch(r"[a-z][a-z0-9-]{0,25}", row["persona"])
                     and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", row["profile"])
                     and ("room" not in row or re.fullmatch(r"![!-~]{1,254}", row["room"]))):

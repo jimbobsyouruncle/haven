@@ -204,6 +204,32 @@ it can only delete the group.
 If `enable` or a command that changes something is interrupted, run it again.
 `status` shows the state. After a reboot, `haven-matrix.service` unlocks and starts it.
 
+**Persona accounts:** each Hermes profile of an encrypted persona can have its
+own account and private chat with you, at most four per persona. None is made
+by default.
+
+```bash
+sudo ./scripts/persona-matrix.py list PERSONA
+sudo ./scripts/persona-matrix.py add PERSONA PROFILE NAME
+sudo ./scripts/persona-matrix.py code PERSONA PROFILE
+sudo ./scripts/persona-matrix.py disconnect PERSONA PROFILE
+sudo ./scripts/persona-matrix.py remove PERSONA PROFILE --confirm NAME
+```
+
+`PROFILE` is `default` or a profile made in Hermes, and `NAME` the account to
+make. Accept the room in your app, run `code` and send the code there within 10
+minutes: from then on the profile answers only your verified devices. `add`,
+`disconnect` and `remove` answer `restart_needed` when they would interrupt the
+persona's running chats and tasks; add `--restart` to go on. A persona's first
+account rebuilds its Hermes, which takes a while. `disconnect` signs the account
+out and keeps the chat; the same `add` connects it again, with a new code.
+`remove` deletes the account, its chat and its uploads, and frees the name. It
+prints `pending` while the server has not confirmed that. If `add`, `disconnect`
+or `remove` is interrupted, run it again. If `add` ends with a `chat` other than
+`syncing`, check `list` after a minute, then `disconnect` and `add` again. Do
+the same after restoring a persona from a backup, which holds no Matrix keys.
+Several sign-ins in a row can answer `rate_limited`: wait a few minutes.
+
 **Unfinished cleanups:** when a persona account is removed while the server
 cannot be reached, what it left there stays on a root-only list and is retried
 every 15 minutes. `doctor.sh` names those accounts, and
