@@ -15,6 +15,9 @@ its key, and what stays readable; see [Running the server](#running-the-server).
 server"; in effect with the owner's merge): accounts and groups in the console; see [Managing the server](#managing-the-server-from-the-console).
 **Amended 2026-12-29** (owner request: "add a matrix account for any persona hermes profile but not by default"; in effect with the
 owner's merge): accounts belong to Hermes profiles, not personas; see [Accounts for Hermes profiles](#accounts-for-hermes-profiles).
+**Amended 2026-12-28** (owner decisions for [#631](https://github.com/jimbobsyouruncle/haven/issues/631) after its first test; in
+effect with the owner's merge): the path to the server, limits on persona accounts and restarts; see
+[How profiles connect](#how-profiles-connect).
 **Amends:** [ADR-0008](0008-persona-runtime-isolation.md): no Matrix Authentication Service at first, and one narrow
 network path from a connected persona to the Matrix server.
 **Related:** [ADR-0009](0009-web-admin-console.md#matrix), [ADR-0011](0011-persona-encryption-at-rest.md),
@@ -108,7 +111,8 @@ Files are encrypted on the sending device. The key travels inside the encrypted 
 
 - Each connected Hermes profile has its own bot account, device, recovery key and private room. Its token and keys stay in
   its persona's encrypted directory. An unencrypted persona cannot connect, because its keys could not be crypto-erased.
-- The firewall opens one address and port, the Matrix server's, from each connected persona. Personas still cannot
+- The firewall opens one address and port from each connected persona: an internal listener on Haven's proxy that leads only to
+  the Matrix server (see [How profiles connect](#how-profiles-connect)). Personas still cannot
   reach each other, and the server cannot open a connection to a persona. All four network settings keep their meaning.
 - A new server admin credential stays in the root-only store of ADR-0014. No persona, console or job sees it.
 - Chatting gives no control over Haven. ADR-0009 still requires a separate decision for that.
@@ -187,10 +191,35 @@ in this ADR, a persona's Matrix account, room, keys, pin and file list mean thos
 **Profiles are not a security boundary.** All profiles of a persona run as one user and share its files. Each can read the others' chats and
 Matrix keys. Separate accounts keep conversations apart, not secrets. Use another persona for that.
 
-**Why it should work, read at the pinned Hermes commit and not run:** one gateway serves every profile and is on by default. The Matrix adapter
-reads its account, allowed owner and room, and its key store from the profile it runs for. Haven's guard keeps its state beside that store. The backup
-exclusion already covers named profiles. **To prove first in #631:** two profiles of one persona chat at the same time, a profile
-without an account never uses another's, and `default` can be left without one.
+**Tested on 2026-12-28**, on an x86 computer with the pinned Hermes, Haven's guard and a real Synapse 1.167.1: three profiles of one
+persona chatted at the same time, each only in its own room, and `default` could be left without an account. A named profile
+without an account never used another's. A persona with only `default` did take a login key from the process environment, so the
+guard must read each profile's own files instead. With that change it refused. **Not tested:** the Pi, Element X, memory use with several
+accounts, and the network path.
+
+### How profiles connect
+
+*Added 2026-12-28 after the owner approved these decisions for #631; in effect with the owner's merge. Nothing here is built.*
+
+- **Path to the server.** Haven's proxy gets one internal listener for personas, never published on the host, home network or
+  Tailscale. It passes Matrix client and media requests and refuses the admin, login, sign-up and password ones. It is plain
+  HTTP inside the Pi; message contents are encrypted end to end, but a persona's login key passes in the clear there. A firewall
+  rule opens it only for connected personas.
+- **Limits on persona accounts.** The server refuses to let one create a room or invite anyone, and lets it join only rooms that
+  Haven invites it to.
+- **Login and recovery keys** stay in files in the profile's key store, which the backup leaves out. The guard reads them only there,
+  never from the environment, `.env` or `config.yaml`, and refuses a store that belongs to another profile name.
+- **Restarts.** Adding or disconnecting an account can restart the persona's Hermes and interrupt its running chats and tasks.
+  Haven says so and asks first.
+- **At most four accounts per persona,** until memory use is measured on the Pi.
+- **Rooms Haven did not create** are reported and never purged.
+
+**What the owner accepts:**
+
+- A hijacked persona could attack Haven's proxy through this listener. The alternative, joining the persona to the server's network,
+  would expose the server's admin interface to it.
+- Two hijacked personas working together could pass each other small hidden messages through the server. Synapse 1.167.1 has
+  no setting that stops this without breaking encryption. Other personas ignore such messages.
 
 ### Deletion
 
