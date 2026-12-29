@@ -47,12 +47,15 @@ or verified on a host yet.
   re-entry, owner decision on #492), each
   with the browser address Caddy forwarded as `client` for the audit log. For Matrix (#632) it sends the reads
   `matrix_profiles`, `matrix_phone` and `matrix_cleanups`, the writes `matrix_profile_connect`, `matrix_profile_disconnect` and
-  `matrix_profile_remove`, and the secret operation `matrix_profile_code`.
+  `matrix_profile_remove`, and the secret operation `matrix_profile_code`. For the server and its accounts (#646) it sends
+  `matrix_status`, `matrix_accounts`, `matrix_devices`, `matrix_account_create`, `matrix_password_reset`,
+  `matrix_account_update`, `matrix_device_remove`, `matrix_account_remove` and `matrix_restart`.
 - `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps`,
   `/internet`, `/enable`, `/disable`, `/app-enable`, `/app-disable` and
   `/archive`, `/restore` (rehydrate an archive; no re-entry window, by the owner's decision), `/credential-reveal`, `/credential-reset`, `/credential-set` (typed password; a form on `GET /credential-set`, linked after an apply that leaves `files` enabled; these four need no re-entry window (#492) and answer with the password page, never a redirect), `/doctor` (a read job, with only the CSRF field), `/backup-run` (starts one backup; from its confirmation page, with only the CSRF and confirm fields), and `/encryption-enable`, `/encrypt` and `/remove-plaintext` (#490: each from its confirmation page with the typed phrase or persona name; no re-entry window, by the owner's decision on #492). Every
   other method gets `405`. Matrix adds the `POST`s `/matrix-connect`, `/matrix-disconnect`, `/matrix-remove` and
-  `/matrix-code`. Before anything reaches the agent, a `POST` must
+  `/matrix-code`, and for accounts `/matrix-account-add`, `/matrix-account-reset`, `/matrix-account-update`,
+  `/matrix-device-remove`, `/matrix-account-remove` and `/matrix-restart`. Before anything reaches the agent, a `POST` must
   have:
   - an `Origin` that equals `https://admin.<TLS_DOMAIN>` exactly, and no
     `Sec-Fetch-Site` other than `same-origin`;
@@ -287,7 +290,7 @@ style attribute is used.
   HTML-escaped. Doctor output never reaches the audit log. The run uses
   `--no-cloud`, so it skips the R2 checks.
 - **Matrix (#632, ADR-0015).** `GET /matrix` lists, under **Agents**, one line for every Hermes profile of every persona with its account, state, chat and
-  whether it is paired, then **Add a phone**: a QR code and link for Element X with the server name and the owner's user ID,
+  whether it is paired, then **Accounts**, **Server** and **Add a phone**: a QR code and link for Element X with the server name and the owner's user ID,
   and no password (`qr_code.py` draws it with the standard library only). A persona page with Hermes has **Connect to Matrix**. Connect, disconnect and remove each need a ticked box,
   because the persona's Hermes restarts; remove also needs the account name typed. Each is a job; a removal the server has not
   confirmed shows as **unfinished**. **Show code** is a `POST` that answers with the one-time code and a Copy button. A new code ends the
@@ -296,6 +299,12 @@ style attribute is used.
   A connected profile that reports no model key has a warning and the repair; the connect form says when the
   persona's OpenRouter key is shared with a profile, and the job says which happened.
   An account of a persona whose Hermes is off is still listed, with only Disconnect and Remove.
+- **Matrix accounts and server (#646).** **Accounts** lists every account and adds one; **Manage** opens a person's account
+  (rename, reset password, devices, disable or enable, mark as yours, remove with the typed name). Persona accounts have no
+  buttons, and yours cannot be disabled or removed. A password is shown once, in the answer to a `POST` with a one-use form
+  token. **Server** shows state, version, storage and the fixed settings, and can restart a running server. The three reads
+  behind the page fail apart. While Matrix is off, locked, not answering or not set up, nothing can be changed. The first
+  account of a new install is still made on the host.
 - **Matrix on other pages (#632).** The delete, archive and rehydrate confirmations say what happens to Matrix accounts, without
   any read. Their jobs show what the scripts report, and a part the server has not confirmed reads **NOT finished**. Status shows
   **Matrix still open** (`matrix_cleanups`) only when something is, or the record cannot be read.

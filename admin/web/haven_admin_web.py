@@ -135,9 +135,21 @@ FORMS = {
     "/matrix-disconnect": ("matrix_profile_disconnect", frozenset({"csrf", "persona", "profile", "restart"})),
     "/matrix-remove": ("matrix_profile_remove", frozenset({"csrf", "persona", "profile", "account", "typed", "restart"})),
     "/matrix-code": ("matrix_profile_code", frozenset({"csrf", "persona", "profile", "once", "pair_again"})),
+    # #646: the server's accounts. "once" keeps a reload from making or resetting a password again.
+    "/matrix-account-add": ("matrix_account_create",
+                            frozenset({"csrf", "once", "account", "display_name", "password", "again"})),
+    "/matrix-account-reset": ("matrix_password_reset", frozenset({"csrf", "once", "account", "password", "again"})),
+    "/matrix-account-update": ("matrix_account_update",
+                               frozenset({"csrf", "account", "display_name", "enabled", "owner"})),
+    "/matrix-device-remove": ("matrix_device_remove", frozenset({"csrf", "account", "device", "all"})),
+    "/matrix-account-remove": ("matrix_account_remove", frozenset({"csrf", "account", "typed"})),
+    "/matrix-restart": ("matrix_restart", frozenset({"csrf", "restart"})),
 }
 # The agent's name rules for Matrix (#632).
 MATRIX_PATHS = ("/matrix-connect", "/matrix-disconnect", "/matrix-remove", "/matrix-code")
+MATRIX_ADMIN_PATHS = ("/matrix-account-add", "/matrix-account-reset", "/matrix-account-update", "/matrix-device-remove",
+                      "/matrix-account-remove", "/matrix-restart")
+MATRIX_MAY_HAVE = " It may have happened: check the list before trying again."
 MATRIX_ACCOUNT = re.compile(r"[a-z][a-z0-9._-]{0,31}")
 MATRIX_PROFILE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 MATRIX_CODE = re.compile(r"[ABCDEFGHJKLMNPQRSTUVWXYZ2-9]{10}")
@@ -159,13 +171,15 @@ MATRIX_UNREAD = {
     "record_unreadable": "Haven's record of Matrix accounts could not be read.",
     "unavailable": "Its profiles could not be read.",
 }
+MATRIX_JOB_TITLES = {"matrix_account_update": "Change account", "matrix_device_remove": "Sign out",
+                     "matrix_account_remove": "Remove account", "matrix_restart": "Restart the Matrix server"}
 MATRIX_OFF = {
     "matrix_off": "Matrix is turned off on this host.",
     "directory_locked": "The Matrix data directory is locked or not encrypted.",
     "not_answering": "The Matrix server is not answering.",
     "not_set_up": "The Matrix server has no accounts set up yet.",
     "busy": "Another Matrix change is running. Reload in a minute.",
-    "owner_not_set": "No Matrix account is marked as the owner's. Mark one on the host before connecting a persona.",
+    "owner_not_set": "No Matrix account is marked as the owner's. Mark yours under Accounts before connecting a persona.",
     "unavailable": "The Matrix server's accounts could not be read.",
 }
 SECRET_PATHS = ("/github-token", "/secret-set", "/secret-rotate", "/secret-policy", "/key-reminder", "/key-reminder-remove",
@@ -307,6 +321,10 @@ STEP_LABELS = {
     "cloudflare_r2": "Create and test a new backup key and write it; the next complete backup decides which key stays",
     "test_keys": "Ask each key's provider whether it still works (read-only)",
     "matrix_connect": "Make the account and its private chat, and restart the persona's Hermes",
+    "matrix_account_update": "Change the account",
+    "matrix_device_remove": "Sign the device out",
+    "matrix_account_remove": "Remove the account",
+    "matrix_restart": "Restart the server",
     "matrix_disconnect": "Sign the account out, lock it and remove its login from the profile",
     "matrix_remove": "Delete the account, its chat, its files and its keys",
 }
@@ -606,6 +624,52 @@ def build_matrix_request(path, fields):
             raise FormError("The name you typed does not match. Type the account name exactly to remove it.")
         else:
             request["confirm_account"] = account
+    return request
+
+
+def build_matrix_admin(path, fields):
+    """The agent request for one Server or Accounts form; or FormError. A password is never echoed."""
+    op, allowed = FORMS[path]
+    if set(fields) - allowed:
+        raise FormError("The form has an unexpected field.")
+    request = {"op": op}
+    if op == "matrix_restart":
+        if fields.get("restart") != ["yes"]:
+            raise FormError("Tick the box to agree to the restart. Nothing was changed.")
+        return request
+    account = request["account"] = one(fields, "account")
+    if not MATRIX_ACCOUNT.fullmatch(account):
+        raise FormError("Use a lowercase account name of up to 32 letters, digits, dots, hyphens and "
+                        "underscores, starting with a letter.")
+    if "display_name" in fields or op == "matrix_account_create":
+        name = one(fields, "display_name")
+        if not name.strip() or len(name) > 100 or not name.isprintable():
+            raise FormError("Use a display name of up to 100 visible characters.")
+        request["display_name"] = name
+    if "password" in allowed:
+        typed = one(fields, "password")
+        if typed != one(fields, "again"):
+            raise FormError("The two entries do not match. Nothing was changed.")
+        if typed and (not 16 <= len(typed) <= 128 or not typed.isprintable()):
+            raise FormError("Use a password of 16 to 128 characters, or leave both fields empty.")
+        if typed:
+            request["password"] = typed
+    if op == "matrix_account_update":
+        if "enabled" in fields:
+            request["enabled"] = one(fields, "enabled") == "yes"
+        if "owner" in fields:
+            request["owner"] = True
+        if len(request) != 3:
+            raise FormError("The form could not be read.")
+    elif op == "matrix_device_remove":
+        if "all" in fields:
+            request["all"] = True
+        else:
+            request["device"] = one(fields, "device")
+    elif op == "matrix_account_remove":
+        if one(fields, "typed") != account:
+            raise FormError("The name you typed does not match. Type the account name exactly to remove it.")
+        request["confirm"] = account
     return request
 
 
@@ -1939,7 +2003,7 @@ def render_job(domain, job, entry=None, error=None, nav=()):
     if not isinstance(job, dict):
         return page(domain, "Haven admin: job", f'<p class="banner" role="alert">{e(error or "Unknown job.")}</p>'
                     '<p><a href="/personas">Back to the console</a></p>', heading="Job", personas=nav)
-    if job.get("op") in ("matrix_profile_connect", "matrix_profile_disconnect", "matrix_profile_remove"):
+    if str(job.get("op")).startswith("matrix_"):
         return render_matrix_job(domain, job, nav)
     state = job.get("state")
     persona = job.get("persona") if isinstance(job.get("persona"), str) and PERSONA_NAME.fullmatch(job["persona"]) else None
@@ -2170,8 +2234,171 @@ def matrix_row(persona, row):
             f'<td data-label="Paired">{pairing or "-"}</td><td data-label="Actions"><div class="actions-row">{buttons}</div></td></tr>')
 
 
-def render_matrix(domain, view, phone, error=None, nav=()):
-    """GET /matrix: every persona's Hermes profiles, and the phone's QR code."""
+def matrix_text(value):
+    """A name someone chose: bounded, without control or direction characters. Escape it too."""
+    return "".join(c for c in value if c.isprintable())[:100] if isinstance(value, str) else ""
+
+
+def matrix_password_fields(prefix):
+    attrs = 'type="password" maxlength="128" autocomplete="new-password" autocapitalize="none" spellcheck="false"'
+    return (f'<label for="{prefix}pw">Password</label><input id="{prefix}pw" name="password" {attrs}>'
+            f'<label for="{prefix}pw2">Type it again</label><input id="{prefix}pw2" name="again" {attrs}>'
+            '<p class="hint">Leave both empty to have one made. A typed one needs 16 characters or more. '
+            "It is shown or set once: Haven does not keep it.</p>")
+
+
+def render_matrix_admin(accounts, status, csrf, once):
+    """The Accounts and Server parts of GET /matrix. Without a working read there is nothing to change."""
+    accounts = accounts if isinstance(accounts, dict) else {}
+    status = status if isinstance(status, dict) else {}
+    token = hidden("csrf", csrf)
+    parts = ['<section aria-labelledby="m-accounts"><h2 id="m-accounts">Accounts</h2>']
+    if accounts.get("state") != "ok":
+        parts.append('<p class="empty">No account can be changed now: see the message at the top.</p></section>')
+    else:
+        rows = []
+        for row in accounts.get("accounts") or []:
+            name, kind, state = matrix_text(row.get("name")), row.get("kind"), row.get("state")
+            words = {"owner": "Owner", "person": "Person"}.get(kind, "Agent")
+            if state == "removed":
+                manage = "-"
+            elif kind in ("owner", "person") and MATRIX_ACCOUNT.fullmatch(name):
+                manage = f'<a class="button" href="{e(query_link("/matrix/account", name=name))}">Manage</a>'
+            else:
+                manage = '<span class="hint">Under Agents</span>' if kind == "persona" else "-"
+            tone = {"active": "ok", "disabled": "warn"}.get(state, "muted")
+            rows.append(f'<tr><th scope="row" class="wrap">{e(name)}</th><td data-label="Display name" class="wrap">'
+                        f'<bdi>{e(matrix_text(row.get("display_name")) or "-")}</bdi></td><td data-label="Kind">{words}</td>'
+                        f'<td data-label="State">{badge(state if state in ("active", "disabled") else "removed", tone)}</td>'
+                        f'<td data-label="Actions">{manage}</td></tr>')
+        heads = "".join(f'<th scope="col">{h}</th>' for h in ("Account", "Display name", "Kind", "State", "Actions"))
+        parts.append(f'<table class="personas matrix"><thead><tr>{heads}</tr></thead><tbody>{"".join(rows)}</tbody></table>')
+        if accounts.get("truncated"):
+            parts.append('<p class="hint">Not every account is listed.</p>')
+        parts.append(
+            '<form method="post" action="/matrix-account-add" class="card"><h3>Add an account</h3>'
+            f'{token}{hidden("once", once)}<label for="new-name">Account name</label>'
+            '<input id="new-name" name="account" required maxlength="32" pattern="[a-z][a-z0-9._\\-]{0,31}" '
+            'autocomplete="off" autocapitalize="none" spellcheck="false">'
+            '<label for="new-display">Display name</label>'
+            '<input id="new-display" name="display_name" required maxlength="100" autocomplete="off">'
+            f'{matrix_password_fields("new-")}<p><button type="submit">Add account</button></p></form></section>')
+
+    parts.append('<section aria-labelledby="m-server"><h2 id="m-server">Server</h2>')
+    if status.get("state") != "ok":
+        parts.append("<p class=\"banner\" role=\"alert\">The server's state could not be read.</p></section>")
+        return "".join(parts)
+    enabled, directory, container = status.get("enabled"), status.get("directory"), status.get("container")
+    running = (enabled is True and directory == "encrypted" and container == "healthy"
+               and accounts.get("state") != "not_answering")      # a stopped server can carry its last health
+    storage, settings = status.get("storage"), status.get("settings")
+    facts = [("State", badge("running", "ok") if running else
+              badge("turned off" if not enabled else "locked" if directory != "encrypted" else "not answering", "bad")),
+             ("Server name", e(matrix_text(status.get("server_name")) or "-")),
+             ("Version", e(matrix_text(status.get("version")) or "-"))]
+    if isinstance(storage, dict):
+        facts.append(("Storage", e(", ".join(f"{label} {human_size(storage.get(key) or 0)}" for label, key in
+                                             (("database", "database_bytes"), ("uploads", "media_bytes"),
+                                              ("free on the disk", "free_bytes"))))))
+    if isinstance(settings, dict):
+        facts.append(("Largest upload", e(matrix_text(settings.get("max_upload")) or "-")))
+        facts.append(("Uploads expire after", e(matrix_text(settings.get("media_expires_after")) or "-")))
+        for key, label in (("federation", "Talks to other servers"), ("registration", "Open sign-up"),
+                           ("guests", "Guests"), ("url_previews", "Link previews"), ("people_search", "People search")):
+            facts.append((label, {True: "on", False: "off"}.get(settings.get(key), "-")))
+    parts.append('<dl class="card facts">' + "".join(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in facts)
+                 + "</dl><p class=\"hint\">These settings are fixed. Turning Matrix on or off is done on the host.</p>")
+    if running and accounts.get("state") == "ok":
+        parts.append(f'<form method="post" action="/matrix-restart" class="card">{token}<label class="check">'
+                     '<input type="checkbox" name="restart" value="yes" required> I understand that chats stop for '
+                     'about a minute while the server restarts.</label><p><button type="submit">Restart the server'
+                     "</button></p></form>")
+    return "".join(parts) + "</section>"
+
+
+def render_matrix_account(domain, row, devices, csrf, once, remove=False, nav=(), error=None):
+    """GET /matrix/account and /matrix/account-remove: one person's account."""
+    name, owner, state = row["name"], row["kind"] == "owner", row["state"]
+    fields = hidden("csrf", csrf) + hidden("account", name)
+    title = f'<h2 class="wrap">{"Remove " if remove else ""}{e(name)}{"?" if remove else ""}</h2>'
+    back = f'<p><a href="/matrix">Back to Matrix</a></p>'
+
+    def form(action, body, button, extra="", more="", box="card"):
+        return (f'<form method="post" action="/matrix-{action}" class="{box}">{fields}{more}{body}'
+                f'<p><button type="submit"{extra}>{button}</button></p></form>')
+
+    if row["kind"] not in ("owner", "person") or state == "removed" or (remove and owner):
+        why = ("The owner's account cannot be removed." if remove and owner else
+               "That account was removed for good." if state == "removed" else
+               "That account belongs to a persona. Manage it under Agents.")
+        parts = [title, f"<p>{why}</p>", back]
+    elif remove:
+        parts = [title, '<div class="callout warn"><p><strong>This is permanent.</strong> It signs out every device and '
+                 "removes the account. <strong>The name can never be used again.</strong></p></div>",
+                 form("account-remove", '<label for="typed">Type the account name to confirm</label>'
+                      '<input id="typed" name="typed" required maxlength="32" autocomplete="off" autocapitalize="none" '
+                      'spellcheck="false">', "Remove permanently", ' class="danger"'), back]
+    else:
+        shown = matrix_text(row.get("display_name"))
+        parts = [title, f'<p><bdi class="wrap">{e(shown or "-")}</bdi> {badge("owner" if owner else "person", "muted")} '
+                 f'{badge(state, "ok" if state == "active" else "warn")}</p>',
+                 form("account-update", '<h3>Rename</h3><label for="display">Display name</label><input id="display" '
+                      f'name="display_name" required maxlength="100" autocomplete="off" value="{e(shown)}">', "Rename"),
+                 form("account-reset", '<h3>Reset the password</h3><div class="callout warn"><p><strong>Every device is '
+                      "signed out.</strong> To read old messages again the person needs their recovery key. Haven cannot "
+                      f'recover it.</p></div>{matrix_password_fields("reset-")}', "Reset the password",
+                      more=hidden("once", once)),
+                 '<h3>Devices</h3>']
+        if devices.get("state") != "ok":
+            parts.append('<p class="banner" role="alert">The devices could not be read.</p>')
+        elif not devices.get("devices"):
+            parts.append('<p class="empty">No device is signed in.</p>')
+        else:
+            for found in devices["devices"]:
+                device, seen = found.get("device"), found.get("last_seen")
+                label = matrix_text(found.get("name")) or "Unnamed device"
+                when = (datetime.datetime.fromtimestamp(seen, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                        if isinstance(seen, int) else "not recorded yet")
+                button = (form("device-remove", "", "Sign out", more=hidden("device", device), box="")
+                          if isinstance(device, str) else "")
+                parts.append(f'<div class="card"><p><bdi class="wrap">{e(label)}</bdi><br><span class="hint">'
+                             f"Last used: {e(when)}</span></p>{button}</div>")
+            if devices.get("truncated"):
+                parts.append('<p class="hint">Not every device is listed.</p>')
+            parts.append(form("device-remove", "", "Sign out every device", more=hidden("all", "yes")))
+        if owner:
+            parts.append('<p class="hint">This is your account: personas answer only to it, so it cannot be disabled '
+                         "or removed.</p>")
+        else:
+            parts.append(form("account-update", "<h3>Access</h3>", "Disable" if state == "active" else "Enable",
+                              more=hidden("enabled", "no" if state == "active" else "yes")))
+            if state == "active":
+                parts.append(form("account-update", "<h3>Owner</h3><p>Personas connected from now on answer only to the "
+                                  "owner's account.</p>", "Make this the owner's account", more=hidden("owner", "yes")))
+            parts.append(f'<p><a class="button danger" href="{e(query_link("/matrix/account-remove", name=name))}">'
+                         "Remove</a></p>")
+        parts.append(back)
+    return page(domain, "Haven admin: Matrix account", banner_html(error) + "".join(parts), heading="Matrix",
+                active="matrix", personas=nav)
+
+
+def render_matrix_password(domain, account, password, nav=()):
+    """The one page that holds a new password: the answer to a POST, never cached."""
+    again = query_link("/matrix/account", name=account)
+    if password:
+        body = (f'<p><code class="secret code wrap" id="matrix-password" data-secret>{e(password)}</code></p>'
+                '<p><button type="button" data-copy="matrix-password" hidden>Copy</button></p>'
+                '<p class="hint">Shown once. Copy it now; leaving this page removes it.</p>')
+    else:
+        body = "<p>The password you typed is set. It is not shown again.</p>"
+    return page(domain, "Haven admin: Matrix password", (
+        f'<div data-once="{e(again)}"><h2 class="wrap">Password for {e(account)}</h2>{body}'
+        f'<p><a href="{e(again)}">Back to {e(account)}</a> <a href="/matrix">Back to Matrix</a></p></div>'),
+        heading="Matrix", active="matrix", personas=nav)
+
+
+def render_matrix(domain, view, phone, error=None, nav=(), admin=""):
+    """GET /matrix: every persona's Hermes profiles, the accounts, the server and the phone's QR code."""
     state, server, user = phone
     parts = [banner_html(error)]
     if state != "ok":
@@ -2201,7 +2428,7 @@ def render_matrix(domain, view, phone, error=None, nav=()):
     parts.append('<p class="hint">"Chat" and "Paired" are what the persona itself reports.</p>'
                  '<div class="callout warn"><p>Profiles of one persona can read each other\'s chats and Matrix keys: they '
                  "share its files. Use another persona to keep secrets apart.</p></div></section>")
-    parts.append(render_phone(state, server, user))
+    parts.append(admin + render_phone(state, server, user))
     return page(domain, "Haven admin: Matrix", "".join(parts), heading="Matrix", active="matrix", personas=nav)
 
 
@@ -2300,9 +2527,13 @@ def render_matrix_job(domain, job, nav=()):
     found = job.get("matrix") if isinstance(job.get("matrix"), dict) else {}
     profile = found.get("profile")
     profile = profile if isinstance(profile, str) and MATRIX_PROFILE.fullmatch(profile) else ""
-    action = job["op"].rsplit("_", 1)[1]
+    action = str(job["op"]).rsplit("_", 1)[1]
     tone = {"succeeded": "ok", "running": "warn", "unfinished": "warn"}.get(state, "bad")
-    parts = [f'<h2 class="wrap">{e(action.capitalize())} {e(persona)} {e(profile)} {badge(state, tone)}</h2>']
+    title = MATRIX_JOB_TITLES.get(job["op"])
+    account = found.get("account")
+    account = account if isinstance(account, str) and MATRIX_ACCOUNT.fullmatch(account) else ""
+    heading = f"{title} {account}" if title else f"{action.capitalize()} {persona} {profile}"
+    parts = [f'<h2 class="wrap">{e(heading)} {badge(state, tone)}</h2>']
     if job.get("message"):
         role = ' class="banner" role="alert"' if state in ("failed", "unfinished") else ""
         parts.append(f'<p{role}>{e(job["message"])}</p>')
@@ -2318,6 +2549,8 @@ def render_matrix_job(domain, job, nav=()):
                      'Show code</a></p>')
     if found.get("error") == "restart_needed" and persona and profile:
         parts.append(f'<p><a class="button" href="{e(matrix_link(action, persona, profile))}">Confirm the restart</a></p>')
+    if title and account and job["op"] != "matrix_account_remove":
+        parts.append(f'<p><a href="{e(query_link("/matrix/account", name=account))}">Back to {e(account)}</a></p>')
     parts.append('<p><a href="/matrix">Back to Matrix</a></p>')
     return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
                 active="matrix", personas=nav)
@@ -3894,15 +4127,93 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
 
     def matrix_page(self, error=None, status=200):
-        """GET /matrix: two reads. Each failure is said on the page."""
-        view = phone = None
-        try:
-            view = matrix_view(self.agent({"op": "matrix_profiles"}))
-            phone = self.agent({"op": "matrix_phone"})
-        except AgentError as failure:
-            error = error or str(failure)
+        """GET /matrix: three reads, the two without the Matrix lock at the same time. Each failure is said
+        on the page and blanks only its own part."""
+        found, failed = {}, []
+
+        def read(op):
+            try:
+                found[op] = self.agent({"op": op})
+            except AgentError as failure:
+                failed.append(str(failure))
+
+        others = [threading.Thread(target=read, args=(op,)) for op in ("matrix_profiles", "matrix_status")]
+        for thread in others:
+            thread.start()
+        read("matrix_accounts")
+        for thread in others:
+            thread.join()
+        error = error or (failed[0] if failed else None)
+        view = matrix_view(found.get("matrix_profiles")) if "matrix_profiles" in found else None
+        accounts = found.get("matrix_accounts")
+        accounts = accounts if isinstance(accounts, dict) else {}
+        # Add a phone needs the owner's user ID, which the accounts hold.
+        phone = {"state": accounts.get("state")}
+        if phone["state"] == "ok":
+            user = next((str(row.get("user_id")) for row in accounts.get("accounts") or []
+                         if row.get("kind") == "owner" and row.get("state") == "active"), None)
+            phone = {"state": "ok" if user else "owner_not_set", "user_id": user,
+                     "server": (user or "").partition(":")[2]}
         nav = self.nav_names()
-        return self.html(status, lambda _: render_matrix(self.server.domain, view, phone_view(phone), error, nav))
+        once = secrets.token_urlsafe(16)
+        return self.html(status, lambda token: render_matrix(
+            self.server.domain, view, phone_view(phone), error, nav,
+            render_matrix_admin(accounts, found.get("matrix_status"), token, once)))
+
+    def matrix_account_page(self, name, remove=False, error=None, status=200):
+        """One account. The two reads follow each other: both take the Matrix lock."""
+        row, devices = None, {}
+        try:
+            accounts = self.agent({"op": "matrix_accounts"})
+            if not MATRIX_ACCOUNT.fullmatch(name or "") or (accounts or {}).get("state") != "ok":
+                raise FormError(MATRIX_OFF.get((accounts or {}).get("state"), "That account could not be read."))
+            row = next((r for r in accounts.get("accounts") or [] if r.get("name") == name), None)
+            if row is None:
+                raise FormError("There is no such account.")
+            if not remove and row.get("kind") in ("owner", "person") and row.get("state") != "removed":
+                devices = self.agent({"op": "matrix_devices", "account": name})
+        except FormError as failure:
+            return self.matrix_page(error or str(failure), 400)
+        except AgentError as failure:
+            if row is None:
+                return self.matrix_page(error or str(failure), failure.status)
+        nav, once = self.nav_names(), secrets.token_urlsafe(16)
+        return self.html(status, lambda token: render_matrix_account(
+            self.server.domain, row, devices if isinstance(devices, dict) else {}, token, once, remove, nav, error))
+
+    def matrix_admin_post(self, path, fields):
+        account = (fields.get("account") or [""])[0]
+
+        def again(message, status):
+            if path in ("/matrix-account-add", "/matrix-restart"):
+                return self.matrix_page(message, status)
+            return self.matrix_account_page(account, path == "/matrix-account-remove", message, status)
+
+        try:
+            request = build_matrix_admin(path, fields)
+            if "once" in FORMS[path][1]:
+                once = one(fields, "once")
+                if not MATRIX_ONCE.fullmatch(once) or not self.server.first_use(once):
+                    raise FormError("That form was already sent. A password is shown once. Reset it for a new one.")
+            result = self.agent(request)
+        except FormError as error:
+            return again(str(error), 400)
+        except AgentError as failure:
+            # 409 is the agent's own refusal; anything else means its answer was lost.
+            return again(str(failure) + ("" if failure.status == 409 else MATRIX_MAY_HAVE), failure.status)
+        result = result if isinstance(result, dict) else {}
+        if "once" in FORMS[path][1]:
+            password = result.get("password")
+            if result.get("account") != request["account"] or ("password" not in request and not (
+                    isinstance(password, str) and re.fullmatch(r"[A-Za-z0-9_-]{24}", password))):
+                return self.matrix_page("The admin agent sent an invalid response." + MATRIX_MAY_HAVE, 502)
+            return self.respond(200, render_matrix_password(
+                self.server.domain, request["account"], None if "password" in request else password,
+                self.nav_names()), "text/html; charset=utf-8")
+        job_id = result.get("job")
+        if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
+            return self.matrix_page("The admin agent sent an invalid response." + MATRIX_MAY_HAVE, 502)
+        return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
 
     def matrix_profile(self, persona, profile):
         """(row or None, the other rows) for one persona's profile as the agent reports it now, or FormError.
@@ -4004,6 +4315,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.encryption_confirm(parsed.path, parsed.query)
         if parsed.path == "/matrix":
             return self.matrix_page()
+        if parsed.path in ("/matrix/account", "/matrix/account-remove"):
+            return self.matrix_account_page(self.single(parsed.query, "name"), parsed.path.endswith("-remove"))
         if parsed.path in ("/matrix/connect", "/matrix/disconnect", "/matrix/remove", "/matrix/code"):
             return self.matrix_form(parsed.path.rsplit("/", 1)[1], self.single(parsed.query, "persona"),
                                     self.single(parsed.query, "profile"))
@@ -4105,6 +4418,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.diagnostic()
         if path in MATRIX_PATHS:
             return self.matrix_post(path, fields)
+        if path in MATRIX_ADMIN_PATHS:
+            return self.matrix_admin_post(path, fields)
         if path in BULK_PATHS:
             return self.bulk_post(path, fields)
         if path in ARCHIVE_BULK_PATHS:
