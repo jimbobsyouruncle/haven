@@ -2,7 +2,8 @@
 """
 FILE: status/test_pod_probe.py
 PURPOSE (plain English):
-    Offline fixture tests for status/app.py's GPU pod tile. No Docker, no
+    Offline fixture tests for status/app.py's GPU pod and Matrix server rows
+    (the Matrix cases are described at _matrix_cases below). No Docker, no
     network, no root: socket.getaddrinfo is stubbed per case and the env is set
     per case, so each case exercises the real probe_pod() branch it names.
 
@@ -34,6 +35,7 @@ EXIT CODES:
 """
 
 import importlib.util
+import json
 import os
 import re
 import socket
@@ -119,7 +121,117 @@ def no_leak(label, tile):
         ok(f"{label}: no IP address in detail/hint")
 
 
+# --- the Matrix server row (#668) ------------------------------------------
+# One case per row of the issue's table. docker_get is a stub; the last case
+# uses the real one against a socket that is not there. The fake Docker data
+# carries a server name, an account, a room ID and a log line: none may leave.
+_PRIVATE = ("chat.private.test", "alice", "!room", "SYNAPSE-LOG-LINE")
+_INSPECT = "/containers/haven-synapse/json"
+
+
+def _inspect(status, health=None):
+    state = {"Status": status}
+    if health:
+        state["Health"] = {"Status": health, "Log": [
+            {"Output": "SYNAPSE-LOG-LINE @alice:chat.private.test !room:chat.private.test"}]}
+    return json.dumps({"State": state,
+                       "Config": {"Env": ["SERVER_NAME=chat.private.test"]}}).encode()
+
+
+def _listing(*names):
+    return json.dumps([{"Names": ["/" + name]} for name in names]).encode()
+
+
+def _matrix_app(flag, answers):
+    if flag is None:
+        os.environ.pop("HAVEN_MATRIX_STATUS", None)
+    else:
+        os.environ["HAVEN_MATRIX_STATUS"] = flag
+    app = load_app()
+    app.asked = []
+
+    def fake(path, timeout=5.0):
+        app.asked.append(path)
+        return answers.get(path)
+    app.docker_get = fake
+    return app
+
+
+def _row(state, detail, hint=""):
+    return {"name": "Matrix server", "state": state, "detail": detail, "hint": hint}
+
+
+def _others_ok(app):
+    """Every other probe answers ok, so overall shows the Matrix row alone."""
+    fine = {"name": "x", "state": "ok", "detail": "", "hint": ""}
+    app.probe_http = lambda *a: dict(fine)
+    for name in ("probe_pod", "probe_models", "probe_backups", "probe_data"):
+        setattr(app, name, lambda: dict(fine))
+    for name in ("probe_containers", "probe_resources", "probe_jobs", "recent_errors"):
+        setattr(app, name, lambda: [])
+    app.container_logs = lambda *a: []
+    app._CACHE_TTL = 0
+
+
+def _matrix_cases():
+    logs = "docker logs --tail 50 haven-synapse"
+    unit = "systemctl status haven-matrix"
+    unknown = _row("warn", "cannot tell", "sudo ./install.sh")
+    missing = _row("fail", "container not found", "sudo ./install.sh")
+    bad_logs = _row("fail", "not answering its health check", logs)
+    running = {_INSPECT: _inspect("running", "healthy")}
+    cases = [
+        ("off", "off", running, _row("info", "off"), "ok"),
+        ("healthy", "on", running, _row("ok", "running"), "ok"),
+        ("starting", "on", {_INSPECT: _inspect("running", "starting")},
+         _row("warn", "starting up"), "warn"),
+        ("unhealthy", "on", {_INSPECT: _inspect("running", "unhealthy")}, bad_logs, "fail"),
+        ("restarting", "on", {_INSPECT: _inspect("restarting", "unhealthy")}, bad_logs, "fail"),
+        ("stopped", "on", {_INSPECT: _inspect("exited", "unhealthy")},
+         _row("fail", "stopped", unit), "fail"),
+        ("paused", "on", {_INSPECT: _inspect("paused", "healthy")},
+         _row("warn", "paused", "docker unpause haven-synapse"), "warn"),
+        ("missing", "on", {"/containers/json": _listing("ollama", "haven-synapse-old")},
+         missing, "fail"),
+        ("nothing runs", "on", {"/containers/json": b"[]"}, missing, "fail"),
+        ("left out", "left_out", running,
+         _row("fail", "left out of the last deploy",
+              "sudo ./scripts/matrix-server.sh status"), "fail"),
+        ("proxy unreachable", "on", {}, unknown, "warn"),
+        ("inspect fails for a listed container", "on",
+         {"/containers/json": _listing("haven-synapse")}, unknown, "warn"),
+        ("unreadable list", "on", {"/containers/json": b"not json"}, unknown, "warn"),
+        ("unreadable inspect", "on", {_INSPECT: b"not json"}, unknown, "warn"),
+        ("no health check", "on", {_INSPECT: _inspect("running")}, unknown, "warn"),
+        ("flag unset", None, running, unknown, "warn"),
+        ("flag empty", "", running, unknown, "warn"),
+        ("flag unexpected", "yes", running, unknown, "warn"),
+    ]
+    for label, flag, answers, want, overall in cases:
+        app = _matrix_app(flag, answers)
+        check(f"matrix {label}: row", app.probe_matrix(), want)
+        _others_ok(app)
+        data = app.collect_status()
+        check(f"matrix {label}: in Services",
+              [r for r in data["services"] if r["name"] == "Matrix server"], [want])
+        check(f"matrix {label}: overall", data["overall"], overall)
+        check(f"matrix {label}: names and state in /status/api",
+              {"name": "Matrix server", "state": want["state"]}
+              in app.small_summary(data)["services"], True)
+        out = json.dumps(data) + app.build_diagnostic()
+        check(f"matrix {label}: bundle has the row", "Matrix server" in out, True)
+        check(f"matrix {label}: nothing private", [w for w in _PRIVATE if w in out], [])
+        check(f"matrix {label}: Docker is asked for nothing else",
+              sorted(set(app.asked) - {_INSPECT, "/containers/json"}), [])
+
+    os.environ["DOCKER_SOCKET"] = os.path.join(REPO_ROOT, "no-such-socket")
+    os.environ["HAVEN_MATRIX_STATUS"] = "on"
+    check("matrix real docker_get, no socket", load_app().probe_matrix(), unknown)
+
+
 try:
+    _matrix_cases()
+
     # (a) stopped pod, key present -> info -----------------------------------
     print("== (a) unresolved name, RUNPOD_KEY_PRESENT=1 ==")
     set_env(HOST_NAME, "1")

@@ -217,6 +217,34 @@ done
 echo encrypted > "$W/fake/dir-state"
 check "without TLS: left out" test "$(gate no dns)" = '0 0'
 check "with HTTP validation: left out" test "$(gate yes http)" = '0 0'
+# The flag for the status page (#668): in the stack env file, and in the
+# environment, where install.sh still holds the previous deploy's value.
+flag() {  # TLS VALIDATION PREVIOUS -> "EXPORTED|FILE LINES"
+  printf 'A=1\nHAVEN_MATRIX_STATUS=%s\nB=2\n' "$3" > "$W/stack.env"; chmod 600 "$W/stack.env"
+  ( export HAVEN_MATRIX_STATUS="$3"; ENV_FILE="$W/stack.env" TLS_ENABLED="$1" TLS_VALIDATION="$2"
+    matrix_deploy_gate "$REPO" > "$W/out" 2>&1
+    echo "$(sh -c 'echo "$HAVEN_MATRIX_STATUS"')|$(tr '\n' ' ' < "$ENV_FILE")" )
+}
+check "flag: included is on" test "$(flag yes dns off)" = 'on|A=1 B=2 HAVEN_MATRIX_STATUS=on '
+check "flag: without TLS is left_out" test "$(flag no dns on)" = 'left_out|A=1 B=2 HAVEN_MATRIX_STATUS=left_out '
+echo locked > "$W/fake/dir-state"
+check "flag: a locked directory is left_out" test "$(flag yes dns on)" = 'left_out|A=1 B=2 HAVEN_MATRIX_STATUS=left_out '
+echo encrypted > "$W/fake/dir-state"
+rm "$W/state/enabled"
+check "flag: disabled is off" test "$(flag yes dns on)" = 'off|A=1 B=2 HAVEN_MATRIX_STATUS=off '
+check "  and the env file stays 0600" test "$(stat -c %a "$W/stack.env")" = 600
+: > "$W/state/enabled"
+line() { grep -n -m1 -- "$1" "$REPO/install.sh" | cut -d: -f1; }
+# shellcheck disable=SC2016 # literal text of install.sh and the Compose files
+check "flag: set after the env file is written, before Compose reads it" test \
+  "$(line '^mv -f "$TMP_ENV" "$ENV_FILE"')" -lt "$(line '^matrix_deploy_gate ')" -a \
+  "$(line '^matrix_deploy_gate ')" -lt "$(line '^COMPOSE=(')"
+for file in docker-compose.yml docker-compose.yml.tmpl; do
+  # shellcheck disable=SC2016
+  check "flag: $file gives it to status" test "$(sed -n '/^  status:/,/^  [a-z-]*:$/p' "$REPO/$file" |
+    grep -c '^      HAVEN_MATRIX_STATUS: ${HAVEN_MATRIX_STATUS:-}$')" = 1
+done
+
 check "install.sh adds the overlay only when included" test \
   "$(grep -B1 'matrix/docker-compose.matrix.yml' "$REPO/install.sh" | head -n1)" = 'if (( HAVEN_MATRIX_ACTIVE )); then'
 

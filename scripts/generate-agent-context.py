@@ -75,6 +75,8 @@ def main():
     # a leading underscore marks a function as internal to its file (#631).
     special = re.compile(r"^[ ]*- (?:async )?def _\w*\([^\n]*\n", re.MULTILINE)
     content = special.sub("", content)
+    # The same rule for shell functions.
+    content = re.sub(r"^- _\w*\(\)\n", "", content, flags=re.MULTILINE)
     index.write_text(content, encoding="utf-8")
     # Enforce the published budget after normalization and report headroom.
     for path in (args.output_dir / "REPO_MAP.md", index):

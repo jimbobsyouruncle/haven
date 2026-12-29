@@ -121,6 +121,9 @@ VLLM_PORT = os.getenv("VLLM_PORT", "8000")
 # Presence flag only ("1" when the host set RUNPOD_API_KEY), never the key
 # itself: the compose service passes a derived boolean, not a credential.
 RUNPOD_KEY_PRESENT = os.getenv("RUNPOD_KEY_PRESENT", "")
+# Whether the last deploy had Matrix off, on or left_out (scripts/lib/matrix.sh).
+# Anything else means this container cannot tell.
+MATRIX_STATUS = os.getenv("HAVEN_MATRIX_STATUS", "")
 WEBUI_DATA = os.getenv("WEBUI_DATA_PATH", "/data/webui_data")
 BACKUP_LOG = os.getenv("BACKUP_LOG_PATH", "/data/backup.log")
 INSTALL_LOG = os.getenv("INSTALL_LOG_PATH", "/data/install.log")
@@ -353,6 +356,58 @@ def probe_pod() -> Dict[str, Any]:
     except Exception:
         return {"name": "GPU pod", "state": "info",
                 "detail": "stopped (normal — wakes on demand)", "hint": ""}
+
+
+def _matrix_row(state: str, detail: str, hint: str = "") -> Dict[str, Any]:
+    return {"name": "Matrix server", "state": state, "detail": detail, "hint": hint}
+
+
+def _matrix_listed() -> Optional[bool]:
+    """Whether the proxy lists haven-synapse, or None when it cannot be asked."""
+    try:
+        listed = json.loads(docker_get("/containers/json") or b"")
+        return any("/haven-synapse" in (item.get("Names") or []) for item in listed)
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def probe_matrix() -> Dict[str, Any]:
+    # Only fixed words leave here: the inspect data and Synapse's own output
+    # hold the server name, account names and room IDs.
+    if MATRIX_STATUS == "off":
+        return _matrix_row("info", "off")
+    if MATRIX_STATUS == "left_out":
+        return _matrix_row("fail", "left out of the last deploy",
+                           "sudo ./scripts/matrix-server.sh status")
+    unknown = _matrix_row("warn", "cannot tell", "sudo ./install.sh")
+    if MATRIX_STATUS != "on":
+        return unknown
+    raw = docker_get("/containers/haven-synapse/json")
+    if raw is None:
+        # docker_get gives None for "no such container" and for "no proxy".
+        # The list only holds running containers, and answers for the proxy.
+        if _matrix_listed() is False:
+            return _matrix_row("fail", "container not found", "sudo ./install.sh")
+        return unknown
+    try:
+        state = json.loads(raw)["State"]
+        status = state["Status"]
+        health = (state.get("Health") or {}).get("Status")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return unknown
+    logs = "docker logs --tail 50 haven-synapse"
+    if status == "paused":
+        return _matrix_row("warn", "paused", "docker unpause haven-synapse")
+    # "restarting" is a crash loop: its logs say why.
+    if status == "restarting" or (status == "running" and health == "unhealthy"):
+        return _matrix_row("fail", "not answering its health check", logs)
+    if status != "running":
+        return _matrix_row("fail", "stopped", "systemctl status haven-matrix")
+    if health == "healthy":
+        return _matrix_row("ok", "running")
+    if health == "starting":
+        return _matrix_row("warn", "starting up")
+    return unknown
 
 
 def probe_resources() -> List[Dict[str, Any]]:
@@ -709,7 +764,7 @@ def collect_status(force: bool = False) -> Dict[str, Any]:
 
 
 def _collect_status_uncached() -> Dict[str, Any]:
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    with ThreadPoolExecutor(max_workers=11) as pool:
         futures = {
             "webui": pool.submit(_safe, lambda: probe_http(
                 "Open WebUI", f"{WEBUI_URL}/health",
@@ -718,6 +773,7 @@ def _collect_status_uncached() -> Dict[str, Any]:
                 "Ollama", f"{OLLAMA_URL}/api/tags",
                 "docker compose --env-file .env logs --tail 50 ollama"), "Ollama"),
             "pod": pool.submit(_safe, probe_pod, "GPU pod"),
+            "matrix": pool.submit(_safe, probe_matrix, "Matrix server"),
             "containers": pool.submit(_safe, probe_containers, "Containers"),
             "resources": pool.submit(_safe, probe_resources, "Resources"),
             "models": pool.submit(_safe, probe_models, "Local models"),
@@ -735,7 +791,8 @@ def _collect_status_uncached() -> Dict[str, Any]:
             except Exception:
                 return default
 
-        services = [get("webui", {}), get("ollama", {}), get("pod", {})]
+        services = [get("webui", {}), get("ollama", {}), get("pod", {}),
+                    get("matrix", {})]
         containers = get("containers", [])
         resources = get("resources", [])
         checks = (containers if isinstance(containers, list) else [containers])
