@@ -67,6 +67,14 @@ JOB_ID = re.compile(r"[0-9a-f]{32}")
 CSRF_COOKIE = "__Host-haven_admin_csrf"
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 MAX_BODY = 4096
+MATRIX_ON_DELETE = ("<p><strong>Matrix accounts, if any:</strong> they, their chats and uploads are removed from the "
+                    "Matrix server. Your phone and other devices may keep copies. A file the persona never saw stays "
+                    "on the server, encrypted, until it expires (90 days unopened). If the server cannot be reached, "
+                    "the delete still happens here and Haven keeps retrying the server part.</p>")
+MATRIX_ON_ARCHIVE = ("<p>Its Matrix accounts, if any, are locked and their chats kept. Rehydrating brings them back "
+                     "without pairing again.</p>")
+MATRIX_ON_RESTORE = ("<p>Matrix accounts, if any, are unlocked without pairing again, unless the job says to connect "
+                     "one again.</p>")
 ARCHIVE_GUIDE = "https://github.com/jimbobsyouruncle/haven/blob/main/persona-apps/GUIDE.md#8-archive-or-restore-a-persona"
 
 # path -> (agent operation, form fields)
@@ -1130,7 +1138,7 @@ def render_confirm(domain, path, persona, app, csrf, nav=(), enabled=False):
             f'<h2>{e(f"Archive {persona}?")}</h2><div class="callout warn">'
             + ("<p><strong>This persona is running.</strong> Its apps are stopped first, in the same job, and "
                "nothing is deleted. If that fails, it is not archived and stays as it is.</p>" if enabled else "")
-            + "<p>The persona's stopped containers, browser route, network and firewall rules are removed, and "
+            + MATRIX_ON_ARCHIVE + "<p>The persona's stopped containers, browser route, network and firewall rules are removed, and "
             "its Unix user and group too when they are exactly what provisioning created. Its data directory "
             "and declaration move into a new root-only directory, <code>persona-archive/"
             f"{e(persona)}-&lt;UTC time&gt;/</code> in the Haven data directory. The persona disappears from "
@@ -1177,7 +1185,7 @@ def render_delete_confirm(domain, persona, enabled, csrf, nav=(), state=None):
         "<p>Its containers, browser route, network, firewall rules and Unix user are removed, and its data "
         "directory and declaration are deleted. It disappears from this console and cannot be rehydrated.</p>"
         f"{DELETE_EFFECT.get(state, DELETE_EFFECT[None])}"
-        f"{DELETE_CAVEATS}</div>"
+        f"{MATRIX_ON_DELETE}{DELETE_CAVEATS}</div>"
         f'<form method="post" action="/delete" class="card">{fields}'
         '<label for="typed">Type the persona name to confirm</label>'
         '<input id="typed" name="typed" required maxlength="26" autocomplete="off" autocapitalize="none" '
@@ -1193,7 +1201,7 @@ def render_delete_archive_confirm(domain, archive, encrypted, csrf, nav=()):
     return page(domain, "Haven admin: confirm", (
         f'<h2>{e(f"Delete the archive {archive} permanently?")}</h2><div class="callout bad">'
         f"<p>The archive's data, declaration and summary are deleted. It cannot be rehydrated afterwards.</p>{kind}"
-        f"{DELETE_CAVEATS}</div>"
+        f"{MATRIX_ON_DELETE}{DELETE_CAVEATS}</div>"
         f'<form method="post" action="/delete-archive" class="card">{fields}'
         '<label for="typed">Type the archive name to confirm</label>'
         f'<input id="typed" name="typed" required maxlength="40" autocomplete="off" autocapitalize="none" '
@@ -1439,7 +1447,8 @@ def render_restore_confirm(domain, archive, csrf, nav=()):
         f"<p>The archive <code>{e(archive)}</code> is renamed back into place, with its owners and modes kept, "
         "and its declaration returns. Provisioning then checks the persona.</p>"
         f"<p>{e(persona)} comes back <strong>disabled</strong>: no app runs until you re-enable it from its page. "
-        "<strong>Nothing is deleted</strong>, and a failure leaves the archive where it is so you can retry.</p></div>"
+        "<strong>Nothing is deleted</strong>, and a failure leaves the archive where it is so you can retry.</p>"
+        f"{MATRIX_ON_RESTORE}</div>"
         f'<form method="post" action="/restore" class="card">{fields}'
         f'<button type="submit">Rehydrate {e(persona)}</button> <a href="/archives">Cancel</a></form>'),
         heading="Confirm", active="archives", personas=nav)
@@ -1470,7 +1479,7 @@ def render_archive_bulk(domain, action, kept, notes, csrf, nav=(), error=None, w
             "<p>Each persona comes back <strong>disabled</strong>: no app runs until you re-enable it from its page. "
             "<strong>Nothing is deleted</strong>, and a failure leaves that archive where it is so you can retry.</p>"
             "<p>The batch runs as one job, one archive after another. An archive that fails does not stop the "
-            "others, and the job page shows each result.</p></div>"
+            f"others, and the job page shows each result.</p>{MATRIX_ON_RESTORE}</div>"
             f'<form method="post" action="/bulk-restore" class="panel">{fields}'
             f'<button type="submit">{e(f"Rehydrate {count}")}</button> <a href="/archives">Cancel</a></form>')
         return page(domain, "Haven admin: confirm", "".join(parts), heading="Confirm", active="archives", personas=nav)
@@ -1488,7 +1497,7 @@ def render_archive_bulk(domain, action, kept, notes, csrf, nav=(), error=None, w
     parts.append(
         f'<h2>{e(f"Delete {count} permanently?")}</h2><div class="callout bad"><ul>{"".join(items)}</ul>'
         "<p>Each archive's data, declaration and summary are deleted. None of them can be rehydrated afterwards.</p>"
-        f"{DELETE_EFFECT[None]}{DELETE_CAVEATS}"
+        f"{DELETE_EFFECT[None]}{MATRIX_ON_DELETE}{DELETE_CAVEATS}"
         "<p>The batch runs as one job, one archive after another. The whole batch is refused unless every "
         "name matches. An archive that fails does not stop the others.</p></div>"
         f'<form method="post" action="/bulk-delete-archives" class="panel">{fields}{"".join(inputs)}{BACKUP_OPTION}'
@@ -1726,7 +1735,7 @@ def render_bulk(domain, action, kept, notes, csrf, nav=(), error=None, wrong=())
                 f'<h2>{e(f"Delete {count} permanently?")}</h2><ul>{"".join(f"<li>{e(n)}</li>" for n in names)}</ul>{first}'
                 "<p>For each persona the containers, browser route, network, firewall rules and Unix user are removed, "
                 "and its data directory and declaration are deleted. None of them can be rehydrated.</p>"
-                f"{DELETE_EFFECT[None]}{DELETE_CAVEATS}"
+                f"{DELETE_EFFECT[None]}{MATRIX_ON_DELETE}{DELETE_CAVEATS}"
                 "<p>The batch runs as one job, one persona after another. The whole batch is refused unless every "
                 "name matches. A persona that fails does not stop the others.</p>"
                 f'<form method="post" action="/bulk-delete" class="panel">{fields}{"".join(inputs)}{BACKUP_OPTION}'
@@ -1835,6 +1844,58 @@ def step_label(name):
     return STEP_LABELS.get(name, name)
 
 
+# A persona script's Matrix result: state -> the sentence. "pending" never reads as finished.
+MATRIX_NOTES = {
+    "done": "The server confirmed that the accounts and their chats are removed ({n}).",
+    "pending": "NOT finished: the accounts ({n}) are not yet removed from the Matrix server.",
+    "locked": "Accounts locked, chats kept ({n}).",
+    "lock_pending": "NOT locked yet on the Matrix server ({n}).",
+    "unlocked": "Accounts unlocked ({n}).",
+    "unlock_pending": "NOT unlocked yet on the Matrix server ({n}).",
+}
+MATRIX_NOTE_COUNTS = (
+    ("unread", " The file list of {n} could not be read: those files stay on the server, encrypted, until they expire."),
+    ("refused_files", " {n} listed file(s) were not deleted: they are not the account's or yours."),
+    ("other_rooms", " {n} room(s) Haven did not make were left, not purged."),
+)
+
+
+def render_matrix_notes(job):
+    """What a delete, archive or rehydrate job did with Matrix accounts. Anything odd says nothing."""
+    parts = []
+    for step in job.get("steps") or []:
+        note = step.get("matrix") if isinstance(step, dict) else None
+        if not isinstance(note, dict):
+            continue
+
+        def count(key):
+            value = note.get(key)
+            return value if type(value) is int and 0 <= value <= 999999 else 0
+
+        state = note.get("state")
+        state = state if isinstance(state, str) and state in MATRIX_NOTES else None
+        again = note.get("connect_again")
+        again = [n for n in again[:60] if isinstance(n, str) and MATRIX_ACCOUNT.fullmatch(n)] \
+            if isinstance(again, list) else []
+        text, still_open = "", state is not None and state.endswith("pending")
+        # "unlocked (0)" is what a rehydrate prints when the server has none of them any more.
+        if state and (count("accounts") or still_open):
+            text = MATRIX_NOTES[state].format(n=count("accounts"))
+            text += "".join(words.format(n=count(key)) for key, words in MATRIX_NOTE_COUNTS if count(key))
+            if still_open:
+                text += " Haven retries every 15 minutes while Matrix is on; the Status page shows what is open."
+        if again:
+            text += f" The server no longer has {', '.join(again)}: connect again on the Matrix page."
+        name = step.get("name")
+        name = name.split("/")[0] if isinstance(name, str) and "/" in name else ""
+        name = name if PERSONA_NAME.fullmatch(name) or ARCHIVE_NAME.fullmatch(name) else ""
+        if text:
+            label = f"Matrix, {name}" if name else "Matrix"
+            tone = ' class="callout warn"' if still_open or again else ""
+            parts.append(f"<div{tone}><p><strong>{e(label)}:</strong> {e(text.strip())}</p></div>")
+    return "".join(parts)
+
+
 def render_results(job):
     """The per-persona results of a bulk job, or nothing."""
     # A bulk job has one result per persona, or per archive (#506); each name is checked again.
@@ -1895,6 +1956,7 @@ def render_job(domain, job, entry=None, error=None, nav=()):
     if state == "running":
         parts.append('<p class="hint">This page refreshes every 2 seconds until the job ends.</p>')
     parts.append(render_results(job))
+    parts.append(render_matrix_notes(job))
     items = []
     for step in steps:
         step_state = step.get("state")
@@ -2034,7 +2096,7 @@ def matrix_view(result):
                 suggested = row.get("suggested")
                 rows.append({"profile": profile, "account": account, "state": state,
                              "chat": row.get("chat") if row.get("chat") in MATRIX_CHAT else None,
-                             "pinned": row.get("pinned") is True,
+                             "pinned": row.get("pinned") is True, "off": item.get("hermes") is False,
                              "suggested": suggested if isinstance(suggested, str)
                              and MATRIX_ACCOUNT.fullmatch(suggested) else ""})
         state = item.get("state")
@@ -2081,8 +2143,15 @@ def render_phone(state, server, user):
             "<li>The phone must be on your home network or on Tailscale.</li></ul></section>")
 
 
+def matrix_actions(row):
+    """The buttons for a row. With Hermes off an account can only be disconnected or removed."""
+    actions = MATRIX_STATES[row["state"]][2]
+    return [a for a in actions if a[0] in ("disconnect", "remove")] if row["off"] else actions
+
+
 def matrix_row(persona, row):
-    words, tone, actions = MATRIX_STATES[row["state"]]
+    words, tone, _ = MATRIX_STATES[row["state"]]
+    actions = matrix_actions(row)
     chat, pairing = "", ""
     if row["state"] == "connected":
         chat = badge(row["chat"] or "unknown", "ok" if row["chat"] == "syncing" else "warn")
@@ -2091,7 +2160,7 @@ def matrix_row(persona, row):
     buttons = " ".join(
         f'<a class="button{" danger" if action == "remove" else ""}" href="{e(matrix_link(action, persona, row["profile"]))}">'
         f'{e("Pair again" if action == "code" and row["pinned"] else label)}</a>' for action, label in actions)
-    return (f'<tr><th scope="row">{e(persona)}</th><td data-label="Profile" class="wrap">{e(row["profile"])}</td>'
+    return (f'<tr><th scope="row">{e(persona)}</th><td data-label="Profile" class="wrap">{e(row["profile"])}{" (Hermes is off)" if row["off"] else ""}</td>'
             f'<td data-label="Account" class="wrap">{e(row["account"] or "-")}</td>'
             f'<td data-label="State">{badge(words, tone)}</td><td data-label="Chat">{chat or "-"}</td>'
             f'<td data-label="Paired">{pairing or "-"}</td><td data-label="Actions"><div class="actions-row">{buttons}</div></td></tr>')
@@ -3196,7 +3265,45 @@ def deploy_widget(deploy):
     return widget("Last deploy", "/system", badge(state, STATE_TONES[state]), f"commit {(commit or 'unknown')[:12]}")
 
 
-def render_status(domain, widgets, data, reason, csrf, error=None, nav=(), secrets_result=None):
+MATRIX_OPEN = {"cleanup": "removal from the server is not finished", "lock": "not locked yet (persona archived)",
+               "unlock": "not unlocked yet (persona rehydrated)"}
+MATRIX_WHY = {
+    "waiting": "Not tried yet.", "busy": "Another Matrix change was running.", "matrix_off": "Matrix is turned off.",
+    "directory_locked": "The Matrix data is locked.", "not_healthy": "The Matrix server is not healthy.",
+    "not_answering": "The Matrix server did not answer.", "rate_limited": "The server is rate limiting.",
+    "server_error": "The server refused a request.", "owner_not_set": "No account is marked as yours.",
+    "not_a_persona_account": "It looks like a person's account, so Haven leaves it.",
+    "room_shared": "Its room is used by another account.", "file_left": "A file is still on the server.",
+    "still_active": "The account is still active.", "devices_left": "A device is still signed in.",
+    "uploads_left": "Uploads are still on the server.", "room_left": "The room is still there.",
+    "not_confirmed_by_server": "The server did not confirm it.", "host_command_failed": "A command on the host failed.",
+    "other": "An unexpected error.",
+}
+
+
+def render_matrix_open(result):
+    """The Status page's unfinished Matrix work. Nothing open shows nothing; a failed read warns."""
+    state = result.get("state") if isinstance(result, dict) else None
+    rows = result.get("open") if state == "ok" else None
+    if not isinstance(rows, list):
+        words = ("Haven's record of Matrix cleanups cannot be read." if state == "record_unreadable"
+                 else "Unfinished Matrix cleanups could not be checked.")
+        body = f'<p class="hint warn">{e(words)}</p>'
+    else:
+        items = [f'<li><strong class="wrap">{e(row["name"])}</strong>: {e(MATRIX_OPEN[row["what"]])}. '
+                 f'{e(MATRIX_WHY[row["reason"]])}</li>' for row in rows
+                 if isinstance(row, dict) and isinstance(row.get("name"), str) and MATRIX_ACCOUNT.fullmatch(row["name"])
+                 and str(row.get("what")) in MATRIX_OPEN and str(row.get("reason")) in MATRIX_WHY]
+        more = result.get("truncated") is True or len(items) < len(rows)
+        if not items and not more:
+            return ""
+        body = (f'<div class="callout warn"><ul class="notes">{"".join(items)}</ul></div>'
+                + ('<p class="hint warn">Not every one is shown.</p>' if more else "")
+                + '<p class="hint">Haven retries every 15 minutes while Matrix is on.</p>')
+    return f'<section aria-labelledby="s-matrix"><h2 id="s-matrix">Matrix still open</h2>{body}</section>'
+
+
+def render_status(domain, widgets, data, reason, csrf, error=None, nav=(), secrets_result=None, matrix=None):
     banner = f'<p class="banner" role="alert">{e(error)}</p>' if error else ""
     if data is None:
         body = (f'<section aria-labelledby="s-down"><h2 id="s-down">{e(STATUS_UNAVAILABLE)}</h2>'
@@ -3207,7 +3314,7 @@ def render_status(domain, widgets, data, reason, csrf, error=None, nav=(), secre
         body = render_status_data(data, csrf)
     return page(domain, "Haven admin: status",
                 f'{banner}<ul class="tiles widgets" aria-label="At a glance">{"".join(widgets)}</ul>'
-                f'{render_keys_to_renew(secrets_result)}{body}',
+                f'{render_keys_to_renew(secrets_result)}{render_matrix_open(matrix)}{body}',
                 heading="Status", active="status", personas=nav)
 
 
@@ -3400,7 +3507,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         its own widget to "unknown"; the sidebar names reuse the same list.
         """
         reads = {}
-        for name in ("list", "deploy_status", "backup_status", "secrets_list"):
+        for name in ("list", "deploy_status", "backup_status", "secrets_list", "matrix_cleanups"):
             try:
                 result = self.agent({"op": name})
                 reads[name] = result if isinstance(result, dict) else None
@@ -3414,7 +3521,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         data, reason = read_status(self.server.status_target)
         token, csrf_cookie = self.csrf()
         return self.respond(status, render_status(self.server.domain, widgets, data, reason, token, error, nav,
-                                                  reads["secrets_list"]),
+                                                  reads["secrets_list"], reads["matrix_cleanups"]),
                             "text/html; charset=utf-8", [("Set-Cookie", csrf_cookie)] if csrf_cookie else [])
 
     def diagnostic(self):
@@ -3803,7 +3910,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise FormError("That persona has no Hermes.")
         if item["state"] != "ok":
             raise FormError(MATRIX_UNREAD[item["state"]])
-        open_rows = [r for r in item["profiles"] if r["state"] in ("none", "adding", "disconnected")]
+        open_rows = [r for r in item["profiles"] if r["state"] in ("none", "adding", "disconnected") and not r["off"]]
         if profile is None:
             open_rows.sort(key=lambda r: r["profile"] != "default")
             row = open_rows[0] if open_rows else None
@@ -3819,7 +3926,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.respond(303, "See the Matrix page.\n", extra=[("Location", "/matrix")])
             if row is None:
                 raise FormError("That profile is gone. See the Matrix page.")
-            if action not in [name for name, _ in MATRIX_STATES[row["state"]][2]]:
+            if action not in [name for name, _ in matrix_actions(row)]:
                 raise FormError("That profile has changed since the page was loaded.")
         except FormError as failure:
             return self.matrix_page(error or str(failure), 400)

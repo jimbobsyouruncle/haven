@@ -32,6 +32,7 @@ name="$(basename "$0")"
 { printf '%s' "$name"; for a in "$@"; do printf ' %s' "$a"; done; printf '\\n'; } >> "$here/calls.log"
 if [ "$name" != persona-routes.sh ]; then cat > "$here/$name.stdin"; fi
 echo "API_TOKEN=supersecretvalue123 progress for $name"
+[ -f "$here/$name.matrix.${2:-}" ] && cat "$here/$name.matrix.${2:-}"
 if [ "$name" = provision-persona.sh ] && [ "${2:-}" = --check ]; then
   id="$(sed -n '1s/^PERSONA_ID=//p' "$here/$name.stdin")"
   echo "persona=$id uid=901 gid=901 apps=hermes,files internet=true data_dir=/srv/haven"
@@ -3615,13 +3616,13 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(response["ok"], response)
         self.assertNotIn("canary", json.dumps(response))
         found = {p["persona"]: p for p in response["result"]["personas"]}
-        self.assertEqual(sorted(found), ["alpha", "beta", "broken", "delta", "gamma"])
+        self.assertEqual(sorted(found), ["alpha", "beta", "broken", "delta", "gamma"])  # "plain" holds no account
         self.assertEqual(found["alpha"]["profiles"], [row, {"profile": "work", "account": "alpha-work", "state": "connected",
                                                             "chat": None, "pinned": False, "suggested": None}])
         self.assertEqual([found[n]["state"] for n in ("alpha", "beta", "gamma", "broken")],
                          ["ok", "locked", "unavailable", "unavailable"])
         self.assertEqual((len(found["delta"]["profiles"]), found["delta"]["truncated"]), (agent.MATRIX_MAX_ROWS, True))
-        self.assertEqual(sorted(c["argv"][1] for c in self.matrix_calls()), ["alpha", "beta", "delta", "gamma"])
+        self.assertEqual(sorted(c["argv"][1] for c in self.matrix_calls()), ["alpha", "beta", "delta", "gamma", "plain"])
         self.assertTrue(all(c["lock"] is None for c in self.matrix_calls()))
         only = self.call(op="matrix_profiles", persona="beta")["result"]["personas"]
         self.assertEqual([(p["persona"], p["state"]) for p in only], [("beta", "locked")])
@@ -3629,6 +3630,76 @@ class AgentTests(unittest.TestCase):
         (self.scripts / "matrix-slow").write_text("")
         with mock.patch.object(agent, "MATRIX_LIST_BUDGET", 2):
             self.assertEqual(self.call(op="matrix_profiles", persona="alpha")["result"]["personas"][0]["state"], "timeout")
+
+    def test_matrix_profiles_keeps_accounts_of_a_persona_with_hermes_off(self):
+        self.matrix_setup()
+        self.declare("plain", "PERSONA_ID=plain\nPERSONA_APPS=\n")
+        row = {"profile": "default", "account": "plain", "state": "disconnected", "chat": None, "pinned": False,
+               "suggested": None}
+        self.matrix_answer("persona-matrix-list-plain",
+                           profiles=[row, dict(row, profile="work", account=None, state="none")])
+        found = {p["persona"]: p for p in self.call(op="matrix_profiles")["result"]["personas"]}
+        self.assertEqual((found["plain"]["hermes"], found["plain"]["profiles"]), (False, [row]))
+        self.matrix_answer("persona-matrix-list-plain", ok=False, error="persona_locked")
+        self.assertEqual([p["persona"] for p in self.call(op="matrix_profiles")["result"]["personas"]], ["alpha"])
+
+    def test_matrix_script_lines_are_parsed_strictly(self):
+        done = b"server cleanup: done (accounts=2 unread=1 refused_files=0 other_rooms=3)\n"
+        self.assertEqual(agent.matrix_note(0, b"noise\n" + done),
+                         {"state": "done", "accounts": 2, "unread": 1, "refused_files": 0, "other_rooms": 3})
+        # The last complete line wins, in either order.
+        self.assertEqual(agent.matrix_note(0, done + b"server cleanup: pending (accounts=2)\n")["state"], "pending")
+        self.assertEqual(agent.matrix_note(0, b"server cleanup: pending (accounts=2)\n" + done)["state"], "done")
+        self.assertEqual(agent.matrix_note(0, b"matrix accounts: lock pending, retried while Matrix is on (accounts=1 unread=0)\n"),
+                         {"state": "lock_pending", "accounts": 1, "unread": 0})
+        self.assertEqual(agent.matrix_note(0, b"matrix accounts: unlocked (accounts=0)\nmatrix accounts: connect again: a b-c\n"),
+                         {"state": "unlocked", "accounts": 0, "unread": 0, "connect_again": ["a", "b-c"]})
+        for bad in (done[:-1], done[:-9] + b"\n", b"server cleanup: done (accounts=1)\n", b" " + done,
+                    b"server cleanup: done (accounts=9999999 unread=0 refused_files=0 other_rooms=0)\n",
+                    b"matrix accounts: locked (accounts=-1)\n", b"matrix accounts: connect again: <b> a\n",
+                    b"matrix accounts: connect again: " + b"a " * 70 + b"a\n", b""):
+            self.assertIsNone(agent.matrix_note(0, bad), bad)
+        cut = b"matrix accounts: connect again: assista\nhaven-admin-agent: step timed out.\n"
+        self.assertIsNone(agent.matrix_note(124, cut))
+
+    def test_matrix_persona_jobs_report_what_is_still_open(self):
+        self.matrix_setup()
+        for name in ("alpha", "beta", "gamma"):
+            self.declare(name, f"PERSONA_ID={name}\nPERSONA_APPS=\n")
+        lines = self.scripts / "persona-delete.sh.matrix."
+        Path(f"{lines}alpha").write_text("server cleanup: pending (accounts=1)\n")
+        Path(f"{lines}beta").write_text("server cleanup: done (accounts=1 unread=0 refused_files=0 other_rooms=0)\n")
+        job = self.matrix_job(op="delete_persona", personas=["alpha", "beta", "gamma"],
+                              confirms=["alpha", "beta", "gamma"])
+        notes = {s["name"]: s.get("matrix", {}).get("state") for s in job["steps"] if s["name"].endswith("/delete")}
+        self.assertEqual(notes, {"alpha/delete": "pending", "beta/delete": "done", "gamma/delete": None})
+        self.assertEqual((job["state"], job["message"]),
+                         ("succeeded", "Done, except the Matrix server part, which is still open."))
+        # No line at all: the job is as before. A failed step keeps its own message.
+        self.assertEqual(self.matrix_job(op="delete_persona", persona="gamma", confirm="gamma")["message"], "Completed.")
+        (self.scripts / "fail-persona-delete.sh").touch()
+        failed = self.matrix_job(op="delete_persona", persona="alpha", confirm="alpha")
+        self.assertEqual((failed["state"], failed["message"]), ("failed", "A step failed."))
+
+    def test_matrix_cleanups_are_rebuilt_and_a_failed_read_says_so(self):
+        self.matrix_setup()
+        (self.scripts / "matrix-cleanup.py").write_text(FAKE_MATRIX)
+        read = lambda: self.call(op="matrix_cleanups")["result"]
+        self.matrix_answer("matrix-cleanup-list", accounts=[])
+        self.assertEqual(read(), {"state": "ok", "open": [], "truncated": False})
+        self.assertEqual(self.matrix_calls()[-1]["argv"], ["list"])
+        self.matrix_answer("matrix-cleanup-list", accounts=[{"name": "a", "error": None, "extra": "canary"},
+                                                            {"name": "<b>", "error": "busy"}],
+                           locks=[{"name": "b", "lock": "locked", "error": "not_answering"},
+                                  {"name": "c", "lock": "unlocked", "error": "canary"}])
+        self.assertEqual(read(), {"state": "ok", "truncated": True, "open": [
+            {"name": "a", "what": "cleanup", "reason": "waiting"}, {"name": "b", "what": "lock", "reason": "not_answering"},
+            {"name": "c", "what": "unlock", "reason": "other"}]})
+        self.matrix_answer("matrix-cleanup-list", ok=False, error="record_unreadable")
+        self.assertEqual(read()["state"], "record_unreadable")
+        (self.scripts / "matrix-slow").write_text("")
+        with mock.patch.object(agent, "MATRIX_CLEANUP_TIMEOUT", 1):
+            self.assertEqual(read()["state"], "timeout")
 
     def test_matrix_phone_gives_only_the_server_and_the_owner(self):
         self.matrix_setup()

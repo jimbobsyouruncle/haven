@@ -46,7 +46,7 @@ or verified on a host yet.
   `app_credential_reset` (FileBrowser's admin password; no password
   re-entry, owner decision on #492), each
   with the browser address Caddy forwarded as `client` for the audit log. For Matrix (#632) it sends the reads
-  `matrix_profiles` and `matrix_phone`, the writes `matrix_profile_connect`, `matrix_profile_disconnect` and
+  `matrix_profiles`, `matrix_phone` and `matrix_cleanups`, the writes `matrix_profile_connect`, `matrix_profile_disconnect` and
   `matrix_profile_remove`, and the secret operation `matrix_profile_code`.
 - `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps`,
   `/internet`, `/enable`, `/disable`, `/app-enable`, `/app-disable` and
@@ -294,6 +294,10 @@ style attribute is used.
   code of the code's text. A new code ends the
   pairing, so a paired profile offers only **Pair again**, with a ticked box. It is never in a URL, a job or a log; reload and Back do not show it again. The console keeps at
   most 256 used form tokens in memory so that a resent form makes no new code (which would unpair the device).
+  An account of a persona whose Hermes is off is still listed, with only Disconnect and Remove.
+- **Matrix on other pages (#632).** The delete, archive and rehydrate confirmations say what happens to Matrix accounts, without
+  any read. Their jobs show what the scripts report, and a part the server has not confirmed reads **NOT finished**. Status shows
+  **Matrix still open** (`matrix_cleanups`) only when something is, or the record cannot be read.
   `qr_code.py` draws the codes (byte mode, level M, at most 666 bytes) with the standard library only.
 
 ## Tests
