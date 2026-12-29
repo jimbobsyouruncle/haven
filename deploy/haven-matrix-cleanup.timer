@@ -1,0 +1,14 @@
+# ---------------------------------------------------------------------------
+# FILE: deploy/haven-matrix-cleanup.timer
+# PURPOSE (plain English):
+#   Retries unfinished Matrix account cleanups every 15 minutes (#631).
+# ---------------------------------------------------------------------------
+[Unit]
+Description=Retry unfinished haven Matrix account cleanups
+
+[Timer]
+OnCalendar=*-*-* *:10/15:00
+Unit=haven-matrix-cleanup.service
+
+[Install]
+WantedBy=timers.target

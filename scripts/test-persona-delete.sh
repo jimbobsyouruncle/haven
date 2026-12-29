@@ -31,6 +31,31 @@ cp "$scripts/persona-delete.sh" "$tree/scripts/"
 log="$scratch/calls.log"
 : > "$log"
 export CONTROL="$scratch" HAVEN_ENV_FILE="$scratch/layout.env"
+
+# Matrix accounts (#631): the real tool; the server is Matrix off, so nothing is reached.
+cp "$scripts/"{matrix-admin.py,haven-secrets.py} "$tree/scripts/"
+cp "$scripts/matrix-cleanup.py" "$tree/scripts/matrix-cleanup-real.py"
+# $CONTROL/stop-VERB stops the persona script once, at that Matrix step.
+cat > "$tree/scripts/matrix-cleanup.py" <<'EOF_MATRIX'
+import os, runpy, sys
+here = os.path.dirname(os.path.abspath(__file__))
+stop = os.path.join(os.path.dirname(os.path.dirname(here)), "stop-" + sys.argv[1])
+if os.path.exists(stop):
+    os.remove(stop)
+    sys.exit(1)
+runpy.run_path(os.path.join(here, "matrix-cleanup-real.py"), run_name="__main__")
+EOF_MATRIX
+export HAVEN_MATRIX_TEST=1 HAVEN_MATRIX_STATE="$scratch/matrix"
+mkdir -m 0700 "$HAVEN_MATRIX_STATE"
+cat > "$tree/scripts/matrix-server.sh" <<'EOF_MATRIX'
+printf 'matrix %s\n' "$1" >> "$CONTROL/calls.log"
+printf 'enabled=no\nname=example.test\n'
+EOF_MATRIX
+accounts() { # NAME=PERSONA...: the account record
+  local pair rows=''
+  for pair in "$@"; do rows+="${rows:+,}\"${pair%%=*}\":{\"persona\":\"${pair#*=}\",\"profile\":\"default\"}"; done
+  printf '{"version":1,"accounts":{%s}}\n' "$rows" > "$HAVEN_MATRIX_STATE/profiles.json"
+}
 printf 'HAVEN_DATA_DIR=%s\n' "$data" > "$HAVEN_ENV_FILE"
 archives="$data/persona-archive"
 mkdir -m 0700 "$archives"
@@ -304,6 +329,48 @@ printf 'Remapped sub-root checks passed.\n'
 # --- no plain mode survives in the script -------------------------------------
 ! grep -nE 'mode=plain|secure=|--secure' "$scripts/persona-delete.sh" | grep -v '^[0-9]*:#' ||
   { echo 'persona-delete.sh still has a plain mode or a --secure flag.' >&2; exit 1; }
+
+# --- Matrix accounts (#631) ---------------------------------------------------
+! grep -q '^matrix ' "$log" || { echo 'A persona without an account ran a Matrix command.' >&2; exit 1; }
+if grep -q 'server cleanup' "$scratch/output"; then echo 'A cleanup was reported with no account.' >&2; exit 1; fi
+keys_mode unencrypted
+make_archive mu-20261219T120000Z
+# As persona-archive.sh leaves it: the accounts marked, what their files.txt held kept.
+cat > "$HAVEN_MATRIX_STATE/profiles.json" <<'EOF2'
+{"version":1,"accounts":{"helper":{"persona":"mu","profile":"default","archive":"mu-20261219T120000Z"},
+"writer":{"persona":"mu","profile":"default"}}}
+EOF2
+mkdir -m 0700 "$HAVEN_MATRIX_STATE/held"
+printf '%s\n' '{"version":1,"persona":"mu","profile":"default","room":null,"files":"unread","listed":[],"refused":2,"other_rooms":0,"error":null,"confirmed":true}' \
+  > "$HAVEN_MATRIX_STATE/held/helper.json"
+cp -- "$HAVEN_MATRIX_STATE/profiles.json" "$scratch/record.good"
+# An unreadable record, or a failure to record the cleanup: nothing is deleted.
+printf '{' > "$HAVEN_MATRIX_STATE/profiles.json"
+reject 'Nothing was deleted' --archive mu-20261219T120000Z
+cp -- "$scratch/record.good" "$HAVEN_MATRIX_STATE/profiles.json"
+: > "$scratch/stop-delete"
+reject 'Nothing was deleted' --archive mu-20261219T120000Z
+[[ -f "$archives/mu-20261219T120000Z/mu_data/projects/notes.md" ]]
+# Stopped after the accounts are queued: the rerun deletes and still reports them.
+keys_mode broken
+reject 'Crypto-erase failed' --archive mu-20261219T120000Z
+[[ -f "$HAVEN_MATRIX_STATE/cleanup/helper.json" ]]
+keys_mode unencrypted
+del --archive mu-20261219T120000Z > "$scratch/output"
+[[ ! -e "$archives/mu-20261219T120000Z" ]]
+grep -qx 'server cleanup: pending (accounts=1 unread=1 refused_files=2 other_rooms=0)' "$scratch/output"
+[[ -f "$HAVEN_MATRIX_STATE/cleanup/helper.json" && ! -e "$HAVEN_MATRIX_STATE/held/helper.json" &&
+   ! -e "$HAVEN_MATRIX_STATE/cleanup/writer.json" ]]
+# A server step that fails or is stopped: the delete is done, the cleanup pending.
+make_archive nu-20261219T120000Z
+printf '%s\n' '{"version":1,"accounts":{"second":{"persona":"nu","profile":"default","archive":"nu-20261219T120000Z"}}}' \
+  > "$HAVEN_MATRIX_STATE/profiles.json"
+: > "$scratch/stop-finish"
+del --archive nu-20261219T120000Z > "$scratch/output"
+[[ ! -e "$archives/nu-20261219T120000Z" && -f "$HAVEN_MATRIX_STATE/cleanup/second.json" ]]
+grep -qx 'server cleanup: pending (accounts=1)' "$scratch/output"
+rm -rf -- "$HAVEN_MATRIX_STATE/profiles.json"
+printf 'Matrix accounts at delete passed.\n'
 
 # --- the script holds no network, credential or backup access ------------------
 ! grep -nE '\b(restic|rclone|curl|wget|ssh)\b|R2_|AWS_' "$scripts/persona-delete.sh" | grep -v '^[0-9]*:#' ||

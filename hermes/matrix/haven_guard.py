@@ -5,10 +5,19 @@ The image build copies this file beside the pinned adapter and a small patch cal
 install() there. It replaces every path that could send or accept plain text, and
 ties the chat to one owner, one room and one pinned cross-signing identity.
 
+Credentials, one set for each Hermes profile (#631), in
+<profile home>/platforms/matrix/store/, each a private file (0600):
+  access-token  the only token used; environment, config and password are ignored
+  profile       the name of the profile the token was made for
+  recovery-key  written by the adapter at first start
+They are read when the adapter connects. Changing or removing them does not end a
+chat that is already connected: sign the account out on the server for that.
+
 State, in <HERMES_HOME>/platforms/matrix/haven/:
   pairing.json  hash, expiry and attempt count of the one-time code
   pin.json      the owner and their master key, written when the code is accepted
   files.txt     one mxc:// id per line, for deleting the persona (#631)
+  synced        empty; its time is the last sync that worked (persona-matrix-hermes.py)
 
 `haven_guard.py new-code <state dir>` prints a code and forgets the old pin.
 """
@@ -20,6 +29,7 @@ import json
 import logging
 import os
 import secrets
+import stat
 import sys
 import time
 from pathlib import Path
@@ -132,6 +142,51 @@ def thumbnail(data):
         return None
     png = out.getvalue()
     return png, {"mimetype": "image/png", "size": len(png), "w": small.width, "h": small.height}, width, height
+
+
+def _secret_file(path):
+    """The value in a private regular file with one name, or "". The file is not followed if it is a link."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_nlink != 1:
+                return ""
+            data = os.read(fd, 4097)
+        finally:
+            os.close(fd)
+        text = data.decode("ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return text if len(data) <= 4096 and all(" " <= c <= "~" for c in text) else ""
+
+
+def _store():
+    """The current profile's own key store. A link anywhere below the Hermes root refuses."""
+    from hermes_constants import get_default_hermes_root, get_hermes_home
+    store, root = get_hermes_home() / "platforms/matrix/store", get_default_hermes_root()
+    if os.path.realpath(store) != os.path.join(os.path.realpath(root), os.path.relpath(store, root)):
+        raise Refused("the key store must not be reached through a link")
+    return store
+
+
+def load_credentials(adapter):
+    """Give the adapter the token from its own profile's store, and no other credential."""
+    from hermes_constants import get_hermes_home, profile_name_for_home
+    if not hasattr(adapter, "_access_token") or not hasattr(adapter, "_password"):
+        raise Refused("the adapter no longer keeps its credentials where Haven expects them")
+    adapter._access_token = adapter._password = ""
+    store, profile = _store(), profile_name_for_home(get_hermes_home())
+    if adapter._resolve_store_dir() != store:
+        raise Refused("the old matrix/store folder would be used; remove it")
+    if not profile or _secret_file(store / "profile") != profile:
+        raise Refused(f"profile {profile!r} has no Matrix account of its own")
+    token = _secret_file(store / "access-token")
+    if not token or " " in token:
+        raise Refused(f"profile {profile!r} has no usable Matrix access token")
+    if os.path.lexists(store / "recovery-key") and not _secret_file(store / "recovery-key"):
+        raise Refused(f"profile {profile!r} has a recovery key that is not a private file with a key in it")
+    adapter._access_token = token
 
 
 class Guard:
@@ -323,21 +378,37 @@ def install(module):
     names = ("connect", "_connect_setup_e2ee", "_on_room_message", "_on_reaction", "_upload_and_send",
              "_schedule_invite_join", "_join_room_by_id", "_resolve_room_identity", "_get_display_name",
              "_send_exec_approval_prompt", "send_model_picker", "send_choice_picker", "create_room",
-             "set_presence", "redact_message", "_wire_plugin_handlers", "_abort_connect")
-    missing = [n for n in names if not hasattr(adapter, n)]
-    if missing or not hasattr(module, "_standalone_send"):
-        raise ImportError(f"Haven Matrix guard: the adapter no longer has {missing or '_standalone_send'}")
+             "set_presence", "redact_message", "_wire_plugin_handlers", "_abort_connect",
+             "_resolve_store_dir", "disconnect", "_absorb_sync")
+    functions = ("_standalone_send", "_scoped_recovery_key", "_recovery_key_output_path")
+    missing = [n for n in names if not hasattr(adapter, n)] + [n for n in functions if not hasattr(module, n)]
+    if missing:
+        raise ImportError(f"Haven Matrix guard: the adapter no longer has {missing}")
     original = {n: getattr(adapter, n) for n in names}
 
     async def connect(self, *args, **kwargs):
         try:
+            load_credentials(self)
             guard = self._haven = Guard(self)
         except Refused as exc:
             log.error("Haven: Matrix not started: %s", exc)
+            if getattr(self, "_client", None) is not None:
+                await self.disconnect()  # a reconnect must not leave the old session syncing
             return False
         self._reactions_enabled = False
         self._max_media_bytes = min(self._max_media_bytes, MAX_MEDIA_BYTES)
         return await original["connect"](self, *args, **kwargs)
+
+    async def absorb_sync(self, *args, **kwargs):
+        # A dead server or a revoked token leaves Hermes' status at "connected"; this stops moving.
+        result = await original["_absorb_sync"](self, *args, **kwargs)
+        try:
+            self._haven.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+            marker = self._haven.state / "synced"
+            marker.touch(mode=0o600)
+        except OSError as exc:
+            log.warning("Haven: cannot record the sync: %s", exc)
+        return result
 
     async def setup_e2ee(self, client, api, state_store):
         if not await original["_connect_setup_e2ee"](self, client, api, state_store):
@@ -433,6 +504,7 @@ def install(module):
             "_on_reaction": on_reaction, "_upload_and_send": upload_and_send,
             "_schedule_invite_join": schedule_invite_join, "_join_room_by_id": join_room,
             "_resolve_room_identity": room_identity, "_get_display_name": display_name,
+            "_absorb_sync": absorb_sync,
             "create_room": create_room, "set_presence": set_presence, "redact_message": redact_message,
             # Approvals and pickers fall back to typed commands, which arrive encrypted.
             "_send_exec_approval_prompt": base._send_exec_approval_prompt,
@@ -441,6 +513,8 @@ def install(module):
             "_wire_plugin_handlers": lambda self, native=None: None}.items():
         setattr(adapter, name, function)
     module._standalone_send = standalone_send
+    module._scoped_recovery_key = lambda: _secret_file(_store() / "recovery-key")
+    module._recovery_key_output_path = lambda: _store() / "recovery-key"
     adapter._haven_guarded = True
 
 

@@ -433,6 +433,42 @@ https://matrix.{$TLS_DOMAIN} {
 	}
 }
 
+#@matrixroute
+# --- Persona route to Matrix (ADR-0015, #631) ------------------------------
+# Plain HTTP, only on Caddy's address on the persona-proxy bridge and never
+# published. The persona firewall lets a connected persona's Hermes, and no
+# other app, reach this port. No `log`: request lines must not be recorded.
+http://:8009 {
+	bind 10.231.32.2
+
+	route {
+		# The rules read the URI exactly as sent, because that is what Caddy
+		# forwards and Synapse matches: client and media paths only, plain
+		# characters, no `..` or `//`, no `;` or broken escape in the query. The
+		# decoded path then refuses sign-in, account and admin routes.
+		@persona_matrix {
+			remote_ip 10.231.32.1 10.231.64.0/18
+			method GET HEAD PUT POST DELETE OPTIONS
+			vars_regexp {http.request.orig_uri} ^/_matrix/(client|media)/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*(\?([^;%]|%[0-9A-Fa-f][0-9A-Fa-f])*)?$
+			not vars_regexp {http.request.orig_uri} (?i)^[^?]*(//|(/|%2f)(\.|%2e)(\.|%2e)?(/|%2f|\?|$))
+			not path_regexp (?i)/(login|register|logout|refresh|auth|sso|admin|account_validity|password_policy|delete_devices|account/(password|deactivate|3pid))(/|$)
+			not query access_token=*
+		}
+		handle @persona_matrix {
+			request_body {
+				max_size 50MiB
+			}
+			# Caddy replaces any X-Forwarded-For the client sent.
+			reverse_proxy synapse:8008 {
+				header_up -Cookie
+				header_up -Forwarded
+				header_up -X-Real-IP
+			}
+		}
+		respond 404
+	}
+}
+
 #@on
 # --- HTTP -> HTTPS redirect (port 80 stays open for redirect + HTTP-01) ---
 http://{$TLS_DOMAIN}, http://*.{$TLS_DOMAIN} {

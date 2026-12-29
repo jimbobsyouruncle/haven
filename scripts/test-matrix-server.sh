@@ -140,34 +140,38 @@ check "  and starts nothing" not grep -q restart "$W/fake/docker.log"
 rm "$W/fake/unlock-fails"
 check "boot unlocks and starts" ms start
 
-# --- create-owner -------------------------------------------------------------
-PW='correct horse battery staple'
-tty_lines() { printf '%s\n' "$@" > "$W/tty"; }
-tty_lines alice short short;           check "short password refused" refused 'shorter than 16' create-owner
-tty_lines alice "$PW" "${PW}x";        check "mismatch refused" refused 'differ' create-owner
-tty_lines '-x' "$PW" "$PW";            check "bad user name refused" refused 'lower-case' create-owner
-check "refusals never open registration" test ! -e "$W/fake/seen-registration"
-tty_lines alice "$PW" "$PW"; : > "$W/fake/docker.argv"
-check "owner account created" ms create-owner
-check "  password reached the container on stdin" test "$(cat "$W/fake/stdin")" = "alice"$'\n'"$PW"
-check "  registration was open while creating" grep -q registration_shared_secret "$W/fake/seen-registration"
+# --- register-admin, for matrix-admin.py (#645) -------------------------------
+PW='generated-service-password-of-forty-chars'
+admin() { printf '%s\n' "$1" | ms register-admin; }
 closed() { [[ "$(cat "$D/config/registration.yaml")" == '{}' ]]; }
+check "a short password is refused" not admin short
+check "create-owner only points to the tool" refused 'matrix-admin.py account-add' create-owner
+check "refusals never open registration" test ! -e "$W/fake/seen-registration"
+: > "$W/fake/docker.argv"
+check "service account registered" admin "$PW"
+check "  fixed name, password on stdin" test "$(cat "$W/fake/stdin")" = "haven-admin"$'\n'"$PW"
+check "  registration was open while creating" grep -q registration_shared_secret "$W/fake/seen-registration"
 check "  and is closed after" closed
 secret="$(python3 -IB -c 'import json,sys; print(json.load(open(sys.argv[1]))["registration_shared_secret"])' "$W/fake/seen-registration")"
 check "  neither secret is in arguments" not grep -qF -e "$PW" -e "$secret" "$W/fake/docker.argv"
 check "  neither secret is in output" not grep -qF -e "$PW" -e "$secret" "$W/out"
 check "  the password is in no file" not grep -rqF -- "$PW" "$D" "$W/state" "$W/haven.env"
 : > "$W/fake/register-fails"; : > "$W/fake/docker.log"
-check "a refused registration fails" refused 'not created' create-owner
+check "a refused registration fails" not admin "$PW"
+check "  and says so" said 'not created'
 check "  and closes registration" closed
 check "  with a second restart" test "$(grep -c '^restart' "$W/fake/docker.log")" = 2
 rm "$W/fake/register-fails"
 for signal in INT TERM HUP; do
   echo "$signal" > "$W/fake/signal"
-  check "$signal during registration fails" not ms create-owner
+  check "$signal during registration fails" not admin "$PW"
   check "  and closes registration" closed
 done
 rm "$W/fake/signal"
+check "facts" ms facts
+for line in enabled=yes name=example.test directory=encrypted "data=$D" registration=closed; do
+  check "  $line" grep -qxF -- "$line" "$W/out"
+done
 
 # --- disable ------------------------------------------------------------------
 : > "$W/fake/docker.log"
@@ -247,6 +251,30 @@ doctor; check "doctor: a leftover secret fails" said 'registration secret was le
 check "  and is not printed" not grep -q LEFT "$W/out"
 echo '{}' > "$D/config/registration.yaml"
 check "doctor changed nothing" diff -r "$W/data" "$W/snapshot"
+mkdir "$W/state/cleanup"; : > "$W/state/cleanup/helper.json"; : > "$W/state/cleanup/writer.json"
+doctor; check "doctor: unfinished cleanups are named" said 'Matrix account cleanup unfinished: helper writer'
+rm "$W/state/enabled"; doctor; check "doctor: and while off" said 'Matrix account cleanup unfinished'
+: > "$W/state/enabled"; rm -r "$W/state/cleanup"
+
+# --- the cleanup retry timer (#631): install.sh's function against fakes -------
+mkdir -p "$W/units"
+# shellcheck disable=SC2329 # the stubs are called by the function under test
+timer() {
+  ( eval "$(sed -n '/^install_matrix_cleanup_timer() {/,/^}/p' "$REPO/install.sh")"
+    # shellcheck disable=SC2034
+    APP_DIR="$REPO" HAVEN_SYSTEMD_UNIT_DIR="$W/units"
+    id() { echo 0; }
+    install() { /usr/bin/install "$@"; }      # a stub of that name is on PATH here
+    systemctl() { echo "$*" >> "$W/units/calls"; }
+    event() { :; }
+    install_matrix_cleanup_timer ) > "$W/out" 2>&1
+}
+rm "$W/state/enabled"; timer
+check "cleanup timer: nothing while Matrix was never on" test -z "$(ls -A "$W/units")"
+: > "$W/state/enabled"; timer
+check "cleanup timer: both units installed" cmp -s "$W/units/haven-matrix-cleanup.service" "$REPO/deploy/haven-matrix-cleanup.service"
+check "cleanup timer: enabled and started" grep -qx 'start haven-matrix-cleanup.timer' "$W/units/calls"
+check "cleanup timer: install.sh calls it" grep -qx 'install_matrix_cleanup_timer || true' "$REPO/install.sh"
 
 # --- renders ------------------------------------------------------------------
 render() {  # VARIANTS
@@ -256,10 +284,12 @@ render() {  # VARIANTS
 }
 variants() { ( TLS_ENABLED="$1" TLS_VALIDATION="$2" AUTH_ENABLED="$3" HAVEN_MATRIX_ACTIVE="$4"; tls_variants ); }
 check "no matrix variant while inactive" test "$(variants yes dns on 0)" = 'on dns auth'
-check "matrix variant when active" test "$(variants yes dns on 1)" = 'on dns auth matrix'
+check "matrix variant when active" test "$(variants yes dns on 1)" = 'on dns auth matrix matrixroute'
 check "never without TLS by DNS" test "$(variants no dns on 1) $(variants yes http off 1)" = 'off on'
+check "the persona route needs the login render" test "$(variants yes dns off 1)" = 'on dns matrix'
 render off off
 render 'on dns auth' on0; render 'on dns auth matrix' on1
+render 'on dns auth matrix matrixroute' route; render 'on dns matrix' noauth
 check "TLS off renders no Matrix" not grep -qi matrix "$W/caddy.off"
 check "Matrix off renders no Matrix text" not grep -qi matrix "$W/caddy.on0"
 check "Matrix on only adds lines" test -z "$(diff "$W/caddy.on0" "$W/caddy.on1" | grep '^<')"
@@ -271,6 +301,24 @@ for line in 'import trusted_only' '@matrix_api path_regexp ^/_matrix/(client|med
 done
 check "matrix site has no Haven sign-in" not grep -qE 'import auth|forward_auth' <<< "$site"
 check "well-known only when on" grep -qF '/.well-known/matrix/client' "$W/caddy.on1"
+
+# --- the persona route (#631); test-matrix-route.py probes its behaviour ------
+route="$(sed -n '/^http:\/\/:8009 {/,/^}/p' "$W/caddy.route")"
+for line in 'bind 10.231.32.2' 'remote_ip 10.231.32.1 10.231.64.0/18' 'max_size 50MiB' \
+  'reverse_proxy synapse:8008 {' 'header_up -Cookie' 'respond 404'; do
+  check "persona route: $line" grep -qF -- "$line" <<< "$route"
+done
+check "persona route records no requests and needs no sign-in" \
+  not grep -qE '^[[:space:]]*log([[:space:]]|$)|import |forward_auth' <<< "$route"
+check "it binds the address Compose gives Caddy" \
+  grep -qF 'ipv4_address: 10.231.32.2' "$W/compose.route"
+check "the firewall opens the same address" grep -qx 'PROXY_IP = "10.231.32.2"' "$REPO/scripts/persona-firewall.py"
+check "and the same port" grep -qx 'MATRIX_PORT = "8009"' "$REPO/scripts/persona-firewall.py"
+check "the port is never published" \
+  not grep -q 8009 "$W/compose.route" "$REPO/matrix/docker-compose.matrix.yml"
+check "the route only adds lines" test -z "$(diff "$W/caddy.on1" "$W/caddy.route" | grep '^<')"
+check "no persona route without Matrix or without the login render" \
+  not grep -q 8009 "$W/caddy.on0" "$W/caddy.on1" "$W/caddy.noauth" "$W/caddy.off"
 
 (( FAILED )) && { echo 'Matrix server tests FAILED.' >&2; exit 1; }
 echo 'Matrix server tests passed.'

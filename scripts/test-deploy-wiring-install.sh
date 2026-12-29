@@ -931,6 +931,7 @@ haven-deploy@.service scripts/deploy-instance.sh
 haven-docker-prune.service scripts/prune-docker-cache.sh
 haven-docker-proxy.service status/docker_proxy.py
 haven-firewall.service scripts/sandbox-firewall.sh
+haven-matrix-cleanup.service scripts/matrix-cleanup.py
 haven-matrix.service scripts/matrix-server.sh
 haven-persona-keys.service scripts/persona-unlock-boot.sh
 haven-persona-start.service scripts/persona-reconcile.sh
