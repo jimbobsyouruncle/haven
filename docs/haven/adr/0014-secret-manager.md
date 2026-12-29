@@ -453,3 +453,37 @@ before then, write a hand-made token to `HAVEN_TLS_TOKEN_FILE` and run `install.
 
 Turn rotation off in the console. Env files keep working keys, and hand entry in the Hermes WebUI
 works as it does today. Set new keys before the managed ones reach their expiry date.
+
+## Key list and daily health checks (#650)
+
+In effect when the owner merges the change that adds this section.
+
+**Decision.**
+
+- **Rule.** Haven holds a key only if something on Jarvis uses it, or Haven needs it to rotate such a
+  key. For a key used elsewhere that expires, Haven keeps a name, a use and a date. It never has the
+  value and gets no credential to manage it. These are the RunPod pod's `TAILSCALE_AUTH_KEY` and the
+  GitHub Actions `PR_UPDATE_TOKEN`.
+- **New use of the keys.** The Pi now sends each stored key to its own provider once a day, to learn
+  whether it still works. Before, only the OpenRouter keys and the Cloudflare management token were
+  used that often. After no usable answer it tries again an hour later.
+- **Limits.** Fixed hosts, read-only calls, verified HTTPS, no proxy, no redirect and a 10 second
+  timeout. A key goes only to the provider that issued it, and only if it has the form of that
+  provider's key. No value is put in output, logs, arguments, errors or health records.
+- **A check changes nothing else.** It never changes a key or restarts an app. It can update the
+  recorded expiry date of a GitHub token. It runs after the due rotations.
+
+**Results** are *works*, *rejected*, *provider unreachable*, *cannot be checked* and *not set up*.
+*Rejected* means HTTP 401, a Cloudflare token status of `disabled` or `expired`, or RunPod's answer
+that the key is unauthorized. An outage, a rate limit, a server error, HTTP 403 (which can mean a
+missing permission) or an unreadable answer keeps the last result and its date.
+
+**Calls.** OpenRouter `GET /key`; a RunPod query for the configured pod with the key in the stack env
+file; GitHub `GET /user`; Cloudflare's account token check; and a one-object listing of the backup
+bucket with the R2 key in Haven's store (`r2.env` is not read). A DNS or R2 key that Haven has not yet
+rotated is *not set up* in Haven and is not checked.
+
+**Where it shows.** `test-keys` checks all keys now. `list --json` has every expected key under
+`keys`. Doctor fails on a rejected key and warns about a key with no check for 3 days, one that cannot
+be checked, an expected key that is not set up and a reminder with no date. Each result is a record
+in the encrypted store, tied to the key by a keyed hash, so a replaced key starts unchecked.

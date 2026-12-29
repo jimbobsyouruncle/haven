@@ -38,6 +38,8 @@ for variable in ('HAVEN_APPLY_LOCK_FD',):
 spec = importlib.util.spec_from_file_location('haven_secrets', os.path.join(HERE, 'haven-secrets.py'))
 hs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hs)
+PROBE = hs.http_probe
+hs.http_probe = lambda url, headers, data=None: (0, {}, b'')     # no test calls a provider
 
 DEVICE = bytes(range(1, 33))
 OTHER_DEVICE = bytes(range(2, 34))
@@ -200,6 +202,9 @@ class FakeHost:
                 handle.write(f'# stack\n{hs.RUNPOD_VARIABLE}={FAKE_POD}\nWEBUI_PORT=3000\n')
             os.chmod(path, 0o600)
         return hs.StackEnv(path, owner=UID)
+
+    def apps(self, persona):
+        return ['hermes']
 
     def restart(self, persona, app):
         if self.fail_restart:
@@ -1503,6 +1508,12 @@ class RunPodKey(RotationBase):
                 failure = str(exc)
         self.assertNotIn('CANARY', out.getvalue() + err.getvalue() + str(failure))
         return failure
+
+    def test_the_command_warns_about_the_pods_copy_of_the_key(self):
+        with captured() as (out, _), mock.patch.object(hs.os, 'geteuid', return_value=UID):
+            hs.run_command(['set-runpod'], self.tree.manager, stdin=io.TextIOWrapper(io.BytesIO(self.NEW.encode())),
+                           runpod_factory=self.provider)
+        self.assertLess(out.getvalue().index('pod template'), out.getvalue().index('delete the old'))
 
     def test_a_tested_key_replaces_only_its_line_and_restarts_open_webui(self):
         self.assertIsNone(self.install())
@@ -3171,6 +3182,241 @@ def driver():
     hs.PROVIDERS['openrouter'] = lambda: provider
     manager_store = hs.Store(config['store'], device_key_reader=lambda: DEVICE, owner_uid=UID)
     sys.exit(hs.main(sys.argv[1:], lambda: hs.Manager(manager_store, provider, host, checkpoint=checkpoint)))
+
+
+class KeyHealth(RotationBase):
+    """#650: the expected keys, one read-only check per provider, and what doctor hears."""
+
+    GITHUB = 'github_pat_GITHUBCANARY0123456789abcdefghij'
+    CF_MANAGEMENT, CF_DNS, R2_TOKEN = ('cfat_' + word + 'CANARY0123456789abcdef0123456789' for word in ('MGMT', 'DNS', 'R2'))
+    RUNPOD = FAKE_POD
+    ACCOUNT, R2_IDENT = 'a' * 32, 'b' * 32
+    GOOD = {'openrouter.ai': b'{"data": {}}', 'api.runpod.io': b'{"data": {"pod": {"id": "x"}}}',
+            'api.github.com': b'{"login": "x"}', 'api.cloudflare.com': b'{"success": true, "result": {"status": "active"}}',
+            'r2': b'<ListBucketResult/>'}
+
+    def setUp(self):
+        super().setUp()
+        store = self.tree.store()
+        for name, value in (('openrouter-persona-alpha', HAND), ('github-persona-alpha', self.GITHUB),
+                            ('cloudflare-management', self.CF_MANAGEMENT), ('cloudflare-dns', self.CF_DNS)):
+            store.put('secret', name, {'value': value, 'state': 'active'})
+        store.put('secret', 'cloudflare-r2', {'value': self.R2_TOKEN, 'ident': self.R2_IDENT, 'state': 'active',
+                                              'bucket': self.ACCOUNT + '_eu_backups'})
+        store.put('secret', 'cloudflare-target', {'account': self.ACCOUNT, 'zone': 'c' * 32})
+        self.stack(f'RUNPOD_API_KEY={self.RUNPOD}\nRUNPOD_POD_ID=abcdefgh1234\n')
+        self.calls, self.answers, self.now = [], {}, 1_800_000_000
+        patch = mock.patch.object(hs, 'http_probe', self.probe)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def stack(self, text):
+        path = os.path.join(self.tree.base, 'stack.env')
+        with open(path, 'w') as handle:
+            handle.write(text)
+        os.chmod(path, 0o600)
+
+    @staticmethod
+    def group(host):
+        return 'r2' if host.endswith('.r2.cloudflarestorage.com') else host
+
+    def probe(self, url, headers, data=None):
+        group = self.group(url.split('/')[2])
+        self.calls.append((group, url, headers, data))
+        return self.answers.get(group, (200, {}, self.GOOD[group]))
+
+    def manager(self):
+        manager = self.tree.manager()
+        manager.clock = lambda: self.now
+        return manager
+
+    def rows(self):
+        return {row['name']: row for row in hs.key_rows(self.manager())}
+
+    HELD = {'openrouter-management': 'openrouter.ai', 'openrouter-persona-alpha': 'openrouter.ai',
+            'runpod-api': 'api.runpod.io', 'github-persona-alpha': 'api.github.com',
+            'cloudflare-management': 'api.cloudflare.com', 'cloudflare-dns': 'api.cloudflare.com', 'cloudflare-r2': 'r2'}
+
+    def test_an_empty_store_lists_every_expected_key_as_not_set_up(self):
+        tree = Tree(personas=())
+        self.tree, self.answers = tree, {}
+        self.stack('WEBUI_PORT=3000\n')
+        with captured() as (out, _):
+            self.assertEqual(hs.run_command(['list', '--json'], self.manager), hs.OK)
+        data = json.loads(out.getvalue())
+        self.assertEqual({row['name'] for row in data['keys']}, {key[0] for key in hs.KEYS})
+        self.assertEqual({(row['health'], row['date']) for row in data['keys']}, {(hs.ABSENT, None)})
+        self.assertEqual(data['secrets'], [], 'existing readers see no new rows')
+        self.assertEqual([text.split(':')[0] for _, text in hs.key_health(self.manager())],
+                         ['openrouter-management', 'runpod-api', 'tailscale-auth-key', 'pr-update-token'])
+
+    def test_only_a_rejection_shows_as_rejected_for_each_provider(self):
+        answers = {'works': None, 'rejected': (401, {}, b''), 'unreachable': (0, {}, b''), 'rate limited': (429, {}, b''),
+                   'forbidden': (403, {}, b''), 'server error': (500, {}, b''), 'redirect': (302, {}, b''),
+                   'unreadable': (200, {}, b'<html>nope')}
+        for group in self.GOOD:
+            names = [name for name, host in self.HELD.items() if host == group]
+            for case, answer in answers.items():
+                with self.subTest(provider=group, case=case):
+                    self.answers = {}
+                    for name in names:
+                        self.tree.store().delete('health', name)
+                    if answer:
+                        self.answers[group] = answer
+                    hs.check_keys(self.manager())
+                    rows = self.rows()
+                    expected = {'works': hs.WORKS, 'rejected': hs.REJECTED}.get(case, hs.UNREACHABLE)
+                    self.assertEqual({rows[n]['health'] for n in names}, {expected})
+                    self.assertEqual({rows[n]['health'] for n in self.HELD if n not in names}, {hs.WORKS})
+        # An answer that is no verdict keeps the last result and its date.
+        self.answers = {}
+        hs.check_keys(self.manager())
+        first, self.now = self.now, self.now + 86400
+        self.answers = {group: (503, {}, b'') for group in self.GOOD}
+        hs.check_keys(self.manager())
+        self.assertEqual({(r['health'], r['checked'], r['unreachable']) for n, r in self.rows().items() if n in self.HELD},
+                         {(hs.WORKS, first, True)})
+
+    def test_a_providers_own_word_rejects_and_a_missing_pod_does_not(self):
+        for group, body, expected in (
+                ('api.cloudflare.com', b'{"success": true, "result": {"status": "disabled"}}', hs.REJECTED),
+                ('api.cloudflare.com', b'{"success": true, "result": {"status": "expired"}}', hs.REJECTED),
+                ('api.cloudflare.com', b'{"success": false, "errors": []}', hs.UNREACHABLE),
+                ('api.runpod.io', b'{"errors": [{"message": "Unauthorized"}]}', hs.REJECTED),
+                ('api.runpod.io', b'{"data": {"pod": null}}', hs.UNREACHABLE)):
+            with self.subTest(body=body):
+                for name in self.HELD:
+                    self.tree.store().delete('health', name)
+                self.answers = {group: (200, {}, body)}
+                hs.check_keys(self.manager())
+                name = 'runpod-api' if group == 'api.runpod.io' else 'cloudflare-dns'
+                self.assertEqual(self.rows()[name]['health'], expected)
+
+    def test_each_key_goes_only_to_its_own_provider_and_no_value_is_shown(self):
+        with captured() as (out, err):
+            for command in (['test-keys'], ['list', '--json'], ['health']):
+                self.assertEqual(hs.run_command(command, self.manager), hs.OK)
+        values = {MANAGEMENT: 'openrouter.ai', HAND: 'openrouter.ai', self.RUNPOD: 'api.runpod.io',
+                  self.GITHUB: 'api.github.com', self.CF_MANAGEMENT: 'api.cloudflare.com',
+                  self.CF_DNS: 'api.cloudflare.com'}
+        secret = hashlib.sha256(self.R2_TOKEN.encode()).hexdigest()
+        for group, url, headers, data in self.calls:
+            sent = url + str(headers) + str(data)
+            self.assertEqual({host for value, host in values.items() if value in sent} - {group}, set(), url)
+            self.assertNotIn(self.R2_TOKEN, sent)
+            self.assertNotIn(secret, sent, 'R2 gets a signature, not the secret')
+        self.assertEqual(sorted(c[0] for c in self.calls), sorted(self.HELD.values()))
+        self.assertIn('runpod-api: works', out.getvalue())
+        for value in (*values, self.R2_TOKEN, secret):
+            self.assertNotIn(value, out.getvalue() + err.getvalue())
+            self.assertNotIn(value.encode(), self.tree.tree_text().replace(f'RUNPOD_API_KEY={self.RUNPOD}'.encode(), b''))
+
+    def test_a_value_in_another_providers_form_is_not_sent(self):
+        self.stack(f'RUNPOD_API_KEY={self.GITHUB}\nRUNPOD_POD_ID=abcdefgh1234\n')
+        self.tree.store().put('secret', 'openrouter-persona-alpha', {'value': self.GITHUB, 'state': 'active'})
+        hs.check_keys(self.manager())
+        self.assertNotIn('api.runpod.io', [c[0] for c in self.calls])
+        self.assertEqual(self.rows()['runpod-api']['health'], hs.UNCHECKABLE)
+        self.assertEqual(self.rows()['openrouter-persona-alpha']['health'], hs.UNCHECKABLE)
+
+    def test_a_check_changes_no_key_restarts_nothing_and_needs_no_lock(self):
+        snapshot = lambda: ({n: self.tree.store().get('secret', n) for n in self.tree.store().names('secret')},
+                            open(self.tree.env('alpha'), 'rb').read(),
+                            open(os.path.join(self.tree.base, 'stack.env'), 'rb').read())
+        before = snapshot()
+        self.answers = {group: (401, {}, b'') for group in self.GOOD}
+        with hs.apply_lock():
+            hs.check_keys(self.manager())
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(self.tree.host.restarts, [])
+
+    def test_github_refreshes_the_expiry_date(self):
+        self.answers = {'api.github.com': (200, {'GitHub-Authentication-Token-Expiration': '2027-04-01 10:00:00 UTC'}, b'{"login": "x"}')}
+        hs.check_keys(self.manager())
+        entry = self.tree.store().get('secret', 'github-persona-alpha')
+        self.assertEqual((entry['expires'], entry['expiry'], entry['value']), ('2027-04-01', 'date', self.GITHUB))
+
+    def test_the_timer_checks_once_a_day_and_an_outage_never_delays_a_rotation(self):
+        self.tree.provider.seed(MANAGEMENT)
+        self.tree.store().delete('secret', 'openrouter-persona-alpha')
+        self.tree.manager().rotate('alpha', create=True, take_over=True)
+        self.tree.manager().set_policy('alpha', {'interval_days': 7})
+        old = self.tree.store().get('secret', 'openrouter-persona-alpha')
+        self.now = (old['rotated'] // 86400 + 9) * 86400 + 3 * 3600
+        self.answers = {group: (0, {}, b'') for group in self.GOOD}
+        for name in ('cloudflare-dns', 'cloudflare-r2', 'cloudflare-management', 'github-persona-alpha'):
+            self.tree.store().delete('secret', name)
+        with captured(), mock.patch.object(hs.OpenRouter, 'key_expiry', return_value=None):
+            self.assertEqual(hs.rotate_due(self.manager), hs.OK)
+        self.assertNotEqual(env_value(self.tree.env('alpha')), old['value'])
+        self.assertEqual(sorted(c[0] for c in self.calls), ['api.runpod.io', 'openrouter.ai'],
+                         'one call to a host that is down, and the other provider is still asked')
+        for wait, asked in ((60, 0), (hs.HEALTH_RETRY, 2), (hs.HEALTH_RETRY, 2)):
+            self.now, self.calls = self.now + wait, []
+            hs.check_keys(self.manager(), due_only=True)
+            self.assertEqual(len(self.calls), asked, wait)
+        self.answers, self.now = {}, self.now + hs.HEALTH_RETRY
+        hs.check_keys(self.manager(), due_only=True)
+        for wait, asked in ((3600, 0), (hs.HEALTH_EVERY, 3)):
+            self.now, self.calls = self.now + wait, []
+            hs.check_keys(self.manager(), due_only=True)
+            self.assertEqual(len(self.calls), asked, wait)
+
+    def test_doctor_rows_and_a_replaced_key(self):
+        self.answers = {'api.runpod.io': (401, {}, b'')}
+        hs.check_keys(self.manager())
+        texts = lambda **kw: [(level, text) for level, text in hs.key_health(self.manager(), **kw)
+                              if not text.startswith(('tailscale', 'pr-update'))]
+        self.assertEqual([(level, text.split(':')[0]) for level, text in texts()], [('fail', 'runpod-api')])
+        self.assertEqual(texts(runpod_checked=True), [])
+        self.now += hs.HEALTH_STALE + 1
+        self.assertIn(('warn', 'openrouter-management: the key has not been checked since 2027-01-15; run test-keys'),
+                      texts(runpod_checked=True))
+        self.stack(f'RUNPOD_API_KEY={self.RUNPOD}x\nRUNPOD_POD_ID=abcdefgh1234\n')
+        self.assertIsNone(self.rows()['runpod-api']['health'], 'the old result was for the old key')
+        self.assertIn(('warn', 'runpod-api: the key has not been checked; run test-keys'), texts())
+        with captured() as (out, _):
+            self.assertEqual(hs.run_command(['health', '--runpod-checked'], self.manager), hs.OK)
+        self.assertNotIn('runpod-api: the key', out.getvalue())
+        with self.assertRaises(hs.Refusal):
+            hs.parse(['list', '--runpod-checked'])
+
+    def test_a_key_used_elsewhere_has_no_value_and_a_reminder_fills_its_row(self):
+        reminders = [key for key in hs.KEYS if key[4] == 'reminder']
+        self.assertEqual([key[1] for key in reminders], ['TAILSCALE_AUTH_KEY', 'PR_UPDATE_TOKEN'])
+        for name, *_ in reminders:
+            with self.assertRaises(hs.Refusal):
+                self.tree.store().put('secret', name, {'value': HAND})
+            self.assertIsNone(self.rows()[name]['date'])
+        self.manager().set_reminder('pod-tailscale', 'RunPod pod Tailscale auth key', '2027-02-01')
+        hs.check_keys(self.manager())
+        row = self.rows()['tailscale-auth-key']
+        self.assertEqual((row['health'], row['date'], row['reminder']), (hs.UNCHECKABLE, '2027-02-01', 'pod-tailscale'))
+        self.assertEqual(sum('TAILSCALE' in r['credential'] for r in self.rows().values()), 1)
+        self.assertEqual(self.rows()['pr-update-token']['health'], hs.ABSENT)
+
+    def test_the_call_follows_no_redirect_and_no_proxy_and_is_short(self):
+        with mock.patch.object(hs.urllib.request, 'build_opener') as build:
+            build.return_value.open.side_effect = OSError('secret header')
+            self.assertEqual(PROBE('https://openrouter.ai/api/v1/key', {}), (0, {}, b''))
+        proxy, redirect, _ = build.call_args[0]
+        self.assertEqual(proxy.proxies, {})
+        self.assertIsInstance(redirect, hs._NoRedirect)
+        self.assertEqual(build.return_value.open.call_args[1], {'timeout': 10})
+
+    def test_the_readme_table_and_the_list_agree(self):
+        with open(os.path.join(HERE, '..', 'README.md')) as handle:
+            section = handle.read().split('## External account dependencies')[1].split('\n###')[0]
+        table = {}
+        for line in section.split('\n'):
+            cells = [cell.strip().replace('`', '').replace('*', '') for cell in line.split('|')[1:-1]]
+            if len(cells) == 6 and cells[-1] in ('rotated', 'pasted', 'reminder only'):
+                table.update(dict.fromkeys(cells[0].split(' and '), cells[-1]))
+        word = {'reminder': 'reminder only'}
+        listed = {part: word.get(handling, handling)
+                  for credential, handling in [(k[1], k[4]) for k in hs.KEYS] + [(k[2], k[5]) for k in hs.PERSONA_KEYS]
+                  for part in credential.split(' and ')}
+        self.assertEqual(table, listed)
 
 
 class Processes(unittest.TestCase):

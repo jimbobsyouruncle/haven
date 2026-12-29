@@ -79,8 +79,13 @@ Commands (run as root; every mutating one takes the persona apply lock):
                   management token when its date comes close, then rotate each key that is
                   due and in its quiet hour. One rotation at a time; a held persona
                   lock is skipped and tried again at the next run.
-  health          One "pass|warn|fail<TAB>text" line per finding, for doctor.sh.
-  list [--json]   Names, states and dates only. Never a value.
+  test-keys       Ask each key's own provider, read-only, whether the key works (#650).
+                  rotate-due does this by itself once a day.
+  health [--runpod-checked]
+                  One "pass|warn|fail<TAB>text" line per finding, for doctor.sh. No
+                  provider call. --runpod-checked: doctor reported the RunPod key.
+  list [--json]   Names, states and dates only. Never a value. The JSON also has
+                  "keys": every expected key with its health, set up or not (#650).
 
 Exit codes: 0 done, 1 refused, 2 a provider or host step failed (state restored),
 3 stopped because the value changed outside Haven, 4 a step is left to retry,
@@ -111,6 +116,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -408,7 +414,7 @@ class Store:
     @staticmethod
     def check(kind, name):
         pattern = REMINDER_NAME if kind == 'reminder' else SECRET_NAME
-        if kind not in ('secret', 'pending', 'reminder') or not pattern.fullmatch(name):
+        if kind not in ('secret', 'pending', 'reminder', 'health') or not pattern.fullmatch(name):
             raise Refusal('Unknown secret.')
         return f'{name}.{kind}'
 
@@ -1129,6 +1135,13 @@ class Host:
         except FileNotFoundError:
             return []
         return [name for name in names if PERSONA_NAME.fullmatch(name) and name not in RESERVED]
+
+    def apps(self, persona):
+        """The apps a declared persona runs, from the declaration in root's own directory."""
+        fd = os.open(os.path.join(DECLARATIONS, f'{persona}.env'), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(fd, 'rb') as handle:
+            found = re.search(rb'(?m)^PERSONA_APPS=([a-z0-9,-]*)$', handle.read(4096))
+        return found[1].decode('ascii').split(',') if found else []
 
     def restart(self, persona, app):
         directory = DECLARATIONS
@@ -2848,6 +2861,289 @@ def renew_management(manager, now=False):
     return done or (f'no renewal needed: it {"expires " + day if day else "has no expiry date"}' if now else None)
 
 
+# --- The expected keys and their health (#650) ---------------------------------------
+# Every key Haven holds, and the keys used elsewhere that expire. A reminder has a name and a date, never a value.
+# (name, credential as the README writes it, provider, where used, handling, page for a new one, expected)
+NEW_CLOUDFLARE_TOKEN = 'https://dash.cloudflare.com/?to=/:account/api-tokens'
+NEW_GITHUB_TOKEN = 'https://github.com/settings/personal-access-tokens/new'
+KEYS = (
+    (MANAGEMENT['openrouter'], 'OpenRouter management key', 'OpenRouter', "Creates each persona's key", 'pasted',
+     'https://openrouter.ai/settings/management-keys', True),
+    (RUNPOD_SECRET, RUNPOD_VARIABLE, 'RunPod', 'Open WebUI and install.sh', 'pasted',
+     'https://console.runpod.io/user/settings', True),
+    (MANAGEMENT['cloudflare'], 'Cloudflare management token', 'Cloudflare', 'Makes the DNS and backup keys', 'pasted',
+     NEW_CLOUDFLARE_TOKEN, False),
+    (DNS_SECRET, 'Cloudflare DNS token', 'Cloudflare', 'Caddy: HTTPS certificates', 'rotated', NEW_CLOUDFLARE_TOKEN,
+     False),
+    (R2_SECRET, R2File.KEY + ' and ' + R2File.SECRET, 'Cloudflare R2', 'Backups', 'rotated',
+     'https://dash.cloudflare.com/?to=/:account/r2/api-tokens', False),
+    ('tailscale-auth-key', 'TAILSCALE_AUTH_KEY', 'Tailscale', 'RunPod pod template', 'reminder',
+     'https://login.tailscale.com/admin/settings/keys', True),
+    ('pr-update-token', 'PR_UPDATE_TOKEN', 'GitHub', 'GitHub Actions: PR update train', 'reminder', NEW_GITHUB_TOKEN,
+     True),
+)
+# The same for each persona, listed for the apps it runs: (app, name prefix, the rest as above). All are optional.
+PERSONA_KEYS = (
+    ('hermes', APP_PREFIX['hermes'], 'Persona Hermes OpenRouter key', 'OpenRouter', "the persona's Hermes", 'rotated',
+     'https://openrouter.ai/settings/keys'),
+    ('canvas', APP_PREFIX['canvas'], 'Persona Canvas OpenRouter key', 'OpenRouter', "the persona's Canvas", 'rotated',
+     'https://openrouter.ai/settings/keys'),
+    ('hermes', 'github-persona-', 'GH_TOKEN', 'GitHub', "the persona's Hermes", 'pasted', NEW_GITHUB_TOKEN),
+)
+WORKS, REJECTED, UNREACHABLE = 'works', 'rejected', 'provider unreachable'
+UNCHECKABLE, ABSENT = 'cannot be checked', 'not set up'
+HEALTH_EVERY = 23 * 3600      # one check a day from the hourly timer...
+HEALTH_RETRY = 3600           # ...and again an hour after no usable answer
+HEALTH_STALE = 3 * 86400
+HEALTH_TIMEOUT = 10
+
+
+def expected_keys(manager):
+    """The fixed list as rows, with the persona rows for each persona's apps and for every key held."""
+    fields = ('name', 'credential', 'provider', 'used', 'handling', 'link')
+    rows = [dict(zip(fields, key[:6]), persona=None, required=key[6]) for key in KEYS]
+    held, personas, apps = manager.store.names('secret'), [], {}
+    with contextlib.suppress(Exception):
+        personas = manager.host.personas()
+    for persona in personas:
+        with contextlib.suppress(Exception):
+            apps[persona] = manager.host.apps(persona)
+    for app, prefix, *rest in PERSONA_KEYS:
+        names = {prefix + p for p, found in apps.items() if app in found}
+        for name in sorted(names | {n for n in held if n.startswith(prefix)}):
+            rows.append(dict(zip(fields, [name, *rest]), persona=name[len(prefix):], required=False))
+    return rows
+
+
+def key_source(manager, name):
+    """(value, record, reason) of a key Haven can read. reason: why it is not checked, else None."""
+    if name == RUNPOD_SECRET:      # the stack env file, so a key typed there by hand is covered
+        try:
+            value = manager.host.stack_env().read_value()
+        except Exception:  # noqa: BLE001 - an unreadable file says nothing about the key
+            return None, {}, UNCHECKABLE
+        return value, {}, None
+    entry = manager.store.get('secret', name) or {}
+    value = entry.get('value')
+    if not isinstance(value, str) or not value:
+        return None, entry, ABSENT
+    return value, entry, None if entry.get('state', 'stored') in ('active', 'stored') else UNCHECKABLE
+
+
+def health_record(manager, name):
+    """The last check of a key. One that cannot be read counts as never checked."""
+    with contextlib.suppress(Refusal, ValueError):
+        record = manager.store.get('health', name)
+        if record and {'result', 'checked', 'tried', 'unreachable', 'mac'} <= record.keys():
+            return record
+    return None
+
+
+def key_mac(store, value):
+    """Ties a health result to the value it was for, without keeping the value."""
+    return hmac.new(store.key(), b'haven key health\0' + value.encode('utf-8'), hashlib.sha256).hexdigest()
+
+
+def http_probe(url, headers, data=None):
+    """(status, headers, body) of one call: verified HTTPS, no proxy, no redirect. Status 0: no answer."""
+    try:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect(),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        request = urllib.request.Request(url, data=data, headers=dict(headers, **{'User-Agent': 'haven-secrets'}))
+        try:
+            with opener.open(request, timeout=HEALTH_TIMEOUT) as response:
+                return response.status, response.headers, response.read(1024 * 1024)
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.headers, b''
+    except Exception:  # noqa: BLE001 - never shown: it could quote a header
+        return 0, {}, b''
+
+
+def json_object(body):
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def key_request(manager, name, value, entry):
+    """(url, headers, body, judge) for the one read-only call, or None when the key cannot be checked.
+
+    A value goes out only if it has the form of its own provider's key. judge(status, body) returns WORKS or
+    REJECTED, or None for an answer that is no verdict. Only HTTP 401, or the provider's own word, rejects.
+    """
+    def verdict(accepted, rejected=lambda status, answer: False):
+        def judge(status, body):
+            answer = json_object(body)
+            if status == 401 or rejected(status, answer):
+                return REJECTED
+            return WORKS if status == 200 and accepted(answer, body) else None
+        return judge
+
+    bearer = {'Authorization': 'Bearer ' + value, 'Accept': 'application/json'}
+    if name.startswith('openrouter-') and KEY_VALUE.fullmatch(value):
+        return OpenRouter.BASE + '/key', bearer, None, verdict(lambda a, _: isinstance(a.get('data'), dict))
+    if name == RUNPOD_SECRET and RUNPOD_VALUE.fullmatch(value):
+        pod = manager.host.stack_env().pod_id()
+        if not pod:
+            return None
+        query = json.dumps({'query': 'query { pod(input: {podId: "%s"}) { id } }' % pod}).encode('utf-8')
+        return (RunPod.URL, dict(bearer, **{'Content-Type': 'application/json'}), query, verdict(
+            lambda a, _: isinstance(a.get('data'), dict) and isinstance(a['data'].get('pod'), dict),
+            lambda status, a: status == 200 and bool(re.search(
+                r'(?i)unauthori[sz]ed|unauthenticated|invalid api key', str(a.get('errors'))))))
+    if name.startswith('github-persona-') and GITHUB_VALUE.fullmatch(value):
+        return (GitHub.BASE + '/user', dict(bearer, Accept='application/vnd.github+json'), None,
+                verdict(lambda a, _: isinstance(a.get('login'), str)))
+    if name in (MANAGEMENT['cloudflare'], DNS_SECRET) and CLOUDFLARE_VALUE.fullmatch(value):
+        account = (manager.store.get('secret', CLOUDFLARE_TARGET) or {}).get('account')
+        if not CLOUDFLARE_ID.fullmatch(account or ''):
+            return None
+
+        def status_of(answer):
+            result = answer.get('result') if answer.get('success') is True else None
+            return result.get('status') if isinstance(result, dict) else None
+
+        return (f'{Cloudflare.BASE}/accounts/{account}/tokens/verify', bearer, None, verdict(
+            lambda a, _: status_of(a) == 'active',
+            lambda status, a: status == 200 and status_of(a) in ('disabled', 'expired')))
+    if name == R2_SECRET:      # the copy in the store; r2.env is not read
+        found = re.fullmatch(r'([0-9a-f]{32})_(default|eu|us|fedramp)_([a-z0-9][a-z0-9-]{1,61}[a-z0-9])',
+                             str(entry.get('bucket')))
+        ident = entry.get('ident')
+        if not found or not isinstance(ident, str) or not CLOUDFLARE_ID.fullmatch(ident) \
+                or not CLOUDFLARE_VALUE.fullmatch(value):
+            return None
+        account, jurisdiction, bucket = found.groups()
+        host = f'{account}{"" if jurisdiction == "default" else "." + jurisdiction}.r2.cloudflarestorage.com'
+        path, query = f'/{bucket}', 'list-type=2&max-keys=1'
+        headers = s3_headers(host, path, query, *r2_pair(ident, value), time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()))
+        return f'https://{host}{path}?{query}', headers, None, verdict(lambda _, body: b'<ListBucketResult' in body)
+    return None
+
+
+def record_github_expiry(manager, name, value, headers):
+    day = (headers.get('GitHub-Authentication-Token-Expiration') or '')[:10]
+    day = day if REMINDER_DATE.fullmatch(day) and valid_date(day) else None
+    with contextlib.suppress(Busy), apply_lock():
+        entry = manager.store.get('secret', name)
+        if entry and entry.get('value') == value and entry.get('expires') != day:
+            entry.update(expires=day, expiry='date' if day else 'never')
+            manager.store.put('secret', name, entry)
+
+
+def check_key(manager, name, due_only, down):
+    """One key's check. It writes only the health record, never a key, and restarts nothing."""
+    value, entry, reason = key_source(manager, name)
+    record = health_record(manager, name)
+    if value is None:
+        if record:
+            manager.store.delete('health', name)
+        return
+    mac, now = key_mac(manager.store, value), int(manager.clock())
+    if record and record.get('mac') != mac:
+        record = None         # the key was replaced since
+    if due_only and record and 0 <= now - record['tried'] < (HEALTH_RETRY if record['unreachable'] else HEALTH_EVERY):
+        return
+    request = None if reason else key_request(manager, name, value, entry)
+    result, checked, unreachable = UNCHECKABLE, None, False
+    if request:
+        url, headers, data, judge = request
+        host = urllib.parse.urlsplit(url).hostname
+        status, answered, body = (0, {}, b'') if host in down else http_probe(url, headers, data)
+        if status in (0, 429) or status >= 500:
+            down.add(host)    # its other keys would only wait for the same outage
+        result, checked = judge(status, body), now
+        if key_source(manager, name)[0] != value:
+            return            # replaced during the call: the answer is about the old key
+        if result is None:    # keep the last answer and its date
+            last = record if record and record['result'] in (WORKS, REJECTED) else None
+            result, checked, unreachable = (last['result'], last['checked'], True) if last else (UNREACHABLE, None, True)
+        elif result == WORKS and name.startswith('github-persona-'):
+            record_github_expiry(manager, name, value, answered)
+    manager.store.put('health', name, {'result': result, 'checked': checked, 'tried': now,
+                                       'unreachable': unreachable, 'mac': mac})
+
+
+def check_keys(manager, due_only=False):
+    """Check every key Haven can read. One that fails never stops the others."""
+    down = set()
+    for row in expected_keys(manager):
+        if row['handling'] == 'reminder':
+            continue
+        try:
+            check_key(manager, row['name'], due_only, down)
+        except Exception as exc:  # noqa: BLE001 - never a traceback, and the other keys still run
+            say(f'{row["name"]}: health check: unexpected {type(exc).__name__}.', sys.stderr)
+
+
+def filling_reminder(row, reminders):
+    """The name of the owner's reminder for this row's key, or None."""
+    if row['name'] in reminders:
+        return row['name']
+    if row['handling'] == 'reminder':      # another name, but it says which key: "RunPod pod Tailscale auth key"
+        plain = lambda text: re.sub(r'[^a-z0-9]', '', str(text).lower())
+        for name, data in sorted(reminders.items()):
+            if plain(row['credential']) in plain(name) or plain(row['credential']) in plain(data.get('use')):
+                return name
+    return None
+
+
+def key_rows(manager):
+    """Every expected key with its health: names, fixed words, whole numbers and dates."""
+    reminders = {name: manager.store.get('reminder', name) for name in manager.store.names('reminder')}
+    rows = []
+    for row in expected_keys(manager):
+        filled = filling_reminder(row, reminders)
+        health, checked, unreachable, date, disabled = ABSENT, None, False, None, False
+        if row['handling'] == 'reminder':
+            health = UNCHECKABLE if filled else ABSENT
+        else:
+            value, entry, reason = key_source(manager, row['name'])
+            if value is not None:
+                record = health_record(manager, row['name'])
+                if record and record.get('mac') == key_mac(manager.store, value):
+                    health, checked, unreachable = record['result'], record['checked'], record['unreachable']
+                else:
+                    health = None      # not checked yet
+                if reason:
+                    health, checked, disabled = UNCHECKABLE, None, True
+                date = entry.get('expires')
+            elif reason == UNCHECKABLE:
+                health = UNCHECKABLE
+        if filled:
+            date = reminders[filled].get('date')
+        date = date if isinstance(date, str) and REMINDER_DATE.fullmatch(date) and valid_date(date) else None
+        rows.append(dict(row, health=health, checked=checked, unreachable=unreachable, date=date, reminder=filled,
+                         disabled=disabled))
+    return rows
+
+
+def key_health(manager, runpod_checked=False):
+    """(level, text) rows for doctor.sh about the expected keys."""
+    now, found = manager.clock(), []
+    for row in key_rows(manager):
+        name, health, checked = row['name'], row['health'], row['checked']
+        if (name == RUNPOD_SECRET and runpod_checked) or row['disabled']:
+            continue
+        since = '' if checked is None else f' since {now_iso(checked)[:10]}'
+        if health == REJECTED:
+            found.append(('fail', f'{name}: {row["provider"]} rejected the key (checked {now_iso(checked)[:10]})'))
+        elif row['handling'] == 'reminder':
+            if row['date'] is None:
+                found.append(('warn', f'{name}: no renewal date is set; run reminder-set {name}'))
+        elif health == ABSENT:
+            if row['required']:
+                found.append(('warn', f'{name}: expected, but not set up'))
+        elif health == UNCHECKABLE:
+            found.append(('warn', f'{name}: the key cannot be checked'))
+        elif checked is None or now - checked > HEALTH_STALE:
+            found.append(('warn', f'{name}: the key has not been checked{since}; run test-keys'))
+    return found
+
+
 # --- Input, locks, commands ----------------------------------------------------------------------
 
 def read_value(fd=None, stdin=None, pattern=KEY_VALUE, what='OpenRouter management key'):
@@ -2912,7 +3208,7 @@ def parse(argv):
             options['take_over'] = True
         elif arg == '--json':
             options['json'] = True
-        elif arg in ('--stale', '--due'):
+        elif arg in ('--stale', '--due', '--runpod-checked'):
             options[arg[2:]] = True
         elif arg == '--app':
             i += 1
@@ -2959,7 +3255,7 @@ def parse(argv):
         i += 1
     shapes = {'set-management': 1, 'renew-management': 1, 'create': 1, 'rotate': 1, 'disable': 1, 'enable': 1, 'delete': 1,
               'recover': (0, 1), 'list': 0, 'refresh-expiry': 0, 'policy': 1, 'reminder-set': 3, 'reminder-remove': 1, 'reminder-done': 1,
-              'rotate-due': 0, 'health': 0, 'check': 0, 'set-runpod': 0,
+              'rotate-due': 0, 'health': 0, 'test-keys': 0, 'check': 0, 'set-runpod': 0,
               'set-github': 1, 'delete-github': 1,
               'cloudflare-target': 2, 'rotate-dns': 0, 'policy-dns': 0, 'rotate-r2': 0, 'policy-r2': 0}
     if command not in shapes:
@@ -2987,6 +3283,8 @@ def parse(argv):
         raise Refusal('Give at least one setting to change.')
     if options.get('every') and command != 'reminder-set':
         raise Refusal('--every applies to reminder-set only.')
+    if options.get('runpod-checked') and command != 'health':
+        raise Refusal('--runpod-checked applies to health only.')
     if options.get('stale') and command != 'refresh-expiry':
         raise Refusal('--stale applies to refresh-expiry only.')
     if options['take_over'] and command not in ('create', 'rotate', 'set-github', 'rotate-dns', 'rotate-r2'):
@@ -3005,6 +3303,13 @@ def for_app(manager, app):
     return CanvasManager.of(manager) if app == 'canvas' else manager
 
 
+def check_due_keys(manager):
+    try:
+        check_keys(manager, due_only=True)
+    except Exception as exc:  # noqa: BLE001 - a health check never fails the timer run
+        say(f'key health: unexpected {type(exc).__name__}.', sys.stderr)
+
+
 def rotate_due(manager_factory):
     """One timer run. The lock is taken per key, so the console is never held for the whole run."""
     manager = manager_factory()
@@ -3013,6 +3318,7 @@ def rotate_due(manager_factory):
     names += [n for n in manager.store.names('pending')
               if (app_of(n)[0] == 'canvas' or n == DNS_SECRET) and n not in names]
     if not names:
+        check_due_keys(manager)        # a key typed into the stack env file has no record
         return OK
     failed = busy = False
     try:
@@ -3057,6 +3363,7 @@ def rotate_due(manager_factory):
         except Exception as exc:  # noqa: BLE001 - never a traceback, and the other keys still run
             failed = True
             say(f'{who}: unexpected {type(exc).__name__}.', sys.stderr)
+    check_due_keys(manager_factory())      # last, so no provider's outage delays a rotation
     return FAILED if failed else BUSY if busy else OK
 
 
@@ -3079,7 +3386,9 @@ def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=R
         with apply_lock():
             set_runpod(manager_factory(), value, runpod_factory())
         say('The RunPod key was tested, installed and Open WebUI restarted. Open WebUI may still use a key saved in '
-            'the RunPod function settings: clear RUNPOD_API_KEY there. Then delete the old key at RunPod.')
+            'the RunPod function settings: clear RUNPOD_API_KEY there. The pod template has its own copy of the RunPod '
+            'key: replace it there too, or the pod cannot shut itself down and keeps billing. Only then delete the old '
+            'key at RunPod.')
         return OK
     if command == 'set-github':
         value = read_value(options['fd'], stdin, GITHUB_VALUE, 'fine-grained GitHub token')
@@ -3098,9 +3407,20 @@ def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=R
         return OK
     if command == 'rotate-due':
         return rotate_due(manager_factory)
+    if command == 'test-keys':
+        manager = manager_factory()
+        check_keys(manager)
+        for row in key_rows(manager):
+            checked = f' (checked {now_iso(row["checked"])[:10]})' if row['checked'] is not None else ''
+            late = '; no answer this time' if row['unreachable'] else ''
+            say(f'{row["name"]}: {row["health"] or "not checked yet"}{checked}{late}')
+        return OK
     if command == 'health':
         manager = manager_factory()
-        for level, text in manager.health() + [
+        found, keys = manager.health(), key_health(manager, options.get('runpod-checked', False))
+        if keys:
+            found = [row for row in found if row[0] != 'pass'] + keys
+        for level, text in found + [
                 ('fail' if row['code'] in ('shared', 'infrastructure') else 'warn',
                  f'{row["name"]} {CHECK_TEXT[row["code"]]}: {", ".join(row["personas"]) or "Haven"}')
                 for row in manager.check()['findings']]:
@@ -3110,7 +3430,9 @@ def run_command(argv, manager_factory=make_manager, stdin=None, runpod_factory=R
         say(json.dumps(manager_factory().check(), sort_keys=True, separators=(',', ':')))
         return OK
     if command == 'list' and options['json']:
-        say(json.dumps(manager_factory().listing(), sort_keys=True, separators=(',', ':')))
+        manager = manager_factory()
+        listing = dict(manager.listing(), keys=key_rows(manager))
+        say(json.dumps(listing, sort_keys=True, separators=(',', ':')))
         return OK
     if command == 'list':
         manager = manager_factory()
