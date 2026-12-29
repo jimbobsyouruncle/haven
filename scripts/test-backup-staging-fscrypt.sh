@@ -6,12 +6,16 @@
 # `nobody` stands in for the haven-backup capture account. Nothing touches
 # /etc, Docker, R2 or a backup repository. scripts/test-persona-encryption.sh
 # runs this file, so CI needs no extra step.
+#
+# The second half runs the validation routines (#667) against the same images:
+# the real restore.sh, backup.sh --check, helper and key tool, with a stub restic,
+# at their real fixed paths inside a private mount namespace. Needs sqlite3 too.
 set -Eeuo pipefail
 umask 022
 trap 'printf "staging fixture failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
 (( EUID == 0 )) || { echo 'This fixture needs root to mount a scratch filesystem.' >&2; exit 1; }
-for tool in mkfs.ext4 mount setpriv unshare lsattr; do
+for tool in mkfs.ext4 mount setpriv unshare lsattr sqlite3 flock; do
   command -v "$tool" >/dev/null || { echo "Missing $tool." >&2; exit 1; }
 done
 scripts="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -268,3 +272,199 @@ keys staging-destroy "$staging" "$record" >/dev/null
 nothing_left
 
 printf 'Backup staging fscrypt fixtures passed.\n'
+
+# --- Validation scratch (#667) ----------------------------------------------------------
+app="$scratch/app"
+mkdir -p "$app/scripts" "$scratch/bin" "$scratch/creds" "$scratch/log" "$scratch/snapshot/databases" "$scratch/snapshot/env"
+cp -R "$scripts/lib" "$scripts/persona-keys.py" "$app/scripts/"
+cp -R "$scripts/../backup" "$app/"
+: > "$app/.env"
+scratch_text="haven-validation-content-$RANDOM$RANDOM"
+sqlite3 "$scratch/snapshot/databases/webui.db" "create table t(v); insert into t values('$scratch_text');"
+printf 'KEY=%s\n' "$scratch_text" > "$scratch/snapshot/env/stack.env"
+printf 'RESTIC_REPOSITORY=s3:https://example.invalid/bucket\nAWS_ACCESS_KEY_ID=t\nAWS_SECRET_ACCESS_KEY=t\n' > "$scratch/creds/r2.env"
+printf 'pw\n' > "$scratch/creds/repo-password"
+chmod 0400 "$scratch/creds/r2.env" "$scratch/creds/repo-password"
+chown -R "$account_uid:$account_gid" "$scratch/creds" "$scratch/log"
+cat > "$scratch/bin/restic" <<'STUB'
+#!/usr/bin/env bash
+# The stub writes the known marker to every place a validation run gives it, then
+# signals that it is there and, when asked, waits or fails.
+cache=""
+if [[ "$1" == --no-cache ]]; then shift; else cache="$RESTIC_CACHE_DIR"; fi
+pause() { : > "$FIXTURE/log/ready"; [[ ! -e "$FIXTURE/log/hold" ]] || sleep 60; [[ ! -e "$FIXTURE/log/fail" ]] || exit 1; }
+case "$1" in
+  ls) printf '{"id":"beef5678ffff","short_id":"beef5678"}\n' ;;
+  stats) printf '{"total_size":1000}\n' ;;
+  restore)
+    while [[ "$1" != --target ]]; do shift; done
+    cp -r "$FIXTURE/snapshot/." "$2/"
+    cp "$FIXTURE/snapshot/env/stack.env" "$cache/blob"
+    cp "$FIXTURE/snapshot/env/stack.env" "$TMPDIR/temporary"
+    pause ;;
+  check)
+    if [[ -n "$cache" ]]; then
+      mkdir -p "$cache/restic-check-cache-1"
+      cp "$FIXTURE/snapshot/env/stack.env" "$cache/restic-check-cache-1/blob"
+      pause
+    fi ;;
+esac
+exit 0
+STUB
+printf '#!/usr/bin/env bash\necho inactive\n' > "$scratch/bin/systemctl"
+# The test-restore size guard wants 1 GiB free; the scratch image is 64 MiB.
+printf '#!/usr/bin/env bash\nprintf "Avail\\n50000000000\\n"\n' > "$scratch/bin/df"
+chmod 0755 "$scratch/bin/restic" "$scratch/bin/systemctl" "$scratch/bin/df"
+chmod -R a+rX "$app" "$scratch/snapshot"
+
+cat > "$scratch/validation.sh" <<'INNER'
+set -Eeuo pipefail
+trap 'printf "validation fixture failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2; cat "$FIXTURE/log/out" >&2 || true' ERR
+# The real fixed paths, private to this mount namespace.
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /var/lib
+mkdir -m 2750 /run/haven-backup-control
+chgrp "$account_gid" /run/haven-backup-control
+chmod 2750 /run/haven-backup-control
+mkdir /var/lib/haven-backup
+mount --bind "$backing" /var/lib/haven-backup
+state=/var/lib/haven-backup
+scratch_dir="$state/.validation"
+app="$FIXTURE/app"
+common=(env -u HAVEN_PERSONA_ENCRYPTION_TEST -u HAVEN_PERSONA_KEYS_TOOL PATH="$FIXTURE/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  FIXTURE="$FIXTURE" HOME="$FIXTURE/log" HAVEN_APP_DIR="$app" HAVEN_ENV_FILE="$app/.env" HAVEN_STACK_ENV_FILE="$app/.env"
+  HAVEN_DATA_DIR="$app" HAVEN_LOG_DIR="$FIXTURE/log" HAVEN_WORK_DIR="$state" HAVEN_BACKUP_MODE=system
+  CREDENTIALS_DIRECTORY="$FIXTURE/creds" BACKUP_LOG="$FIXTURE/log/backup.log" RESTIC_CACHE_DIR="$state/persistent-cache")
+# Root's steps. The test flag only swaps the backup account for the fixture one.
+_root() { "${common[@]}" HAVEN_PERSONA_ENCRYPTION_TEST=1 HAVEN_BACKUP_ACCOUNT=nobody "$@"; }
+# The routine as its unit runs it: the backup account, no capability.
+_routine() { setpriv --reuid="$account_uid" --regid="$account_gid" --clear-groups --inh-caps=-all "${common[@]}" "$@"; }
+_helper() { _root INVOCATION_ID=f1 bash "$app/backup/backup-staging.sh" "$@" > "$FIXTURE/log/helper" 2>&1; }
+_key_status() {
+  python3 -IB -c '
+import fcntl, os, struct, sys
+fd = os.open(sys.argv[2], os.O_RDONLY | os.O_DIRECTORY)
+b = bytearray(struct.pack("=II", 2, 0) + bytes.fromhex(sys.argv[1]) + bytes(104))
+fcntl.ioctl(fd, 0xC080661A, b)
+print(struct.unpack_from("=I", b, 64)[0])' "$1" "$state"
+}
+_key_of() { cut -d' ' -f3 "/run/haven-backup-control/$1"; }
+_on_disk() { sync -f "$state"; grep -aqF "$scratch_text" "$image"; }
+_ready() { for _ in $(seq 1 100); do [[ -e "$FIXTURE/log/ready" ]] && return 0; sleep 0.1; done; return 1; }
+_erased() { # <key id>
+  [[ "$(_key_status "$1")" == 1 && ! -e "$scratch_dir" && ! -e /run/haven-backup-control/validation ]]
+  if _on_disk; then echo 'Validation plaintext is readable on disk.' >&2; return 1; fi
+}
+_listing() { find "$state" -mindepth 1 ! -name restore-test-result ! -name restore-test.lock -printf '%P %s\n' | sort; }
+if [[ "$mode" == plain ]]; then
+  # No encrypt feature: nothing restored, fixed reason; the check runs, no cache.
+  before="$(_listing)"
+  _helper prepare-scratch restore-test
+  if _routine HAVEN_VALIDATION_RUN=restore-test INVOCATION_ID=f1 bash "$app/backup/restore.sh" --scheduled > "$FIXTURE/log/out" 2>&1; then exit 1; fi
+  grep -q 'status=failed reason=scratch_not_encrypted$' "$state/restore-test-result"
+  if _root bash "$app/backup/restore.sh" --test > "$FIXTURE/log/out" 2>&1; then exit 1; fi
+  _helper prepare-scratch check
+  _routine HAVEN_VALIDATION_RUN=check INVOCATION_ID=f1 bash "$app/backup/backup.sh" --check > "$FIXTURE/log/out" 2>&1
+  grep -q 'scratch_encrypted=no' "$FIXTURE/log/out"
+  _helper destroy-scratch check
+  [[ "$before" == "$(_listing)" && ! -e "$scratch_dir" ]]
+  exit 0
+fi
+
+mkdir -p "$state/persistent-cache"
+printf 'kept\n' > "$state/persistent-cache/sentinel"
+chown -R "$account_uid:$account_gid" "$state/persistent-cache"
+before="$(_listing)"
+# Each routine, as its unit runs it: success, failure, TERM and a hard kill.
+for kind in restore-test check; do
+  if [[ "$kind" == check ]]; then run=(bash "$app/backup/backup.sh" --check); inside="$scratch_dir/cache/restic-check-cache-1/blob"
+  else run=(bash "$app/backup/restore.sh" --scheduled); inside="$scratch_dir/cache/blob"; fi
+  for outcome in success failure term kill; do
+    rm -f "$FIXTURE/log/ready" "$FIXTURE/log/hold" "$FIXTURE/log/fail"
+    [[ "$outcome" != failure ]] || : > "$FIXTURE/log/fail"
+    [[ "$outcome" != term && "$outcome" != kill ]] || : > "$FIXTURE/log/hold"
+    _helper prepare-scratch "$kind"
+    id="$(_key_of validation)"
+    [[ "$(_key_status "$id")" == 2 ]]
+    setsid setpriv --reuid="$account_uid" --regid="$account_gid" --clear-groups --inh-caps=-all \
+      "${common[@]}" HAVEN_VALIDATION_RUN="$kind" INVOCATION_ID=f1 "${run[@]}" > "$FIXTURE/log/out" 2>&1 &
+    pid=$!
+    _ready
+    rc=0
+    if [[ "$outcome" == term || "$outcome" == kill ]]; then
+      grep -qF "$scratch_text" "$inside"   # readable during the run, under its key
+      [[ "$outcome" != term ]] || kill -TERM -- "-$pid"
+      [[ "$outcome" != kill ]] || kill -KILL -- "-$pid"
+    fi
+    wait "$pid" || rc=$?
+    if [[ "$outcome" == success ]]; then (( rc == 0 )); else (( rc != 0 )); fi
+    _helper destroy-scratch "$kind"
+    grep -q 'scratch_encrypted=yes scratch_erased=yes' "$FIXTURE/log/helper"
+    _erased "$id"
+  done
+done
+rm -f "$FIXTURE/log/ready" "$FIXTURE/log/hold" "$FIXTURE/log/fail"
+[[ "$before" == "$(_listing)" ]]   # nothing outside the scratch, caches unchanged
+
+# By hand, as root: the directory is root's alone and gone afterwards.
+: > "$FIXTURE/log/hold"
+setsid "${common[@]}" HAVEN_PERSONA_ENCRYPTION_TEST=1 HAVEN_BACKUP_ACCOUNT=nobody \
+  bash "$app/backup/restore.sh" --test > "$FIXTURE/log/out" 2>&1 &
+pid=$!
+_ready
+id="$(_key_of validation)"
+[[ "$(stat -c '%u:%a' "$scratch_dir")" == 0:700 ]]
+grep -qF "$scratch_text" "$scratch_dir/cache/blob"
+if _root bash "$app/backup/restore.sh" --test > "$FIXTURE/log/second" 2>&1; then exit 1; fi
+grep -q busy "$FIXTURE/log/second"
+kill -TERM -- "-$pid"
+wait "$pid" || true
+_erased "$id"
+rm -f "$FIXTURE/log/hold" "$FIXTURE/log/ready"
+
+# Staging and scratch never touch each other's key.
+_root python3 -IB "$app/scripts/persona-keys.py" staging-create "$state/.backup-staging" /run/haven-backup-control/staging >/dev/null
+_helper prepare-scratch check
+sid="$(_key_of staging)"; vid="$(_key_of validation)"
+if _root python3 -IB "$app/scripts/persona-keys.py" staging-destroy "$scratch_dir" /run/haven-backup-control/staging >/dev/null 2>&1; then exit 1; fi
+_helper destroy-scratch check
+[[ "$(_key_status "$vid")" == 1 && "$(_key_status "$sid")" == 2 && -d "$state/.backup-staging" ]]
+_helper prepare-scratch check
+vid="$(_key_of validation)"
+_root bash "$app/backup/backup-staging.sh" destroy > "$FIXTURE/log/helper" 2>&1
+[[ "$(_key_status "$sid")" == 1 && "$(_key_status "$vid")" == 2 && -d "$scratch_dir" ]]
+_helper destroy-scratch check
+
+# Left for the outer script: a run that lost power, its copy never destroyed.
+: > "$FIXTURE/log/hold"
+_helper prepare-scratch restore-test
+setsid setpriv --reuid="$account_uid" --regid="$account_gid" --clear-groups --inh-caps=-all \
+  "${common[@]}" HAVEN_VALIDATION_RUN=restore-test INVOCATION_ID=f1 bash "$app/backup/restore.sh" --scheduled > "$FIXTURE/log/out" 2>&1 &
+pid=$!
+_ready
+kill -KILL -- "-$pid"
+wait "$pid" || true
+INNER
+
+_validation() { # <mode> <backing directory> <image>
+  env FIXTURE="$scratch" mode="$1" backing="$2" image="$3" scratch_text="$scratch_text" \
+    account_uid="$account_uid" account_gid="$account_gid" \
+    unshare -m --propagation private bash "$scratch/validation.sh"
+}
+mkdir "$work/validation" "$plain/work/validation"
+chown "$account_uid:$account_gid" "$work/validation" "$plain/work/validation"
+_validation plain "$plain/work/validation" "$scratch/plain.img"
+_validation encrypted "$work/validation" "$scratch/fs.img"
+# A remount drops the key: the leftover is unreadable and the next run clears it.
+remount
+if grep -aqF "$scratch_text" "$scratch/fs.img"; then
+  echo 'Validation plaintext is readable on disk without its key.' >&2; exit 1
+fi
+[[ -d "$work/validation/.validation" && ! -e "$work/validation/.validation/cache" ]]
+# The real id again, not the stub test-persona-encryption.sh puts on PATH.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin HAVEN_PERSONA_ENCRYPTION_TEST=1 HAVEN_BACKUP_ACCOUNT=nobody HAVEN_APP_DIR="$app" HAVEN_ENV_FILE="$app/.env" \
+  HAVEN_VALIDATION_DIR="$work/validation/.validation" HAVEN_BACKUP_CONTROL_DIR="$control" \
+  bash "$app/backup/backup-staging.sh" destroy-scratch manual
+[[ ! -e "$work/validation/.validation" ]]
+
+printf 'Validation scratch fscrypt fixtures passed.\n'

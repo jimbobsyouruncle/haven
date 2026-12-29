@@ -8,9 +8,8 @@
 #   check unit proves the repository reads back, this one proves the data comes
 #   back usable.
 #
-#   PERSONA DATA IS NEVER WRITTEN TO THE SCRATCH COPY (ADR-0011, #398): the
-#   scratch directory is unencrypted storage, so files/personas is excluded
-#   from the restore. restore.sh --scheduled verifies those paths another way:
+#   PERSONA DATA IS NEVER WRITTEN TO THE SCRATCH COPY (ADR-0011, #398):
+#   files/personas is excluded from the restore. restore.sh --scheduled verifies those paths another way:
 #   it lists their metadata and reads a rotating 1/20th of the repository.
 #
 #   Same account, credentials and hardening as the check and forget units: the
@@ -23,8 +22,8 @@
 #   NOT retried (no Restart=): the result file and the journal say why.
 #
 #   Cleanup is belt and braces: restore.sh removes its scratch copy on success,
-#   failure and TERM/INT, and ExecStopPost= removes any leftover
-#   .restore-test-* copy even if the process was killed.
+#   failure and TERM/INT, and root's ExecStopPost= destroys the scratch key even
+#   if the process was killed (#667).
 #
 # INSTALLED BY: install.sh in system mode (SYSTEM_UNITS), with its timer. See
 #   backup/README.md, "Verified weekly".
@@ -40,9 +39,15 @@ Type=oneshot
 User=haven-backup
 Group=haven-backup
 
+# The restic cache and temporary files of this run go to an encrypted scratch
+# directory under a new key (#667): root prepares it and destroys the key after
+# the run, whatever its result. The routine itself stays unprivileged. No
+# CacheDirectory=: the persistent cache is read-only here.
+Environment=HAVEN_VALIDATION_RUN=restore-test
+ExecStartPre=+/opt/haven/backup/backup-staging.sh prepare-scratch restore-test
 ExecStart=/opt/haven/backup/restore.sh --scheduled
-# Always remove the scratch copy, even after a kill or a timeout.
-ExecStopPost=/opt/haven/backup/restore.sh --clean-scratch
+ExecStopPost=+/opt/haven/backup/backup-staging.sh destroy-scratch restore-test
+ExecStopPost=/opt/haven/backup/restore.sh --record-scratch
 
 # 75 = busy (another backup unit is running): not a failure.
 SuccessExitStatus=75
@@ -51,20 +56,18 @@ SuccessExitStatus=75
 LoadCredential=r2.env:/etc/credstore/haven-backup/r2.env
 LoadCredential=repo-password:/etc/credstore/haven-backup/repo-password
 
-# StateDirectory holds the scratch copy, the result file and the lock.
+# StateDirectory holds the encrypted scratch, the result file and the lock.
 StateDirectory=haven-backup
 RuntimeDirectory=haven-backup
-CacheDirectory=haven-backup
 LogsDirectory=haven-backup
 Environment=HAVEN_ENV_FILE=/etc/haven/haven.env
 Environment=HAVEN_STACK_ENV_FILE=/etc/haven/haven.env
 Environment=HAVEN_BACKUP_MODE=system
 Environment=HAVEN_WORK_DIR=/var/lib/haven-backup
-Environment=RESTIC_CACHE_DIR=/var/cache/haven-backup
 
 # A full restore is slow on a Pi, and it should yield to anything interactive.
 TimeoutStartSec=6h
-# Time to remove the scratch copy after a TERM.
+# Time to remove the scratch copy after a TERM and destroy its key.
 TimeoutStopSec=10min
 Nice=15
 IOSchedulingClass=idle

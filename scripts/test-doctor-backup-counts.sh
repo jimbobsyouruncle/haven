@@ -399,7 +399,57 @@ else
   fail "restore test: leftover scratch directory not reported as a failure"
 fi
 rmdir "$APPD/.restore-test-ABC123"
+
+# --- #667: the encrypted validation scratch -----------------------------------
+write_scratch_rt() { # <encrypted> <erased>
+  write_rt "$TS_OK" success ok yes
+  sed -i "2s/\$/ scratch_encrypted=$1 scratch_erased=$2/" "$RTF"
+}
+write_scratch_rt yes yes
+run_doctor vs-erased "$LOG_CLEAN"
+if [[ "$WARNED" == "$BASE_WARNED" && "$FAILED" == "$BASE_FAILED" ]]; then
+  pass "scratch: an erased result is a clean pass"
+else
+  fail "scratch: an erased result was reported"
+fi
+write_scratch_rt yes no
+run_doctor vs-not-erased "$LOG_CLEAN"
+if grep -q "did not confirm its scratch key was destroyed" "$OUT" && [[ "$FAILED" == "$((BASE_FAILED + 1))" ]]; then
+  pass "scratch: an unconfirmed erasure is a failure"
+else
+  fail "scratch: an unconfirmed erasure was not a failure"
+fi
 rm -f "$RTF"
+VSC="$WORK/control"; mkdir -p "$VSC" "$WORK/cache"
+VS_ENV=(HAVEN_PERSONA_ENCRYPTION_TEST=1 HAVEN_BACKUP_CONTROL_DIR="$VSC" RESTIC_CACHE_DIR="$WORK/cache")
+vs_doctor() { EXTRA_ENV=("${VS_ENV[@]}"); run_doctor "$1" "$LOG_CLEAN"; EXTRA_ENV=(HAVEN_FIXTURE=1); }
+vs_doctor vs-clean
+CLEAN_WARNED="$WARNED"; CLEAN_FAILED="$FAILED"
+: > "$VSC/validation"
+vs_doctor vs-record
+if grep -q "validation scratch key outlived its run" "$OUT" && [[ "$FAILED" == "$((CLEAN_FAILED + 1))" ]]; then
+  pass "scratch: a key that outlives its run is a failure"
+else
+  fail "scratch: an outliving key was not a failure"
+fi
+rm -f "$VSC/validation"
+mkdir "$APPD/.validation"
+vs_doctor vs-left
+if grep -q "validation scratch directory is left over" "$OUT" &&
+   [[ "$FAILED" == "$((CLEAN_FAILED + 1))" || "$WARNED" == "$((CLEAN_WARNED + 1))" ]]; then
+  pass "scratch: a leftover directory is reported"
+else
+  fail "scratch: a leftover directory was not reported"
+fi
+rmdir "$APPD/.validation"
+mkdir -p "$WORK/cache/restic-check-cache-1"
+vs_doctor vs-cache
+if grep -q "restic check cache is left over" "$OUT" && [[ "$WARNED" == "$((CLEAN_WARNED + 1))" && "$FAILED" == "$CLEAN_FAILED" ]]; then
+  pass "scratch: a leftover check cache is one warning"
+else
+  fail "scratch: a leftover check cache was not one warning"
+fi
+rm -rf "$WORK/cache"
 
 # --- (7) #560: the bootstrap layout --------------------------------------------
 # Bootstrap sets HAVEN_WORK_DIR=/var/lib/haven/work, but the system units write

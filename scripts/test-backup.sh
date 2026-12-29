@@ -97,6 +97,11 @@ cat > "$STUB/restic" <<'EOF'
 # fixture snapshot given in SNAPSHOT_SRC, so restore.sh --test has something
 # real to verify.
 [[ -z "${RESTIC_CALLS:-}" ]] || printf '%s\n' "$*" >> "$RESTIC_CALLS"
+# Like restic: everything but --no-cache writes into the cache it was given.
+if [[ "$1" == --no-cache ]]; then shift; elif [[ -n "${RESTIC_CACHE_DIR:-}" ]]; then
+  [[ -z "${RESTIC_ENV:-}" ]] || printf '%s cache=%s tmp=%s sqlite=%s\n' "$1" "$RESTIC_CACHE_DIR" "${TMPDIR:-}" "${SQLITE_TMPDIR:-}" >> "$RESTIC_ENV"
+  [[ ! -d "$RESTIC_CACHE_DIR" ]] || : > "$RESTIC_CACHE_DIR/stub-$1"
+fi
 case "$1" in
   snapshots)
     if [[ " $* " == *" --json "* ]]; then printf '[{"short_id":"abcd1234","id":"abcd1234ffff"}]\n'; exit 0; fi
@@ -229,6 +234,34 @@ printf 'test-password\n' > "$CONF/repo-password"
 chmod 600 "$CONF/repo-password"
 
 LOG="$TMPROOT/backup.log"
+VS_DIR="$TMPROOT/vs/.validation"
+VS_CONTROL="$TMPROOT/vs-control"
+VS_STUB="$TMPROOT/vs-state"
+mkdir -p "$TMPROOT/vs" "$VS_STUB"
+cat > "$TMPROOT/vs-keys.py" <<'EOF'
+import os, shutil, sys
+verb, directory, record = sys.argv[1:4]
+state = os.environ['VS_STUB']
+def flag(name):
+    return os.path.exists(os.path.join(state, name))
+if verb == 'staging-create':
+    if flag('no-encrypt'):
+        sys.exit(1)
+    os.mkdir(directory, 0o700)
+    open(record, 'w').write('stub\n')
+elif verb == 'staging-status':
+    print('absent' if not os.path.isdir(directory) else
+          'encrypted' if os.path.exists(record) else 'unencrypted')
+elif verb == 'staging-destroy':
+    if flag('fail-destroy') and os.path.exists(record):
+        sys.exit(1)
+    shutil.rmtree(directory, ignore_errors=True)
+    if os.path.exists(record):
+        os.unlink(record)
+EOF
+VS_ENV=(HAVEN_PERSONA_ENCRYPTION_TEST=1 HAVEN_PERSONA_KEYS_TOOL="$TMPROOT/vs-keys.py"
+        HAVEN_VALIDATION_DIR="$VS_DIR" HAVEN_BACKUP_CONTROL_DIR="$VS_CONTROL" VS_STUB="$VS_STUB")
+
 CAPTURE="$TMPROOT/capture"
 # The fixtures own their paths. A caller's layout variables must not leak in and
 # move database discovery or the log path somewhere else.
@@ -551,13 +584,13 @@ env -u BACKUP_LOG HOME="$HOME2" \
     HAVEN_WORK_DIR="$WORK2" \
     BACKUP_CONF_DIR="$CONF" \
     SNAPSHOT_SRC="$CAPTURE" \
-    PATH="$STUB:$PATH" \
+    PATH="$STUB:$PATH" "${VS_ENV[@]}" \
   bash "$APP2/backup/restore.sh" --test > "$TMPROOT/out" 2>&1 || RESTORE_RC=$?
 check "case g: restore --test exit code" 0 "$RESTORE_RC"
 assert "case g: restore log has restore_test_success" \
   bash -c "grep -q 'event=restore_test_success' '$LOG2/backup.log'"
 assert "case g: restore test dir is removed afterwards" \
-  bash -c "! compgen -G '$WORK2/.restore-test-*' >/dev/null"
+  test ! -e "$VS_DIR"
 assert "case g: restore wrote nothing under APP_DIR" \
   bash -c "[[ \"\$(find '$APP2' -mindepth 1 | sort)\" == '$APP_BEFORE' ]]"
 
@@ -570,7 +603,7 @@ for era in legacy canonical; do
   env -u BACKUP_LOG HOME="$HOME2" HAVEN_APP_DIR="$APP2" \
       HAVEN_DATA_DIR="$DATA2" HAVEN_LOG_DIR="$LOG2" HAVEN_WORK_DIR="$WORK2" \
       BACKUP_CONF_DIR="$CONF" SNAPSHOT_SRC="$CAPTURE" RESTORE_ARGS="$args_file" \
-      PATH="$STUB:$PATH" \
+      PATH="$STUB:$PATH" "${VS_ENV[@]}" \
     bash "$APP2/backup/restore.sh" --test --snapshot "${era}-fixture" > "$TMPROOT/out" 2>&1 || restore_rc=$?
   check "identity restore: ${era} exact-ID scratch integrity" 0 "$restore_rc"
   assert "identity restore: ${era} ID preserved after --test" grep -Fxq "${era}-fixture" "$args_file"
@@ -600,7 +633,7 @@ run_safety_restore() {
   env -u BACKUP_LOG HOME="$HOME2" HAVEN_APP_DIR="$APP2" \
       HAVEN_DATA_DIR="$DATA2" HAVEN_LOG_DIR="$LOG2" HAVEN_WORK_DIR="$WORK2" \
       BACKUP_CONF_DIR="$CONF" SNAPSHOT_SRC="$CAPTURE" RESTORE_ARGS="$TMPROOT/safety.args" \
-      RESTORE_EXTRACT_FAIL="${EXTRACT_FAIL:-0}" PATH="$STUB:$PATH" \
+      RESTORE_EXTRACT_FAIL="${EXTRACT_FAIL:-0}" PATH="$STUB:$PATH" "${VS_ENV[@]}" \
     bash "$APP2/backup/restore.sh" "$@" > "$TMPROOT/out" 2>&1 || restore_rc=$?
   assert "restore safety: no confirmation or live restore message" \
     bash -c "! grep -Eq 'Type RESTORE|replace the live|Stopping all containers' '$TMPROOT/out'"
@@ -620,7 +653,7 @@ for variant in test-first snapshot-first test-only latest; do
   check "restore safety: $variant succeeds despite credential overrides" 0 "$restore_rc"
   assert "restore safety: requested snapshot preserved" grep -Fxq "$expected" "$TMPROOT/safety.args"
   target="$(grep -A1 -Fx -- --target "$TMPROOT/safety.args" | tail -n1)"
-  assert "restore safety: scratch destination" test "${target%/*}" = "$WORK2"
+  assert "restore safety: scratch destination" test "${target%/*}" = "$VS_DIR"
   assert "restore safety: private scratch permissions" test "$(stat -c %a "$target")" = 700
   assert "restore safety: unique scratch destination" test "$target" != "$previous_target"
   previous_target="$target"
@@ -900,7 +933,7 @@ run_restore_env() {  # run_restore_env <env K=V...> -- <restore args...>
     if (( seen_sep )); then args+=("$a"); else envs+=("$a"); fi
   done
   RUN_RC=0
-  env "${envs[@]}" bash "$REPO/backup/restore.sh" "${args[@]}" > "$TMPROOT/out" 2>&1 || RUN_RC=$?
+  env "${VS_ENV[@]}" "${envs[@]}" bash "$REPO/backup/restore.sh" "${args[@]}" > "$TMPROOT/out" 2>&1 || RUN_RC=$?
 }
 run_restore_env HAVEN_BACKUP_MODE=system HAVEN_BACKUP_CRED_DIR="$SYSCRED" BACKUP_CONF_DIR="$SYSCONF" -- --list
 assert "case s5: restore did not die with 'No credentials'" bash -c "! grep -q 'No credentials' '$TMPROOT/out'"
@@ -2276,10 +2309,10 @@ run_sched() {  # run_sched <env K=V...> -- <restore args...>; sets RUN_RC, outpu
   env -u BACKUP_LOG HOME="$HOME2" HAVEN_APP_DIR="$APP2" HAVEN_DATA_DIR="$DATA2" \
       HAVEN_LOG_DIR="$RTROOT/log" HAVEN_WORK_DIR="$RTWORK" BACKUP_CONF_DIR="$RTROOT/empty-conf" \
       CREDENTIALS_DIRECTORY="$RTCREDS" SNAPSHOT_SRC="$RT_SNAP_SRC" RESTIC_CALLS="$RTCALLS" \
-      DF_AVAIL=50000000000 PATH="$STUB:$PATH" "${envs[@]}" \
+      DF_AVAIL=50000000000 PATH="$STUB:$PATH" "${VS_ENV[@]}" "${envs[@]}" \
     bash "$APP2/backup/restore.sh" "$@" > "$RTROOT/out" 2>&1 || RUN_RC=$?
 }
-rt_scratch() { compgen -G "$RTWORK/.restore-test-*" >/dev/null; }
+rt_scratch() { compgen -G "$VS_DIR/restore-*" >/dev/null; }
 rt_result_has() { grep -Eq -- "$1" "$RTWORK/restore-test-result"; }
 rt_no_secret() {
   ! grep -rqE "$RT_SECRET|ACCESSIDVALUE-2b9e|REPOPASSWORD-5e5e" "$RTROOT/out" "$RTWORK/restore-test-result" "$RTROOT/log" 2>/dev/null
@@ -2288,10 +2321,10 @@ rt_no_secret() {
 # Success: verified, cleaned up, persona tree excluded and verified without being restored.
 run_sched -- --scheduled
 check "weekly restore test: success exit code" 0 "$RUN_RC"
-assert "weekly restore test: scratch copy removed" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+assert "weekly restore test: scratch copy removed" test ! -e "$VS_DIR"
 assert "weekly restore test: result says success" rt_result_has '^time=[0-9TZ:-]+ exit=0 status=success reason=ok$'
 assert "weekly restore test: result names snapshot, databases and removal" \
-  rt_result_has '^snapshot=beef5678 databases_checked=2 databases_passed=2 persona_paths=2 scratch_removed=yes$'
+  rt_result_has '^snapshot=beef5678 databases_checked=2 databases_passed=2 persona_paths=2 scratch_removed=yes scratch_encrypted=yes scratch_erased=yes$'
 assert "weekly restore test: the named snapshot is the one sized, restored and listed" \
   bash -c "grep -q '^stats .* beef5678 ' '$RTCALLS' && grep -q '^restore beef5678 ' '$RTCALLS' && grep -q '^ls --json beef5678 ' '$RTCALLS'"
 assert "weekly restore test: restore excludes the persona tree" grep -Fq -- '--exclude /**/files/personas' "$RTCALLS"
@@ -2303,16 +2336,16 @@ assert "weekly restore test: credentials never printed or logged" rt_no_secret
 # Persona plaintext must never remain: if restic ignored the exclusion, fail closed and clean up.
 run_sched RESTORE_IGNORE_EXCLUDE=1 -- --scheduled
 assert "persona leak: run fails" test "$RUN_RC" -ne 0
-assert "persona leak: scratch copy removed" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+assert "persona leak: scratch copy removed" test ! -e "$VS_DIR"
 assert "persona leak: result is failed with the persona reason" rt_result_has 'status=failed reason=persona_plaintext$'
-assert "persona leak: result says the scratch was removed" rt_result_has 'scratch_removed=yes$'
+assert "persona leak: result says the scratch was removed" rt_result_has 'scratch_removed=yes scratch_encrypted=yes scratch_erased=yes$'
 
 # Integrity failure: failed result, scratch removed.
 RT_BAD="$TMPROOT/rt-bad-snapshot"; rm -rf "$RT_BAD"; mkdir -p "$RT_BAD/databases"
 printf 'not a database\n' > "$RT_BAD/databases/corrupt.db"
 run_sched SNAPSHOT_SRC="$RT_BAD" -- --scheduled
 assert "integrity failure: run fails" test "$RUN_RC" -ne 0
-assert "integrity failure: scratch copy removed" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+assert "integrity failure: scratch copy removed" test ! -e "$VS_DIR"
 assert "integrity failure: result is failed" rt_result_has 'status=failed reason='
 assert "integrity failure: repository data check not reached" bash -c "! grep -q '^check' '$RTCALLS'"
 
@@ -2320,7 +2353,7 @@ assert "integrity failure: repository data check not reached" bash -c "! grep -q
 run_sched RESTIC_CHECK_RC=1 -- --scheduled
 assert "repository check failure: run fails" test "$RUN_RC" -ne 0
 assert "repository check failure: result names it" rt_result_has 'status=failed reason=repo_check_failed$'
-assert "repository check failure: scratch removed" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+assert "repository check failure: scratch removed" test ! -e "$VS_DIR"
 
 # An unknown snapshot fails closed before anything is restored.
 for RT_CASE in RESTIC_LS_RC=1 RESTIC_LS_NO_HEADER=1; do
@@ -2335,7 +2368,7 @@ run_sched DF_AVAIL=2000000000 STATS_SIZE=5000000000 -- --scheduled
 assert "space guard: too little room fails" test "$RUN_RC" -ne 0
 assert "space guard: nothing was restored" bash -c "! grep -q '^restore' '$RTCALLS'"
 assert "space guard: result names the reason" rt_result_has 'status=failed reason=disk_space$'
-assert "space guard: no scratch directory created" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+assert "space guard: no scratch directory created" test ! -e "$VS_DIR"
 run_sched DF_AVAIL=1000000000 STATS_SIZE=1000 -- --scheduled
 assert "space guard: the safety margin counts" test "$RUN_RC" -ne 0
 run_sched STATS_SIZE=unknown -- --scheduled
@@ -2352,7 +2385,7 @@ run_sched FAKE_UNIT_STATE=active -- --scheduled
 check "busy: an active backup unit exits 75" 75 "$RUN_RC"
 assert "busy: no restic command ran" bash -c "! grep -q '^restore\|^check\|^snapshots' '$RTCALLS'"
 assert "busy: the previous result is untouched" test "$RT_BEFORE" = "$(sha256sum "$RTWORK/restore-test-result")"
-assert "busy: no scratch directory" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+assert "busy: no scratch directory" test ! -e "$VS_DIR"
 run_sched FAKE_UNIT_STATE=unreadable -- --scheduled
 check "busy: an unreadable unit state counts as busy" 75 "$RUN_RC"
 ( exec 9> "$RTWORK/restore-test.lock"; flock 9; sleep 4 ) & RT_HOLD=$!
@@ -2367,10 +2400,10 @@ check "scheduled run refuses --keep" 2 "$RUN_RC"
 run_sched -- --test --keep
 check "manual --test --keep keeps the scratch copy" 0 "$RUN_RC"
 assert "manual --keep: scratch copy kept for inspection" rt_scratch
-assert "manual --keep: no persona data in it" bash -c "! find '$RTWORK'/.restore-test-* -path '*/files/personas' | grep -q ."
+assert "manual --keep: no persona data in it" bash -c "! find '$VS_DIR' -path '*/files/personas' | grep -q ."
 run_sched -- --clean-scratch
 check "--clean-scratch removes a kept copy" 0 "$RUN_RC"
-assert "--clean-scratch: nothing left" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+assert "--clean-scratch: nothing left" test ! -e "$VS_DIR"
 
 # Interruption: TERM while the restore runs removes the scratch copy and records a failure.
 rm -f "$RTWORK/restore-test-result"
@@ -2378,18 +2411,18 @@ rm -f "$RTWORK/restore-test-result"
 setsid env -u BACKUP_LOG HOME="$HOME2" HAVEN_APP_DIR="$APP2" HAVEN_DATA_DIR="$DATA2" \
     HAVEN_LOG_DIR="$RTROOT/log" HAVEN_WORK_DIR="$RTWORK" BACKUP_CONF_DIR="$RTROOT/empty-conf" \
     CREDENTIALS_DIRECTORY="$RTCREDS" SNAPSHOT_SRC="$RT_SNAP_SRC" RESTIC_CALLS="$RTCALLS" RESTORE_SLEEP=30 \
-    DF_AVAIL=50000000000 PATH="$STUB:$PATH" \
+    DF_AVAIL=50000000000 PATH="$STUB:$PATH" "${VS_ENV[@]}" \
   bash "$APP2/backup/restore.sh" --scheduled > "$RTROOT/out" 2>&1 &
 RT_PID=$!
 for _ in $(seq 1 50); do rt_scratch && break; sleep 0.2; done
 assert "kill: the scratch copy existed while running" rt_scratch
 kill -TERM -- "-$RT_PID" 2>/dev/null || true
 wait "$RT_PID" 2>/dev/null || true
-assert "kill: scratch copy removed after TERM" bash -c "! compgen -G '$RTWORK/.restore-test-*' >/dev/null"
+assert "kill: scratch copy removed after TERM" test ! -e "$VS_DIR"
 assert "kill: result records a failure" rt_result_has 'status=failed'
-assert "kill: result says the scratch was removed" rt_result_has 'scratch_removed=yes$'
+assert "kill: result says the scratch was removed" rt_result_has 'scratch_removed=yes scratch_encrypted=yes scratch_erased=yes$'
 
-# ExecStopPost cleanup after a hard kill: leftovers go, even read-only ones;
+# --clean-scratch: plaintext copies of earlier versions go, even read-only ones;
 # a symlink is never followed and nothing outside the work directory is touched.
 mkdir -p "$RTWORK/.restore-test-LEFTOVER1/ro/deeper" "$RTROOT/outside"
 printf 'keep\n' > "$RTROOT/outside/sentinel"
@@ -2404,6 +2437,162 @@ check "clean-scratch: a leftover it could not remove exits 1" 1 "$RUN_RC"
 rm -f "$RTWORK/.restore-test-LINKED"
 run_sched -- --clean-scratch
 check "clean-scratch: nothing to do exits 0" 0 "$RUN_RC"
+
+# ---------------------------------------------------------------------------
+# Encrypted validation scratch (#667).
+# ---------------------------------------------------------------------------
+# Nothing a validation run writes lands outside the scratch directory, except
+# the result file, the lock and the log; both persistent caches stay as before.
+VSC="$TMPROOT/vsc"; mkdir -p "$VSC/cache" "$VSC/cache-root" "$VSC/home/.cache/restic" "$VSC/tmp"
+printf 'kept\n' > "$VSC/cache/sentinel"; printf 'kept\n' > "$VSC/cache-root/sentinel"
+RTENV="$RTROOT/restic.env"
+tree_state() {
+  find "$RTWORK" "$RTROOT/log" "$VSC" "$APP2" "$DATA2" "$TMPROOT/vs" -mindepth 1 \
+    ! -name restore-test-result ! -name restore-test.lock ! -path "$RTROOT/log/*" \
+    -printf '%p %s %T@\n' | grep -v "^$RTWORK \|^$TMPROOT/vs " | sort
+}
+VS_HELPER="$APP2/backup/backup-staging.sh"
+helper() {  # helper <env K=V...> -- <verb> [kind]
+  local -a envs=()
+  while [[ $# -gt 0 && "$1" != -- ]]; do envs+=("$1"); shift; done
+  shift
+  RUN_RC=0
+  env HOME="$HOME2" HAVEN_APP_DIR="$APP2" HAVEN_WORK_DIR="$RTWORK" PATH="$STUB:$PATH" \
+      "${VS_ENV[@]}" "${envs[@]}" bash "$VS_HELPER" "$@" > "$RTROOT/helper.out" 2>&1 || RUN_RC=$?
+}
+BEFORE="$(tree_state)"
+rm -f "$RTENV"
+run_sched RESTIC_ENV="$RTENV" RESTIC_CACHE_DIR="$VSC/cache" TMPDIR="$VSC/tmp" -- --scheduled
+check "#667 scheduled by hand: success" 0 "$RUN_RC"
+assert "#667 nothing is created or changed outside the scratch directory" test "$BEFORE" = "$(tree_state)"
+assert "#667 every restic call used the scratch cache and temporary directory" \
+  bash -c "[[ -s '$RTENV' ]] && ! grep -Fv ' cache=$VS_DIR/cache tmp=$VS_DIR/tmp sqlite=$VS_DIR/tmp' '$RTENV'"
+assert "#667 the scratch directory is gone afterwards" test ! -e "$VS_DIR"
+
+# No encryption: a restore test writes no restored file and says why.
+: > "$VS_STUB/no-encrypt"
+BEFORE="$(tree_state)"
+run_sched RESTIC_CACHE_DIR="$VSC/cache" -- --scheduled
+check "#667 no encryption: the restore test fails" 1 "$RUN_RC"
+assert "#667 no encryption: fixed reason" rt_result_has 'status=failed reason=scratch_not_encrypted$'
+assert "#667 no encryption: recorded as neither encrypted nor erased" rt_result_has 'scratch_encrypted=no scratch_erased=no$'
+assert "#667 no encryption: no restic command ran" test ! -s "$RTCALLS"
+assert "#667 no encryption: nothing written" test "$BEFORE" = "$(tree_state)"
+
+# The integrity check still runs, without any cache.
+run_check() {  # run_check <env K=V...>
+  RUN_RC=0; : > "$RTCALLS"
+  env -u BACKUP_LOG HOME="$HOME2" HAVEN_APP_DIR="$APP2" HAVEN_DATA_DIR="$DATA2" \
+      HAVEN_LOG_DIR="$RTROOT/log" HAVEN_WORK_DIR="$RTWORK" CREDENTIALS_DIRECTORY="$RTCREDS" \
+      RESTIC_CALLS="$RTCALLS" RESTIC_ENV="$RTENV" RESTIC_CACHE_DIR="$VSC/cache" PATH="$STUB:$PATH" \
+      "${VS_ENV[@]}" "$@" bash "$APP2/backup/backup.sh" --check > "$RTROOT/out" 2>&1 || RUN_RC=$?
+}
+mkdir -p "$RTWORK/.backup-staging"; printf 'staged\n' > "$RTWORK/.backup-staging/keep"
+BEFORE="$(tree_state)"
+run_check
+check "#667 no encryption: the integrity check completes" 0 "$RUN_RC"
+assert "#667 no encryption: the check ran with --no-cache" grep -Fxq -- '--no-cache check --read-data-subset=5%' "$RTCALLS"
+assert "#667 no encryption: the check wrote nothing" test "$BEFORE" = "$(tree_state)"
+run_check RESTIC_CHECK_RC=1
+check "#667 no encryption: a damaged repository still fails" 1 "$RUN_RC"
+rm -f "$VS_STUB/no-encrypt"
+
+rm -f "$RTENV"; BEFORE="$(tree_state)"
+run_check
+check "#667 check by hand: success" 0 "$RUN_RC"
+assert "#667 check by hand: cache and temporary files in the scratch directory" \
+  grep -Fq "check cache=$VS_DIR/cache tmp=$VS_DIR/tmp" "$RTENV"
+assert "#667 check by hand: both facts are reported" \
+  grep -Fq 'scratch_encrypted=yes scratch_erased=yes' "$RTROOT/out"
+assert "#667 check by hand: nothing left outside, caches unchanged" test "$BEFORE" = "$(tree_state)"
+assert "#667 check: a nightly staging directory is not touched" test -f "$RTWORK/.backup-staging/keep"
+: > "$VS_STUB/fail-destroy"
+run_check
+check "#667 check: a failed clean-up fails the run" 1 "$RUN_RC"
+assert "#667 check: a failed clean-up never reads as erased" \
+  bash -c "grep -q 'scratch_erased=no' '$RTROOT/out' && ! grep -q 'scratch_erased=yes' '$RTROOT/out'"
+rm -rf "${VS_DIR:?}" "${VS_CONTROL:?}"
+run_sched -- --scheduled
+assert "#667 restore test: a failed clean-up fails the run" test "$RUN_RC" -ne 0
+assert "#667 restore test: a failed clean-up is recorded as not erased" rt_result_has 'scratch_removed=no scratch_encrypted=yes scratch_erased=no$'
+rm -f "$VS_STUB/fail-destroy"
+rm -rf "${RTWORK:?}/.backup-staging"
+
+# Hard kill: the leftover stays under its key until the next run clears it.
+: > "$RTCALLS"
+setsid env -u BACKUP_LOG HOME="$HOME2" HAVEN_APP_DIR="$APP2" HAVEN_DATA_DIR="$DATA2" \
+    HAVEN_LOG_DIR="$RTROOT/log" HAVEN_WORK_DIR="$RTWORK" CREDENTIALS_DIRECTORY="$RTCREDS" \
+    SNAPSHOT_SRC="$RT_SNAP_SRC" RESTORE_SLEEP=30 DF_AVAIL=50000000000 PATH="$STUB:$PATH" "${VS_ENV[@]}" \
+  bash "$APP2/backup/restore.sh" --test > "$RTROOT/held.out" 2>&1 &
+HELD=$!
+for _ in $(seq 1 50); do rt_scratch && break; sleep 0.2; done
+assert "#667 the scratch copy is readable during the run" rt_scratch
+# While it runs: every other validation run is refused and leaves it alone.
+run_sched -- --test
+check "#667 overlap: a second restore test is busy" 75 "$RUN_RC"
+run_sched -- --clean-scratch
+assert "#667 overlap: --clean-scratch leaves a running copy" rt_scratch
+check "#667 overlap: and reports it" 1 "$RUN_RC"
+run_check
+check "#667 overlap: the integrity check still runs" 0 "$RUN_RC"
+assert "#667 overlap: without any cache" grep -Fxq -- '--no-cache check --read-data-subset=5%' "$RTCALLS"
+helper INVOCATION_ID=aa1 -- prepare-scratch check
+check "#667 overlap: a unit's prepare does not fail the unit" 0 "$RUN_RC"
+helper INVOCATION_ID=aa1 -- destroy-scratch check
+assert "#667 overlap: neither unit step touches the running copy" rt_scratch
+kill -KILL -- "-$HELD" 2>/dev/null || true
+wait "$HELD" 2>/dev/null || true
+assert "#667 hard kill: the leftover is still there" rt_scratch
+run_sched -- --scheduled
+check "#667 hard kill: the next run clears it and succeeds" 0 "$RUN_RC"
+assert "#667 hard kill: nothing left" test ! -e "$VS_DIR"
+
+# A unit: root prepares, the routine runs, root destroys, the routine records.
+unit_run() {  # unit_run <invocation> <env K=V...>
+  local id="$1"; shift
+  helper INVOCATION_ID="$id" "$@" -- prepare-scratch restore-test
+  run_sched HAVEN_VALIDATION_RUN=restore-test INVOCATION_ID="$id" "$@" -- --scheduled
+  UNIT_RC="$RUN_RC"
+  UNIT_RESULT="$(cat "$RTWORK/restore-test-result" 2>/dev/null)"
+  helper INVOCATION_ID="$id" "$@" -- destroy-scratch restore-test
+  DESTROY_RC="$RUN_RC"
+  cp "$RTROOT/helper.out" "$RTROOT/destroy.out"
+  run_sched HAVEN_VALIDATION_RUN=restore-test INVOCATION_ID="$id" -- --record-scratch
+}
+unit_run bb1
+check "#667 unit: the restore test succeeds" 0 "$UNIT_RC"
+assert "#667 unit: not reported erased before root destroyed the key" \
+  grep -q 'scratch_encrypted=yes scratch_erased=no$' <<< "$UNIT_RESULT"
+assert "#667 unit: reported erased afterwards" rt_result_has 'scratch_encrypted=yes scratch_erased=yes$'
+assert "#667 unit: the journal gets both facts" grep -Fq 'scratch_encrypted=yes scratch_erased=yes' "$RTROOT/destroy.out"
+rm -rf "${VS_DIR:?}" "${VS_CONTROL:?}"
+: > "$VS_STUB/fail-destroy"
+unit_run bb2
+check "#667 unit: a failed destroy fails the unit step" 1 "$DESTROY_RC"
+assert "#667 unit: a failed destroy never reads as erased" rt_result_has 'scratch_erased=no$'
+rm -f "$VS_STUB/fail-destroy"
+run_sched HAVEN_VALIDATION_RUN=restore-test INVOCATION_ID=bb3 -- --scheduled
+check "#667 unit: without a prepared directory the test fails" 1 "$RUN_RC"
+assert "#667 unit: an earlier run's directory is not used" rt_result_has 'reason=scratch_not_encrypted$'
+helper -- destroy-scratch manual
+helper -- prepare-scratch "$VSC"
+check "#667 the helper takes no path" 2 "$RUN_RC"
+
+# --clean-scratch: earlier versions' leftovers in both caches; never through a
+# symlink; refused while a backup unit is active.
+mkdir -p "$VSC/cache/restic-check-cache-1" "$VSC/cache-root/restic-check-cache-2" "$VSC/outside"
+printf 'kept\n' > "$VSC/outside/sentinel"
+ln -s "$VSC/outside" "$VSC/cache/restic-check-cache-link"
+mkdir -p "$RTWORK/.restore-test-OLD"
+run_sched FAKE_UNIT_STATE=active RESTIC_CACHE_DIR="$VSC/cache" -- --clean-scratch
+check "#667 clean-scratch: refused while a backup unit is active" 1 "$RUN_RC"
+assert "#667 clean-scratch: a refusal removes nothing" test -d "$VSC/cache/restic-check-cache-1" -a -d "$RTWORK/.restore-test-OLD"
+run_sched RESTIC_CACHE_DIR="$VSC/cache" -- --clean-scratch
+check "#667 clean-scratch: success" 0 "$RUN_RC"
+assert "#667 clean-scratch: check caches and old copies are gone" \
+  test ! -e "$VSC/cache/restic-check-cache-1" -a ! -e "$VSC/cache-root/restic-check-cache-2" -a ! -e "$RTWORK/.restore-test-OLD"
+assert "#667 clean-scratch: symlinks are not followed, the cache stays" \
+  test -f "$VSC/outside/sentinel" -a -f "$VSC/cache/sentinel"
 
 # ---------------------------------------------------------------------------
 if [[ "$FAILURES" -ne 0 ]]; then

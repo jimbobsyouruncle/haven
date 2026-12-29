@@ -47,6 +47,9 @@ Commands:
                        and report what is left if a later step fails. Backups hold
                        no key (ADR-0011): this never touches them.
 
+  staging-create, -status and -destroy also take the validation scratch directory
+  .../.validation (#667), with its own record. No other name is accepted.
+
   staging-create DIR RECORD
                        Root only (#561, ADR-0011 amendment). Create the empty backup
                        staging directory DIR (.../.backup-staging) as an fscrypt v2
@@ -586,9 +589,9 @@ ARCHIVE_NAME = re.compile(r'([a-z][a-z0-9-]{0,25})-[0-9]{8}T[0-9]{6}Z')
 MAX_DEPTH = 64
 
 
-def remove_tree(parent_fd, name, device, depth=0):
+def remove_tree(parent_fd, name, device, depth=0, limit=MAX_DEPTH):
     """Unlink name under parent_fd without following symlinks or crossing devices."""
-    if depth > MAX_DEPTH:
+    if depth > limit:
         fail('The persona data tree is nested too deeply.')
     try:
         fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
@@ -601,7 +604,7 @@ def remove_tree(parent_fd, name, device, depth=0):
             children = [(e.name, e.is_dir(follow_symlinks=False)) for e in entries]
         for child, is_dir in children:
             if is_dir:
-                remove_tree(fd, child, device, depth + 1)
+                remove_tree(fd, child, device, depth + 1, limit)
             else:
                 os.unlink(child, dir_fd=fd)
     finally:
@@ -724,6 +727,11 @@ def erase_archive(name, path):
 
 STAGING_NAME = '.backup-staging'
 STAGING_RECORD = 'haven-backup-staging v1'
+# The two directory names accepted, each with its own record header, so the
+# record of one can never name the key of the other (#667: validation scratch).
+STAGING_KINDS = {STAGING_NAME: STAGING_RECORD, '.validation': 'haven-backup-validation v1'}
+# A test restore nests the staged tree a few levels deeper than staging does.
+STAGING_MAX_DEPTH = 128
 STAGING_RECORD_NAME = 'staging'
 BACKUP_ACCOUNT = host_path('HAVEN_BACKUP_ACCOUNT', 'haven-backup')
 KEY_REMOVAL_ATTEMPTS = 5
@@ -737,12 +745,12 @@ def record_owner():
 def check_staging_path(path):
     """Return (parent, name): absolute, normalised, named exactly, no symlink above."""
     if (not isinstance(path, str) or not os.path.isabs(path) or os.path.normpath(path) != path
-            or os.path.basename(path) != STAGING_NAME):
+            or os.path.basename(path) not in STAGING_KINDS):
         fail('The path is not the backup staging directory.')
     parent = os.path.dirname(path)
     if os.path.realpath(parent) != parent:
         fail('The backup staging path must not contain a symlink.')
-    return parent, STAGING_NAME
+    return parent, os.path.basename(path)
 
 
 def open_staging_parent(parent):
@@ -758,18 +766,18 @@ def open_staging(pfd, name):
     return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pfd)
 
 
-def parse_staging_record(data):
+def parse_staging_record(data, header=STAGING_RECORD):
     try:
         text = data.decode('ascii')
     except UnicodeDecodeError:
         fail('Invalid backup staging record.')
-    match = re.fullmatch(re.escape(STAGING_RECORD) + r' ([0-9a-f]{32})\n', text)
+    match = re.fullmatch(re.escape(header) + r' ([0-9a-f]{32})\n', text)
     if not match:
         fail('Invalid backup staging record.')
     return match.group(1)
 
 
-def read_staging_record(record_path):
+def read_staging_record(record_path, header=STAGING_RECORD):
     """Return the recorded key identifier, or None when there is no record."""
     try:
         fd = os.open(record_path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -782,10 +790,10 @@ def read_staging_record(record_path):
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != record_owner()
                 or info.st_mode & 0o022 or info.st_nlink != 1):
             fail('Unsafe backup staging record.')
-        return parse_staging_record(handle.read(256))
+        return parse_staging_record(handle.read(256), header)
 
 
-def publish_staging_record(record_path, identifier, gid):
+def publish_staging_record(record_path, identifier, gid, header=STAGING_RECORD):
     """Write the record atomically in its root-owned directory."""
     directory, name = os.path.split(record_path)
     try:
@@ -805,7 +813,7 @@ def publish_staging_record(record_path, identifier, gid):
         try:
             os.fchown(fd, -1, gid)
             os.fchmod(fd, 0o640)
-            os.write(fd, f'{STAGING_RECORD} {identifier}\n'.encode('ascii'))
+            os.write(fd, f'{header} {identifier}\n'.encode('ascii'))
         except BaseException:
             os.unlink(pending, dir_fd=dfd)
             raise
@@ -869,7 +877,7 @@ def staging_create(path, record_path):
             fail('The staging key is not present.')
         # The directory was created 0700 and verified so above; chown keeps the mode.
         os.fchown(fd, uid, gid)
-        publish_staging_record(record_path, identifier, gid)
+        publish_staging_record(record_path, identifier, gid, STAGING_KINDS[name])
     except BaseException:
         # Undo everything: the key, the directory, any record.
         if identifier is not None:
@@ -922,7 +930,7 @@ def staging_state(path, record_path):
             try:
                 if not key_present(identifier, fd):
                     return 'locked'
-                recorded = read_staging_record(record_path)
+                recorded = read_staging_record(record_path, STAGING_KINDS[name])
             except (KeyError_, OSError):
                 return 'unverified'
             return 'encrypted' if recorded == identifier else 'unverified'
@@ -942,7 +950,7 @@ def staging_status(path, record_path):
 def staging_destroy(path, record_path, sleep=time.sleep):
     """Remove the recorded key, delete the tree, confirm the key is absent."""
     parent, name = check_staging_path(path)
-    identifier = read_staging_record(record_path)
+    identifier = read_staging_record(record_path, STAGING_KINDS[name])
     pfd = open_staging_parent(parent)
     try:
         device = os.fstat(pfd).st_dev
@@ -957,7 +965,7 @@ def staging_destroy(path, record_path, sleep=time.sleep):
             except FileNotFoundError:
                 info = None
             if info is not None and stat.S_ISDIR(info.st_mode):
-                remove_tree(pfd, name, device)
+                remove_tree(pfd, name, device, 0, STAGING_MAX_DEPTH)
             elif info is not None:
                 os.unlink(name, dir_fd=pfd)
         except (KeyError_, OSError) as error:

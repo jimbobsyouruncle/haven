@@ -929,6 +929,25 @@ class BackupStaging(unittest.TestCase):
                 keys.staging_create(path, self.record)
         self.assertEqual(os.listdir(self.work), [])
 
+    def test_validation_and_staging_never_take_each_others_key(self):
+        scratch = os.path.join(self.work, '.validation')
+        scratch_record = os.path.join(self.control, 'validation')
+        self.create()
+        self.kernel.policies.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            keys.staging_create(scratch, scratch_record)
+        with open(scratch_record) as handle:
+            self.assertTrue(handle.read().startswith('haven-backup-validation v1 '))
+        for path, record in ((scratch, self.record), (self.staging, scratch_record)):
+            with self.subTest(path=path), self.assertRaises(keys.KeyError_):
+                keys.staging_destroy(path, record)
+        self.assertEqual(len(self.kernel.present), 2)
+        with contextlib.redirect_stdout(io.StringIO()):
+            keys.staging_destroy(scratch, scratch_record)
+        self.assertFalse(os.path.lexists(scratch))
+        self.assertTrue(os.path.isdir(self.staging))
+        self.assertEqual(list(self.kernel.present), [self.recorded_id()])
+
     def test_status_words(self):
         self.assertEqual(self.state(), 'absent')
         os.mkdir(self.staging, 0o700)

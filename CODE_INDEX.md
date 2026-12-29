@@ -438,6 +438,9 @@
 - unit_busy()
 - cmd_prepare()
 - cmd_destroy()
+- cmd_prepare_scratch()
+- cmd_destroy_scratch()
+- usage()
 
 ## backup/backup.sh
 - path_within()
@@ -490,6 +493,7 @@
 - event()
 - die()
 - remove_scratch()
+- write_result()
 - test_exit()
 - confirm_yes()
 - verify_databases()
@@ -499,6 +503,8 @@
 - hermes_backup_path()
 - restore_home_dir()
 - restore_hermes_ownership()
+
+## backup/validation-scratch.sh
 
 ## caddy/Dockerfile
 - FROM caddy AS builder
@@ -1532,7 +1538,7 @@
 - def discard(persona, path)
 - def archive(persona, name)
 - def restore(persona, name)
-- def remove_tree(parent_fd, name, device, depth)
+- def remove_tree(parent_fd, name, device, depth, limit)
 - def trim(mount)
 - def check_erase_path(path, parent_name, leaf)
 - def crypto_erase(label, persona, path, key_file)
@@ -1542,9 +1548,9 @@
 - def check_staging_path(path)
 - def open_staging_parent(parent)
 - def open_staging(pfd, name)
-- def parse_staging_record(data)
-- def read_staging_record(record_path)
-- def publish_staging_record(record_path, identifier, gid)
+- def parse_staging_record(data, header)
+- def read_staging_record(record_path, header)
+- def publish_staging_record(record_path, identifier, gid, header)
 - def remove_staging_record(record_path)
 - def backup_account()
 - def staging_create(path, record_path)

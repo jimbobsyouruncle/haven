@@ -2798,8 +2798,15 @@ setup_backups() {
       # The root-run cache keeps root:root entries out of the unit cache, so
       # --init and the first backup cannot create the root-owned tree that
       # disables the haven-backup account's uploads.
+      local rc=0
       RESTIC_CACHE_DIR="$BACKUP_ROOT_CACHE_DIR" \
-        CREDENTIALS_DIRECTORY="$BACKUP_CRED_DIR" "${APP_DIR}/backup/backup.sh" "$@"
+        CREDENTIALS_DIRECTORY="$BACKUP_CRED_DIR" "${APP_DIR}/backup/backup.sh" "$@" || rc=$?
+      # Only the units keep a persistent cache (#667): empty the root run's.
+      if [[ -d "$BACKUP_ROOT_CACHE_DIR" && ! -L "$BACKUP_ROOT_CACHE_DIR" ]]; then
+        find -P "$BACKUP_ROOT_CACHE_DIR" -xdev -mindepth 1 -delete 2>/dev/null ||
+          warn "Could not empty ${BACKUP_ROOT_CACHE_DIR}."
+      fi
+      return "$rc"
     else
       "${APP_DIR}/backup/backup.sh" "$@"
     fi

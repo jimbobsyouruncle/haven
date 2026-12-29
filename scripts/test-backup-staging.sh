@@ -54,8 +54,8 @@ STUB
 # Stub key tool: records the verb; behaviour comes from files in $STATE.
 cat > "$WORK/keys-stub.py" <<'STUB'
 import os, sys
-state, staging = os.environ['STATE'], os.environ['STAGING']
-verb = sys.argv[1]
+state = os.environ['STATE']
+verb, staging = sys.argv[1], sys.argv[2]
 with open(os.environ['CALLS'], 'a') as log:
     log.write(verb + '\n')
 def flag(name):
@@ -259,6 +259,65 @@ assert "a symlinked control directory is refused" test "$HELPER_RC" -eq 1 -a -z 
 rm -f "$CONTROL"; mkdir -m 0777 "$CONTROL"; chmod 0777 "$CONTROL"
 run prepare
 assert "a world-writable control directory is refused" test "$HELPER_RC" -eq 1 -a -z "$(calls)"
+
+# --- validation scratch (#667) ---------------------------------------------
+SCRATCH="$WORK/vs/.validation"
+mkdir -p "$WORK/vs"
+export HAVEN_VALIDATION_DIR="$SCRATCH"
+scratch_units() { printf '%s\n' "$1" > "$STATE/haven-backup-restore-test.service"; printf '%s\n' "$2" > "$STATE/haven-backup-check.service"; }
+vrun() { local id="$1"; shift; export INVOCATION_ID="$id"; run "$@"; unset INVOCATION_ID; }
+both() { # a staging copy of the nightly run next to the scratch
+  reset; rm -rf "$SCRATCH"; scratch_units inactive inactive; control_dir; leftover
+}
+staging_intact() { [[ -e "$STAGING/files/secret" && -e "$CONTROL/staging" ]]; }
+
+reset; run prepare-scratch; assert "prepare-scratch needs a kind" test "$HELPER_RC" -eq 2
+run prepare-scratch "$SCRATCH"; assert "prepare-scratch takes no path" test "$HELPER_RC" -eq 2
+run destroy-scratch bogus; assert "destroy-scratch takes only the fixed words" test "$HELPER_RC" -eq 2
+assert "those usage errors call nothing" test -z "$(calls)"
+
+both; sandbox_off() { rm -f "$STATE/sandbox"; }
+vrun a1 prepare-scratch check
+assert "prepare-scratch succeeds" test "$HELPER_RC" -eq 0 -a -d "$SCRATCH"
+assert "prepare-scratch clears, then creates" test "$(calls)" = "staging-destroy staging-create "
+assert "the scratch has its own owner record" grep -qx 'check a1' "$CONTROL/validation.owner"
+assert "prepare-scratch leaves the staging directory and record" staging_intact
+scratch_units inactive active
+vrun b1 prepare-scratch restore-test
+assert "a second unit is turned away without failing" test "$HELPER_RC" -eq 0 -a -z "$(calls)"
+assert "with a fixed reason" grep -q 'reason=in_use' <<< "$HELPER_OUT"
+assert "and it is recorded for its routine" grep -qx b1 "$CONTROL/validation.refused"
+scratch_units active active
+vrun b1 destroy-scratch restore-test
+assert "its destroy leaves the other run's directory" test "$HELPER_RC" -eq 0 -a -d "$SCRATCH" -a -z "$(calls)"
+vrun m1 prepare-scratch manual
+assert "a by-hand run is refused (75)" test "$HELPER_RC" -eq 75 -a -z "$(calls)"
+run destroy
+assert "the nightly cleanup does not touch the scratch" test -d "$SCRATCH"
+leftover; control_dir_record="$CONTROL/staging"; : > "$control_dir_record"; printf 'check a1\n' > "$CONTROL/validation.owner"; : > "$CONTROL/validation"
+sandbox
+vrun a1 destroy-scratch check
+assert "destroy-scratch succeeds under the unit's chmod/chgrp limits" test "$HELPER_RC" -eq 0 -a ! -e "$SCRATCH"
+assert "destroy-scratch reports both facts" grep -q 'scratch_encrypted=yes scratch_erased=yes' <<< "$HELPER_OUT"
+assert "the outcome is recorded" grep -qx 'check a1 yes yes' "$CONTROL/validation.last"
+assert "destroy-scratch leaves the staging directory and record" staging_intact
+sandbox_off
+
+both; vrun a2 prepare-scratch check; : > "$CONTROL/validation"; : > "$STATE/fail-destroy"
+vrun a2 destroy-scratch check
+assert "a failed destroy-scratch fails" test "$HELPER_RC" -eq 1
+assert "and never reads as erased" grep -qx 'check a2 yes no' "$CONTROL/validation.last"
+rm -f "$STATE/fail-destroy"
+
+both; scratch_units inactive inactive; printf 'restore-test old\n' > "$CONTROL/validation.owner"; mkdir -p "$SCRATCH"
+vrun a3 prepare-scratch check
+assert "the next run clears a dead run's leftover" test "$HELPER_RC" -eq 0 -a "$(calls)" = "staging-destroy staging-create "
+both; : > "$STATE/fail-create"
+vrun a4 prepare-scratch restore-test
+assert "no encryption: the unit goes on, with no directory" test "$HELPER_RC" -eq 0 -a ! -e "$SCRATCH"
+vrun m2 prepare-scratch manual
+assert "no encryption: by hand it fails" test "$HELPER_RC" -eq 1 -a ! -e "$SCRATCH"
+rm -f "$STATE/fail-create"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))
