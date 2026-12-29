@@ -293,6 +293,7 @@
 - scripts/haven-secrets.py - Root-only secret store and OpenRouter key rotation for personas (ADR-0014, #570).
 - scripts/hermes-capabilities-probe.py - Runs inside a Hermes image built with both Finance capabilities (#602).
 - scripts/matrix-server.sh - FILE: scripts/matrix-server.sh
+- scripts/matrix_record.py - The root-only record of connected Matrix accounts (#631).
 - scripts/no-masked-literals-baseline.txt
 - scripts/persona-app-check.py - Check enabled persona app definitions against Haven's persona boundary.
 - scripts/persona-archive.sh - Archive a disabled persona as root (ADR-0009 archive_persona, issue #402).

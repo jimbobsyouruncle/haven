@@ -8,7 +8,7 @@ persona-matrix-hermes.py apply PERSONA PROFILE   start a newly written account, 
 
 It reads no token, message or key, and prints only fixed words.
 """
-import json
+import importlib.util
 import os
 import re
 import stat
@@ -17,6 +17,11 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The record reader persona-firewall.py uses. Loaded by path: this file is run
+# directly and imported by path in tests.
+spec = importlib.util.spec_from_file_location("matrix_record", os.path.join(HERE, "matrix_record.py"))
+record = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(record)
 TEST = os.environ.get("HAVEN_MATRIX_TEST") == "1"
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 WORDS = ("syncing", "not-syncing", "not-connected", "unserved", "down", "stopped", "parked", "missing")
@@ -64,38 +69,6 @@ except OSError:
     fresh = False
 say("syncing" if fresh else "not-syncing")
 """
-
-
-def connected(persona):
-    """Whether the record names an account of this persona; ValueError or OSError if it cannot be trusted.
-
-    The same rules as persona-firewall.py, which opens the persona's route from this file.
-    """
-    state = (TEST and os.environ.get("HAVEN_MATRIX_STATE")) or "/etc/haven/matrix"
-    try:
-        fd = os.open(os.path.join(state, "profiles.json"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return False
-    with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
-                or info.st_mode & 0o022 or info.st_size > 64 * 1024):
-            raise ValueError("not a root-controlled file")
-        text = handle.read(64 * 1024)
-    try:
-        data = json.loads(text)
-        if set(data) != {"version", "accounts"} or data["version"] != 1:
-            raise ValueError("unknown record")
-        for name, row in data["accounts"].items():
-            if not (re.fullmatch(r"[a-z][a-z0-9._-]{0,31}", name)
-                    and {"persona", "profile"} <= set(row) <= {"persona", "profile", "room"}
-                    and re.fullmatch(r"[a-z][a-z0-9-]{0,25}", row["persona"])
-                    and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", row["profile"])
-                    and ("room" not in row or re.fullmatch(r"![!-~]{1,254}", row["room"]))):
-                raise ValueError("unknown record")
-        return any(row["persona"] == persona for row in data["accounts"].values())
-    except (TypeError, KeyError, AttributeError, RecursionError):
-        raise ValueError("unknown record") from None
 
 
 def run(args, stdin=None, timeout=60):
@@ -186,7 +159,7 @@ class Hermes:
 def main(argv):
     if len(argv) == 2 and argv[0] == "layer":
         try:
-            print("on" if connected(argv[1]) else "")
+            print("on" if record.connected(argv[1]) else "")
         except (OSError, ValueError):
             return 1
         return 0

@@ -5,9 +5,7 @@ import importlib.util
 from ipaddress import IPv4Network
 import re
 import json
-import os
 from pathlib import Path
-import stat
 import sys
 import subprocess
 
@@ -18,6 +16,11 @@ spec = importlib.util.spec_from_file_location(
 )
 firewall = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(firewall)
+spec = importlib.util.spec_from_file_location(
+    "matrix_record", Path(__file__).with_name("matrix_record.py")
+)
+record = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(record)
 command = firewall.command
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 TAG = ("-m", "comment", "--comment", "haven-persona")
@@ -34,11 +37,6 @@ TAILSCALE_IF = "tailscale0"
 # The persona route to Matrix (#631): Caddy's listener in status/Caddyfile.tmpl,
 # opened to the Hermes address of a connected persona only.
 MATRIX_PORT = "8009"
-# The root-controlled record of connected accounts, in the format that
-# matrix-admin.py (#645) reads. HAVEN_MATRIX_TEST moves it, for tests only.
-MATRIX_STATE = (os.environ.get("HAVEN_MATRIX_TEST") == "1"
-                and os.environ.get("HAVEN_MATRIX_STATE")) or "/etc/haven/matrix"
-MATRIX_OWNER_UID = 0
 HERMES_ROUTE = Path(__file__).resolve().parent.parent / "persona-apps/hermes/route"
 
 
@@ -70,39 +68,6 @@ def egress(mode):
     return TAILSCALE_IF, (), TAILSCALE_RANGES
 
 
-def connected(persona):
-    """Whether the record names an account of this persona.
-
-    No file means no account. A file that cannot be read, is not root's alone or
-    is malformed raises ValueError or OSError: the caller then opens nothing.
-    """
-    try:
-        fd = os.open(os.path.join(MATRIX_STATE, "profiles.json"),
-                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return False
-    with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(handle.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != MATRIX_OWNER_UID
-                or info.st_mode & 0o022 or info.st_size > 64 * 1024):
-            raise ValueError("not a root-controlled file")
-        text = handle.read(64 * 1024)
-    try:
-        data = json.loads(text)
-        if set(data) != {"version", "accounts"} or data["version"] != 1:
-            raise ValueError("unknown record")
-        for name, row in data["accounts"].items():
-            if not (re.fullmatch(r"[a-z][a-z0-9._-]{0,31}", name)
-                    and {"persona", "profile"} <= set(row) <= {"persona", "profile", "room"}
-                    and re.fullmatch(r"[a-z][a-z0-9-]{0,25}", row["persona"])
-                    and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", row["profile"])
-                    and ("room" not in row or re.fullmatch(r"![!-~]{1,254}", row["room"]))):
-                raise ValueError("unknown record")
-        return any(row["persona"] == persona for row in data["accounts"].values())
-    except (TypeError, KeyError, AttributeError, RecursionError):
-        raise ValueError("unknown record") from None
-
-
 def matrix_client(name, subnet, routes):
     """(Hermes address that may reach Matrix or None, whether the record is bad)."""
     if subnet is None or not routes:
@@ -113,7 +78,7 @@ def matrix_client(name, subnet, routes):
     if (slot, reviewed["port"]) not in routes:
         return None, False
     try:
-        if not connected(name.removeprefix("haven-persona-")):
+        if not record.connected(name.removeprefix("haven-persona-")):
             return None, False
     except (OSError, ValueError):
         return None, True

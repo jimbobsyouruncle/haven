@@ -1316,6 +1316,9 @@
 - drop_secret()
 - cmd_create_owner()
 
+## scripts/matrix_record.py
+- def connected(persona)
+
 ## scripts/persona-app-check.py
 - class Rejected(ValueError)
 - def present(value)
@@ -1372,7 +1375,6 @@
 
 ## scripts/persona-firewall.py
 - def egress(mode)
-- def connected(persona)
 - def matrix_client(name, subnet, routes)
 - def network(name, bridge)
 - def policy(bridge, uplink, blocked, backends, allowed, matrix)
@@ -1549,7 +1551,6 @@
 - def main(argv)
 
 ## scripts/persona-matrix-hermes.py
-- def connected(persona)
 - def run(args, stdin, timeout)
 - class Hermes()
   - def __init__(persona, profile)

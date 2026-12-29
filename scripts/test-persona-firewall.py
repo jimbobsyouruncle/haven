@@ -28,8 +28,8 @@ LEGACY = {"Internal": False, "IPAM": {"Config": [
 failures = 0
 # No record of connected personas: the checks below must not read the host's.
 STATE = tempfile.TemporaryDirectory()
-firewall.MATRIX_STATE = STATE.name
-firewall.MATRIX_OWNER_UID = os.getuid()
+firewall.record.STATE = STATE.name
+firewall.record.OWNER_UID = os.getuid()
 
 
 def check(label, condition):
@@ -432,7 +432,7 @@ for label, text in bad.items():
 record("a", mode=0o620)
 check("a record others can write opens nothing", client() == (None, True))
 record("a")
-with patch.object(firewall, "MATRIX_OWNER_UID", os.getuid() + 1):
+with patch.object(firewall.record, "OWNER_UID", os.getuid() + 1):
     check("a record that is not root's opens nothing", client() == (None, True))
 record_file.rename(record_file.with_name("elsewhere"))
 record_file.symlink_to("elsewhere")

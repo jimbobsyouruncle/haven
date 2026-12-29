@@ -18,7 +18,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 root="$scratch/tree"
 mkdir -p "$root/scripts" "$root/hermes" "$scratch/bin"
 cp "$scripts/persona-hermes.sh" "$scripts/persona-reconcile.sh" "$scripts/persona-app-check.py" \
-  "$scripts/persona-matrix-hermes.py" "$root/scripts/"
+  "$scripts/persona-matrix-hermes.py" "$scripts/matrix_record.py" "$root/scripts/"
 cp -R "$scripts/lib" "$root/scripts/lib"
 cp -R "$scripts/../persona-apps" "$root/persona-apps"
 mkdir "$root/persona-apps/notes"
