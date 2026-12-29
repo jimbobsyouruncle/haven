@@ -42,7 +42,7 @@ mkdir -p "$tree/scripts" "$bin" "$scratch/personas"
 cp -R "$scripts/lib" "$tree/scripts/lib"
 cp -R "$scripts/../persona-apps" "$tree/persona-apps"
 cp "$scripts/persona-import-hermes-profile.sh" "$scripts/persona-hermes.sh" "$scripts/provision-persona.sh" \
-   "$scripts/persona-app-check.py" "$tree/scripts/"
+   "$scripts/persona-app-check.py" "$scripts/persona-matrix-hermes.py" "$scripts/matrix_record.py" "$tree/scripts/"
 
 # A private account database with the persona's account (the real provisioner reads it).
 printf 'root:x:0:0:root:/root:/bin/sh\nhaven-ciso:x:995:995::/nonexistent:/usr/sbin/nologin\n' > "$scratch/passwd"

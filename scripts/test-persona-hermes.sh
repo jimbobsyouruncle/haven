@@ -16,6 +16,7 @@ printf 'PERSONA_ID=%s\nPERSONA_APPS=hermes,files,sample-web\nPERSONA_INTERNET=fa
 
 cleanup() {
   "$script_dir/persona-hermes.sh" down < "$declaration" || true
+  docker image rm "$project-hermes-matrix" >/dev/null 2>&1 || true
   docker network rm "$project" >/dev/null 2>&1 || true
   rm -rf -- "$scratch"
 }
@@ -102,3 +103,55 @@ printf 'PERSONA_ID=%s\nPERSONA_APPS=hermes,files\nPERSONA_INTERNET=false\n' "$pe
 [[ -z "$(container_id sample-web)" && "$(container_id hermes)" == "$second" ]]
 [[ -d "$scratch/${persona}_data/sample-web" ]]
 [[ "$(docker exec "$second" cat /root/workspace/persona-shared)" == companion ]]
+
+# #631: the real Compose merge of the Matrix overlay and the real image names,
+# with a synthetic record that names this persona. Only the launcher's image
+# choice reads it: the launcher runs the firewall under env -i, so the firewall
+# keeps reading /etc/haven/matrix, which this runner does not have. Its rules are
+# those of the runs above; test-persona-network.sh covers the Matrix route.
+[[ ! -e /etc/haven/matrix/profiles.json ]]
+export HAVEN_MATRIX_TEST=1 HAVEN_MATRIX_STATE="$scratch/matrix"
+record="$HAVEN_MATRIX_STATE/profiles.json"
+install -d -m 0755 "$HAVEN_MATRIX_STATE"
+printf '{"version":1,"accounts":{"ci":{"persona":"%s","profile":"default"}}}\n' "$persona" > "$record"
+chmod 0600 "$record"
+image_name() {
+  local name
+  name="$(docker inspect -f '{{.Config.Image}}' "$(container_id hermes)")"
+  printf '%s\n' "${name%:latest}"
+}
+image_id() { docker inspect -f '{{.Image}}' "$(container_id hermes)"; }
+matrix_imports() {
+  docker exec -w /opt/hermes-agent "$(container_id hermes)" /opt/hermes-agent/.hermes/venv/bin/python -B -c '
+import mautrix, olm
+from plugins.platforms.matrix.adapter import MatrixAdapter
+assert MatrixAdapter._haven_guarded'
+}
+plain_id="$(image_id)"
+[[ "$(image_name)" == "$project-hermes" ]]
+
+# The build reuses every layer below the Matrix one from the runs above.
+SECONDS=0
+"$script_dir/persona-hermes.sh" reconcile < "$declaration"
+printf 'The Matrix image build and start took %ss.\n' "$SECONDS"
+[[ "$(image_name)" == "$project-hermes-matrix" ]]
+wait_for_webui "$(container_id hermes)"
+matrix_imports
+matrix_id="$(image_id)"
+before="$(container_id hermes)"
+
+"$script_dir/persona-hermes.sh" restart hermes < "$declaration"
+[[ "$(container_id hermes)" != "$before" ]]
+[[ "$(image_name)" == "$project-hermes-matrix" && "$(image_id)" == "$matrix_id" ]]
+wait_for_webui "$(container_id hermes)"
+
+printf '{"version":1,"accounts":{}}\n' > "$record"
+"$script_dir/persona-hermes.sh" reconcile < "$declaration"
+[[ "$(image_name)" == "$project-hermes" && "$(image_id)" == "$plain_id" ]]
+wait_for_webui "$(container_id hermes)"
+if matrix_imports 2>/dev/null; then
+  printf 'The plain image still has the Matrix libraries\n' >&2
+  exit 1
+fi
+[[ "$(docker exec "$(container_id hermes)" cat /root/.hermes/persona-smoke)" == retained ]]
+printf 'The Matrix image selection checks passed.\n'

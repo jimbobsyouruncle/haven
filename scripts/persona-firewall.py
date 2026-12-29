@@ -16,6 +16,11 @@ spec = importlib.util.spec_from_file_location(
 )
 firewall = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(firewall)
+spec = importlib.util.spec_from_file_location(
+    "matrix_record", Path(__file__).with_name("matrix_record.py")
+)
+record = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(record)
 command = firewall.command
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 TAG = ("-m", "comment", "--comment", "haven-persona")
@@ -29,6 +34,10 @@ MODES = ("true", "false", "lan", "tailscale")
 LAN_RANGES = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 TAILSCALE_RANGES = ("100.64.0.0/10",)
 TAILSCALE_IF = "tailscale0"
+# The persona route to Matrix (#631): Caddy's listener in status/Caddyfile.tmpl,
+# opened to the Hermes address of a connected persona only.
+MATRIX_PORT = "8009"
+HERMES_ROUTE = Path(__file__).resolve().parent.parent / "persona-apps/hermes/route"
 
 
 def egress(mode):
@@ -59,6 +68,23 @@ def egress(mode):
     return TAILSCALE_IF, (), TAILSCALE_RANGES
 
 
+def matrix_client(name, subnet, routes):
+    """(Hermes address that may reach Matrix or None, whether the record is bad)."""
+    if subnet is None or not routes:
+        return None, False
+    reviewed = dict(word.split("=", 1) for line in HERMES_ROUTE.read_text().splitlines()
+                    if not line.startswith("#") for word in line.split())
+    slot = int(reviewed["slot"])
+    if (slot, reviewed["port"]) not in routes:
+        return None, False
+    try:
+        if not record.connected(name.removeprefix("haven-persona-")):
+            return None, False
+    except (OSError, ValueError):
+        return None, True
+    return str(subnet.network_address + slot), False
+
+
 def network(name, bridge):
     names = command(*DOCKER, "network", "ls", "--filter", f"name=^{name}$",
                     "--format", "{{.Name}}").splitlines()
@@ -81,7 +107,7 @@ def network(name, bridge):
     return current
 
 
-def policy(bridge, uplink, blocked, backends=(), allowed=()):
+def policy(bridge, uplink, blocked, backends=(), allowed=(), matrix=None):
     outgoing, incoming = f"{bridge}-out", f"{bridge}-in"
     hooks = {
         "INPUT": [("-i", bridge, *TAG, "-j", "DROP")],
@@ -107,6 +133,18 @@ def policy(bridge, uplink, blocked, backends=(), allowed=()):
                          "-m", "conntrack",
                          "--ctstate", "ESTABLISHED", "--ctdir", "REPLY",
                          "-j", "ACCEPT"))
+    if matrix:
+        # Hermes may open this one connection; only its replies come back.
+        outbound.append(("-s", matrix + "/32", "-d", PROXY_IP + "/32",
+                         "-o", PROXY_BRIDGE, "-p", "tcp", "-m", "tcp", "--dport", MATRIX_PORT,
+                         "-m", "conntrack",
+                         "--ctstate", "NEW,ESTABLISHED", "--ctdir", "ORIGINAL",
+                         "-j", "ACCEPT"))
+        inbound.append(("-s", PROXY_IP + "/32", "-d", matrix + "/32",
+                        "-i", PROXY_BRIDGE, "-p", "tcp", "-m", "tcp", "--sport", MATRIX_PORT,
+                        "-m", "conntrack",
+                        "--ctstate", "ESTABLISHED", "--ctdir", "REPLY",
+                        "-j", "ACCEPT"))
     if uplink:
         outbound.extend([
             ("-m", "conntrack", "--ctstate", "INVALID,DNAT", "-j", "DROP"),
@@ -166,7 +204,7 @@ def apply(family, table, bridge, hooks, chains):
         raise ValueError("persona firewall policy failed verification")
 
 
-def proxy_policy(bridge, backends):
+def proxy_policy(bridge, backends, matrix=None):
     # Docker can drop directly routed traffic to NAT bridge endpoints in raw
     # PREROUTING, before the verified mangle and filter policy sees it.
     # This early ACCEPT only ends processing in raw. Forwarding still requires
@@ -180,11 +218,17 @@ def proxy_policy(bridge, backends):
                "--dport", port, *TAG, "-j", "ACCEPT") for backend, port in backends),
             (*TAG, "-j", "RETURN"),
         ]
+    if matrix:
+        # Caddy has published ports, so Docker drops direct traffic to its
+        # address here. Replies go to the masqueraded source and need no rule.
+        hooks["PREROUTING"].append(("-s", matrix + "/32", "-d", PROXY_IP + "/32", "-i", bridge,
+                                    "-p", "tcp", "-m", "tcp", "--dport", MATRIX_PORT,
+                                    *TAG, "-j", "ACCEPT"))
     return hooks, chains
 
 
-def apply_proxy_prerouting(bridge, backends):
-    hooks, chains = proxy_policy(bridge, backends)
+def apply_proxy_prerouting(bridge, backends, matrix=None):
+    hooks, chains = proxy_policy(bridge, backends, matrix)
     apply("iptables", "raw", bridge, hooks, chains)
 
 
@@ -280,13 +324,17 @@ def prepare(name, internet, uid=None, routes=()):
         failure = None
     except ValueError as error:
         uplink, blocked, allowed, failure = None, (), (), error
+    matrix, bad_record = matrix_client(name, subnet, routes)
+    if bad_record:
+        print("Persona firewall: the Matrix record is unreadable; no Matrix access.",
+              file=sys.stderr)
     for family in ("ip6tables", "iptables"):
         ipv4 = family == "iptables"
         hooks, chains = policy(bridge, uplink if ipv4 else None, blocked,
-                               backends if ipv4 else (), allowed)
+                               backends if ipv4 else (), allowed, matrix if ipv4 else None)
         for table in ("mangle", "filter"):
             apply(family, table, bridge, hooks, chains)
-    apply_proxy_prerouting(bridge, backends)
+    apply_proxy_prerouting(bridge, backends, matrix)
     if failure is not None:
         raise ValueError(f"{failure}; the persona was left with no outside access")
     return backends
@@ -318,15 +366,16 @@ def check(name, internet, uid=None, routes=()):
         uplink, blocked, allowed = egress(internet)
     except ValueError:
         return ["uplink"]
-    problems = []
+    matrix, bad_record = matrix_client(name, subnet, routes)
+    problems = ["matrix-record"] if bad_record else []
     for family in ("ip6tables", "iptables"):
         ipv4 = family == "iptables"
         hooks, chains = policy(bridge, uplink if ipv4 else None, blocked,
-                               backends if ipv4 else (), allowed)
+                               backends if ipv4 else (), allowed, matrix if ipv4 else None)
         for table in ("mangle", "filter"):
             if not verify(firewall.rules(family, table), bridge, hooks, chains):
                 problems.append(f"{family}-{table}")
-    hooks, chains = proxy_policy(bridge, backends)
+    hooks, chains = proxy_policy(bridge, backends, matrix)
     if not verify(firewall.rules("iptables", "raw"), bridge, hooks, chains):
         problems.append("iptables-raw")
     return problems

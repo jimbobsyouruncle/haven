@@ -6,13 +6,16 @@
 #   root on the host. Matrix stays off until `enable` is run.
 #
 #     sudo ./scripts/matrix-server.sh enable         turn it on (asks for the name)
-#     sudo ./scripts/matrix-server.sh create-owner   make your Matrix account
 #     sudo ./scripts/matrix-server.sh status
 #     sudo ./scripts/matrix-server.sh disable        turn it off, keep the data
+#
+#   Accounts are managed with scripts/matrix-admin.py (#645), and those of persona
+#   profiles with scripts/persona-matrix.py (#631).
 #
 #   Used by Haven itself:
 #     start     the boot unit: unlock the directory and start the container
 #     prepare   install.sh: refresh the config and print its hash
+#     facts, register-admin   matrix-admin.py
 #
 #   Every step can be run again after an interruption. Nothing here deletes
 #   data or a key, or changes the server name or the signing key.
@@ -211,7 +214,7 @@ cmd_enable() {
   note "enabled. Deploying so the server and its web address come up..."
   "${INSTALL[@]}" || die "the deploy failed. Matrix stays enabled; fix the cause and run enable again."
   wait_healthy || die "the server did not become healthy. Check: sudo docker logs ${CONTAINER}"
-  note "running at https://matrix.${DOMAIN}. Next: sudo ./scripts/matrix-server.sh create-owner"
+  note "running at https://matrix.${DOMAIN}. Next: sudo ./scripts/matrix-admin.py account-add NAME"
 }
 
 cmd_disable() {
@@ -246,7 +249,7 @@ cmd_start() {
 cmd_prepare() {
   matrix_enabled || die "not enabled."
   require_open_directory
-  # A crash during create-owner can leave the secret: render clears it, and a
+  # A crash during register-admin can leave the secret: render clears it, and a
   # server that read it must be restarted.
   local stale=0
   ! secret_left || stale=1
@@ -264,8 +267,8 @@ try:
     secret = json.load(open("/config/registration.yaml"))["registration_shared_secret"]
     url = "http://127.0.0.1:8008/_synapse/admin/v1/register"
     nonce = json.load(urllib.request.urlopen(url, timeout=30))["nonce"]
-    message = b"\0".join(part.encode() for part in (nonce, user, password, "notadmin"))
-    body = {"nonce": nonce, "username": user, "password": password, "admin": False,
+    message = b"\0".join(part.encode() for part in (nonce, user, password, "admin"))
+    body = {"nonce": nonce, "username": user, "password": password, "admin": True,
             "mac": hmac.new(secret.encode(), message, hashlib.sha1).hexdigest(), "inhibit_login": True}
     request = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
     urllib.request.urlopen(request, timeout=60)
@@ -290,24 +293,16 @@ drop_secret() {
   fi
 }
 
-cmd_create_owner() {
-  local user password again tty_fd
+# The service account of matrix-admin.py, which keeps the password given on
+# stdin. Opens registration for it and closes it again, whatever happens.
+cmd_register_admin() {
+  local password
   deploy_lock
   matrix_enabled || die "not enabled."
   require_open_directory
+  IFS= read -r password || die "no password."
+  (( ${#password} >= 32 )) || die "the password is too short."
   wait_healthy || die "the server is not running. Check: sudo docker logs ${CONTAINER}"
-  exec {tty_fd}< "$TTY" || die "a terminal is needed."
-  printf 'Matrix user name (lower case, without @): ' >&2
-  IFS= read -r -u "$tty_fd" user || die "no user name."
-  [[ "$user" =~ ^[a-z][a-z0-9._-]{0,31}$ ]] || die "use lower-case letters, digits, . _ or -."
-  printf 'Password (16 characters or more, used nowhere else): ' >&2
-  IFS= read -r -s -u "$tty_fd" password || die "no password."
-  printf '\nThe same password again: ' >&2
-  IFS= read -r -s -u "$tty_fd" again || die "no password."
-  printf '\n' >&2
-  [[ "$password" == "$again" ]] || die "the passwords differ. Nothing was changed."
-  (( ${#password} >= 16 )) || die "the password is shorter than 16 characters. Nothing was changed."
-  again=
 
   trap drop_secret EXIT
   trap 'exit 129' HUP
@@ -320,19 +315,30 @@ print(json.dumps({"registration_shared_secret": secrets.token_urlsafe(48)}))' |
   docker restart "$CONTAINER" >/dev/null || die "could not restart the server."
   wait_healthy || die "the server did not come back."
   # printf is a shell builtin: the password appears in no process argument.
-  printf '%s\n%s\n' "$user" "$password" |
+  printf '%s\n%s\n' haven-admin "$password" |
     docker exec -i "$CONTAINER" python -c "$REGISTER" || die "the account was not created."
   password=
   drop_secret
-  note "created @${user}:$(matrix_server_name). Sign in at https://matrix.$(matrix_server_name)"
+}
+
+# For matrix-admin.py: fixed words, the server name and the data directory.
+cmd_facts() {
+  printf 'enabled=%s\n' "$(matrix_enabled && echo yes || echo no)"
+  printf 'name=%s\n' "$(matrix_server_name)"
+  printf 'directory=%s\n' "$(directory_state)"
+  printf 'data=%s\n' "$DIR"
+  printf 'health=%s\n' "$(docker inspect -f '{{.State.Health.Status}}' "$CONTAINER" 2>/dev/null || echo none)"
+  printf 'registration=%s\n' "$(secret_left && echo open || echo closed)"
 }
 
 case "${1:-}" in
   enable)       cmd_enable ;;
   disable)      cmd_disable ;;
   status)       cmd_status ;;
-  create-owner) cmd_create_owner ;;
+  create-owner) die "replaced: sudo ./scripts/matrix-admin.py account-add NAME, then owner NAME." ;;
   start)        cmd_start ;;
   prepare)      cmd_prepare ;;
-  *) die "usage: matrix-server.sh enable|disable|status|create-owner" ;;
+  facts)        cmd_facts ;;
+  register-admin) cmd_register_admin ;;
+  *) die "usage: matrix-server.sh enable|disable|status" ;;
 esac

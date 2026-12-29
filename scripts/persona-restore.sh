@@ -14,7 +14,8 @@
 # PERSONA and --check. The persona comes back disabled. The archive directory is
 # removed only after all of that succeeds, so a failure leaves it in place and
 # a rerun resumes. It refuses a persona name that is already in use. It prints
-# no file contents, and never reads the persona's secrets.
+# no file contents, and never reads the persona's secrets. The Matrix accounts
+# the archive holds are unlocked (matrix-cleanup.py restore, #631), or retried later.
 set -euo pipefail
 export LC_ALL=C
 umask 077
@@ -156,6 +157,12 @@ if ! exists "$archive/ARCHIVE"; then
 fi
 key_state=''
 read_summary "$archive/ARCHIVE" "$persona" "$name" || die "The ARCHIVE summary of $name is missing or unsafe."
+# shellcheck source=scripts/lib/matrix.sh
+source "$script_dir/lib/matrix.sh"
+if matrix_recorded; then
+  matrix_accounts "$script_dir" check >/dev/null ||
+    die "The Matrix account record in $(matrix_state_dir) cannot be read safely. Nothing was changed."
+fi
 for entry in "$archive"/* "$archive"/.[!.]*; do
   exists "$entry" || continue
   case "${entry##*/}" in
@@ -255,6 +262,11 @@ if [[ "$key_state" == archived ]]; then
 fi
 "$script_dir/provision-persona.sh" "$persona" || die "Provisioning failed. The archive is kept. Run the command again."
 "$script_dir/provision-persona.sh" "$persona" --check || die "The provisioning check failed. The archive is kept."
+# Before the archive goes, so that a failure here can be run again.
+if matrix_recorded; then
+  matrix_accounts "$script_dir" restore "$name" ||
+    die "Could not give the persona its Matrix accounts back. The archive is kept. Run the command again."
+fi
 
 rm -- "$archive/ARCHIVE" "$archive/.restoring"
 rmdir -- "$archive"

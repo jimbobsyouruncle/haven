@@ -94,7 +94,7 @@ The Compose files and the host scripts define several Docker networks. Container
 |---|---|---|---|
 | `haven` | `docker-compose.yml` (the Compose default, `name: haven`) | Ollama, Open WebUI, status, auth, the proxy | Normal service-to-service traffic. Not isolated from the host |
 | `haven-admin` | `admin/docker-compose.admin.yml` (`internal`, `172.28.250.0/28`) | Caddy (`.2`), the admin console (`.3`), the status service (`.4`) | The console's only peers. No route off the host |
-| `haven-persona-proxy` | `docker-compose.yml.tmpl`, TLS render (`10.231.32.0/29`) | Caddy only | Caddy's way into persona apps; the persona firewall matches its interface |
+| `haven-persona-proxy` | `docker-compose.yml.tmpl`, TLS render (`10.231.32.0/29`) | Caddy only | Caddy's way into persona apps; the persona firewall matches its interface. With Matrix on and the login enabled, the Hermes of a connected persona also reaches Caddy here, on port 8009, for the Matrix client and media paths only ([ADR-0015](docs/haven/adr/0015-matrix-chat.md)) |
 | `haven-persona-<name>` | created per persona by the persona scripts (`scripts/persona-firewall.py`), outside Compose | that persona's apps | One bridge per persona; the firewall denies cross-persona traffic |
 
 The internal `coder-net` (`haven-coder`) network, which existed only so Hermes could reach the legacy OpenHands API, was removed with that retired runtime ([ADR-0012](docs/haven/adr/0012-retire-legacy-openhands.md)).

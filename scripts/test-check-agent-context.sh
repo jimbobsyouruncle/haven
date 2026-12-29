@@ -119,7 +119,7 @@ printf '#!/usr/bin/env bash\nnested_helper() {\n  true\n}\n' > "$TMP_REPO/sub/te
 printf 'class NestedTests:\n    def nested_py_helper(self):\n        pass\n\ndef module_py_helper():\n    pass\n' > "$TMP_REPO/sub/test_nested.py"
 printf '#!/usr/bin/env bash\nattest_helper() {\n  true\n}\n' > "$TMP_REPO/lib/attest-tool.sh"
 printf 'def support_helper():\n    pass\n' > "$TMP_REPO/sub/test_support/util.py"
-printf 'def contest_helper():\n    pass\n' > "$TMP_REPO/lib/contest.py"
+printf 'def contest_helper():\n    pass\n\nclass Contest:\n    def __init__(self, x):\n        pass\n\n    def enter(self, x):\n        pass\n' > "$TMP_REPO/lib/contest.py"
 printf 'def only_a_helper():\n    pass\n' > "$TMP_REPO/sub/test_bare.py"
 
 git -C "$TMP_REPO" init -q
@@ -234,6 +234,8 @@ if grep -Fxq '## sub/test-nested.sh' "$TMP_REPO/CODE_INDEX.md" ||
    grep -Fq -- 'nested_helper' "$TMP_REPO/CODE_INDEX.md" ||
    grep -Fq -- 'nested_py_helper' "$TMP_REPO/CODE_INDEX.md" ||
    grep -Fq -- 'module_py_helper' "$TMP_REPO/CODE_INDEX.md" ||
+   grep -Fq -- '__init__' "$TMP_REPO/CODE_INDEX.md" ||
+   ! grep -Fxq -- '  - def enter(x)' "$TMP_REPO/CODE_INDEX.md" ||
    ! grep -Fxq -- '- attest_helper()' "$TMP_REPO/CODE_INDEX.md" ||
    ! grep -Fq -- 'def support_helper(' "$TMP_REPO/CODE_INDEX.md" ||
    ! grep -Fq -- 'def contest_helper(' "$TMP_REPO/CODE_INDEX.md"; then

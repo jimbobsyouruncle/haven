@@ -11,6 +11,7 @@ import collections
 import enum
 import importlib.util
 import logging
+import os
 import sys
 import tempfile
 import types
@@ -51,6 +52,132 @@ def _fake_mautrix():
 
 
 ATTACHMENTS = _fake_mautrix()
+
+
+def _fake_hermes_constants():
+    """The three things the guard asks Hermes. HOME.path is the profile being served."""
+    fake = types.ModuleType("hermes_constants")
+    home = NS(path=None, root=None)
+    fake.get_hermes_home = lambda: home.path
+    fake.get_default_hermes_root = lambda: home.root
+    fake.profile_name_for_home = lambda path: "default" if path == home.root else path.name
+    sys.modules["hermes_constants"] = fake
+    return home
+
+
+HOME = _fake_hermes_constants()
+
+
+def _adapter_for(path, token="env-token"):
+    return NS(_access_token=token, _password="env-password",
+              _resolve_store_dir=lambda: path / "platforms/matrix/store")
+
+
+class CredentialTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        HOME.root = Path(tmp.name).resolve() / "hermes"
+        HOME.root.mkdir()
+
+    def account(self, name, token):
+        """What Haven writes for one profile. Returns (profile home, key store)."""
+        home = HOME.root if name == "default" else HOME.root / "profiles" / name
+        store = home / "platforms/matrix/store"
+        store.mkdir(parents=True)
+        for file, value in (("access-token", token), ("profile", name)):
+            self.write(store / file, value + "\n")
+        return home, store
+
+    def write(self, path, text):
+        path.unlink(missing_ok=True)
+        with open(path, "w", opener=lambda p, f: os.open(p, f, 0o600)) as handle:
+            handle.write(text)
+
+    def load(self, home):
+        HOME.path = home
+        adapter = _adapter_for(home)
+        try:
+            guard_module.load_credentials(adapter)
+        except guard_module.Refused:
+            self.assertEqual((adapter._access_token, adapter._password), ("", ""))  # nothing left to use
+            return None
+        self.assertEqual(adapter._password, "")
+        return adapter._access_token
+
+    def test_two_profiles_side_by_side_and_one_without_an_account(self):
+        default, _ = self.account("default", "token-d")
+        alpha, _ = self.account("alpha", "token-a")
+        beta = HOME.root / "profiles" / "beta"
+        beta.mkdir()
+        self.assertEqual([self.load(p) for p in (default, alpha, beta)], ["token-d", "token-a", None])
+
+    def test_environment_config_and_password_are_ignored(self):
+        home = HOME.root / "profiles" / "alpha"
+        home.mkdir(parents=True)
+        self.assertIsNone(self.load(home))  # the adapter arrived with a token and a password
+
+    def test_a_renamed_profile_or_a_copied_store_stops(self):
+        home, store = self.account("alpha", "token-a")
+        renamed = home.rename(home.with_name("gamma"))
+        self.assertIsNone(self.load(renamed))
+        self.write(renamed / "platforms/matrix/store/profile", "gamma")
+        self.assertEqual(self.load(renamed), "token-a")
+
+    def test_bad_credential_files(self):
+        home, store = self.account("alpha", "token-a")
+        _, other = self.account("beta", "token-b")
+        token = store / "access-token"
+        for text in ("", "two words", "x" * 4097, "x" * 4096 + "\n\n", "tok\u00e9n", "a\nb"):
+            self.write(token, text)
+            self.assertIsNone(self.load(home), repr(text[:20]))
+        for name in ("access-token", "profile", "recovery-key"):
+            path = store / name
+            good = "alpha" if name == "profile" else "value"
+            self.write(path, good)
+            self.assertIsNotNone(self.load(home), name)
+            for mode in (0o640, 0o604):
+                path.chmod(mode)
+                self.assertIsNone(self.load(home), (name, mode))
+            path.unlink()
+            path.symlink_to(other / "access-token")
+            self.assertIsNone(self.load(home), name)
+            path.unlink()
+            os.link(other / "access-token", path)
+            self.assertIsNone(self.load(home), name)
+            path.unlink()
+            os.mkfifo(path, 0o600)
+            self.assertIsNone(self.load(home), name)
+            path.unlink()
+            path.mkdir(0o700)
+            self.assertIsNone(self.load(home), name)
+            path.rmdir()
+            self.write(path, good)
+
+    def test_no_link_below_the_hermes_root(self):
+        _, other = self.account("beta", "token-b")
+        for index, part in enumerate(("", "platforms", "platforms/matrix", "platforms/matrix/store")):
+            home, _ = self.account(f"p{index}", "token")
+            link = home / part
+            link.rename(HOME.root / f"moved{index}")
+            link.symlink_to(HOME.root / "profiles" / "beta" / part)
+            self.assertIsNone(self.load(home), part)
+
+    def test_the_old_store_folder_is_not_used(self):
+        home, _ = self.account("alpha", "token-a")
+        HOME.path = home
+        adapter = _adapter_for(home)
+        adapter._resolve_store_dir = lambda: home / "matrix/store"
+        with self.assertRaisesRegex(guard_module.Refused, "old matrix/store"):
+            guard_module.load_credentials(adapter)
+
+    def test_an_adapter_without_the_expected_fields_refuses(self):
+        home, _ = self.account("alpha", "token-a")
+        HOME.path = home
+        adapter = _adapter_for(home)
+        del adapter._access_token
+        with self.assertRaises(guard_module.Refused):
+            guard_module.load_credentials(adapter)
 
 
 def device(key, user=OWNER):
@@ -331,16 +458,83 @@ class GuardTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.guard.state / "files.txt").stat().st_mode & 0o777, 0o600)
 
 
+class ConnectTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_refused_reconnect_ends_the_old_session(self):
+        names = ("_connect_setup_e2ee", "_on_room_message", "_on_reaction", "_upload_and_send",
+                 "_schedule_invite_join", "_join_room_by_id", "_resolve_room_identity", "_get_display_name",
+                 "_send_exec_approval_prompt", "send_model_picker", "send_choice_picker", "create_room",
+                 "set_presence", "redact_message", "_wire_plugin_handlers", "_abort_connect", "_absorb_sync", "connect")
+        base = type("Base", (), {"_send_exec_approval_prompt": None})
+        adapter = type("MatrixAdapter", (base,), {name: None for name in names})
+        ended = []
+
+        async def disconnect(self):
+            ended.append(True)
+
+        adapter.disconnect = disconnect
+        adapter._resolve_store_dir = lambda self: HOME.path / "platforms/matrix/store"
+        guard_module.install(NS(MatrixAdapter=adapter, _standalone_send=None, _scoped_recovery_key=None,
+                                _recovery_key_output_path=None))
+        with tempfile.TemporaryDirectory() as tmp:
+            HOME.root = HOME.path = Path(tmp).resolve()
+            instance = adapter()
+            instance._access_token, instance._password, instance._client = "old", "", object()
+            logging.disable(logging.CRITICAL)
+            self.addCleanup(logging.disable, logging.NOTSET)
+            self.assertFalse(await instance.connect())
+        self.assertEqual((ended, instance._access_token), ([True], ""))
+
+
+class SyncMarkTest(unittest.IsolatedAsyncioTestCase):
+    async def test_only_a_sync_that_worked_is_marked(self):
+        names = ("connect", "_connect_setup_e2ee", "_on_room_message", "_on_reaction", "_upload_and_send",
+                 "_schedule_invite_join", "_join_room_by_id", "_resolve_room_identity", "_get_display_name",
+                 "_send_exec_approval_prompt", "send_model_picker", "send_choice_picker", "create_room",
+                 "set_presence", "redact_message", "_wire_plugin_handlers", "_abort_connect",
+                 "_resolve_store_dir", "disconnect")
+
+        async def absorb(self, data):
+            if data is None:
+                raise ValueError("sync failed")
+            return "batch"
+
+        base = type("Base", (), {"_send_exec_approval_prompt": None})
+        adapter = type("MatrixAdapter", (base,), {**{name: None for name in names}, "_absorb_sync": absorb})
+        guard_module.install(NS(MatrixAdapter=adapter, _standalone_send=None, _scoped_recovery_key=None,
+                                _recovery_key_output_path=None))
+        with tempfile.TemporaryDirectory() as tmp:
+            instance = adapter()
+            instance._haven = NS(state=Path(tmp) / "haven")
+            marker = instance._haven.state / "synced"
+            with self.assertRaises(ValueError):
+                await instance._absorb_sync(None)
+            self.assertFalse(marker.exists())
+            self.assertEqual(await instance._absorb_sync({}), "batch")
+            os.utime(marker, (0, 0))
+            await instance._absorb_sync({})
+            self.assertGreater(marker.stat().st_mtime, 0)
+
+
 class InstallTest(unittest.TestCase):
     def test_install_replaces_the_unsafe_paths_or_fails(self):
         base = type("Base", (), {"_send_exec_approval_prompt": lambda self: None})
         names = ("connect", "_connect_setup_e2ee", "_on_room_message", "_on_reaction", "_upload_and_send",
                  "_schedule_invite_join", "_join_room_by_id", "_resolve_room_identity", "_get_display_name",
                  "_send_exec_approval_prompt", "send_model_picker", "send_choice_picker", "create_room",
-                 "set_presence", "redact_message", "_wire_plugin_handlers", "_abort_connect")
+                 "set_presence", "redact_message", "_wire_plugin_handlers", "_abort_connect",
+                 "_resolve_store_dir", "disconnect", "_absorb_sync")
         adapter = type("MatrixAdapter", (base,), {name: (lambda self: "upstream") for name in names})
-        module = NS(MatrixAdapter=adapter, _standalone_send=None)
+        functions = ("_standalone_send", "_scoped_recovery_key", "_recovery_key_output_path")
+        module = NS(MatrixAdapter=adapter, **{name: (lambda: "from env") for name in functions})
+        for name in functions:
+            partial = NS(**{k: v for k, v in vars(module).items() if k != name})
+            with self.assertRaisesRegex(ImportError, name):
+                guard_module.install(partial)
         guard_module.install(module)
+        with tempfile.TemporaryDirectory() as tmp:
+            HOME.root = HOME.path = Path(tmp).resolve()
+            self.assertEqual(module._scoped_recovery_key(), "")  # no file: never the environment's
+            self.assertEqual(module._recovery_key_output_path(), HOME.path / "platforms/matrix/store/recovery-key")
         self.assertIs(adapter._send_exec_approval_prompt, base._send_exec_approval_prompt)
         self.assertIsNone(adapter.send_model_picker)
         self.assertIn("plain-text Matrix delivery is off", asyncio.run(module._standalone_send())["error"])

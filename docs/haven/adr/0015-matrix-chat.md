@@ -147,6 +147,7 @@ The console gets a **Matrix** section with four parts. The operations are in
 - **Persona accounts and rooms are read-only here.** Only the Personas part and deleting or archiving the persona change them.
 - **Groups made here** are encrypted and private. New members see no earlier messages. The service account creates the group, gives
   one chosen person control, and leaves. To change members it rejoins for a moment, which everyone in the group can see.
+  The server's rate limits are lifted for this one account, so a change to a large group cannot stop half way.
   They use room version 11: in version 12 the creator keeps permanent control and could not come back after leaving.
 - **Groups made in an app** are listed and can be deleted. Their members are managed in the app.
 - **People search stays off**, so accounts do not appear in each other's search. Someone who knows a full name can still
@@ -199,14 +200,16 @@ accounts, and the network path.
 
 ### How profiles connect
 
-*Added 2026-12-28 after the owner approved these decisions for #631; in effect with the owner's merge. Nothing here is built.*
+*Added 2026-12-28 after the owner approved these decisions for #631; in effect with the owner's merge. The
+command that connects a profile is not built yet.*
 
 - **Path to the server.** Haven's proxy gets one internal listener for personas, never published on the host, home network or
   Tailscale. It passes Matrix client and media requests and refuses the admin, login, sign-up and password ones. It is plain
   HTTP inside the Pi; message contents are encrypted end to end, but a persona's login key passes in the clear there. A firewall
   rule opens it only for connected personas.
 - **Limits on persona accounts.** The server refuses to let one create a room or invite anyone, and lets it join only rooms that
-  Haven invites it to.
+  Haven invites it to. It also cannot change a room's name, topic or settings, or remove anyone. Haven marks these accounts
+  with Synapse's `bot` user type when it creates them; nothing may clear that mark.
 - **Login and recovery keys** stay in files in the profile's key store, which the backup leaves out. The guard reads them only there,
   never from the environment, `.env` or `config.yaml`, and refuses a store that belongs to another profile name.
 - **Restarts.** Adding or disconnecting an account can restart the persona's Hermes and interrupt its running chats and tasks.
@@ -231,6 +234,11 @@ Deleting a persona does this, in order:
 
 If the server cannot be reached, step 3 still runs. The cleanup stays on the list, is retried, and shows as
 unfinished until the server confirms it. Archiving locks the account; restoring unlocks it.
+
+- **A damaged account record stops the action.** If Haven cannot read its own list of accounts, it cannot tell what to clean up, so
+  delete, archive and restore refuse before changing anything.
+- **An archived persona keeps its accounts.** A new persona with the same name does not get them. If the server is down while
+  archiving, the archive finishes and says that the lock is pending; Haven retries it.
 
 ### Backups
 

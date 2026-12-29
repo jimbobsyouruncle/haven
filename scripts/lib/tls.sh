@@ -513,6 +513,9 @@ tls_variants() {
   # The private Matrix server (#629): install.sh sets this only while it runs.
   if [[ "$variants" == "on dns"* && "${HAVEN_MATRIX_ACTIVE:-0}" == 1 ]]; then
     variants="${variants} matrix"
+    # The persona route (#631) binds Caddy's persona-proxy address, which only
+    # the login render has: without it Caddy could not start.
+    [[ " $variants " != *" auth "* ]] || variants="${variants} matrixroute"
   fi
   printf '%s\n' "$variants"
 }

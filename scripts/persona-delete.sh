@@ -19,6 +19,9 @@
 # synced and fstrim run; on flash that is not a guarantee, only crypto-erase
 # is. The script deletes no backup and reads no restic or R2 credential. Afterwards it checks
 # that no container of the persona or its log is left.
+# Matrix (#631): the archive's accounts are queued for cleanup before anything is
+# deleted, and tried after. The delete does not wait for the server: the result says
+# "server cleanup: done" or "server cleanup: pending" (the cleanup timer goes on).
 set -euo pipefail
 export LC_ALL=C
 umask 077
@@ -142,6 +145,15 @@ while IFS= read -r -d '' dir; do require_unmounted "$dir"; done < <(find -P "$ta
   awk '$1 != $3 { print; exit }')" ]] ||
   die "The archive holds a file hard-linked from outside it. Nothing was deleted."
 
+# shellcheck source=scripts/lib/matrix.sh
+source "$script_dir/lib/matrix.sh"
+# Recorded before the data is gone, so an interrupted delete forgets no account.
+queued=''
+if matrix_recorded; then
+  queued="$(matrix_accounts "$script_dir" delete "$name")" ||
+    die "Could not record the server cleanup of the persona's Matrix accounts. Nothing was deleted."
+fi
+
 # Encrypted: crypto-erase (key removed first, then the ciphertext tree, then fstrim).
 erase=none
 rc=0
@@ -183,3 +195,8 @@ fi
 
 printf 'persona-delete: deleted archive=%s mode=secure erase=%s\n' "$name" "$erase"
 printf 'Backups still hold its data until their retention expires. See persona-apps/GUIDE.md to remove it from backups.\n'
+if [[ -n "$queued" ]]; then
+  read -ra tokens <<< "$queued"
+  matrix_accounts "$script_dir" finish "${tokens[@]}" ||
+    printf 'server cleanup: pending (accounts=%s)\n' "${#tokens[@]}"
+fi

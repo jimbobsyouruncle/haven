@@ -257,6 +257,9 @@ check_webui_pin() {
 
 check_matrix_server() {
   python3 -B matrix/test_matrix.py || return
+  python3 -B scripts/test-matrix-admin.py || return
+  python3 -B scripts/test-matrix-cleanup.py || return
+  python3 -B scripts/test-persona-matrix.py || return
   bash scripts/test-matrix-server.sh
 }
 

@@ -169,15 +169,72 @@ your messages.
 2. On the Pi, in `/opt/haven`, run `sudo ./scripts/matrix-server.sh enable`.
    Type the domain when asked. **It can never be changed**: accounts look like
    `@you:<TLS_DOMAIN>`. The command deploys Haven and waits for the server.
-3. Run `sudo ./scripts/matrix-server.sh create-owner`. Pick a user name and a
-   password of 16 characters or more that you use nowhere else.
+3. Make your account and mark it as yours:
+   `sudo ./scripts/matrix-admin.py account-add NAME --password-stdin`, then
+   `sudo ./scripts/matrix-admin.py owner NAME`. Use a password of 16 characters
+   or more that you use nowhere else. If you already made your account with the
+   old `create-owner` command, run only `owner NAME`.
 4. In your Matrix app (Element X), sign in with server
    `https://matrix.<TLS_DOMAIN>`, your user name and that password. Save the
    app's recovery key in your password manager.
 5. Run `sudo ./doctor.sh`.
 
-If `enable` or `create-owner` is interrupted, run it again. `status` shows the
-state. After a reboot, `haven-matrix.service` unlocks and starts it.
+**Other accounts** use the same tool: `accounts` lists them, and
+`account-add`, `account-rename`, `password-reset`, `account-disable`,
+`account-enable` and `account-remove NAME --confirm NAME` change them. Each
+prints one line of JSON. Without `--password-stdin` a password is generated and
+shown once. A reset signs out every device. A removed name can never be used
+again, and no account can be disabled or removed until one is marked as yours.
+The first change makes Haven's own `@haven-admin` account, which restarts the
+chat server twice. `accounts` never does; before that change it answers
+`not_set_up`.
+
+**Devices and groups:** `account-devices NAME` and `device-remove NAME DEVICE`
+(or `--all`) show and sign out devices. `groups` lists every room.
+`group-create TITLE --admin NAME --member NAME` makes a private, encrypted group
+of at most 20, and `group-add` and `group-remove` change one made this way, by
+the room ID from `groups`. Put
+the ID in single quotes, because it starts with `!`. `group-delete ROOM --confirm TITLE` deletes a group
+and its messages; uploaded files stay, encrypted, until they expire. If a
+deletion reports `delete_failed`, run it again. A group that `groups` then shows
+without a name is confirmed with its room ID. Haven can
+change members only while one of the group's admins is still in it. After that
+it can only delete the group.
+
+If `enable` or a command that changes something is interrupted, run it again.
+`status` shows the state. After a reboot, `haven-matrix.service` unlocks and starts it.
+
+**Persona accounts:** each Hermes profile of an encrypted persona can have its
+own account and private chat with you, at most four per persona. None is made
+by default.
+
+```bash
+sudo ./scripts/persona-matrix.py list PERSONA
+sudo ./scripts/persona-matrix.py add PERSONA PROFILE NAME
+sudo ./scripts/persona-matrix.py code PERSONA PROFILE
+sudo ./scripts/persona-matrix.py disconnect PERSONA PROFILE
+sudo ./scripts/persona-matrix.py remove PERSONA PROFILE --confirm NAME
+```
+
+`PROFILE` is `default` or a profile made in Hermes, and `NAME` the account to
+make. Accept the room in your app, run `code` and send the code there within 10
+minutes: from then on the profile answers only your verified devices. `add`,
+`disconnect` and `remove` answer `restart_needed` when they would interrupt the
+persona's running chats and tasks; add `--restart` to go on. A persona's first
+account rebuilds its Hermes, which takes a while. `disconnect` signs the account
+out and keeps the chat; the same `add` connects it again, with a new code.
+`remove` deletes the account, its chat and its uploads, and frees the name. It
+prints `pending` while the server has not confirmed that. If `add`, `disconnect`
+or `remove` is interrupted, run it again. If `add` ends with a `chat` other than
+`syncing`, check `list` after a minute, then `disconnect` and `add` again. Do
+the same after restoring a persona from a backup, which holds no Matrix keys.
+Several sign-ins in a row can answer `rate_limited`: wait a few minutes.
+
+**Unfinished cleanups:** when a persona account is removed while the server
+cannot be reached, what it left there stays on a root-only list and is retried
+every 15 minutes. `doctor.sh` names those accounts, and
+`sudo ./scripts/matrix-cleanup.py list` shows why (`run` tries at once).
+An account is off the list only after the server confirmed everything is gone.
 
 **Not backed up:** messages, files, accounts and the server's keys. If the Pi
 or its disk is lost, the chat history is gone and you set Matrix up again. A
