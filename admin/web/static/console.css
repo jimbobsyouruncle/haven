@@ -115,3 +115,9 @@ a.button.danger::before,button.danger::before{content:"\26A0\FE0E"}
 .rows .renew{padding:var(--space-2) var(--space-3);border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 .rows .renew:last-child{border-bottom:0}.rows .meta{display:block}.rows+form{margin:var(--space-3) 0 0}.rows .key form{margin:var(--space-2) 0 0}.rows li:target{outline:3px solid var(--accent);outline-offset:-3px}
 .rows code{overflow-wrap:anywhere}
+/* #632: Matrix. A QR code is dark on white in both themes; its own white square is its background. */
+.qr{display:block;max-width:100%;height:auto;margin:var(--space-3) 0}
+.code{display:inline-block;font-size:1.8rem;letter-spacing:.12em;user-select:all;padding:var(--space-2) var(--space-3);
+border:1px solid var(--line);border-radius:var(--radius-s);background:var(--card)}
+.wrap{overflow-wrap:anywhere}.actions-row{display:flex;flex-wrap:wrap;gap:var(--space-2)}
+table.matrix{font-size:.92rem}

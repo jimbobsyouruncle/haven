@@ -124,3 +124,21 @@ document.querySelectorAll("form[data-bulk]").forEach(function (form) {
   }
   update();
 });
+
+// The one-time Matrix code (#632). The address becomes the page without a code, so a reload or Back shows
+// none, and Copy appears only where the browser can do it.
+document.querySelectorAll("[data-once]").forEach(function (box) {
+  var again = box.getAttribute("data-once");
+  history.replaceState(null, "", again);
+  window.addEventListener("pageshow", function (event) {
+    if (event.persisted) { location.replace(again); }
+  });
+});
+document.querySelectorAll("[data-copy]").forEach(function (button) {
+  if (!navigator.clipboard) { return; }
+  button.hidden = false;
+  button.addEventListener("click", function () {
+    navigator.clipboard.writeText(document.getElementById(button.getAttribute("data-copy")).textContent)
+      .then(function () { button.textContent = "Copied"; }, function () { button.textContent = "Select the code and copy it"; });
+  });
+});

@@ -45,11 +45,14 @@ or verified on a host yet.
   `enable_persona_encryption`, `encrypt_persona` and `remove_persona_plaintext` (#490), and the secret operations `app_credential_reveal` and
   `app_credential_reset` (FileBrowser's admin password; no password
   re-entry, owner decision on #492), each
-  with the browser address Caddy forwarded as `client` for the audit log.
+  with the browser address Caddy forwarded as `client` for the audit log. For Matrix (#632) it sends the reads
+  `matrix_profiles` and `matrix_phone`, the writes `matrix_profile_connect`, `matrix_profile_disconnect` and
+  `matrix_profile_remove`, and the secret operation `matrix_profile_code`.
 - `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps`,
   `/internet`, `/enable`, `/disable`, `/app-enable`, `/app-disable` and
   `/archive`, `/restore` (rehydrate an archive; no re-entry window, by the owner's decision), `/credential-reveal`, `/credential-reset`, `/credential-set` (typed password; a form on `GET /credential-set`, linked after an apply that leaves `files` enabled; these four need no re-entry window (#492) and answer with the password page, never a redirect), `/doctor` (a read job, with only the CSRF field), `/backup-run` (starts one backup; from its confirmation page, with only the CSRF and confirm fields), and `/encryption-enable`, `/encrypt` and `/remove-plaintext` (#490: each from its confirmation page with the typed phrase or persona name; no re-entry window, by the owner's decision on #492). Every
-  other method gets `405`. Before anything reaches the agent, a `POST` must
+  other method gets `405`. Matrix adds the `POST`s `/matrix-connect`, `/matrix-disconnect`, `/matrix-remove` and
+  `/matrix-code`. Before anything reaches the agent, a `POST` must
   have:
   - an `Origin` that equals `https://admin.<TLS_DOMAIN>` exactly, and no
     `Sec-Fetch-Site` other than `same-origin`;
@@ -91,7 +94,7 @@ or verified on a host yet.
 
 Every page sits in one shell (#438): a skip-to-content link first, a dark
 sidebar (Haven brand, Status, Personas with one item per persona, Create
-persona, Archived personas, Hub, System health), a top bar with the page title and
+persona, Archived personas, Encryption, Secrets, Matrix, Hub, System health), a top bar with the page title and
 the `admin.<TLS_DOMAIN>` host, and a content area with a page header. The
 sidebar item for the current page has `aria-current="page"`: Status on `/` and
 `/status`, Personas on `/personas`, Create persona on `/create`, Archived personas on
@@ -283,6 +286,15 @@ style attribute is used.
   secret-shaped values, the console masks them again, and every string is
   HTML-escaped. Doctor output never reaches the audit log. The run uses
   `--no-cloud`, so it skips the R2 checks.
+- **Matrix (#632, ADR-0015).** `GET /matrix` lists every Hermes profile of every persona with its account, state, chat and
+  whether it is paired, then **Add a phone**: a QR code and link for Element X with the server name and the owner's user ID,
+  and no password. A persona page with Hermes has **Connect to Matrix**. Connect, disconnect and remove each need a ticked box,
+  because the persona's Hermes restarts; remove also needs the account name typed. Each is a job; a removal the server has not
+  confirmed shows as **unfinished**. **Show code** is a `POST` that answers with the one-time code, a Copy button and a QR
+  code of the code's text. A new code ends the
+  pairing, so a paired profile offers only **Pair again**, with a ticked box. It is never in a URL, a job or a log; reload and Back do not show it again. The console keeps at
+  most 256 used form tokens in memory so that a resent form makes no new code (which would unpair the device).
+  `qr_code.py` draws the codes (byte mode, level M, at most 666 bytes) with the standard library only.
 
 ## Tests
 

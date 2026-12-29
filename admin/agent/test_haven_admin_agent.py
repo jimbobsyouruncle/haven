@@ -204,6 +204,31 @@ sys.exit(int(open(rc).read()) if os.path.exists(rc) else 0)
 """
 
 
+# persona-matrix.py and matrix-admin.py (#632): records argv and the lock descriptor, then prints noise and
+# the answer in <tool>-<command>[-<persona>].out, as the real tools do (one JSON line, other words beside it).
+FAKE_MATRIX = """import json, os, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+tool = os.path.basename(__file__)[:-3]
+fd = os.environ.get("HAVEN_APPLY_LOCK_FD", "none")
+with open(os.path.join(here, "matrix.log"), "a") as log:
+    log.write(json.dumps({"tool": tool, "argv": sys.argv[1:], "env": sorted(os.environ),
+                          "lock": os.readlink("/proc/self/fd/" + fd) if fd != "none" else None}) + "\\n")
+if os.path.exists(os.path.join(here, "matrix-slow")):
+    time.sleep(3)
+print("Restarting this persona's Hermes. token=BUILD-OUTPUT-CANARY", file=sys.stderr)
+names = [tool + "-" + "-".join(sys.argv[1:3]), tool + "-" + sys.argv[1]]
+for name in names:
+    path = os.path.join(here, name + ".out")
+    if os.path.exists(path):
+        answer = open(path).read()
+        break
+else:
+    answer = '{"ok": true}'
+print(answer)
+sys.exit(0 if '"ok": true' in answer else 1)
+"""
+
+
 class AgentTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -3448,6 +3473,226 @@ class AgentTests(unittest.TestCase):
         (self.cfg.secrets_dir / "openrouter-persona-both.secret").write_text("x")
         (self.cfg.secrets_dir / "openrouter-canvas-both.secret").write_text("x")
         self.assertEqual(steps(op="delete_persona", persona="both", confirm="both"), [["delete", "both"], ["delete", "both"] + flag])
+
+    # Matrix accounts for Hermes profiles (#632) ---------------------------
+
+    def matrix_setup(self):
+        for tool in ("persona-matrix", "matrix-admin"):
+            (self.scripts / f"{tool}.py").write_text(FAKE_MATRIX)
+        self.declare("alpha", "PERSONA_ID=alpha\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")
+
+    def matrix_answer(self, output, **answer):
+        (self.scripts / f"{output}.out").write_text(json.dumps(dict({"ok": True}, **answer)))
+
+    def matrix_calls(self):
+        return [json.loads(line) for line in self.calls(self.scripts / "matrix.log")]
+
+    def matrix_job(self, **request):
+        response = self.call(**request)
+        self.assertTrue(response["ok"], response)
+        return self.wait_job(response["result"]["job"])
+
+    def test_matrix_operations_refuse_bad_requests_and_run_nothing(self):
+        self.matrix_setup()
+        base = {"persona": "alpha", "profile": "default", "account": "alpha", "confirm_account": "alpha"}
+        ops = {"matrix_profile_connect": ("persona", "profile", "account"),
+               "matrix_profile_disconnect": ("persona", "profile"),
+               "matrix_profile_remove": ("persona", "profile", "confirm_account"),
+               "matrix_profile_code": ("persona", "profile")}
+        bad = {"persona": ("Alpha", "../x", "hermes", "canvas", 7, "-a", "alpha\n"),
+               "profile": ("", "../x", "a/b", "A", "-x", "_x", "a" * 65, "a\n", 1, None, ["default"]),
+               "account": ("", "@a:b", "A", "1a", "a b", "-a", "--restart", "a" * 33, "a\n", 1, None),
+               "confirm_account": ("", "--restart", "A", True)}
+        for op, fields in ops.items():
+            good = dict({name: base[name] for name in fields}, op=op)
+            for field in fields:
+                self.assertEqual(self.call(**{k: v for k, v in good.items() if k != field})["error"], "bad_request")
+                for value in bad[field]:
+                    with self.subTest(op=op, field=field, value=value):
+                        self.assertEqual(self.call(**dict(good, **{field: value}))["error"], "invalid_field")
+            for extra in ({"display_name": "x"}, {"confirm": "alpha"}, {"json_code": False}, {"code": "x"}):
+                self.assertEqual(self.call(**dict(good, **extra))["error"], "bad_request")
+            if op != "matrix_profile_code":
+                for value in ("true", 1, None):
+                    self.assertEqual(self.call(**dict(good, restart=value))["error"], "invalid_field")
+            else:
+                self.assertEqual(self.call(**dict(good, restart=True))["error"], "bad_request")
+        for request in ({"op": "matrix_phone", "persona": "alpha"}, {"op": "matrix_profiles", "profile": "x"}):
+            self.assertEqual(self.call(**request)["error"], "bad_request")
+        self.assertEqual(self.call(op="matrix_profiles", persona="../x")["error"], "invalid_field")
+        self.assertEqual(self.call(op="matrix_profiles", persona="gone")["error"], "not_found")
+        self.assertEqual(self.matrix_calls(), [])
+        # No declaration, or no Hermes, or a held lock: the tool is never started.
+        self.declare("plain", "PERSONA_ID=plain\nPERSONA_APPS=files\n")
+        connect = {"op": "matrix_profile_connect", "profile": "default", "account": "plain"}
+        self.assertEqual(self.call(persona="nobody", **connect)["error"], "not_found")
+        self.assertEqual(self.call(persona="plain", **connect)["error"], "conflict")
+        lock = agent.try_lock(self.cfg.lock_path)
+        try:
+            self.assertEqual(self.call(persona="alpha", **connect)["error"], "busy")
+        finally:
+            os.close(lock)
+        self.assertEqual(self.matrix_calls(), [])
+
+    def test_matrix_writes_run_one_fixed_command_with_the_lock_and_rebuild_the_result(self):
+        self.matrix_setup()
+        self.matrix_answer("persona-matrix-add", name="alpha", user_id="@alpha:x.test", chat="syncing")
+        self.matrix_answer("persona-matrix-disconnect", name="alpha", local="left")
+        self.matrix_answer("persona-matrix-remove", name="alpha", state="done", other_rooms=1, local="removed",
+                           network="failed")
+        cases = [
+            (dict(op="matrix_profile_connect", account="alpha", restart=True),
+             ["add", "alpha", "default", "alpha", "--restart"], "matrix_connect", "Connected."),
+            (dict(op="matrix_profile_connect", account="alpha", restart=False),
+             ["add", "alpha", "default", "alpha"], "matrix_connect", "Connected."),
+            (dict(op="matrix_profile_disconnect", restart=True),
+             ["disconnect", "alpha", "default", "--restart"], "matrix_disconnect", "files were left"),
+            (dict(op="matrix_profile_remove", confirm_account="alpha", restart=True),
+             ["remove", "alpha", "default", "--confirm", "alpha", "--restart"], "matrix_remove", "did not make"),
+        ]
+        for request, argv, step, words in cases:
+            job = self.matrix_job(persona="alpha", profile="default", client="192.0.2.9", **request)
+            self.assertEqual((job["state"], job["persona"], [s["name"] for s in job["steps"]]), ("succeeded", "alpha", [step]))
+            self.assertIn(words, job["message"])
+            self.assertEqual(job["matrix"]["profile"], "default")
+            self.assertEqual(job["steps"][0]["output"], [])      # the tool's own output is never shown
+            self.assertNotIn("BUILD-OUTPUT-CANARY", json.dumps(job))
+            call = self.matrix_calls()[-1]
+            self.assertEqual((call["argv"], call["lock"]), (argv, str(self.cfg.lock_path)))
+            self.assertEqual([n for n in call["env"] if n.startswith("HAVEN_")], ["HAVEN_APPLY_LOCK_FD"])
+        self.assertNotIn("BUILD-OUTPUT-CANARY", self.cfg.audit_log.read_text())
+        self.assertIn('"account":"alpha"', self.cfg.audit_log.read_text())
+        # The lock is released after each job.
+        os.close(agent.try_lock(self.cfg.lock_path))
+
+    def test_matrix_failures_are_mapped_and_a_pending_removal_is_never_done(self):
+        self.matrix_setup()
+        remove = dict(op="matrix_profile_remove", persona="alpha", profile="default", confirm_account="alpha", restart=True)
+        self.matrix_answer("persona-matrix-remove", name="alpha", state="pending", error="not_answering",
+                           local="removed", network="pending")
+        job = self.matrix_job(**remove)
+        self.assertEqual((job["state"], job["steps"][0]["state"]), ("unfinished", "unfinished"))
+        self.assertIn("Not finished", job["message"])
+        self.assertNotIn("Removed:", job["message"])
+        self.assertTrue([l["result"] for l in self.audit_lines() if l["op"] == "matrix_profile_remove"][-1].startswith("unfinished job="))
+        connect = dict(op="matrix_profile_connect", persona="alpha", profile="default", account="alpha", restart=True)
+        for code, words in (("restart_needed", "Confirm the restart"), ("name_taken", "already used"),
+                            ("<script>secret-canary", "The Matrix command failed.")):
+            self.matrix_answer("persona-matrix-add", ok=False, error=code)
+            job = self.matrix_job(**connect)
+            self.assertEqual(job["state"], "failed", code)
+            self.assertIn(words, job["message"])
+            self.assertEqual(job["matrix"]["error"], code if code in agent.MATRIX_ERRORS else "failed")
+            self.assertNotIn("canary", json.dumps(job))
+        for output in ("", "not json", "[1]", '{"ok": "yes"}', "{" * 5000):
+            (self.scripts / "persona-matrix-add.out").write_text(output)
+            job = self.matrix_job(**connect)
+            self.assertEqual((job["state"], job["matrix"]["error"]), ("failed", "failed"), output[:20])
+        (self.scripts / "matrix-slow").write_text("")
+        with mock.patch.object(agent, "MATRIX_JOB_TIMEOUT", 0.3):
+            job = self.matrix_job(**connect)
+        self.assertEqual((job["state"], job["matrix"]["error"]), ("failed", "timeout"))
+        self.assertIn("Run it again", job["message"])
+
+    def test_matrix_profiles_rebuilds_rows_and_one_bad_persona_hides_nothing(self):
+        self.matrix_setup()
+        for name in ("beta", "gamma", "delta"):
+            self.declare(name, f"PERSONA_ID={name}\nPERSONA_APPS=hermes\n")
+        self.declare("plain", "PERSONA_ID=plain\nPERSONA_APPS=files\n")
+        self.declare("broken", "nonsense\n")
+        row = {"profile": "default", "account": None, "state": "none", "chat": None, "pinned": False, "suggested": "alpha"}
+        hostile = [dict(row, profile=p) for p in ('<script>x</script>', "../x", "A", "x" * 65, 5, None)]
+        self.matrix_answer("persona-matrix-list-alpha", truncated=False, token="canary", profiles=[
+            dict(row, extra="canary"), row, "junk", *hostile,
+            dict(row, profile="work", account="alpha-work", state="connected", chat="<b>", pinned="yes", suggested="B A D"),
+            dict(row, profile="bad-state", state="canary"), dict(row, profile="bad-account", account="X", state="connected"),
+            dict(row, profile="none-with-account", account="a")])
+        self.matrix_answer("persona-matrix-list-beta", ok=False, error="persona_locked")
+        (self.scripts / "persona-matrix-list-gamma.out").write_text("Traceback canary")
+        self.matrix_answer("persona-matrix-list-delta", profiles=[dict(row, profile=f"p{i}", suggested=None)
+                                                                for i in range(80)])
+        response = self.call(op="matrix_profiles")
+        self.assertTrue(response["ok"], response)
+        self.assertNotIn("canary", json.dumps(response))
+        found = {p["persona"]: p for p in response["result"]["personas"]}
+        self.assertEqual(sorted(found), ["alpha", "beta", "broken", "delta", "gamma"])
+        self.assertEqual(found["alpha"]["profiles"], [row, {"profile": "work", "account": "alpha-work", "state": "connected",
+                                                            "chat": None, "pinned": False, "suggested": None}])
+        self.assertEqual([found[n]["state"] for n in ("alpha", "beta", "gamma", "broken")],
+                         ["ok", "locked", "unavailable", "unavailable"])
+        self.assertEqual((len(found["delta"]["profiles"]), found["delta"]["truncated"]), (agent.MATRIX_MAX_ROWS, True))
+        self.assertEqual(sorted(c["argv"][1] for c in self.matrix_calls()), ["alpha", "beta", "delta", "gamma"])
+        self.assertTrue(all(c["lock"] is None for c in self.matrix_calls()))
+        only = self.call(op="matrix_profiles", persona="beta")["result"]["personas"]
+        self.assertEqual([(p["persona"], p["state"]) for p in only], [("beta", "locked")])
+        # A slow persona times out and the whole read is bounded: nothing starts after the budget.
+        (self.scripts / "matrix-slow").write_text("")
+        with mock.patch.object(agent, "MATRIX_LIST_BUDGET", 2):
+            self.assertEqual(self.call(op="matrix_profiles", persona="alpha")["result"]["personas"][0]["state"], "timeout")
+
+    def test_matrix_phone_gives_only_the_server_and_the_owner(self):
+        self.matrix_setup()
+        owner = {"name": "sam", "user_id": "@sam:x.test", "kind": "owner", "state": "active", "display_name": "canary"}
+        self.matrix_answer("matrix-admin-accounts", accounts=[dict(owner, kind="person", name="other"), owner],
+                           truncated=False)
+        response = self.call(op="matrix_phone")
+        self.assertEqual(response["result"], {"state": "ok", "server": "x.test", "user_id": "@sam:x.test"})
+        self.assertEqual(self.matrix_calls()[-1]["argv"], ["accounts"])
+        for user_id in ("@sam:x.test/?a=1", "@s m:x.test", "sam:x.test", "@sam:x", None):
+            self.matrix_answer("matrix-admin-accounts", accounts=[dict(owner, user_id=user_id)])
+            self.assertEqual(self.call(op="matrix_phone")["result"], {"state": "owner_not_set"}, user_id)
+        for code, state in (("matrix_off", "matrix_off"), ("directory_locked", "directory_locked"),
+                            ("not_answering", "not_answering"), ("busy", "busy"), ("canary", "unavailable")):
+            self.matrix_answer("matrix-admin-accounts", ok=False, error=code)
+            self.assertEqual(self.call(op="matrix_phone")["result"], {"state": state})
+
+    def test_matrix_code_for_a_paired_profile_needs_pair_again(self):
+        self.matrix_setup()
+        self.matrix_answer("persona-matrix-code", code="K7QM2PZXAB", expires_seconds=600)
+        row = {"profile": "default", "account": "alpha", "state": "connected", "chat": "syncing", "pinned": True}
+        self.matrix_answer("persona-matrix-list", profiles=[row])
+        request = {"op": "matrix_profile_code", "persona": "alpha", "profile": "default"}
+        for extra in ({}, {"pair_again": False}):
+            self.assertEqual(self.call(**request, **extra)["error"], "already_paired")
+        self.assertNotIn("code", [c["argv"][0] for c in self.matrix_calls()])
+        self.assertEqual(self.call(**request, pair_again="yes")["error"], "invalid_field")
+        before = len(self.matrix_calls())
+        self.assertTrue(self.call(**request, pair_again=True)["ok"])
+        self.assertEqual([c["argv"][0] for c in self.matrix_calls()[before:]], ["code"])
+        # When the pairing cannot be read, no code is made.
+        self.matrix_answer("persona-matrix-list", ok=False, error="persona_locked")
+        before = len(self.matrix_calls())
+        self.assertEqual(self.call(**request)["error"], "persona_locked")
+        self.assertEqual([c["argv"][0] for c in self.matrix_calls()[before:]], ["list"])
+
+    def test_matrix_code_is_in_that_response_and_nowhere_else(self):
+        self.matrix_setup()
+        code = "K7QM2PZXAB"
+        self.matrix_answer("persona-matrix-code", code=code, expires_seconds=600)
+        self.matrix_answer("persona-matrix-list", profiles=[])
+        response = self.call(op="matrix_profile_code", persona="alpha", profile="default", client="192.0.2.9")
+        self.assertEqual(response["result"], {"code": code, "expires_seconds": 600})
+        call = self.matrix_calls()[-1]
+        self.assertEqual((call["argv"], call["lock"]), (["code", "alpha", "default", "--json-code"], None))
+        self.assertEqual([(l["result"], l["args"]) for l in self.audit_lines()][-2:],
+                         [("accepted", {"persona": "alpha", "profile": "default"}),
+                          ("ok", {"persona": "alpha", "profile": "default"})])
+        self.assertNotIn(code, self.cfg.audit_log.read_text())
+        self.assertEqual(self.server.agent.jobs._jobs, {})
+        for answer in ({"code": "short", "expires_seconds": 600}, {"code": "<canary>AB", "expires_seconds": 600},
+                       {"code": code, "expires_seconds": True}, {"code": code},
+                       {"ok": False, "error": "not_syncing", "code": code}):
+            self.matrix_answer("persona-matrix-code", **answer)
+            response = self.call(op="matrix_profile_code", persona="alpha", profile="default")
+            self.assertFalse(response["ok"], answer)
+            self.assertNotIn(code, json.dumps(response))
+        self.assertEqual(response["error"], "not_syncing")
+        self.assertNotIn(code, self.cfg.audit_log.read_text())
+        # Fail closed: with no audit record the tool is never asked for a code.
+        before = len(self.matrix_calls())
+        with mock.patch.object(self.server.agent, "audit", side_effect=OSError):
+            self.assertFalse(self.call(op="matrix_profile_code", persona="alpha", profile="default")["ok"])
+        self.assertEqual(len(self.matrix_calls()), before)
 
 
 class MappedPeerTests(unittest.TestCase):

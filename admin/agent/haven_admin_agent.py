@@ -15,6 +15,7 @@ the response and never record the password. Python standard library only.
 import argparse
 import calendar
 import collections
+import concurrent.futures
 import datetime
 import errno
 import fcntl
@@ -116,6 +117,66 @@ KEY_HEALTH = ("works", "rejected", "provider unreachable", "cannot be checked", 
 KEY_HANDLING = ("rotated", "pasted", "reminder")
 REJECTED_REASON = "rejected by the provider"
 KEY_TEST_TIMEOUT = 600  # each provider call gives up after 10 s, and a silent provider is asked only once
+# Matrix accounts for Hermes profiles (ADR-0015, #632): the name rules of persona-matrix.py, which checks again.
+MATRIX_ACCOUNT = re.compile(r"[a-z][a-z0-9._-]{0,31}")
+MATRIX_PROFILE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+MATRIX_SERVER = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
+MATRIX_CODE = re.compile(r"[ABCDEFGHJKLMNPQRSTUVWXYZ2-9]{10}")
+MATRIX_STATES = ("none", "adding", "connected", "disconnected", "cleanup_pending", "missing")
+MATRIX_CHAT = ("syncing", "not-syncing", "not-connected", "unserved", "down", "stopped", "parked", "missing", "unknown")
+MATRIX_PHONE_STATES = ("matrix_off", "directory_locked", "not_answering", "not_set_up", "busy")
+MATRIX_STEPS = {"matrix_profile_connect": "matrix_connect", "matrix_profile_disconnect": "matrix_disconnect",
+                "matrix_profile_remove": "matrix_remove"}
+MATRIX_MAX_PERSONAS = 50
+MATRIX_MAX_ROWS = 60  # the tool's 50 profiles, default and accounts whose profile is gone
+MATRIX_LIST_TIMEOUT = 60  # one persona; its list asks each connected profile's container
+MATRIX_LIST_BUDGET = 150  # every persona together, inside the console's 300 s wait
+# The first account of a persona builds its Hermes with the Matrix libraries: up to an hour on the Pi.
+MATRIX_JOB_TIMEOUT = 2 * 3600
+# persona-matrix.py and matrix-admin.py answer with fixed codes. Nothing else they print reaches the owner.
+MATRIX_ERRORS = {
+    "busy": "Another persona or Matrix change is running. Try again when it finishes.",
+    "matrix_off": "Matrix is turned off on this host.",
+    "directory_locked": "The Matrix data directory is locked or not encrypted.",
+    "not_healthy": "The Matrix server is not healthy.",
+    "not_answering": "The Matrix server did not answer.",
+    "not_set_up": "The Matrix server has no accounts set up yet.",
+    "rate_limited": "The Matrix server is limiting requests. Wait a few minutes.",
+    "server_error": "The Matrix server refused a request.",
+    "owner_not_set": "No Matrix account is marked as the owner's. Mark one on the host first.",
+    "unknown_persona": "There is no such persona.",
+    "no_hermes": "The persona does not have Hermes.",
+    "persona_locked": "The persona is locked. Unlock it on the Encryption page.",
+    "persona_not_encrypted": "Only an encrypted persona can connect. Encrypt it on the Encryption page.",
+    "bad_profile": "That is not a profile name Haven accepts.",
+    "unknown_profile": "That profile is no longer there.",
+    "bad_name": "That is not an account name Haven accepts.",
+    "name_taken": "That account name is already used. Choose another.",
+    "reserved_name": "That name is reserved. Choose another.",
+    "name_removed": "That name belonged to a removed account and can never be used again.",
+    "profile_has_account": "This profile already has another account. Remove it first.",
+    "already_connected": "This profile is already connected.",
+    "too_many_accounts": "A persona can have at most four Matrix accounts.",
+    "unknown_account": "This profile has no Matrix account.",
+    "not_confirmed": "The typed name is not this account's name. Nothing was changed.",
+    "cleanup_pending": "An earlier removal of this name has not finished. Haven retries it.",
+    "restart_needed": "The persona's Hermes must restart. Confirm the restart and try again.",
+    "restart_failed": "The persona's Hermes could not be restarted. Run this again.",
+    "not_connected": "This profile is not connected.",
+    "not_syncing": "The profile's chat is not syncing yet. Wait a minute and try again.",
+    "code_failed": "A code could not be made. Try again in a minute.",
+    "not_a_persona_account": "That account is not a persona's and was left alone.",
+    "devices_left": "The server still lists a signed-in device. Run this again.",
+    "unsafe_files": "The profile's files are not what Haven expects, so it changed nothing in them.",
+    "old_store": "The profile has an older Matrix key store that must be removed first.",
+    "record_unreadable": "Haven's record of Matrix accounts could not be read.",
+    "store_unavailable": "The secret store could not be used.",
+    "service_account_conflict": "Haven's Matrix service account cannot be used. It needs repair on the host.",
+    "setup_failed": "The Matrix server could not be set up.",
+    "host_command_failed": "A command on the host failed.",
+    "interrupted": "It was interrupted. Run it again.",
+}
+MATRIX_FAILED = "The Matrix command failed."
 INT_FIELDS = {"interval_days": (7, 365), "hour": (0, 23), "limit": (1, 500)}
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 # Archive directory names, as persona-archive.sh creates them (#445): <persona>-<UTC time>.
@@ -495,6 +556,22 @@ def make_validators(cfg):
             raise Refused("invalid_field", f"Type {ROTATE_ALL_PHRASE} to confirm.")
         return value
 
+    def profile(value):
+        if not isinstance(value, str) or not MATRIX_PROFILE.fullmatch(value):
+            raise Refused("invalid_field", "That is not a profile name Haven accepts.")
+        return value
+
+    def account(value):
+        if not isinstance(value, str) or not MATRIX_ACCOUNT.fullmatch(value):
+            raise Refused("invalid_field", "Use a lowercase account name of up to 32 letters, digits, dots, "
+                                           "hyphens and underscores, starting with a letter.")
+        return value
+
+    def restart(value):
+        if not isinstance(value, bool):
+            raise Refused("invalid_field", "restart must be true or false.")
+        return value
+
     def target(value):
         if not isinstance(value, str) or value not in KEY_APPS:
             raise Refused("invalid_field", "target must be hermes or canvas.")
@@ -531,7 +608,8 @@ def make_validators(cfg):
             "limit": bounded(*INT_FIELDS["limit"]), "name": reminder_name, "use": reminder_use,
             "date": reminder_date, "sha": sha, "phrase": phrase, "rotate_phrase": rotate_phrase, "password": password, "confirm_archive": confirm_archive, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
             "app": credential_app, "archive": archive, "personas": bulk(valid_persona), "confirms": bulk(confirm),
-            "archives": bulk(archive), "confirm_archives": bulk(confirm_archive), "remove_from_backups": flag}
+            "archives": bulk(archive), "confirm_archives": bulk(confirm_archive), "remove_from_backups": flag, "pair_again": flag,
+            "profile": profile, "account": account, "restart": restart, "confirm_account": account}
 
 
 ENABLE_PHRASE = "encrypt new personas"
@@ -613,6 +691,16 @@ OPERATIONS = {
     "cloudflare_rotate": ("write", frozenset({"key"}), frozenset({"key"})),
     # Emergency: rotate every key Haven can make itself, one after the other. The typed phrase is the only field.
     "rotate_all_keys": ("write", frozenset({"rotate_phrase"}), frozenset({"rotate_phrase"})),
+    # ADR-0009 "Matrix server operations" (#632): one profile's account, through persona-matrix.py. The reads
+    # answer from fixed fields; matrix_phone gives the server name and the owner's user ID, nothing else.
+    "matrix_profiles": ("read", frozenset({"persona"}), frozenset()),
+    "matrix_phone": ("read", frozenset(), frozenset()),
+    "matrix_profile_connect": ("write", frozenset({"persona", "profile", "account", "restart"}),
+                               frozenset({"persona", "profile", "account"})),
+    "matrix_profile_disconnect": ("write", frozenset({"persona", "profile", "restart"}), frozenset({"persona", "profile"})),
+    "matrix_profile_remove": ("write", frozenset({"persona", "profile", "confirm_account", "restart"}),
+                              frozenset({"persona", "profile", "confirm_account"})),
+    "matrix_profile_code": ("secret", frozenset({"persona", "profile", "pair_again"}), frozenset({"persona", "profile"})),
 }
 # ADR-0009 "Bulk disable and archive" (#478): these two ops take either one `persona` (with `confirm`
 # for archive) or `personas` (with `confirms`), never both. The batch runs as one job.
@@ -1434,6 +1522,151 @@ def encryption_status(cfg):
 # Jobs and the apply lock
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# Matrix accounts for Hermes profiles (ADR-0015, #632)
+# --------------------------------------------------------------------------
+
+def matrix_argv(cfg, script, *args):
+    """The fixed command for one of the two root tools. Arguments are validated words."""
+    return ["python3", "-IB", str(cfg.scripts / script), *args]
+
+
+def matrix_answer(out):
+    """The tool's one JSON line, among whatever else was printed, or None."""
+    for line in reversed(out.decode("utf-8", errors="replace").splitlines()):
+        if line.startswith("{"):
+            try:
+                found = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(found, dict) and isinstance(found.get("ok"), bool):
+                return found
+    return None
+
+
+def matrix_error(rc, answer):
+    """(code, message) for a failed command, both from fixed tables."""
+    if rc == 124:
+        return "timeout", "It did not finish in time. Run it again: it continues where it stopped."
+    code = answer.get("error") if answer else None
+    if not isinstance(code, str) or code not in MATRIX_ERRORS:
+        return "failed", MATRIX_FAILED
+    return code, MATRIX_ERRORS[code]
+
+
+def matrix_name(value, pattern):
+    return value if isinstance(value, str) and pattern.fullmatch(value) else None
+
+
+def matrix_rows(answer):
+    """(rows, truncated) from `list`, each field checked; the persona picks the profile names."""
+    found = answer.get("profiles")
+    if not isinstance(found, list):
+        return None
+    rows = {}
+    for item in found[:MATRIX_MAX_ROWS]:
+        if not isinstance(item, dict):
+            continue
+        profile, state = matrix_name(item.get("profile"), MATRIX_PROFILE), item.get("state")
+        account = matrix_name(item.get("account"), MATRIX_ACCOUNT)
+        if profile is None or profile in rows or state not in MATRIX_STATES or (account is None) != (state == "none"):
+            continue
+        chat = item.get("chat")
+        rows[profile] = {"profile": profile, "account": account, "state": state,
+                         "chat": chat if isinstance(chat, str) and chat in MATRIX_CHAT else None,
+                         "pinned": item.get("pinned") is True,
+                         "suggested": matrix_name(item.get("suggested"), MATRIX_ACCOUNT)}
+    return list(rows.values()), answer.get("truncated") is True or len(found) > MATRIX_MAX_ROWS
+
+
+def matrix_listing(cfg, persona, deadline):
+    """One persona's profiles. A persona that cannot be read has a state word and no rows."""
+    def unread(state):
+        return {"persona": persona, "state": state, "profiles": [], "truncated": False}
+
+    left = deadline - time.monotonic()
+    if left < 5:
+        return unread("timeout")
+    rc, out = run(cfg, matrix_argv(cfg, "persona-matrix.py", "list", persona), timeout=min(MATRIX_LIST_TIMEOUT, left))
+    answer = matrix_answer(out)
+    if rc != 0 or not answer or answer.get("ok") is not True:
+        code, _ = matrix_error(rc, answer)
+        return unread({"persona_locked": "locked", "timeout": "timeout", "busy": "busy",
+                       "record_unreadable": "record_unreadable"}.get(code, "unavailable"))
+    rows = matrix_rows(answer)
+    if rows is None:
+        return unread("unavailable")
+    return {"persona": persona, "state": "ok", "profiles": rows[0], "truncated": rows[1]}
+
+
+def matrix_profiles(cfg, only=None):
+    """Every declared persona with Hermes (or one), each with its profiles."""
+    names = [only] if only else sorted(entry[:-4] for entry in os.listdir(declarations_dir(cfg)) if entry.endswith(".env"))
+    wanted, unreadable = [], []
+    for name in names:
+        if not PERSONA_NAME.fullmatch(name) or name in RESERVED_PERSONAS:
+            continue
+        try:
+            found = read_declaration(cfg, name)
+        except Refused:
+            unreadable.append(name)
+            continue
+        if found is None and only:
+            raise Refused("not_found", "No declaration for that persona.")
+        if found and "hermes" in found[2]["apps"]:
+            wanted.append(name)
+    truncated = len(wanted) + len(unreadable) > MATRIX_MAX_PERSONAS
+    wanted = wanted[:MATRIX_MAX_PERSONAS]
+    deadline = time.monotonic() + MATRIX_LIST_BUDGET
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        rows = list(pool.map(lambda name: matrix_listing(cfg, name, deadline), wanted))
+    rows += [{"persona": name, "state": "unavailable", "profiles": [], "truncated": False}
+             for name in unreadable[:MATRIX_MAX_PERSONAS - len(rows)]]
+    return {"personas": sorted(rows, key=lambda row: row["persona"]), "truncated": truncated}
+
+
+def matrix_phone(cfg):
+    """What the Add a phone link needs: the server name and the owner's user ID, from `matrix-admin.py accounts`."""
+    rc, out = run(cfg, matrix_argv(cfg, "matrix-admin.py", "accounts"), timeout=READ_TIMEOUT)
+    answer = matrix_answer(out)
+    if rc != 0 or not answer or answer.get("ok") is not True or not isinstance(answer.get("accounts"), list):
+        code, _ = matrix_error(rc, answer)
+        return {"state": code if code in MATRIX_PHONE_STATES else "unavailable"}
+    for row in answer["accounts"]:
+        if isinstance(row, dict) and row.get("kind") == "owner" and row.get("state") == "active":
+            name, _, server = str(row.get("user_id")).partition(":")
+            if name.startswith("@") and MATRIX_ACCOUNT.fullmatch(name[1:]) and MATRIX_SERVER.fullmatch(server):
+                return {"state": "ok", "server": server, "user_id": f"{name}:{server}"}
+    return {"state": "owner_not_set"}
+
+
+def matrix_report(op, rc, out):
+    """What a finished job says, rebuilt from fixed words: (state, message, extra fields for the job)."""
+    answer = matrix_answer(out)
+    if rc != 0 or not answer or answer.get("ok") is not True:
+        code, message = matrix_error(rc, answer)
+        if code not in ("timeout", "restart_needed", "busy", "not_confirmed"):
+            message += " It is safe to run this again."
+        return "failed", message, {"error": code}
+    if op == "matrix_profile_connect":
+        chat = answer.get("chat")
+        if chat == "syncing":
+            return "succeeded", "Connected.", {}
+        return "succeeded", ("The account is set up, but its chat is not syncing yet. Wait a few minutes, then look "
+                             "at the Matrix page."), {}
+    left = " Some of the profile's own files were left in place." if answer.get("local") == "left" else ""
+    if op == "matrix_profile_disconnect":
+        return "succeeded", "Disconnected. The account is locked; its chat and recovery key are kept." + left, {}
+    if answer.get("state") != "done":
+        return "unfinished", ("Not finished: the server has not confirmed the removal. Haven retries it. "
+                              "You can also run Remove again." + left), {}
+    other = answer.get("other_rooms")
+    rooms = " It was also in rooms Haven did not make; those were not deleted." if type(other) is int and other > 0 else ""
+    network = (" The network rule could not be reapplied; the next deployment does it."
+               if answer.get("network") == "failed" else "")
+    return "succeeded", "Removed: the account, its chat and its files are deleted." + rooms + network + left, {}
+
+
 def try_lock(path):
     """Take the host apply lock shared with persona-reconcile.sh without waiting.
 
@@ -1866,6 +2099,10 @@ class Agent:
             return encryption_status(self.cfg)
         if op == "secrets_list":
             return self.secrets_list()
+        if op == "matrix_profiles":
+            return matrix_profiles(self.cfg, args.get("persona"))
+        if op == "matrix_phone":
+            return matrix_phone(self.cfg)
         if op == "secrets_check":
             return read_check(self.cfg)
         if op == "job":
@@ -1957,6 +2194,8 @@ class Agent:
         current = read_declaration(cfg, persona)
         if current is None:
             raise Refused("not_found", "No declaration for that persona.")
+        if op == "matrix_profile_code":
+            return self.matrix_code(persona, args["profile"], args.get("pair_again", False))
         if op == "app_credential_reveal":
             return {"password": read_password_record(cfg, persona)}
         if "files" not in current[2]["apps"]:
@@ -2001,6 +2240,32 @@ class Agent:
                 os.close(directory)
             os.close(lock)
 
+    def matrix_code(self, persona, profile, pair_again):
+        """A new one-time code, returned in this response only. The tool takes the apply lock itself.
+
+        A new code ends the current pairing, so a paired profile needs pair_again. "pinned" is the persona's
+        own report, read just before the code: it guards against a mistaken press and is not security.
+        """
+        if not pair_again:
+            rc, out = run(self.cfg, matrix_argv(self.cfg, "persona-matrix.py", "list", persona),
+                          timeout=MATRIX_LIST_TIMEOUT)
+            answer = matrix_answer(out)
+            rows = matrix_rows(answer) if rc == 0 and answer and answer.get("ok") is True else None
+            if rows is None:
+                raise Refused(*matrix_error(rc, answer))
+            if any(row["profile"] == profile and row["pinned"] for row in rows[0]):
+                raise Refused("already_paired", "Paired. No code is needed again. Use Pair again to replace the pairing.")
+        rc, out = run(self.cfg, matrix_argv(self.cfg, "persona-matrix.py", "code", persona, profile, "--json-code"),
+                      timeout=SECRETS_TIMEOUT)
+        answer = matrix_answer(out)
+        if rc != 0 or not answer or answer.get("ok") is not True:
+            raise Refused(*matrix_error(rc, answer))
+        code, seconds = answer.get("code"), answer.get("expires_seconds")
+        if not isinstance(code, str) or not MATRIX_CODE.fullmatch(code) or type(seconds) is not int \
+                or not 0 < seconds <= 3600:
+            raise Refused("failed", MATRIX_FAILED)
+        return {"code": code, "expires_seconds": seconds}
+
     def start_write(self, op, args, record):
         lock = try_lock(self.cfg.lock_path)
         if lock is None:
@@ -2014,6 +2279,8 @@ class Agent:
                                    [name for name, _, _ in plan["steps"]],
                                    personas=[group["persona"] for group in bulk] if bulk and not by_archive and not by_key else None,
                                    archives=[group["archive"] for group in bulk] if bulk and by_archive else None)
+            if op in MATRIX_STEPS:
+                self.jobs.set(job, matrix={key: args[key] for key in ("profile", "account", "confirm_account") if key in args})
             if by_key:
                 self.jobs.set(job, results=[{"key": group["key"], "state": "pending"} for group in bulk]
                               + [{"key": name, "state": "skipped"} for name in plan["skipped"]])
@@ -2172,6 +2439,8 @@ class Agent:
             return self.plan_bulk_archives(op, args["archives"])
         if op == "delete_persona":
             return self.plan_delete(args)
+        if op in MATRIX_STEPS:
+            return self.plan_matrix(op, args)
         persona = args.get("persona")
         routes = [str(cfg.scripts / "persona-routes.sh")] + ([persona] if persona else [])
         if op == "reapply_routes":
@@ -2387,6 +2656,26 @@ class Agent:
         return {"steps": [("remove_plaintext", [script, persona, "--remove-plaintext"], False)],
                 "stage": None, "live": None, "timeout": ENCRYPT_TIMEOUT, "inherit_lock": True}
 
+    def plan_matrix(self, op, args):
+        """One fixed persona-matrix.py command, with this agent's apply lock handed down."""
+        persona, profile = args["persona"], args["profile"]
+        found = read_declaration(self.cfg, persona)
+        if found is None:
+            raise Refused("not_found", "No declaration for that persona.")
+        if op == "matrix_profile_connect" and "hermes" not in found[2]["apps"]:
+            raise Refused("conflict", MATRIX_ERRORS["no_hermes"])
+        if op == "matrix_profile_connect":
+            argv = ["add", persona, profile, args["account"]]
+        elif op == "matrix_profile_disconnect":
+            argv = ["disconnect", persona, profile]
+        else:
+            argv = ["remove", persona, profile, "--confirm", args["confirm_account"]]
+        if args.get("restart"):
+            argv.append("--restart")
+        return {"steps": [(MATRIX_STEPS[op], matrix_argv(self.cfg, "persona-matrix.py", *argv), False)],
+                "stage": None, "live": None, "inherit_lock": True, "timeout": MATRIX_JOB_TIMEOUT,
+                "report": lambda rc, out: matrix_report(op, rc, out)}
+
     def plan_secret_rotate(self, args):
         """Plan one rotation, or the creation of a managed key (with take_over: Manage this key)."""
         cfg, persona, mode, target = self.cfg, args["persona"], args["mode"], args.get("target", "hermes")
@@ -2472,6 +2761,13 @@ class Agent:
                              "pass_fds": (lock,)}
                 rc, out = run(self.cfg, argv, stdin_path=stage if from_stage else None,
                               timeout=group.get("timeout", STEP_TIMEOUT), **extra)
+                if "report" in group:
+                    # A Matrix tool's output is never shown: the job says what its fixed words mean.
+                    state, message, more = group["report"](rc, out)
+                    self.jobs.set(job["steps"][step], state="failed" if state == "failed" else state)
+                    self.jobs.set(job, report=(state, message), matrix=dict(job["matrix"], **more))
+                    failed = state != "succeeded"
+                    continue
                 self.jobs.set(job["steps"][step], state="succeeded" if rc == 0 else "failed", output=redact(out))
                 if rc != 0 and soft:
                     # A provider failure never blocks a persona operation: it is reported and the job goes on.
@@ -2537,13 +2833,16 @@ class Agent:
                 except Exception:
                     started = False
                 self.jobs.set(job, backup_started=started)
+        state = "failed" if failed else "succeeded"
+        if job.get("report"):
+            state, message = job["report"]      # "unfinished" is a removal the server has not confirmed
         # A backup removal keeps the job running until it ends, but never changes its own state (#508).
         if not job.get("backup"):
-            self.jobs.set(job, state="failed" if failed else "succeeded", finished=time.strftime(UTCNOW, time.gmtime()), message=message)
+            self.jobs.set(job, state=state, finished=time.strftime(UTCNOW, time.gmtime()), message=message)
         for index, record in enumerate(records):
             one_failed = outcomes[index][0] if bulk and index < len(outcomes) else failed
             record.update(time=time.strftime(UTCNOW, time.gmtime()),
-                          result=f"{'failed' if one_failed else 'succeeded'} job={job['id']}")
+                          result=f"{state if job.get('report') else 'failed' if one_failed else 'succeeded'} job={job['id']}")
             try:
                 self.audit(record)
             except Exception:

@@ -139,10 +139,10 @@ assert "admin-net" not in spec["services"]["proxy"].get("networks", {})'; then
   # lines of the source and both static files.
   admin_src="$WORK/admin-src"
   mkdir -p "$admin_src"
-  cp -R "${HAVEN_APP_DIR}/admin/web/haven_admin_web.py" "${HAVEN_APP_DIR}/admin/web/static" "$admin_src/"
+  cp -R "${HAVEN_APP_DIR}/admin/web/haven_admin_web.py" "${HAVEN_APP_DIR}/admin/web/qr_code.py" "${HAVEN_APP_DIR}/admin/web/static" "$admin_src/"
   admin_render() {  # renders haven-admin with the hash of $admin_src
     local sha
-    sha=$(cd "$admin_src" && sha256sum haven_admin_web.py static/console.css static/console.js | sha256sum | cut -d" " -f1)
+    sha=$(cd "$admin_src" && sha256sum haven_admin_web.py qr_code.py static/console.css static/console.js | sha256sum | cut -d" " -f1)
     env "${admin_env[@]}" HAVEN_ADMIN_CODE_SHA="$sha" "${admin_with[@]}" config --format json |
       python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["services"]["haven-admin"], sort_keys=True))'
   }
@@ -153,7 +153,7 @@ assert "admin-net" not in spec["services"]["proxy"].get("networks", {})'; then
   else
     fail "The haven-admin config differs although the console files are unchanged"
   fi
-  for admin_changed in haven_admin_web.py static/console.css static/console.js; do
+  for admin_changed in haven_admin_web.py qr_code.py static/console.css static/console.js; do
     printf '\n# changed\n' >> "$admin_src/$admin_changed"
     admin_after=$(admin_render)
     if [[ -n "$admin_after" && "$admin_before" != "$admin_after" ]]; then
