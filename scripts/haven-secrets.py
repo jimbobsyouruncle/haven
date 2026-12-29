@@ -174,6 +174,9 @@ MIN_INTERVAL, MAX_INTERVAL = 7, 365
 # after "openrouter-" is fixed, so no persona name can make one name equal the other.
 SECRET_NAME = re.compile(r'openrouter-(management|(persona|canvas)-[a-z][a-z0-9-]{0,25})|runpod-api|github-persona-[a-z][a-z0-9-]{0,25}|'
                          r'cloudflare-(management|target|dns|r2)')
+# Root tools' own credentials: a record kind apart, so listing, health, the timer and every rotation
+# never see them. matrix-admin is the Matrix server's admin account (ADR-0015, scripts/matrix-admin.py).
+SERVICE_NAME = re.compile(r'matrix-admin')
 # A named Hermes profile is persona/profiles/<name>, with its own .env that wins over the default one.
 PROFILE_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 MAX_PROFILES = 50
@@ -407,8 +410,8 @@ class Store:
 
     @staticmethod
     def check(kind, name):
-        pattern = REMINDER_NAME if kind == 'reminder' else SECRET_NAME
-        if kind not in ('secret', 'pending', 'reminder') or not pattern.fullmatch(name):
+        pattern = {'reminder': REMINDER_NAME, 'service': SERVICE_NAME}.get(kind, SECRET_NAME)
+        if kind not in ('secret', 'pending', 'reminder', 'service') or not pattern.fullmatch(name):
             raise Refusal('Unknown secret.')
         return f'{name}.{kind}'
 

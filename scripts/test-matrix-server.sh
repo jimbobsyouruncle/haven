@@ -140,34 +140,38 @@ check "  and starts nothing" not grep -q restart "$W/fake/docker.log"
 rm "$W/fake/unlock-fails"
 check "boot unlocks and starts" ms start
 
-# --- create-owner -------------------------------------------------------------
-PW='correct horse battery staple'
-tty_lines() { printf '%s\n' "$@" > "$W/tty"; }
-tty_lines alice short short;           check "short password refused" refused 'shorter than 16' create-owner
-tty_lines alice "$PW" "${PW}x";        check "mismatch refused" refused 'differ' create-owner
-tty_lines '-x' "$PW" "$PW";            check "bad user name refused" refused 'lower-case' create-owner
-check "refusals never open registration" test ! -e "$W/fake/seen-registration"
-tty_lines alice "$PW" "$PW"; : > "$W/fake/docker.argv"
-check "owner account created" ms create-owner
-check "  password reached the container on stdin" test "$(cat "$W/fake/stdin")" = "alice"$'\n'"$PW"
-check "  registration was open while creating" grep -q registration_shared_secret "$W/fake/seen-registration"
+# --- register-admin, for matrix-admin.py (#645) -------------------------------
+PW='generated-service-password-of-forty-chars'
+admin() { printf '%s\n' "$1" | ms register-admin; }
 closed() { [[ "$(cat "$D/config/registration.yaml")" == '{}' ]]; }
+check "a short password is refused" not admin short
+check "create-owner only points to the tool" refused 'matrix-admin.py account-add' create-owner
+check "refusals never open registration" test ! -e "$W/fake/seen-registration"
+: > "$W/fake/docker.argv"
+check "service account registered" admin "$PW"
+check "  fixed name, password on stdin" test "$(cat "$W/fake/stdin")" = "haven-admin"$'\n'"$PW"
+check "  registration was open while creating" grep -q registration_shared_secret "$W/fake/seen-registration"
 check "  and is closed after" closed
 secret="$(python3 -IB -c 'import json,sys; print(json.load(open(sys.argv[1]))["registration_shared_secret"])' "$W/fake/seen-registration")"
 check "  neither secret is in arguments" not grep -qF -e "$PW" -e "$secret" "$W/fake/docker.argv"
 check "  neither secret is in output" not grep -qF -e "$PW" -e "$secret" "$W/out"
 check "  the password is in no file" not grep -rqF -- "$PW" "$D" "$W/state" "$W/haven.env"
 : > "$W/fake/register-fails"; : > "$W/fake/docker.log"
-check "a refused registration fails" refused 'not created' create-owner
+check "a refused registration fails" not admin "$PW"
+check "  and says so" said 'not created'
 check "  and closes registration" closed
 check "  with a second restart" test "$(grep -c '^restart' "$W/fake/docker.log")" = 2
 rm "$W/fake/register-fails"
 for signal in INT TERM HUP; do
   echo "$signal" > "$W/fake/signal"
-  check "$signal during registration fails" not ms create-owner
+  check "$signal during registration fails" not admin "$PW"
   check "  and closes registration" closed
 done
 rm "$W/fake/signal"
+check "facts" ms facts
+for line in enabled=yes name=example.test directory=encrypted "data=$D" registration=closed; do
+  check "  $line" grep -qxF -- "$line" "$W/out"
+done
 
 # --- disable ------------------------------------------------------------------
 : > "$W/fake/docker.log"

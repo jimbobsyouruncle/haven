@@ -3361,6 +3361,32 @@ class Processes(unittest.TestCase):
         self.assertEqual(self.tree.store().names('reminder'), ['openrouter-management'])
 
 
+class ServiceRecord(RotationBase):
+    """The Matrix admin credential (#645): sealed like a key, and no key to anything that handles keys."""
+
+    def test_listing_health_check_and_timer_never_see_it(self):
+        self.create()
+        def seen():
+            manager = self.tree.manager()
+            with captured() as (out, err):
+                code = hs.rotate_due(self.tree.manager)
+                for command in (['list'], ['list', '--json'], ['health']):
+                    hs.main(command, manager_factory=self.tree.manager)
+            return manager.listing(), manager.health(), manager.check(), code, out.getvalue(), err.getvalue()
+        before = seen()
+        token = 'syt_synthetic_matrix_admin_token'
+        store = self.tree.store()
+        store.put('service', 'matrix-admin', {'value': token, 'password': 'synthetic-password-' * 3})
+        self.assertEqual(store.get('service', 'matrix-admin')['value'], token)
+        self.assertEqual(seen(), before)
+        self.assertNotIn(token.encode(), self.tree.tree_text())
+        for name in ('secret', 'pending', 'reminder'):
+            self.assertNotIn('matrix-admin', store.names(name))
+        for kind, name in (('secret', 'matrix-admin'), ('service', 'openrouter-management')):
+            with self.assertRaises(hs.Refusal):
+                store.get(kind, name)
+
+
 if __name__ == '__main__':
     if os.environ.get('HAVEN_SECRETS_TEST_DRIVER'):
         driver()

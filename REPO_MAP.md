@@ -291,6 +291,7 @@
 - scripts/generate-agent-context.py - Generate Haven's architectural maps with the pinned shared generator.
 - scripts/haven-secrets.py - Root-only secret store and OpenRouter key rotation for personas (ADR-0014, #570).
 - scripts/hermes-capabilities-probe.py - Runs inside a Hermes image built with both Finance capabilities (#602).
+- scripts/matrix-admin.py - Manage the private Matrix server's accounts, as root on the host (ADR-0015, #645).
 - scripts/matrix-server.sh - FILE: scripts/matrix-server.sh
 - scripts/no-masked-literals-baseline.txt
 - scripts/persona-app-check.py - Check enabled persona app definitions against Haven's persona boundary.
@@ -357,6 +358,7 @@
 - scripts/test-install-auth-env-leak.sh - FILE: scripts/test-install-auth-env-leak.sh
 - scripts/test-install-health.sh - FILE: scripts/test-install-health.sh
 - scripts/test-install-tailscale-migration.sh - FILE: scripts/test-install-tailscale-migration.sh
+- scripts/test-matrix-admin.py - Offline tests for scripts/matrix-admin.py (#645): a stub server behind the real client code. No root
 - scripts/test-matrix-server.sh - Offline tests for the Matrix wiring (#629): the owner script, the render
 - scripts/test-persona-app-check.py - Offline checks for persona app declarations (scripts/persona-app-check.py).
 - scripts/test-persona-archive.sh - Offline fixture for persona-archive.sh (#402). Run as root in a disposable
