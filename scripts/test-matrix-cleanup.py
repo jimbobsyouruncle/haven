@@ -333,6 +333,225 @@ class FileList(Base):
         self.assertIn('sent', self.stub.media)
 
 
+class Persona(Base):
+    """The verbs persona-delete.sh, -archive.sh and -restore.sh use: every account of one persona."""
+
+    ARCHIVE = 'research-20261219T120000Z'
+    HELD = W + '/state/held'
+
+    def setUp(self):
+        super().setUp()
+        self.stub.users['second'] = {'admin': False}
+        self.stub.devices['second'] = {'D3': {'device_id': 'D3'}}
+        self.stub.media.update({'w1': '@second:example.test'})
+        self.profiles(dict(self.rows(), second={'persona': 'research', 'profile': 'work'}))
+        folder = self.home + '/profiles/work/platforms/matrix/haven'
+        os.makedirs(folder)
+        T.write(folder + '/files.txt', 'mxc://example.test/w1\n')
+        self.stub.changes.clear()
+
+    def plain(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = mc.main(list(argv), server=self.server())
+        self.printed.append(out.getvalue())
+        self.assertEqual(code, 0, out.getvalue())
+        for secret in ('sent', 'own1', 'w1', 'third', T.TOKEN, 'mxc:'):
+            self.assertNotIn(secret, out.getvalue())
+        return out.getvalue().splitlines()
+
+    def archive(self, name=None):
+        return self.plain('archive', name or self.ARCHIVE, '--data', W + '/data/research_data')
+
+    def delete(self):
+        tokens, = self.plain('delete', self.ARCHIVE) or ['']
+        shutil.rmtree(W + '/data/research_data', ignore_errors=True)      # the local delete
+        return self.plain('finish', *tokens.split()) if tokens else []
+
+    def locked(self):
+        return {name: bool(self.stub.users[name].get('locked')) for name in ('helper', 'second', 'writer')}
+
+    def marks(self):
+        return {name: row.get('archive') for name, row in self.rows().items()}
+
+    def all_gone(self):
+        self.assertEqual(sorted(self.stub.media), ['kept', 'theirs', 'third'])
+        self.assertEqual(list(self.rows()), ['writer'])
+        self.assertEqual((mc.names(), mc.names(mc.HELD)), ([], []))
+        for name in ('helper', 'second'):
+            self.assertTrue(self.stub.users[name]['deactivated'], name)
+        self.assertNotIn('deactivated', self.stub.users['writer'])
+        self.assertEqual(self.locked()['writer'], False)
+        self.assertIn(OTHER_ROOM, self.stub.rooms)
+        self.assertIn('D2', self.stub.devices['writer'])
+
+    def test_no_account_no_command(self):
+        self.profiles({'writer': {'persona': 'writer', 'profile': 'default'}})
+        self.stub.argv.clear()
+        for verb in (('check',), ('delete', self.ARCHIVE), ('restore', self.ARCHIVE)):
+            self.assertEqual(self.plain(*verb), [])
+        self.assertEqual(self.archive(), [])
+        self.assertEqual((self.stub.argv, mc.names(mc.HELD)), ([], []))
+
+    def test_archive_locks_and_restore_unlocks(self):
+        self.assertEqual(self.archive(), ['matrix accounts: locked (accounts=2 unread=0)'])
+        self.assertEqual(self.locked(), {'helper': True, 'second': True, 'writer': False})
+        self.assertEqual(self.marks(), {'helper': self.ARCHIVE, 'second': self.ARCHIVE, 'writer': None})
+        self.assertEqual(sorted(self.stub.devices), ['helper', 'second', 'writer'])      # still signed in
+        self.assertEqual((os.stat(self.HELD).st_mode & 0o777, os.stat(self.HELD + '/helper.json').st_mode & 0o777),
+                         (0o700, 0o600))
+        self.stub.argv.clear()
+        self.assertEqual((self.tool('run')['accounts'], self.stub.argv), ([], []))      # confirmed: no command
+        self.assertEqual(self.plain('restore', self.ARCHIVE), ['matrix accounts: unlocked (accounts=2)'])
+        self.assertEqual(self.locked(), {'helper': False, 'second': False, 'writer': False})
+        self.assertEqual((set(self.marks().values()), mc.names(mc.HELD), mc.names()), ({None}, [], []))
+        self.assertEqual(sorted(self.stub.devices), ['helper', 'second', 'writer'])
+        self.assertEqual(self.stub.changes and {tuple(c[3]) for c in self.stub.changes}, {('locked',)})
+
+    def test_archived_delete_uses_what_the_archive_kept(self):
+        self.archive()
+        shutil.rmtree(W + '/data/research_data')      # locked: nothing can be read any more
+        self.assertEqual(self.delete(), ['server cleanup: done (accounts=2 unread=0 refused_files=2 other_rooms=1)'])
+        self.all_gone()
+
+    def test_a_new_persona_with_the_name_gets_nothing(self):
+        self.archive()
+        record = mc.importlib.util.spec_from_file_location('matrix_record', os.path.join(HERE, 'matrix_record.py'))
+        module = mc.importlib.util.module_from_spec(record)
+        record.loader.exec_module(module)
+        module.OWNER_UID = os.geteuid()
+        self.assertEqual((module.connected('research'), module.connected('writer')), (False, True))
+        # Its own delete, and a restore of another archive of the name, leave these accounts alone.
+        other = 'research-20261220T120000Z'
+        self.assertEqual((self.archive(other), self.plain('delete', other), self.plain('restore', other)),
+                         ([], [], []))
+        self.assertEqual(self.locked(), {'helper': True, 'second': True, 'writer': False})
+        self.assertEqual(self.marks()['helper'], self.ARCHIVE)
+        self.plain('restore', self.ARCHIVE)
+        self.assertEqual(module.connected('research'), True)
+
+    def test_server_down_or_off_is_pending_and_retried(self):
+        for key, value in (('down', True), ('enabled', 'no')):
+            self.setUp()
+            old = dict(self.stub.facts)
+            if key == 'down':
+                self.stub.down = True
+            else:
+                self.stub.facts[key] = value
+            self.assertEqual(self.archive(),
+                             ['matrix accounts: lock pending, retried while Matrix is on (accounts=2 unread=0)'])
+            self.assertEqual([row['lock'] for row in self.tool('list')['locks']], ['locked', 'locked'])
+            self.stub.down, self.stub.facts = False, old
+            self.assertEqual([row['state'] for row in self.tool('run')['accounts']], ['done', 'done'])
+            self.assertEqual(self.locked()['helper'], True)
+            self.stub.down = True
+            self.assertEqual(self.plain('restore', self.ARCHIVE),
+                             ['matrix accounts: unlock pending, retried while Matrix is on (accounts=2)'])
+            self.assertEqual([row['lock'] for row in self.tool('list')['locks']], ['unlocked', 'unlocked'])
+            self.stub.down = False
+            self.tool('run')
+            self.assertEqual((self.locked()['helper'], mc.names(mc.HELD)), (False, []))
+            self.stub.down = True
+            lines = self.delete() if self.archive() else []
+            self.assertEqual(lines, ['server cleanup: pending (accounts=2 unread=0 refused_files=0 other_rooms=0)'])
+            self.stub.down = False
+            self.assertEqual([row['state'] for row in self.tool('run')['accounts']], ['done', 'done'])
+            self.all_gone()
+
+    def test_unsafe_file_list_is_counted_not_followed(self):
+        os.remove(self.list)
+        os.symlink(W + '/state/owner', self.list)
+        self.assertEqual(self.archive(), ['matrix accounts: locked (accounts=2 unread=1)'])
+        self.assertEqual(self.delete()[0].split(' (')[1].split()[1], 'unread=1')
+        self.assertIn('sent', self.stub.media)
+
+    def test_an_unreadable_record_refuses(self):
+        T.write(W + '/state/profiles.json', '{')
+        for verb in (('check',), ('delete', self.ARCHIVE), ('restore', self.ARCHIVE),
+                     ('archive', self.ARCHIVE, '--data', W + '/data/research_data')):
+            self.assertEqual(self.tool(*verb)['error'], 'record_unreadable', verb)
+        self.assertEqual(self.stub.changes, [])
+        for verb in (('delete', 'research'), ('archive', self.ARCHIVE), ('finish',), ('finish', 'x'), ('restore',)):
+            self.assertEqual(self.tool(*verb)['error'], 'usage', verb)
+
+    def test_an_account_the_server_no_longer_has(self):
+        self.archive()
+        del self.stub.users['second']
+        self.assertEqual(self.plain('restore', self.ARCHIVE),
+                         ['matrix accounts: unlocked (accounts=1)', 'matrix accounts: connect again: second'])
+        self.assertEqual(mc.names(mc.HELD), [])
+
+    def test_a_busy_lock_is_waited_for(self):
+        held = self.server().lock()
+        held.__enter__()
+        server = self.server()
+        server.sleep = lambda _: held.__exit__(None, None, None)
+        self.assertEqual(mc.discard(server, self.ARCHIVE), [])
+
+    def test_killed_at_every_request_then_run_again(self):
+        """A kill during archive, delete or restore; the same action again finishes and forgets nothing."""
+        def steps(action):
+            before = self.stub.requests
+            action()
+            return self.stub.requests - before
+
+        def killed(action, step):
+            self.stub.die_after = self.stub.requests + step
+            with self.assertRaises(T.Killed):
+                action()
+            self.stub.die_after = None
+
+        for prepare, action, check in (
+                (lambda: None, self.archive, lambda: self.assertEqual(
+                    (self.locked()['helper'], self.locked()['second']), (True, True))),
+                (self.archive, lambda: self.plain('restore', self.ARCHIVE), lambda: self.assertEqual(
+                    (self.locked()['helper'], self.locked()['second'], mc.names(mc.HELD)), (False, False, []))),
+                (self.archive, self.delete, self.all_gone)):
+            self.setUp()
+            prepare()
+            total = steps(action)
+            self.assertGreater(total, 3)
+            for step in range(1, total + 1):
+                self.setUp()
+                prepare()
+                killed(action, step)
+                for name in ('helper', 'second'):      # nothing is forgotten early
+                    self.assertTrue(name in self.rows() or self.stub.users[name].get('deactivated'), step)
+                action()
+                self.plain('run')
+                check()
+
+    def test_killed_between_the_record_writes(self):
+        for verb, action in (('archive', self.archive), ('delete', self.delete),
+                             ('restore', lambda: self.plain('restore', self.ARCHIVE))):
+            for count in range(1, 9):
+                self.setUp()
+                if verb != 'archive':
+                    self.archive()
+                real, left = mc.MA.save, [count]
+
+                def save(path, text):
+                    left[0] -= 1
+                    if not left[0]:
+                        raise T.Killed()
+                    real(path, text)
+
+                mc.MA.save = save
+                try:
+                    action()
+                except T.Killed:
+                    pass
+                finally:
+                    mc.MA.save = real
+                action()
+                self.plain('run')
+                if verb == 'delete':
+                    self.all_gone()
+                else:
+                    self.assertEqual(self.locked()['helper'], verb == 'archive', (verb, count))
+                    self.assertEqual(self.marks()['helper'], self.ARCHIVE if verb == 'archive' else None)
+
+
 if __name__ == '__main__':
     try:
         unittest.main()

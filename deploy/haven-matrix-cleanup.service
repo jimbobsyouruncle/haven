@@ -3,8 +3,9 @@
 # PURPOSE (plain English):
 #   One try at every unfinished Matrix account cleanup (ADR-0015, #631): what
 #   a removed persona or profile left on the server, when the server could not
-#   be reached at the time. Skipped, without running anything, while nothing is
-#   pending or Matrix is off. It never restarts the server or makes accounts,
+#   be reached at the time, and any lock or unlock of an archived or restored
+#   persona's account. Skipped, without running anything, while there is no
+#   record or Matrix is off. It never restarts the server or makes accounts,
 #   and prints account names and fixed words only.
 #   See: sudo /opt/haven/scripts/matrix-cleanup.py list
 # ---------------------------------------------------------------------------
@@ -12,7 +13,8 @@
 Description=haven unfinished Matrix account cleanups
 After=haven-matrix.service docker.service
 ConditionPathExists=/etc/haven/matrix/enabled
-ConditionPathExistsGlob=/etc/haven/matrix/cleanup/*.json
+ConditionPathExistsGlob=|/etc/haven/matrix/cleanup/*.json
+ConditionPathExistsGlob=|/etc/haven/matrix/held/*.json
 
 [Service]
 Type=oneshot

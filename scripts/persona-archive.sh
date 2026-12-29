@@ -7,7 +7,9 @@
 # The data directory moves with one rename and is never copied. Before that it
 # removes the persona's stopped containers, route file, network and firewall
 # rules, and afterwards its Unix user and group where provisioning created
-# them. It deletes no persona data and keeps the UID/GID reservation, so a
+# them. A persona's Matrix accounts are locked on the server and marked as the
+# archive's (matrix-cleanup.py archive, #631); a server that cannot be reached
+# leaves the lock pending and does not stop the archive. It deletes no persona data and keeps the UID/GID reservation, so a
 # restore gets the same owner. A rerun after a partial failure resumes the
 # same archive. Restore steps: persona-apps/GUIDE.md.
 set -euo pipefail
@@ -56,6 +58,13 @@ while [[ "$path" != / ]]; do
   path="$(dirname -- "$path")"
 done
 trusted "$data" || die "HAVEN_DATA_DIR must be writable only by root."
+# shellcheck source=scripts/lib/matrix.sh
+source "$script_dir/lib/matrix.sh"
+# An unreadable record cannot say which accounts the persona has: change nothing.
+if matrix_recorded; then
+  matrix_accounts "$script_dir" check >/dev/null ||
+    die "The Matrix account record in $(matrix_state_dir) cannot be read safely. Nothing was changed."
+fi
 if [[ ! -d "$declarations" ]] || ! trusted "$declarations"; then
   die "$declarations must be a root-controlled directory."
 fi
@@ -201,6 +210,12 @@ elif exists "$target/${persona}_data"; then
   step "${persona}_data is already archived"
 else
   step "has no data directory"
+fi
+
+# While the data is still unlocked: the delete of this archive needs files.txt.
+if matrix_recorded; then
+  matrix_accounts "$script_dir" archive "$name" --data "$target/${persona}_data" ||
+    die "Could not record the persona's Matrix accounts. Run the command again."
 fi
 
 key="$("${local_env[@]}" python3 -IB "$script_dir/persona-keys.py" archive "$persona" "$name")" ||

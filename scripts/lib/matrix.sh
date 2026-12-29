@@ -25,6 +25,23 @@ matrix_server_name() {
 
 matrix_enabled() { [[ -f "$(matrix_state_dir)/enabled" ]]; }
 
+# For the persona delete, archive and restore scripts (#631). Without an account
+# record no persona has an account, and nothing is run.
+matrix_recorded() {
+  local record
+  record="$(matrix_state_dir)/profiles.json"
+  [[ -e "$record" || -L "$record" ]]
+}
+
+# matrix-cleanup.py with a clean environment, stopped after ten minutes (inside
+# the admin agent's step limit): every step it takes can be repeated, and its
+# timer goes on where it stopped.
+matrix_accounts() {  # SCRIPT_DIR COMMAND...
+  local -a clean=(env -i PATH="$PATH")
+  [[ "${HAVEN_MATRIX_TEST:-}" != 1 ]] || clean=()
+  timeout --foreground 600 "${clean[@]}" python3 -IB "$1/matrix-cleanup.py" "${@:2}"
+}
+
 # True when a name is recorded and DOMAIN is another one. The name is part of
 # every account and room, so this holds even while Matrix is off.
 matrix_domain_conflict() {  # DOMAIN
