@@ -13,6 +13,8 @@ backup; see [Backups](#backups).
 its key, and what stays readable; see [Running the server](#running-the-server).
 **Amended 2026-12-28** (owner request: "a matrix section added to the admin webui that enables full management of the matrix
 server"; in effect with the owner's merge): accounts and groups in the console; see [Managing the server](#managing-the-server-from-the-console).
+**Amended 2026-12-29** (owner request: "add a matrix account for any persona hermes profile but not by default"; in effect with the
+owner's merge): accounts belong to Hermes profiles, not personas; see [Accounts for Hermes profiles](#accounts-for-hermes-profiles).
 **Amends:** [ADR-0008](0008-persona-runtime-isolation.md): no Matrix Authentication Service at first, and one narrow
 network path from a connected persona to the Matrix server.
 **Related:** [ADR-0009](0009-web-admin-console.md#matrix), [ADR-0011](0011-persona-encryption-at-rest.md),
@@ -104,8 +106,8 @@ Files are encrypted on the sending device. The key travels inside the encrypted 
 
 ### Persona accounts and network
 
-- Each connected persona has its own bot account, device, recovery key and private room. Its token and keys stay in
-  its own encrypted directory. An unencrypted persona cannot connect, because its keys could not be crypto-erased.
+- Each connected Hermes profile has its own bot account, device, recovery key and private room. Its token and keys stay in
+  its persona's encrypted directory. An unencrypted persona cannot connect, because its keys could not be crypto-erased.
 - The firewall opens one address and port, the Matrix server's, from each connected persona. Personas still cannot
   reach each other, and the server cannot open a connection to a persona. All four network settings keep their meaning.
 - A new server admin credential stays in the root-only store of ADR-0014. No persona, console or job sees it.
@@ -123,7 +125,7 @@ The console gets a **Matrix** section with four parts. The operations are in
 | **Server** | See whether it runs, its version, its storage use, and the fixed settings; restart it |
 | **Accounts** | List, add, rename, reset the password, see and sign out devices, disable and enable, remove for good, and mark which account is the owner's |
 | **Groups** | List every room; create a group; add and remove members of groups made here; delete a group and its messages |
-| **Personas** | Connect, disconnect and unfinished cleanups, as [#632](https://github.com/jimbobsyouruncle/haven/issues/632) already plans |
+| **Personas** | Every persona's Hermes profiles, with add, disconnect and remove for each one's account, and unfinished cleanups ([#632](https://github.com/jimbobsyouruncle/haven/issues/632)) |
 
 - **One root tool** does the work. It talks to Synapse's admin API from inside the container, so `/_synapse` stays closed in Caddy
   and no network path is added. The admin token arrives on standard input. The console and the agent never hold it.
@@ -138,7 +140,7 @@ The console gets a **Matrix** section with four parts. The operations are in
 - **A password reset signs out every device.** The person then needs their recovery key to read old messages. Haven cannot
   recover it, and the page says so.
 - **The owner's account** cannot be disabled or removed, because every persona answers only to it.
-- **Persona accounts and rooms are read-only here.** Only connecting, disconnecting and deleting the persona changes them.
+- **Persona accounts and rooms are read-only here.** Only the Personas part and deleting or archiving the persona change them.
 - **Groups made here** are encrypted and private. New members see no earlier messages. The service account creates the group, gives
   one chosen person control, and leaves. To change members it rejoins for a moment, which everyone in the group can see.
   They use room version 11: in version 12 the creator keeps permanent control and could not come back after leaving.
@@ -158,6 +160,37 @@ They could not read earlier messages or command a persona, because personas acce
 a restart, the silent password replacement, reset, disable, removal, listing, group creation, adding and removing members, and
 deletion. Rejoining failed in a version 12 group and worked in version 11. **Not tested:** Element X, real encrypted
 messages in such a group, and the Pi.
+
+### Accounts for Hermes profiles
+
+*Added 2026-12-29 at the owner's request; in effect with the owner's merge. Nothing here is built.*
+
+A persona's Hermes always has a `default` profile and can have others, each with its own instructions, memory and chats. Elsewhere
+in this ADR, a persona's Matrix account, room, keys, pin and file list mean those of one profile.
+
+- **None by default.** Creating a persona or a profile creates no account. The owner adds one for a chosen profile in the console's
+  Matrix section or with the root command. A persona can have none, one or several, and `default` needs none.
+- **The owner picks the account name.** Haven suggests the persona's name for `default` and `persona-profile` for others. A root-only
+  record ties each account to its persona and profile. The name must be free, and may be a persona's name only for a profile of that persona.
+- **One room for each account.** Two profiles never share a room, so the upstream problem of only one profile answering in a shared room
+  ([hermes-agent#141435](https://github.com/NousResearch/hermes-agent/issues/141435)) does not arise.
+- **The code is asked for, not pushed.** Adding an account runs as a job, because the first one in a persona rebuilds its Hermes with the
+  Matrix libraries. When it is done, the owner presses a button to see that account's one-time code. It is shown once, in that response only.
+- **Disconnect** signs the account out and locks it. The chat stays, and connecting again needs a new code. **Remove** also
+  purges its room, uploads, listed files and keys. The name can be used again, unlike one removed under Accounts.
+- **Persona actions cover every account it has.** Delete cleans up all of them, and archive locks all.
+- **A profile that was deleted or renamed in Hermes** shows as missing, with Remove as the only action. If its file list is gone, the owner's
+  files in that room stay, encrypted, until they expire.
+- **Profile names come from the persona**, so Haven treats them as untrusted: fixed characters, a limit on the number, and no links followed.
+- **The firewall rule** opens with a persona's first account and closes with its last.
+
+**Profiles are not a security boundary.** All profiles of a persona run as one user and share its files. Each can read the others' chats and
+Matrix keys. Separate accounts keep conversations apart, not secrets. Use another persona for that.
+
+**Why it should work, read at the pinned Hermes commit and not run:** one gateway serves every profile and is on by default. The Matrix adapter
+reads its account, allowed owner and room, and its key store from the profile it runs for. Haven's guard keeps its state beside that store. The backup
+exclusion already covers named profiles. **To prove first in #631:** two profiles of one persona chat at the same time, a profile
+without an account never uses another's, and `default` can be left without one.
 
 ### Deletion
 
