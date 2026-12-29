@@ -55,21 +55,36 @@ matrix_data_dir() {  # HAVEN_DATA_DIR
   printf '%s/matrix-server\n' "$(realpath -m -- "$1")"
 }
 
+# The one fact about Matrix the status container gets (#668): off, on or
+# left_out, kept in the stack env file for later Compose runs. Exported too:
+# install.sh has already exported the file's previous value, and Compose lets
+# the environment win over --env-file.
+_matrix_status_flag() {  # off|on|left_out
+  export HAVEN_MATRIX_STATUS="$1"
+  [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]] || return 0
+  if ! sed -i '/^HAVEN_MATRIX_STATUS=/d' "$ENV_FILE" ||
+     ! printf 'HAVEN_MATRIX_STATUS=%s\n' "$1" >> "$ENV_FILE"; then
+    warn "Could not record the Matrix state for the status page."
+  fi
+}
+
 # For install.sh: Matrix is included only while enabled, served over HTTPS by
 # DNS and its encrypted directory is open. Anything else leaves it out and the
 # rest of Haven is deployed as usual. Uses tls_is_on, warn and event.
-# The two results are read by install.sh.
+# The two results are read by install.sh, which has written ENV_FILE by now.
 # shellcheck disable=SC2034
 matrix_deploy_gate() {  # APP_DIR
   HAVEN_MATRIX_ACTIVE=0
   HAVEN_MATRIX_CONFIG_HASH=""
-  matrix_enabled || return 0
+  matrix_enabled || { _matrix_status_flag off; return 0; }
   if tls_is_on && [[ "${TLS_VALIDATION:-dns}" == dns ]] &&
      HAVEN_MATRIX_CONFIG_HASH="$("$1/scripts/matrix-server.sh" prepare)"; then
     HAVEN_MATRIX_ACTIVE=1
+    _matrix_status_flag on
     event "matrix_included"
     return 0
   fi
+  _matrix_status_flag left_out
   warn "Matrix is enabled but left out of this deploy (locked, unencrypted or without HTTPS by DNS)."
   warn "Check: sudo ./scripts/matrix-server.sh status, then run ./install.sh again."
   event "matrix_left_out"

@@ -1142,6 +1142,7 @@
 - matrix_accounts()
 - matrix_domain_conflict()
 - matrix_data_dir()
+- _matrix_status_flag()
 - matrix_deploy_gate()
 - matrix_doctor()
 
@@ -1938,6 +1939,7 @@
 - def probe_containers()
 - def resolve_pod_address()
 - def probe_pod()
+- def probe_matrix()
 - def probe_resources()
 - def probe_models()
 - def probe_backups()

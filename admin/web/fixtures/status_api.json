@@ -15,16 +15,16 @@
       "hint": ""
     },
     {
-      "name": "Hermes Agent",
-      "state": "warn",
-      "detail": "slow (HTTP 200, 2210 ms)",
-      "hint": "docker compose --env-file .env logs --tail 50 hermes-agent"
-    },
-    {
       "name": "GPU pod",
       "state": "fail",
       "detail": "unreachable: timed out",
       "hint": "Check the RunPod pod is running."
+    },
+    {
+      "name": "Matrix server",
+      "state": "warn",
+      "detail": "starting up",
+      "hint": ""
     }
   ],
   "checks": [

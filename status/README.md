@@ -49,7 +49,7 @@ The admin console reads the full data (`GET /status/full`) and builds the diagno
 
 The full data covers:
 
-- **Services** — Open WebUI, Ollama, and the GPU pod, with response times
+- **Services** — Open WebUI, Ollama, the GPU pod and the Matrix server, with response times where measured
 - **Scheduled jobs** — the last outcome of every backup, integrity check, restore rehearsal, retention prune and install, with staleness detection
 - **System checks** — container states, disk, memory, installed models, backup freshness, database health
 - **Recent errors** — filtered from the last 120 log lines of each service
@@ -72,7 +72,7 @@ The full data reveals service state and log excerpts, and the diagnostic is a do
 
 ### It holds no secrets
 
-The status container is **not given `.env`**, any API key, or any credential. It cannot leak what it was never given. Its whole configuration is `STATUS_PORT`, `LOCAL_DOMAIN`, `TLS_ENABLED`, `TLS_DOMAIN`, `OLLAMA_URL`, `WEBUI_URL`, `OPENHANDS_URL`, `WEBUI_DATA_PATH`, `BACKUP_LOG_PATH`, `INSTALL_LOG_PATH`, `RUNPOD_HOST`, `RUNPOD_KEY_PRESENT`, `PI_HOST`, `VLLM_PORT`, `PYTHONDONTWRITEBYTECODE` and `DO_NOT_TRACK` — service addresses, host names, port numbers, container-side file paths and three static flags. `TLS_ENABLED` (`no` by default, the same truthy values the installer accepts) and `TLS_DOMAIN` (the public certificate name) are public hostnames only: they decide whether the hub prints the `https://` names or today's `http://` ones, and they grant no access. They are deliberately not `TLS_HOSTS`, the certificate watchdog's probe list, and they carry no key, token or path. None of it is a secret; the one hostname that could be sensitive, `RUNPOD_HOST`, is masked in all output anyway. `RUNPOD_KEY_PRESENT` is a derived presence boolean — `1` when the host has `RUNPOD_API_KEY` set, empty otherwise — not a credential. Retrieving the key value itself from this container is impossible: compose passes only `${RUNPOD_API_KEY:+1}`, so the value never enters it. `RUNPOD_HOST` is a MagicDNS **name**, never a stored address: the container resolves it through the `dns:` resolver on the status service each time the GPU pod tile is probed, and only the resolved address is validated against `[IP_ADDRESS]/10`.
+The status container is **not given `.env`**, any API key, or any credential. It cannot leak what it was never given. Its whole configuration is `STATUS_PORT`, `LOCAL_DOMAIN`, `TLS_ENABLED`, `TLS_DOMAIN`, `OLLAMA_URL`, `WEBUI_URL`, `OPENHANDS_URL`, `WEBUI_DATA_PATH`, `BACKUP_LOG_PATH`, `INSTALL_LOG_PATH`, `RUNPOD_HOST`, `RUNPOD_KEY_PRESENT`, `PI_HOST`, `VLLM_PORT`, `HAVEN_MATRIX_STATUS`, `PYTHONDONTWRITEBYTECODE` and `DO_NOT_TRACK` — service addresses, host names, port numbers, container-side file paths and four static flags. `TLS_ENABLED` (`no` by default, the same truthy values the installer accepts) and `TLS_DOMAIN` (the public certificate name) are public hostnames only: they decide whether the hub prints the `https://` names or today's `http://` ones, and they grant no access. They are deliberately not `TLS_HOSTS`, the certificate watchdog's probe list, and they carry no key, token or path. None of it is a secret; the one hostname that could be sensitive, `RUNPOD_HOST`, is masked in all output anyway. `RUNPOD_KEY_PRESENT` is a derived presence boolean — `1` when the host has `RUNPOD_API_KEY` set, empty otherwise — not a credential. Retrieving the key value itself from this container is impossible: compose passes only `${RUNPOD_API_KEY:+1}`, so the value never enters it. `RUNPOD_HOST` is a MagicDNS **name**, never a stored address: the container resolves it through the `dns:` resolver on the status service each time the GPU pod tile is probed, and only the resolved address is validated against `[IP_ADDRESS]/10`.
 
 This is why the web diagnostic is deliberately narrower than `./collect-diagnostics.sh`: the CLI tool can report which config keys are set and how long their values are, because it runs as you on the host. The web service cannot, because giving it that access would make it worth attacking.
 
@@ -97,6 +97,24 @@ Each system check is a row with a state (`ok`, `warn`, `fail` or `info`), a one-
 | Local models | Ollama `/api/tags` | `ok`, `warn` none installed, `fail` unreachable |
 | Backups | `backup.log` | `ok` within 36 h, `warn` within 168 h, `fail` older; `warn` when the log is absent, unreadable or empty |
 | Data | `webui.db` (read-only) | `ok`, `warn` missing or unreadable |
+
+#### Matrix server
+
+One row under Services. `fail` and `warn` count towards the overall state, so `/health` answers 503; `info` does not.
+
+| Situation | State | Detail | Hint |
+|---|---|---|---|
+| Matrix is off | `info` | `off` | none |
+| Running and healthy | `ok` | `running` | none |
+| Health check still starting | `warn` | `starting up` | none |
+| Unhealthy, or restarting over and over | `fail` | `not answering its health check` | `docker logs --tail 50 haven-synapse` |
+| Paused | `warn` | `paused` | `docker unpause haven-synapse` |
+| Stopped | `fail` | `stopped` | `systemctl status haven-matrix` |
+| Container missing | `fail` | `container not found` | `sudo ./install.sh` |
+| Enabled, but left out of the last deploy | `fail` | `left out of the last deploy` | `sudo ./scripts/matrix-server.sh status` |
+| Docker proxy unreachable, unreadable answer, or the flag unset | `warn` | `cannot tell` | `sudo ./install.sh` |
+
+`HAVEN_MATRIX_STATUS` (`off`, `on` or `left_out`) says what the last deploy did. `install.sh` writes it to the stack env file; the container cannot see the host's Matrix settings. Health comes from Docker through the proxy, not from the Matrix network. Synapse's logs are not read.
 
 #### Backups
 
