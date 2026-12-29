@@ -189,6 +189,18 @@ The first change makes Haven's own `@haven-admin` account, which restarts the
 chat server twice. `accounts` never does; before that change it answers
 `not_set_up`.
 
+**Devices and groups:** `account-devices NAME` and `device-remove NAME DEVICE`
+(or `--all`) show and sign out devices. `groups` lists every room.
+`group-create TITLE --admin NAME --member NAME` makes a private, encrypted group
+of at most 20, and `group-add` and `group-remove` change one made this way, by
+the room ID from `groups`. Put
+the ID in single quotes, because it starts with `!`. `group-delete ROOM --confirm TITLE` deletes a group
+and its messages; uploaded files stay, encrypted, until they expire. If a
+deletion reports `delete_failed`, run it again. A group that `groups` then shows
+without a name is confirmed with its room ID. Haven can
+change members only while one of the group's admins is still in it. After that
+it can only delete the group.
+
 If `enable` or a command that changes something is interrupted, run it again.
 `status` shows the state. After a reboot, `haven-matrix.service` unlocks and starts it.
 

@@ -24,6 +24,7 @@ spec.loader.exec_module(ma)
 
 TYPED = 'correct horse battery staple'
 TOKEN = 'syt_stub_token'
+ME, ALICE, BOB = ('@%s:example.test' % name for name in ('haven-admin', 'alice', 'bob'))
 
 
 def write(path, text):
@@ -38,6 +39,10 @@ def writable_by_others(fd):
     return os.stat_result(info)
 
 
+class Killed(BaseException):
+    pass
+
+
 class Stub:
     """matrix-server.sh and the admin API, as subprocess.run sees them."""
 
@@ -46,6 +51,8 @@ class Stub:
         self.facts = {'enabled': 'yes', 'name': 'example.test', 'directory': 'encrypted', 'data': W + '/data/matrix-server',
                       'health': 'healthy', 'registration': 'closed'}
         self.down = self.register_dies = self.deploying = False
+        self.rooms, self.tasks, self.devices = {}, {}, {}
+        self.requests, self.die_after, self.purge, self.made = 0, None, 'complete', 0
 
     def __call__(self, argv, **kwargs):
         self.argv.append(argv)
@@ -70,8 +77,68 @@ class Stub:
         if self.down:
             return done(1, err='failed: URLError')
         ask = json.loads(kwargs['input'])
-        status, body = self.api(ask['method'], urlsplit(ask['path']).path, ask['body'], ask['token'])
+        self.requests += 1
+        if self.die_after is not None and self.requests > self.die_after:
+            raise Killed      # a killed process sends nothing more, not even from a `finally`
+        status, body = self.api(ask['method'], unquote(urlsplit(ask['path']).path), ask['body'], ask['token'])
+        if self.requests == self.die_after:
+            raise Killed
         return done(out=json.dumps({'status': status, 'body': body}))
+
+    def room_api(self, method, path, body):
+        """Just enough of rooms, with the membership rules that matter here."""
+        if path.endswith('/memberships'):
+            return 200, {'memberships': {r: room['members'][ME] for r, room in self.rooms.items()
+                                         if ME in room['members']}}
+        if path == '/_matrix/client/v3/createRoom':
+            self.made += 1
+            room = '!r%d:example.test' % self.made
+            self.rooms[room] = {'name': body['name'], 'mark': body['creation_content'], 'creator': ME,
+                                'members': dict({user: 'invite' for user in body['invite']}, **{ME: 'join'}),
+                                'admins': dict(body['power_level_content_override']['users']), 'request': body}
+            return 200, {'room_id': room}
+        if path == '/_synapse/admin/v1/rooms':
+            return 200, {'rooms': [{'room_id': r} for r in self.rooms]}
+        if '/delete_status' in path:
+            if path.startswith('/_synapse/admin/v2/rooms/delete_status/'):
+                room = path.rsplit('/', 1)[1][2:]
+                if self.tasks[room] == 'complete':
+                    self.rooms.pop(room, None)
+                return 200, {'status': self.tasks[room]}
+            room = path.split('/')[-2]
+            found = self.tasks.get(room)
+            return (200, {'results': [{'delete_id': 'd-' + room, 'status': found}]}) if found else (404, {})
+        if method == 'DELETE':
+            room = path.rsplit('/', 1)[1]
+            self.tasks[room] = self.purge.pop(0) if isinstance(self.purge, list) else self.purge
+            return 200, {'delete_id': 'd-' + room}
+        match = re.fullmatch(r'.*/(![^/]+)/(state|make_room_admin|join|leave|kick)|.*/(join)/(![^/]+)', path)
+        room, what = (match[1], match[2]) if match[1] else (match[4], 'admin_join')
+        if room not in self.rooms:
+            return 404, {'errcode': 'M_NOT_FOUND'}
+        members = self.rooms[room]['members']
+        inside = members.get(ME) == 'join'
+        if what == 'state':
+            state = [{'type': 'm.room.create', 'sender': self.rooms[room]['creator'], 'content': self.rooms[room]['mark']},
+                     {'type': 'm.room.name', 'content': {'name': self.rooms[room]['name']}},
+                     {'type': 'm.room.encryption', 'content': {}},
+                     {'type': 'm.room.power_levels', 'content': {'users': self.rooms[room]['admins']}}]
+            state += [{'type': 'm.room.member', 'state_key': user, 'sender': ME, 'content': {'membership': how}}
+                      for user, how in members.items()]
+            return 200, {'state': state}
+        if what == 'make_room_admin':
+            members[ME] = 'invite'
+        elif what == 'join' and members.get(ME) == 'invite':
+            members[ME] = 'join'
+        elif what == 'leave' and members.get(ME) in ('join', 'invite'):
+            members[ME] = 'leave'
+        elif what == 'admin_join' and inside:
+            members[body['user_id']] = 'join'
+        elif what == 'kick' and inside:
+            members[body['user_id']] = 'leave'
+        else:
+            return 403, {'errcode': 'M_FORBIDDEN'}
+        return 200, {}
 
     def api(self, method, path, body, token):
         if path == '/_matrix/client/versions':
@@ -86,6 +153,18 @@ class Stub:
         if token != TOKEN:
             return 401, {'errcode': 'M_UNKNOWN_TOKEN'}
         if path == '/_matrix/client/v3/account/whoami':
+            return 200, {}
+        if path.endswith('/override_ratelimit'):
+            return 200, {}
+        if path.endswith(('/memberships', '/createRoom')) or '/rooms' in path or '/join' in path:
+            return self.room_api(method, path, body)
+        if path.endswith('/devices'):
+            name = path.split('/')[-2][1:].split(':')[0]
+            return 200, {'devices': list(self.devices.get(name, {}).values())}
+        if path.endswith('/delete_devices'):
+            name = path.split('/')[-2][1:].split(':')[0]
+            for device in body['devices']:
+                del self.devices[name][device]
             return 200, {}
         if path == '/_synapse/admin/v2/users':
             return 200, {'users': [dict(user, name='@%s:example.test' % name) for name, user in self.users.items()]}
@@ -308,6 +387,160 @@ class Accounts(Base):
         self.assertNotIn('register-admin', self.stub.ran)
         self.stub.facts['enabled'], self.stub.down = 'no', True
         self.assertEqual(self.run_tool('status')['enabled'], False)
+
+
+class Devices(Base):
+    def test_listed_without_addresses_and_signed_out(self):
+        self.run_tool('account-add', 'bob')
+        self.stub.devices['bob'] = {
+            key: {'device_id': key, 'display_name': 'Phone\x1b', 'last_seen_ts': 5000, 'last_seen_ip': '192.0.2.7'}
+            for key in ('AAA', 'BBB', 'CCC')}
+        rows = self.run_tool('account-devices', 'bob')['devices']
+        self.assertEqual(rows[0], {'device': 'AAA', 'name': 'Phone', 'last_seen': 5})
+        self.assertNotIn('192.0.2.7', self.printed[-1])
+        self.assertEqual(self.error('device-remove', 'bob', 'ZZZ'), 'unknown_device')
+        for argv in (('bob',), ('bob', 'AAA', '--all')):
+            self.assertEqual(self.error('device-remove', *argv), 'usage')
+        self.assertEqual(self.run_tool('device-remove', 'bob', 'AAA')['removed'], 1)
+        self.assertEqual(sorted(self.stub.devices['bob']), ['BBB', 'CCC'])
+        self.assertEqual(self.run_tool('device-remove', 'bob', '--all')['removed'], 2)
+
+    def test_persona_and_service_accounts_are_refused(self):
+        self.set_up()
+        self.profiles({'helper': {'persona': 'research', 'profile': 'default'}})
+        for name, code in (('helper', 'persona_account'), ('haven-admin', 'service_account')):
+            self.assertEqual(self.error('account-devices', name), code)
+            self.assertEqual(self.error('device-remove', name, '--all'), code)
+
+    set_up = Credential.set_up
+
+
+class Groups(Base):
+    def setUp(self):
+        super().setUp()
+        for name in ('alice', 'bob', 'carol'):
+            self.run_tool('account-add', name)
+
+    def make(self):
+        return self.run_tool('group-create', 'Family', '--admin', 'alice', '--member', 'bob')['group']
+
+    def present(self):
+        return [r for r, room in self.stub.rooms.items() if room['members'].get(ME) in ('join', 'invite')]
+
+    def test_created_private_encrypted_and_left(self):
+        room = self.make()
+        made = self.stub.rooms[room]
+        self.assertEqual(made['members'], {ALICE: 'join', BOB: 'join', ME: 'leave'})
+        request = made['request']
+        self.assertEqual((request['room_version'], request['preset']), ('11', 'private_chat'))
+        self.assertEqual([e['type'] for e in request['initial_state']], ['m.room.encryption', 'm.room.history_visibility'])
+        self.assertEqual(request['initial_state'][1]['content'], {'history_visibility': 'joined'})
+        self.assertEqual(request['power_level_content_override'], {'users': {ME: 100, ALICE: 100}})
+        row = self.run_tool('groups')['groups'][0]
+        self.assertEqual((row['kind'], row['member_count'], row['service_present'], row['deleting']),
+                         ('haven', 2, False, False))
+
+    def test_members(self):
+        room = self.make()
+        carol = '@carol:example.test'
+        self.assertTrue(self.run_tool('group-add', room, 'carol')['changed'])
+        self.assertFalse(self.run_tool('group-add', room, 'carol')['changed'])
+        self.assertTrue(self.run_tool('group-remove', room, 'carol')['changed'])
+        self.assertFalse(self.run_tool('group-remove', room, 'carol')['changed'])
+        self.assertEqual(self.stub.rooms[room]['members'][carol], 'leave')
+        self.assertEqual(self.error('group-remove', room, 'alice'), 'group_admin')
+        self.stub.users['bob']['deactivated'] = True
+        self.assertEqual(self.error('group-add', room, 'bob'), 'removed_account')
+        self.assertTrue(self.run_tool('group-remove', room, 'bob')['changed'])
+        self.stub.rooms[room]['members'][ALICE] = 'leave'
+        self.assertEqual(self.error('group-add', room, 'carol'), 'group_has_no_admin')
+        self.assertEqual(self.present(), [])
+        self.assertEqual(self.run_tool('group-delete', room, '--confirm', 'Family')['state'], 'deleted')
+
+    def test_refusals(self):
+        room = self.make()
+        self.stub.rooms['!app:example.test'] = {'name': 'Family', 'creator': ALICE, 'mark': {},
+                                                'members': {ALICE: 'join'}, 'admins': {ALICE: 100}}
+        self.stub.rooms['!fake:example.test'] = {'name': '', 'creator': ALICE, 'mark': {'dev.haven.group': True},
+                                                 'members': {ALICE: 'join'}, 'admins': {ALICE: 100}}
+        for other in ('!app:example.test', '!fake:example.test'):
+            self.assertEqual(self.error('group-add', other, 'carol'), 'not_haven_group')
+        self.assertEqual(self.error('group-add', 'Family', 'carol'), 'bad_group')
+        self.assertEqual(self.error('group-create', ' ', '--admin', 'alice'), 'bad_group_name')
+        self.assertEqual(self.error('group-create', 'x', '--admin', 'haven-admin'), 'service_account')
+        self.assertEqual(self.error('group-create', 'x', '--admin', 'nobody'), 'unknown_account')
+        many = [part for number in range(20) for part in ('--member', 'm%d' % number)]
+        self.assertEqual(self.error('group-create', 'x', '--admin', 'alice', *many), 'too_many_members')
+        self.profiles({'helper': {'persona': 'research', 'profile': 'default', 'room': '!app:example.test'},
+                       'carol': {'persona': 'research', 'profile': 'other'}})
+        self.stub.rooms[room]['members']['@carol:example.test'] = 'join'
+        for target in ('!app:example.test', room):       # by its recorded ID, and by a persona account inside it
+            for argv in (('group-add', target, 'bob'), ('group-remove', target, 'bob'),
+                         ('group-delete', target, '--confirm', 'Family')):
+                self.assertEqual(self.error(*argv), 'persona_room', argv)
+        self.assertEqual(self.error('group-create', 'x', '--admin', 'carol'), 'persona_account')
+        self.assertEqual((self.stub.tasks, len(self.stub.rooms)), ({}, 3))
+        kinds = {row['group']: row['kind'] for row in self.run_tool('groups')['groups']}
+        self.assertEqual(kinds, {room: 'persona', '!app:example.test': 'persona', '!fake:example.test': 'app'})
+
+    def test_odd_rooms_from_an_app(self):
+        self.assertEqual(ma.segment('!a/../b?c'), '%21a%2F..%2Fb%3Fc')
+        self.stub.rooms['!odd:example.test'] = {'name': 'a\x1bb' * 90, 'creator': ALICE, 'mark': {},
+                                                     'members': {ALICE: 'join'}, 'admins': {ALICE: '100'}}
+        result = self.run_tool('groups')
+        self.assertTrue(result['ok'], result)
+        row = result['groups'][0]
+        self.assertEqual((len(row['name']), row['members'][0]['admin'], row['members'][0]['name']), (100, False, 'alice'))
+
+    def test_deletion_is_done_only_when_the_server_says_so(self):
+        room = self.make()
+        self.assertEqual(self.error('group-delete', room, '--confirm', 'family'), 'not_confirmed')
+        self.stub.purge = 'active'
+        self.assertEqual(self.error('group-delete', room, '--confirm', 'Family'), 'delete_unfinished')
+        self.assertTrue(self.run_tool('groups')['groups'][0]['deleting'])
+        self.stub.tasks[room] = 'complete'      # the server finished on its own
+        del self.stub.rooms[room]
+        self.assertEqual(self.run_tool('group-delete', room, '--confirm', 'Family')['state'], 'deleted')
+        self.assertEqual(self.stub.rooms, {})
+        self.assertEqual(self.error('group-delete', '!gone:example.test', '--confirm', 'x'), 'unknown_group')
+        room = self.make()
+        self.stub.purge = 'failed'
+        self.assertEqual(self.error('group-delete', room, '--confirm', 'Family'), 'delete_failed')
+        self.assertTrue(self.run_tool('groups')['groups'][0]['delete_failed'])
+        self.stub.purge = ['failed', 'complete']      # the server's purge fails once
+        self.assertEqual(self.run_tool('group-delete', room, '--confirm', 'Family')['state'], 'deleted')
+        self.assertEqual(self.stub.purge, [])
+
+    def test_killed_after_every_request(self):
+        """Whatever a kill interrupts, the next change leaves @haven-admin in no group."""
+        def prepare(command):
+            self.setUp()
+            if command == 'group-create':
+                return [command, 'Family', '--admin', 'alice', '--member', 'bob']
+            room = self.make()
+            if command == 'group-delete':
+                return [command, room, '--confirm', 'Family']
+            return [command, room, 'carol' if command == 'group-add' else 'bob']
+
+        for command in ('group-create', 'group-add', 'group-remove', 'group-delete'):
+            argv = prepare(command)
+            start = self.stub.requests
+            self.assertTrue(self.run_tool(*argv)['ok'])
+            total, stranded = self.stub.requests - start, 0
+            for step in range(1, total + 1):
+                argv = prepare(command)
+                self.stub.die_after = self.stub.requests + step
+                with self.assertRaises(Killed):
+                    self.run_tool(*argv)
+                stranded += bool(self.present())
+                self.stub.die_after = None
+                self.assertTrue(self.run_tool('account-rename', 'carol', 'C')['ok'])
+                self.assertEqual(self.present(), [], (command, step))
+                if command == 'group-create':
+                    for room in self.stub.rooms.values():      # made whole or not at all
+                        self.assertEqual((room['members'][ALICE], room['members'][BOB]), ('join', 'join'), step)
+            if command != 'group-delete':
+                self.assertTrue(stranded, command)      # the kills did land while it was inside
 
 
 if __name__ == '__main__':

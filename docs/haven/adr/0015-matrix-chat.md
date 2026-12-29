@@ -143,6 +143,7 @@ The console gets a **Matrix** section with four parts. The operations are in
 - **Persona accounts and rooms are read-only here.** Only the Personas part and deleting or archiving the persona change them.
 - **Groups made here** are encrypted and private. New members see no earlier messages. The service account creates the group, gives
   one chosen person control, and leaves. To change members it rejoins for a moment, which everyone in the group can see.
+  The server's rate limits are lifted for this one account, so a change to a large group cannot stop half way.
   They use room version 11: in version 12 the creator keeps permanent control and could not come back after leaving.
 - **Groups made in an app** are listed and can be deleted. Their members are managed in the app.
 - **People search stays off**, so accounts do not appear in each other's search. Someone who knows a full name can still

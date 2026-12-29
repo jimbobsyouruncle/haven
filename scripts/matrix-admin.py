@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manage the private Matrix server's accounts, as root on the host (ADR-0015, #645).
+"""Manage the private Matrix server's accounts, devices and groups, as root on the host (ADR-0015, #645).
 
   status                                   needs no admin token
   accounts
@@ -9,6 +9,17 @@
   account-disable NAME | account-enable NAME
   account-remove NAME --confirm NAME       permanent: the name is never free again
   owner NAME                               mark the owner's account
+  account-devices NAME
+  device-remove NAME DEVICE | --all        signs that device, or every device, out
+  groups
+  group-create TITLE --admin NAME [--member NAME ...]     at most 20 members
+  group-add ROOM NAME | group-remove ROOM NAME            groups made here only
+  group-delete ROOM --confirm TITLE        purges it; the ID where it has no name
+
+A group is known by its room ID, never its title. @haven-admin is in no group between
+commands: every change first finishes or undoes what an interrupted one left, and
+leaves. It returns to a group only while a member there is an admin, so once every
+admin has left or been removed, only group-delete still works.
 
 Every command prints one JSON line: {"ok": true, ...} or {"ok": false, "error": CODE}.
 A generated password is in that line once. --password-stdin reads one line (or asks
@@ -66,6 +77,9 @@ ADMIN = 'haven-admin'
 RECORD = ('service', 'matrix-admin')
 NAME = re.compile(r'[a-z][a-z0-9._-]{0,31}')       # what this tool makes and changes
 ROOM = re.compile(r'![!-~]{1,254}')
+MADE_HERE = 'dev.haven.group'       # in the creation event, which nobody can change later
+MAX_MEMBERS, MAX_ROWS = 20, 200
+PURGE_TRIES = 3
 MAX_TEXT = 100
 
 # Runs inside the container. The request, token included, arrives on stdin.
@@ -93,11 +107,11 @@ class Refused(Exception):
     """Carries one of the fixed error codes, never server text or a value."""
 
 
-def clean(text):
+def clean(text, limit=MAX_TEXT):
     """A name someone chose: bounded, without control or direction characters."""
     if not isinstance(text, str):
         return ''
-    return ''.join(c for c in text if not unicodedata.category(c).startswith('C'))[:MAX_TEXT]
+    return ''.join(c for c in text if not unicodedata.category(c).startswith('C'))[:limit]
 
 
 def root_file(path, limit=64 * 1024):
@@ -286,9 +300,11 @@ class Accounts:
     def path(self, prefix, name):
         return prefix + quote(self.server.user_id(name))
 
-    def find(self, name):
-        """One account, as the first step of a change: names already refused restart nothing."""
+    def prepare(self):
+        """Before a change, after the checks that need no server: names already refused restart nothing."""
         self.server.setup()
+
+    def find(self, name):
         status, body = self.server.call('GET', self.path('/_synapse/admin/v2/users/', name))
         if status == 404 and body.get('errcode') == 'M_NOT_FOUND':
             return None
@@ -317,14 +333,16 @@ class Accounts:
         except (OSError, ValueError, KeyError, HS.Refusal):
             raise Refused('record_unreadable') from None
 
-    def target(self, name):
-        """An account a write may change."""
+    def target(self, name, change=True):
+        """An account that may be changed, or (change=False) only looked into."""
         if not NAME.fullmatch(name):
             raise Refused('bad_name')
         if name == ADMIN:
             raise Refused('service_account')
         if name in self.profiles:
             raise Refused('persona_account')
+        if change:
+            self.prepare()
         found = self.find(name)
         if found is None:
             raise Refused('unknown_account')
@@ -364,6 +382,7 @@ class Accounts:
         if name == ADMIN or name in self.profiles or name in self.persona_names():
             raise Refused('reserved_name')
         display = check_text(name if display is None else display)
+        self.prepare()
         # The server's PUT would silently replace an existing account's password.
         found = self.find(name)
         if found is not None:
@@ -413,6 +432,254 @@ class Accounts:
             os.fsync(handle.fileno())
         os.replace(new, os.path.join(STATE, 'owner'))
         return {'name': name}
+
+
+    def device_rows(self, name):
+        rows = self.ask('GET', self.path('/_synapse/admin/v2/users/', name) + '/devices').get('devices', [])
+        return {row['device_id']: row for row in rows}
+
+    def devices(self, name):
+        self.target(name, change=False)
+        rows = []
+        for device, row in self.device_rows(name).items():
+            seen = row.get('last_seen_ts')
+            rows.append({'device': clean(device, 512), 'name': clean(row.get('display_name')),      # no address
+                         'last_seen': seen // 1000 if isinstance(seen, int) else None})
+        return {'name': name, 'devices': rows}
+
+    def device_remove(self, name, device, every):
+        if (device is None) != every:
+            raise Refused('usage')
+        self.target(name)
+        found = self.device_rows(name)
+        if device is not None and device not in found:
+            raise Refused('unknown_device')
+        chosen = list(found) if every else [device]
+        self.ask('POST', self.path('/_synapse/admin/v2/users/', name) + '/delete_devices', {'devices': chosen})
+        if set(chosen) & set(self.device_rows(name)):
+            raise Refused('not_confirmed_by_server')
+        return {'name': name, 'removed': len(chosen)}
+
+
+class Groups(Accounts):
+    """Rooms. The service account joins one only to change it, and leaves again."""
+
+    prepared = False
+
+    def prepare(self):
+        if self.prepared:
+            return
+        self.server.setup()
+        # Without this the server's rate limits stop a group of 20 half way.
+        self.ask('POST', self.path('/_synapse/admin/v1/users/', ADMIN) + '/override_ratelimit',
+                 {'messages_per_second': 0, 'burst_count': 0})
+        self.tidy()
+        self.prepared = True
+
+    def room(self, room):
+        """What the server holds about a room, or None."""
+        status, body = self.server.call('GET', '/_synapse/admin/v1/rooms/%s/state' % segment(room))
+        if status == 404:
+            return None
+        if status != 200:
+            raise Refused('server_error')
+        me = self.server.user_id(ADMIN)
+        info = {'name': '', 'made': False, 'encrypted': False, 'members': {}, 'invited_by_us': [], 'admins': set()}
+        for event in body.get('state', []):
+            kind, content, key = event.get('type'), event.get('content', {}), event.get('state_key')
+            if kind == 'm.room.create':
+                info['made'] = event.get('sender') == me and content.get(MADE_HERE) is True
+            elif kind == 'm.room.name':
+                info['name'] = clean(content.get('name'))
+            elif kind == 'm.room.encryption':
+                info['encrypted'] = True
+            elif kind == 'm.room.power_levels':
+                users = content.get('users')      # rooms from an app may hold anything here
+                info['admins'] = {user for user, level in users.items()
+                                  if isinstance(level, int) and level >= 100} if isinstance(users, dict) else set()
+            elif kind == 'm.room.member':
+                info['members'][key] = content.get('membership')
+                if content.get('membership') == 'invite' and event.get('sender') == me:
+                    info['invited_by_us'].append(key)
+        people = [user for user, how in info['members'].items() if how in ('join', 'invite')]
+        recorded = {row.get('room') for row in self.profiles.values()}
+        accounts = {self.server.user_id(name) for name in self.profiles}
+        info['persona'] = room in recorded or not accounts.isdisjoint(people)
+        return info
+
+    def join(self, room, user):
+        self.ask('POST', '/_synapse/admin/v1/join/' + segment(room), {'user_id': user})
+
+    def leave(self, room):
+        self.server.call('POST', '/_matrix/client/v3/rooms/%s/leave' % segment(room), {})
+
+    def tidy(self):
+        """Take the service account out of every group. Finish joining the people it had invited."""
+        rooms = self.ask('GET', self.path('/_synapse/admin/v1/users/', ADMIN) + '/memberships').get('memberships', {})
+        for room, how in rooms.items():
+            if how not in ('join', 'invite'):
+                continue
+            info = self.room(room)
+            if info and info['persona']:
+                continue
+            if info and info['made'] and how == 'join':
+                for user in info['invited_by_us']:
+                    with contextlib.suppress(Refused):      # a removed account: leave all the same
+                        self.join(room, user)
+            self.leave(room)
+
+    @contextlib.contextmanager
+    def inside(self, room, info):
+        """The service account in one group, on the authority of an admin still in it."""
+        me = self.server.user_id(ADMIN)
+        if not any(user != me and info['members'].get(user) == 'join' for user in info['admins']):
+            raise Refused('group_has_no_admin')
+        try:
+            self.ask('POST', '/_synapse/admin/v1/rooms/%s/make_room_admin' % segment(room), {'user_id': me})
+            self.ask('POST', '/_matrix/client/v3/rooms/%s/join' % segment(room), {})
+            yield
+        finally:
+            self.leave(room)
+
+    def usable(self, name):
+        if self.target(name).get('locked'):
+            raise Refused('disabled_account')
+        return self.server.user_id(name)
+
+    def groups(self):
+        rows, start = [], 0
+        while start is not None and len(rows) < MAX_ROWS:
+            page = self.ask('GET', '/_synapse/admin/v1/rooms?' + urlencode({'from': start, 'limit': 100}))
+            for entry in page.get('rooms', []):
+                room = entry.get('room_id', '')
+                info = self.room(room)
+                if info is None:
+                    continue
+                tasks = {task['status'] for task in self.deletions(room)}
+                me = self.server.user_id(ADMIN)
+                people = [{'name': clean(user.partition(':')[0].lstrip('@'), 255), 'user_id': clean(user, 255),
+                           'admin': user in info['admins'], 'invited': how == 'invite'}
+                          for user, how in info['members'].items() if how in ('join', 'invite') and user != me]
+                rows.append({'group': clean(room, 255), 'name': info['name'], 'encrypted': info['encrypted'],
+                             'kind': 'persona' if info['persona'] else 'haven' if info['made'] else 'app',
+                             'members': people[:100], 'member_count': len(people),
+                             'service_present': info['members'].get(me) in ('join', 'invite'),
+                             'deleting': bool(tasks & {'scheduled', 'active'}),
+                             # A purge that failed leaves a room without a name: delete it again, by its ID.
+                             'delete_failed': 'failed' in tasks and not tasks & {'scheduled', 'active'}})
+            start = page.get('next_batch')
+        return {'groups': rows, 'truncated': start is not None}
+
+    def create(self, title, admin, members):
+        everyone = list(dict.fromkeys([admin, *members]))
+        if not title.strip() or clean(title) != title:
+            raise Refused('bad_group_name')
+        if len(everyone) > MAX_MEMBERS:
+            raise Refused('too_many_members')
+        if any(name in self.profiles for name in everyone):
+            raise Refused('persona_account')
+        users = [self.usable(name) for name in everyone]      # all checked before anything exists
+        me = self.server.user_id(ADMIN)
+        # One request, so the group, its mark, its encryption and who belongs in it appear together.
+        room = self.ask('POST', '/_matrix/client/v3/createRoom', {
+            'room_version': '11', 'preset': 'private_chat', 'visibility': 'private', 'name': title, 'invite': users,
+            'creation_content': {MADE_HERE: True},
+            'power_level_content_override': {'users': {me: 100, users[0]: 100}},
+            'initial_state': [
+                {'type': 'm.room.encryption', 'state_key': '', 'content': {'algorithm': 'm.megolm.v1.aes-sha2'}},
+                {'type': 'm.room.history_visibility', 'state_key': '', 'content': {'history_visibility': 'joined'}}],
+        })['room_id']
+        try:
+            for user in users:
+                self.join(room, user)
+        finally:
+            self.leave(room)
+        return {'group': room}
+
+    def member(self, room, name, add):
+        if not ROOM.fullmatch(room):
+            raise Refused('bad_group')
+        if not NAME.fullmatch(name):
+            raise Refused('bad_name')
+        if name == ADMIN:
+            raise Refused('service_account')
+        if name in self.profiles:
+            raise Refused('persona_account')
+        if add:
+            user = self.usable(name)
+        else:
+            self.prepare()
+            if self.find(name) is None:      # a disabled or removed account can still be taken out
+                raise Refused('unknown_account')
+            user = self.server.user_id(name)
+        info = self.room(room)
+        if info is None:
+            raise Refused('unknown_group')
+        if info['persona']:
+            raise Refused('persona_room')
+        if not info['made']:
+            raise Refused('not_haven_group')
+        how = info['members'].get(user)
+        result = {'group': room, 'name': name, 'changed': (how != 'join') if add else (how in ('join', 'invite'))}
+        if not result['changed']:
+            return result
+        if how == 'ban':
+            raise Refused('banned_from_group')
+        if not add and user in info['admins']:
+            raise Refused('group_admin')      # equal power: the server would refuse, and nobody could follow
+        with self.inside(room, info):
+            if add:
+                self.join(room, user)
+            else:
+                self.ask('POST', '/_matrix/client/v3/rooms/%s/kick' % segment(room), {'user_id': user})
+        return result
+
+    def deletions(self, room):
+        status, body = self.server.call('GET', '/_synapse/admin/v2/rooms/%s/delete_status' % segment(room))
+        if status == 404:
+            return []
+        if status != 200:
+            raise Refused('server_error')
+        return body.get('results', [])
+
+    def delete(self, room, confirm):
+        if not ROOM.fullmatch(room):
+            raise Refused('bad_group')
+        self.prepare()
+        info = self.room(room)
+        if info and info['persona']:
+            raise Refused('persona_room')
+        tasks = self.deletions(room)
+        running = [task for task in tasks if task['status'] in ('scheduled', 'active')]
+        delete_id = running[0]['delete_id'] if running else None      # confirmed when it was started
+        if delete_id is None:
+            if info is None:
+                if any(task['status'] == 'complete' for task in tasks):
+                    return {'group': room, 'state': 'deleted'}
+                raise Refused('unknown_group')
+            if confirm != (info['name'] or room):
+                raise Refused('not_confirmed')
+        # Synapse's purge sometimes fails on its own database (seen with SQLite). A new one then works.
+        for _ in range(PURGE_TRIES):
+            if delete_id is None:
+                delete_id = self.ask('DELETE', '/_synapse/admin/v2/rooms/' + segment(room),
+                                     {'purge': True, 'block': False})['delete_id']
+            for _ in range(60):
+                state = self.ask('GET', '/_synapse/admin/v2/rooms/delete_status/' + segment(delete_id)).get('status')
+                if state in ('complete', 'failed'):
+                    break
+                self.server.sleep(2)
+            else:
+                raise Refused('delete_unfinished')      # the server goes on; the same command picks it up
+            if state == 'complete' and self.room(room) is None:
+                return {'group': room, 'state': 'deleted'}
+            delete_id = None
+        raise Refused('delete_failed')
+
+
+def segment(text):
+    """An ID from a caller or the server, as one path segment."""
+    return quote(text, safe='')
 
 
 def shown(result, generated):
@@ -482,19 +749,26 @@ def parse(argv):
 
     parser = Parser(prog='matrix-admin.py', add_help=False, allow_abbrev=False)
     commands = parser.add_subparsers(dest='command', required=True, parser_class=Parser)
-    for command in ('status', 'accounts', 'account-add', 'account-rename', 'password-reset', 'account-disable',
-                    'account-enable', 'account-remove', 'owner'):
+    # command: its arguments
+    for command, wanted in (
+            ('status', ''), ('accounts', ''), ('groups', ''), ('account-add', 'name --display-name --password-stdin'),
+            ('account-rename', 'name display_name'), ('password-reset', 'name --password-stdin'),
+            ('account-disable', 'name'), ('account-enable', 'name'), ('account-remove', 'name --confirm'),
+            ('owner', 'name'), ('account-devices', 'name'), ('device-remove', 'name ?device --all'),
+            ('group-create', 'title --admin --member'), ('group-add', 'group name'), ('group-remove', 'group name'),
+            ('group-delete', 'group --confirm')):
         sub = commands.add_parser(command, add_help=False, allow_abbrev=False)
-        if command not in ('status', 'accounts'):
-            sub.add_argument('name')
-        if command == 'account-add':
-            sub.add_argument('--display-name')
-        if command == 'account-rename':
-            sub.add_argument('display_name')
-        if command in ('account-add', 'password-reset'):
-            sub.add_argument('--password-stdin', action='store_true')
-        if command == 'account-remove':
-            sub.add_argument('--confirm', required=True)
+        for argument in wanted.split():
+            options = {}
+            if argument in ('--password-stdin', '--all'):
+                options = {'action': 'store_true'}
+            elif argument in ('--confirm', '--admin'):
+                options = {'required': True}
+            elif argument == '--member':
+                options = {'action': 'append', 'default': []}
+            elif argument.startswith('?'):
+                argument, options = argument[1:], {'nargs': '?'}
+            sub.add_argument(argument, **options)
     return parser.parse_args(argv)
 
 
@@ -504,20 +778,32 @@ def run(args, server, stdin):
     password = read_password(stdin) if getattr(args, 'password_stdin', False) else None
     server.ready()
     with server.lock():
-        accounts = Accounts(server)      # a damaged record refuses before anything changes
-        if args.command == 'accounts':
-            return accounts.listing()
-        if args.command == 'account-add':
-            return accounts.add(args.name, args.display_name, password)
-        if args.command == 'account-rename':
-            return accounts.rename(args.name, args.display_name)
-        if args.command == 'password-reset':
-            return accounts.reset(args.name, password)
-        if args.command == 'account-remove':
-            return accounts.remove(args.name, args.confirm)
-        if args.command == 'owner':
-            return accounts.mark_owner(args.name)
-        return accounts.enable(args.name, args.command == 'account-enable')
+        admin = Groups(server)      # a damaged record refuses before anything changes
+        command = args.command
+        if command in ('accounts', 'groups'):      # these and account-devices only read
+            server.token()
+            return admin.listing() if command == 'accounts' else admin.groups()
+        if command == 'account-devices':
+            return admin.devices(args.name)
+        if command == 'account-add':
+            return admin.add(args.name, args.display_name, password)
+        if command == 'account-rename':
+            return admin.rename(args.name, args.display_name)
+        if command == 'password-reset':
+            return admin.reset(args.name, password)
+        if command == 'account-remove':
+            return admin.remove(args.name, args.confirm)
+        if command == 'owner':
+            return admin.mark_owner(args.name)
+        if command == 'device-remove':
+            return admin.device_remove(args.name, args.device, args.all)
+        if command == 'group-create':
+            return admin.create(args.title, args.admin, args.member)
+        if command in ('group-add', 'group-remove'):
+            return admin.member(args.group, args.name, command == 'group-add')
+        if command == 'group-delete':
+            return admin.delete(args.group, args.confirm)
+        return admin.enable(args.name, command == 'account-enable')
 
 
 def main(argv=None, server=None, stdin=None):
