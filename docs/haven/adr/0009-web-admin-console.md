@@ -37,9 +37,8 @@ approved by the owner the same day); see
 section and five operations (seven since #622, nine since #625, ten since #651) are approved in [ADR-0014](0014-secret-manager.md) and are source in
 [#571](https://github.com/jimbobsyouruncle/haven/issues/571); see [Secret manager operations](#secret-manager-operations).
 They are not deployed or verified until the owner check on Jarvis. Amended on 2026-12-28 and 2026-12-29 to add the Matrix operations
-(owner requests; in effect with the owner's merge; only the `matrix_profile*` and
-`matrix_phone` and `matrix_cleanups`
-operations are built, #632); see [Matrix server operations](#matrix-server-operations).
+(owner requests; in effect with the owner's merge; built in
+#632 and #646); see [Matrix server operations](#matrix-server-operations).
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0006](0006-installation-root.md),
 [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294) and the
@@ -901,9 +900,10 @@ that fails is shown on the job and never fails the persona operation.
 
 ### Matrix server operations
 
-*Amendment of 2026-12-28, with the `matrix_profile` operations added on 2026-12-29; each in effect with the owner's merge. The `matrix_profile*`, `matrix_phone` and `matrix_cleanups` operations are built
-([#632](https://github.com/jimbobsyouruncle/haven/issues/632): the profile ones are merged and deployed). The server, account and device
-operations and `matrix_restart` are built ([#646](https://github.com/jimbobsyouruncle/haven/issues/646), part 1); the group operations are not.* [ADR-0015](0015-matrix-chat.md#managing-the-server-from-the-console)
+*Amendment of 2026-12-28, with the `matrix_profile` operations added on 2026-12-29; each in effect with the owner's merge. The `matrix_profile*` and `matrix_cleanups` operations are built
+([#632](https://github.com/jimbobsyouruncle/haven/issues/632): the profile ones are merged and deployed). The server, account, device
+and group operations and `matrix_restart` are built ([#646](https://github.com/jimbobsyouruncle/haven/issues/646)). `matrix_phone` was removed with
+them: the page takes the same from `matrix_accounts`. On 2026-12-29 the owner approved restarting a server that does not answer.* [ADR-0015](0015-matrix-chat.md#managing-the-server-from-the-console)
 says what the Matrix section offers, what it leaves out, and the risk the owner accepts.
 
 Every operation runs one root tool with a fixed argument vector. That tool alone holds the Matrix admin token and
@@ -923,17 +923,16 @@ calls the server. Account names are checked by the console, the agent and the to
 | `matrix_group_delete` | write | `group`, `confirm` | Typed name. Permanent. Shown as done only when the server confirms it |
 | `matrix_profiles` | read | optional `persona` | Each persona's Hermes profiles with their account and state. Profile names are checked and bounded. A persona that cannot be read gets a fixed state word and hides no other |
 | `matrix_cleanups` | read | none | Unfinished cleanups, locks and unlocks from `matrix-cleanup.py list`: account name, what is open and a fixed reason word |
-| `matrix_phone` | read | none | For **Add a phone**: the server name and the owner's user ID from `matrix-admin.py accounts`, or why there is none (off, locked, not answering, not set up, no owner). Since #646 the page takes this from `matrix_accounts`, which it reads anyway |
 | `matrix_profile_connect` | write | `persona`, `profile`, `account`, `restart` | Encrypted personas with Hermes only. Adds the account, or connects it again. `restart` accepts that Hermes restarts |
 | `matrix_profile_code` | secret | `persona`, `profile`, optional `pair_again` | Makes a new one-time code and returns it once. Any earlier pin stops working, so a profile that reports itself paired is refused without `pair_again` (a safeguard against a mistaken press, not a security control) |
 | `matrix_profile_disconnect` | write | `persona`, `profile`, `restart` | Signs out and locks the account. Keeps the chat |
 | `matrix_profile_remove` | write | `persona`, `profile`, `confirm_account`, `restart` | Typed account name. Purges the account's room, files and keys. Shown as unfinished until the server confirms it |
-| `matrix_restart` | write | none | Runs `matrix-server.sh start`. The agent first refuses unless Matrix is on, its directory unlocked, the server healthy and its accounts readable (the script itself would unlock) |
+| `matrix_restart` | write | none | Runs `matrix-server.sh start`. Allowed for a server that is unhealthy, stopped or not answering (owner decision of 2026-12-29). The agent first refuses unless Matrix is on and `status` shows its directory `encrypted`: the script itself would unlock a locked one |
 
 - Only the `matrix_profile_*` operations change a persona's account or room, and nothing here changes the service account.
 - A password or one-time code is returned only in the response to the request that set it, as for [App credentials](#app-credentials-reveal-and-reset).
   It is never in an argument, the environment, a job, a log or an audit line. Audit lines hold account names and room IDs, not display or group names.
-- If Matrix is off, locked or not answering, the page says which, and every change is refused.
+- If Matrix is off, locked or not answering, the page says which, and every change is refused, except a restart of a server that does not answer.
 - One Matrix change runs at a time. An interrupted group change is finished or undone by the next run, so the service
   account never stays in a group.
 

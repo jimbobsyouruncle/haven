@@ -3519,7 +3519,7 @@ class AgentTests(unittest.TestCase):
                     self.assertEqual(self.call(**dict(good, restart=value))["error"], "invalid_field")
             else:
                 self.assertEqual(self.call(**dict(good, restart=True))["error"], "bad_request")
-        for request in ({"op": "matrix_phone", "persona": "alpha"}, {"op": "matrix_profiles", "profile": "x"}):
+        for request in ({"op": "matrix_cleanups", "persona": "alpha"}, {"op": "matrix_profiles", "profile": "x"}):
             self.assertEqual(self.call(**request)["error"], "bad_request")
         self.assertEqual(self.call(op="matrix_profiles", persona="../x")["error"], "invalid_field")
         self.assertEqual(self.call(op="matrix_profiles", persona="gone")["error"], "not_found")
@@ -3714,22 +3714,6 @@ class AgentTests(unittest.TestCase):
         (self.scripts / "matrix-slow").write_text("")
         with mock.patch.object(agent, "MATRIX_CLEANUP_TIMEOUT", 1):
             self.assertEqual(read()["state"], "timeout")
-
-    def test_matrix_phone_gives_only_the_server_and_the_owner(self):
-        self.matrix_setup()
-        owner = {"name": "sam", "user_id": "@sam:x.test", "kind": "owner", "state": "active", "display_name": "canary"}
-        self.matrix_answer("matrix-admin-accounts", accounts=[dict(owner, kind="person", name="other"), owner],
-                           truncated=False)
-        response = self.call(op="matrix_phone")
-        self.assertEqual(response["result"], {"state": "ok", "server": "x.test", "user_id": "@sam:x.test"})
-        self.assertEqual(self.matrix_calls()[-1]["argv"], ["accounts"])
-        for user_id in ("@sam:x.test/?a=1", "@s m:x.test", "sam:x.test", "@sam:x", None):
-            self.matrix_answer("matrix-admin-accounts", accounts=[dict(owner, user_id=user_id)])
-            self.assertEqual(self.call(op="matrix_phone")["result"], {"state": "owner_not_set"}, user_id)
-        for code, state in (("matrix_off", "matrix_off"), ("directory_locked", "directory_locked"),
-                            ("not_answering", "not_answering"), ("busy", "busy"), ("canary", "unavailable")):
-            self.matrix_answer("matrix-admin-accounts", ok=False, error=code)
-            self.assertEqual(self.call(op="matrix_phone")["result"], {"state": state})
 
     def test_matrix_code_for_a_paired_profile_needs_pair_again(self):
         self.matrix_setup()
@@ -3940,24 +3924,150 @@ class AgentTests(unittest.TestCase):
         self.matrix_accounts_setup()
         job = self.matrix_job(op="matrix_restart")
         self.assertEqual((job["state"], self.calls()), ("succeeded", ["server start"]), job)
-        self.matrix_answer("matrix-admin-status", enabled=True, directory="encrypted", container="starting")
-        with mock.patch.object(agent, "MATRIX_HEALTH_WAIT", 0):
-            self.assertEqual(self.call(op="matrix_restart")["error"], "conflict")
-        for found in ({"enabled": False}, {"directory": "locked"}, {"container": "none"}, {"ok": False, "error": "failed"}):
+        # Owner decision of 2026-12-29: unhealthy, stopped and silent servers are restarted.
+        healthy = {"state": "ok", "enabled": True, "directory": "encrypted", "container": "healthy"}
+        for container in ("unhealthy", "starting", "none", "weird"):
+            with mock.patch.object(agent, "matrix_server_read",
+                                   side_effect=[dict(healthy, container=container), healthy]):
+                self.assertEqual(self.matrix_job(op="matrix_restart")["state"], "succeeded", container)
+        self.matrix_answer("matrix-admin-accounts", ok=False, error="not_answering")
+        self.assertEqual(self.matrix_job(op="matrix_restart")["state"], "succeeded")
+        started = len(self.calls())
+        # Off, or a directory that is not unlocked: `start` would unlock it.
+        for found in ({"enabled": False}, {"directory": "locked"}, {"directory": "unencrypted"}, {"directory": "absent"},
+                      {"directory": "unreadable"}, {"directory": "?"}, {"ok": False, "error": "failed"}):
             self.matrix_answer("matrix-admin-status", **dict(
                 {"enabled": True, "directory": "encrypted", "container": "healthy"}, **found))
-            self.assertFalse(self.call(op="matrix_restart")["ok"], found)
-        # A server that still says healthy but does not answer is not restarted.
-        self.matrix_answer("matrix-admin-status", enabled=True, directory="encrypted", container="healthy")
-        self.matrix_answer("matrix-admin-accounts", ok=False, error="not_answering")
-        self.assertEqual(self.call(op="matrix_restart")["error"], "conflict")
-        self.assertEqual(self.calls(), ["server start"])
+            self.assertEqual(self.call(op="matrix_restart")["error"], "conflict", found)
+        self.assertEqual(len(self.calls()), started)
         # Restarted but not healthy again is not done.
-        healthy = {"state": "ok", "enabled": True, "directory": "encrypted", "container": "healthy"}
-        answers = [healthy] + [dict(healthy, container="starting")] * 2
-        with mock.patch.object(agent, "matrix_server_read", side_effect=[healthy, {"state": "ok"}] + answers[1:]), \
+        with mock.patch.object(agent, "matrix_server_read", side_effect=[healthy] + [dict(healthy, container="starting")] * 2), \
                 mock.patch.object(agent, "MATRIX_HEALTH_TRIES", 2), mock.patch.object(agent, "MATRIX_HEALTH_WAIT", 0):
             self.assertEqual(self.matrix_job(op="matrix_restart")["state"], "unfinished")
+
+    # Matrix Groups (#646) -------------------------------------------------
+
+    HAVEN, APP, BOTS = "!haven:x.test", "!app:x.test", "!bots:x.test"
+
+    def matrix_groups_setup(self, **more):
+        self.matrix_accounts_setup()
+        rows = [{"name": name, "user_id": f"@{name}:x.test", "display_name": name, "state": state, "kind": kind}
+                for name, kind, state in (("sam", "owner", "active"), ("kim", "person", "active"),
+                                          ("bot", "persona", "active"), ("off", "person", "disabled"),
+                                          ("old", "person", "removed"))] + [
+                    {"name": f"p{n}", "kind": "person", "state": "active"} for n in range(25)]
+        self.matrix_answer("matrix-admin-accounts", accounts=rows, truncated=False)
+        room = {"name": "Family", "encrypted": True, "members": [{"name": "kim", "admin": True}], "member_count": 1}
+        self.matrix_answer("matrix-admin-groups", groups=[
+            dict(room, group=self.HAVEN, kind="haven"), dict(room, group=self.APP, kind="app"),
+            dict(room, group=self.BOTS, kind="persona")], truncated=False, **more)
+
+    def test_matrix_groups_read_is_rebuilt(self):
+        self.matrix_groups_setup()
+        self.matrix_answer("matrix-admin-groups", truncated=False, groups=[
+            {"group": self.HAVEN, "name": "a\u202eb\x00" + "z" * 200, "kind": "root", "encrypted": "yes", "token": "canary",
+             "members": [{"name": "k\u2066im", "user_id": "canary", "admin": 1}, "junk"], "member_count": "9"},
+            {"group": "not a room"}, {"group": "!a b"}, "junk", {"name": "no id"}])
+        found = self.call(op="matrix_groups")["result"]
+        self.assertEqual(found["groups"], [{
+            "group": self.HAVEN, "name": ("ab" + "z" * 200)[:100], "encrypted": False, "kind": "persona",
+            "members": [{"name": "kim", "admin": False, "invited": False}], "member_count": 2,
+            "deleting": False, "delete_failed": False}])
+        self.assertNotIn("canary", json.dumps(found))
+        self.matrix_answer("matrix-admin-groups", truncated=False,
+                           groups=[{"group": f"!r{n}:x", "members": [{"name": "m"}] * 300} for n in range(300)])
+        found = self.call(op="matrix_groups")["result"]
+        self.assertEqual((found["truncated"], len(found["groups"]), len(found["groups"][0]["members"])), (True, 200, 100))
+        for code, state in (("busy", "busy"), ("not_answering", "not_answering"), ("<x>", "unavailable")):
+            self.matrix_answer("matrix-admin-groups", ok=False, error=code)
+            self.assertEqual(self.call(op="matrix_groups")["result"], {"state": state})
+
+        (self.scripts / "matrix-slow").touch()
+        with mock.patch.object(agent, "READ_TIMEOUT", 1):
+            self.assertEqual(self.call(op="matrix_accounts")["result"], {"state": "not_answering"})
+
+    def test_matrix_group_changes_send_exact_argv(self):
+        self.matrix_groups_setup()
+        cases = [({"op": "matrix_group_create", "name": "--x y", "admin": "sam", "members": ["kim", "p1"]},
+                  ["group-create", "--admin=sam", "--member=kim", "--member=p1", "--", "--x y"]),
+                 ({"op": "matrix_group_create", "name": "Family", "admin": "kim", "members": []},
+                  ["group-create", "--admin=kim", "--", "Family"]),
+                 ({"op": "matrix_group_members", "group": self.HAVEN, "add": "sam"}, ["group-add", self.HAVEN, "sam"]),
+                 # A disabled or removed person can still be taken out.
+                 ({"op": "matrix_group_members", "group": self.HAVEN, "remove": "old"},
+                  ["group-remove", self.HAVEN, "old"]),
+                 ({"op": "matrix_group_members", "group": self.HAVEN, "remove": "off"},
+                  ["group-remove", self.HAVEN, "off"])]
+        for request, argv in cases:
+            job = self.matrix_job(**request)
+            self.assertEqual((job["state"], self.matrix_calls()[-1]["argv"]), ("succeeded", argv), job)
+        for group, name in ((self.APP, "--all"), (self.HAVEN, "Fam\u00a0ily  2"), ("!gone:x", "!gone:x")):
+            self.matrix_answer("matrix-admin-group-delete", group=group, state="deleted")
+            job = self.matrix_job(op="matrix_group_delete", group=group, confirm=name)
+            self.assertEqual((job["state"], job["matrix"]["group"]), ("succeeded", group), job)
+            self.assertEqual(self.matrix_calls()[-1]["argv"], ["group-delete", f"--confirm={name}", "--", group])
+        log = self.cfg.audit_log.read_text()
+        for never in ("--x y", "Family", "--all", "Fam"):
+            self.assertNotIn(never, log)
+        self.assertIn(self.HAVEN, log)
+        self.assertIn('"admin":"sam"', log)
+        # Stale page: the person was already in the group.
+        self.matrix_answer("matrix-admin-group-add", changed=False)
+        job = self.matrix_job(op="matrix_group_members", group=self.HAVEN, add="kim")
+        self.assertIn("Nothing changed", job["message"])
+
+    def test_matrix_group_changes_are_refused_before_the_tool(self):
+        self.matrix_groups_setup()
+        create = {"op": "matrix_group_create", "name": "G", "admin": "sam", "members": ["kim"]}
+        member = {"op": "matrix_group_members", "group": self.HAVEN}
+        delete = {"op": "matrix_group_delete", "group": self.HAVEN, "confirm": "Family"}
+        bad = []
+        for who in ("bot", "old", "off", "nobody", "haven-admin", "A", "--all", 1, None):
+            bad += [dict(create, admin=who), dict(create, members=["kim", who]), dict(member, add=who)]
+        for who in ("bot", "nobody", "haven-admin", ""):
+            bad.append(dict(member, remove=who))
+        bad += [dict(create, name=name) for name in ("", "   ", "a\u202eb", "a\nb", "x" * 101, 1, None)]
+        bad += [dict(create, members="kim"), dict(create, members=[f"p{n}" for n in range(20)]),
+                dict(create, members=[f"p{n}" for n in range(25)]), dict(create, extra=1),
+                {"op": "matrix_group_create", "name": "G", "admin": "sam"},
+                member, dict(member, add="kim", remove="kim"),
+                dict(member, group=self.APP, add="sam"), dict(member, group=self.APP, remove="kim"),
+                dict(member, group=self.BOTS, add="sam"), dict(member, group=self.BOTS, remove="kim"),
+                dict(member, group="x", add="sam"), dict(member, group="!a b", add="sam"),
+                dict(delete, group=self.BOTS), dict(delete, group="--all"), dict(delete, confirm=""),
+                dict(delete, confirm="a\x00"), dict(delete, confirm="x" * 256), {"op": "matrix_group_delete",
+                                                                             "group": self.HAVEN},
+                {"op": "matrix_groups", "group": self.HAVEN}]
+        for request in bad:
+            self.assertFalse(self.call(**request)["ok"], request)
+        self.assertEqual([c for c in self.matrix_changes() if c != ["groups"]], [])
+        self.assertIn("service account", self.call(**dict(create, members=["haven-admin"]))["message"])
+        # Without readable accounts, or rooms, nothing is changed.
+        self.matrix_answer("matrix-admin-groups", ok=False, error="busy")
+        for request in (dict(member, add="sam"), delete):
+            self.assertFalse(self.call(**request)["ok"])
+        self.matrix_answer("matrix-admin-accounts", ok=False, error="not_answering")
+        self.assertIn("did not answer", self.call(**create)["message"])
+        self.assertEqual([c for c in self.matrix_changes() if c != ["groups"]], [])
+
+    def test_matrix_group_outcomes_never_read_as_done(self):
+        self.matrix_groups_setup()
+        may = agent.MATRIX_MAY_HAVE
+        delete = {"op": "matrix_group_delete", "group": self.HAVEN, "confirm": "Family"}
+        for code, state, unsure in (("delete_unfinished", "unfinished", False), ("delete_failed", "unfinished", False),
+                                    ("server_error", "unfinished", True), ("internal", "unfinished", True),
+                                    ("not_confirmed", "failed", False), ("group_has_no_admin", "failed", False)):
+            self.matrix_answer("matrix-admin-group-delete", ok=False, error=code)
+            job = self.matrix_job(**delete)
+            self.assertEqual((job["state"], may in job["message"]), (state, unsure), code)
+            self.assertNotIn("account", job["message"], code)
+        for answer in ({}, {"state": "deleting"}):      # ok, but the server has not confirmed it
+            self.matrix_answer("matrix-admin-group-delete", **answer)
+            self.assertNotEqual(self.matrix_job(**delete)["state"], "succeeded", answer)
+        (self.scripts / "matrix-slow").touch()
+        with mock.patch.object(agent, "MATRIX_CHANGE_TIMEOUT", 1):
+            job = self.matrix_job(op="matrix_group_create", name="G", admin="sam", members=[])
+        self.assertEqual((job["state"], may in job["message"]), ("unfinished", True), job)
 
 
 class MappedPeerTests(unittest.TestCase):

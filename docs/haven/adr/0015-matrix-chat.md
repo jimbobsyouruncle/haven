@@ -1,12 +1,14 @@
 # ADR-0015 — Encrypted Matrix chat with personas
 
 **Status:** Approved by the owner's merge of [#633](https://github.com/jimbobsyouruncle/haven/pull/633) on 2026-12-27. Nothing
-is implemented, deployed or verified. Epic: [#628](https://github.com/jimbobsyouruncle/haven/issues/628).
+was implemented then. Epic: [#628](https://github.com/jimbobsyouruncle/haven/issues/628).
 **Amended 2026-12-27** (owner request: "I want attachments on"; in effect with the owner's merge): attachments are on; see
 [Attachments](#attachments). The first version left them off.
 **Amended 2026-12-27** (owner decision after the first tests of [#630](https://github.com/jimbobsyouruncle/haven/issues/630); in
 effect with the owner's merge): a one-time code replaces the comparison on both sides, the server checks uploads by content only,
 and the Element X test moves to the first throwaway persona on the Pi; see [What the first tests showed](#what-the-first-tests-showed).
+**Amended 2026-12-29** (owner decision; in effect with the owner's merge): the console may restart a server that does not
+answer; see [Managing the server from the console](#managing-the-server-from-the-console). That section is built.
 **Amended 2026-12-28** (owner decision; in effect with the owner's merge): a persona's Matrix keys also stay out of the nightly
 backup; see [Backups](#backups).
 **Amended 2026-12-28** (owner decisions for [#629](https://github.com/jimbobsyouruncle/haven/issues/629)): how the server starts,
@@ -121,14 +123,15 @@ Files are encrypted on the sending device. The key travels inside the encrypted 
 
 ### Managing the server from the console
 
-*Added 2026-12-28 at the owner's request; in effect with the owner's merge. Nothing here is built.*
+*Added 2026-12-28 at the owner's request; in effect with the owner's merge. Built in [#632](https://github.com/jimbobsyouruncle/haven/issues/632) (Agents)
+and [#646](https://github.com/jimbobsyouruncle/haven/issues/646) (Server, Accounts, Groups).*
 
 The console gets a **Matrix** section with four parts. The operations are in
 [ADR-0009](0009-web-admin-console.md#matrix-server-operations).
 
 | Part | What the owner can do |
 | --- | --- |
-| **Server** | See whether it runs, its version, its storage use, and the fixed settings; restart it |
+| **Server** | See whether it runs, its version, its storage use, and the fixed settings; restart it, also when it does not answer (owner decision of 2026-12-29; never while Matrix is off or locked) |
 | **Accounts** | List, add, rename, reset the password, see and sign out devices, disable and enable, remove for good, and mark which account is the owner's |
 | **Groups** | List every room; create a group; add and remove members of groups made here; delete a group and its messages |
 | **Agents** | One line for each Hermes profile of every persona, with add, disconnect and remove for each one's account, and unfinished cleanups ([#632](https://github.com/jimbobsyouruncle/haven/issues/632)) |

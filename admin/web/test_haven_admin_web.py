@@ -47,7 +47,8 @@ WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disab
           "key_reminder_done", "cloudflare_rotate", "rotate_all_keys", "secrets_test",
           "matrix_profile_connect", "matrix_profile_disconnect", "matrix_profile_remove", "matrix_profile_code",
           "matrix_account_create", "matrix_password_reset", "matrix_account_update", "matrix_device_remove",
-          "matrix_account_remove", "matrix_restart"}
+          "matrix_account_remove", "matrix_restart",
+          "matrix_group_create", "matrix_group_members", "matrix_group_delete"}
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
     "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
@@ -1906,6 +1907,19 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn(">Services</h2>", body)
         self.assertNotIn("/diagnostic", body)
         self.assertEqual(self.current_items(body), ["/status"])
+
+    def test_status_page_shows_an_info_row_as_information(self):
+        plain = self.get("/status")[2]
+        row = {"name": "Matrix server", "state": "info", "detail": "turned off", "hint": ""}
+        self.status.api["body"] = json.dumps(dict(FIXTURE, services=FIXTURE["services"] + [row],
+                                                  checks=FIXTURE["checks"] + [dict(row, state="<b>")])).encode()
+        body = self.get("/status")[2]
+        self.assertIn('<span class="badge muted">info</span> <strong>Matrix server</strong>', body)
+        self.assertEqual(body.count('<span class="badge muted">unknown</span>'),
+                         plain.count('<span class="badge muted">unknown</span>') + 1)      # only the made-up state
+        # Nothing else on the page changes: no banner, widget or count treats it as a problem.
+        for mark in ('class="badge warn"', 'class="badge bad"', 'class="banner'):
+            self.assertEqual(body.count(mark), plain.count(mark), mark)
 
     def test_status_page_when_the_status_service_is_slow_or_wrong(self):
         self.personas(persona("assistant"))
@@ -3922,12 +3936,145 @@ class ConsoleTests(unittest.TestCase):
         self.agent.replies["matrix_status"] = {"ok": True, "result": status}
         self.agent.replies["matrix_devices"] = {"ok": True, "result": {"state": "ok", "truncated": False, "devices": [
             {"device": 'A"B', "name": self.EVIL, "last_seen": 1798000000}, {"device": None, "name": "", "last_seen": None}]}}
+        room = {"name": self.EVIL, "encrypted": True, "member_count": 2, "deleting": False, "delete_failed": False,
+                "members": [{"name": "kim", "admin": True, "invited": False},
+                            {"name": "sam", "admin": False, "invited": True}]}
+        rooms = [dict(room, group=self.HAVEN, kind="haven"), dict(room, group=self.APP, kind="app", name="", encrypted=False),
+                 dict(room, group=self.BOTS, kind="persona", name="chat",
+                      members=[{"name": "bot", "admin": False, "invited": False}]),
+                 dict(room, group=self.EMPTY, kind="haven", name="Twin", delete_failed=True,
+                      members=[{"name": "sam", "admin": False, "invited": False}]),
+                 dict(room, group="!twin:x.test", kind="haven", name="Twin",
+                      members=[{"name": "kim", "admin": True, "invited": False}])]
+        rows[2].update(persona="ciso", profile="work")
+        self.agent.replies["matrix_groups"] = {"ok": True, "result": {"state": "ok", "groups": rooms, "truncated": True}}
+        for op in ("matrix_group_create", "matrix_group_members", "matrix_group_delete"):
+            self.agent.replies.setdefault(op, {"ok": True, "result": {"job": JOB}})
         for op in ("matrix_account_update", "matrix_device_remove", "matrix_account_remove", "matrix_restart"):
             self.agent.replies.setdefault(op, {"ok": True, "result": {"job": JOB}})
         self.agent.replies.setdefault("matrix_account_create",
                                       {"ok": True, "result": {"account": "new", "password": self.MPASS}})
         self.agent.replies.setdefault("matrix_password_reset",
                                       {"ok": True, "result": {"account": "kim", "password": self.MPASS}})
+
+    HAVEN, APP, BOTS, EMPTY = "!haven:x.test", "!app:x.test", "!bots:x.test", "!empty:x.test"
+
+    def test_matrix_groups_lists_every_room_in_plain_words(self):
+        self.matrix_server_agent()
+        body = html.unescape(self.get("/matrix")[2])
+        order = [body.index(f'id="m-{part}"') for part in ("accounts", "groups", "server")]
+        self.assertEqual(order, sorted(order))
+        for words in ("cannot read the messages", "Group made here", "Group made in an app", "No name", "not encrypted",
+                      "Chat with the agent ciso / work", "where Remove deletes this chat", "deletion failed",
+                      "Not every room is listed", "Make a group"):
+            self.assertIn(words, body)
+        text = re.sub(r"<[^>]+>", "", body)
+        for words in ("sam (invited)", "kim (admin)"):
+            self.assertIn(words, text)
+        self.assertEqual(re.findall(r'href="/matrix/group\?id=([^"]+)"', body),
+                         [urllib.parse.quote(g, safe="") for g in (self.HAVEN, self.APP, self.EMPTY, "!twin:x.test")])
+        for name in ("name=\"admin\"", "name=\"member\""):
+            self.assertIn(name, body)
+        offered = re.findall(r'name="member" value="([^"]+)"', body)
+        self.assertEqual(offered, ["sam", "kim"])      # no agent, removed or made-up account
+        raw = self.get("/matrix")[2]
+        for never in ("<script>alert", "\u202e", "\u0007"):
+            self.assertNotIn(never, raw)
+        self.assertEqual(self.writes(), [])
+
+    def test_matrix_group_pages(self):
+        self.matrix_server_agent()
+
+        def view(room, path="group"):
+            status, _, body = self.get(f"/matrix/{path}?id={urllib.parse.quote(room)}")
+            self.assertEqual(status, 200, room)
+            return html.unescape(body)
+
+        body = view(self.HAVEN)
+        for words in ("keeps what they already received", "cannot be removed", 'name="remove" value="sam"'):
+            self.assertIn(words, body)
+        self.assertNotIn('name="remove" value="kim"', body)      # the admin
+        self.assertNotIn("<script>alert(1)</script>\u202e", body)
+        body = view("!twin:x.test")
+        self.assertIn("not earlier ones", body)
+        self.assertIn('<option value="sam">', body)
+        self.assertNotIn('<option value="kim">', body)      # already in it
+        body = view(self.APP)
+        self.assertIn("managed in the app", body)
+        self.assertNotIn('action="/matrix-group-member"', body)
+        self.agent.replies["matrix_groups"]["result"]["groups"].append(
+            {"group": "!gone:x.test", "kind": "app", "name": "", "encrypted": True, "members": [], "member_count": 0})
+        body = view("!gone:x.test")
+        for words in ("Empty room", "Everyone has left", "It can only be deleted", "group-delete?id="):
+            self.assertIn(words, body)
+        self.assertNotIn("made in an app", body)
+        body = view(self.EMPTY)
+        self.assertIn("Every admin has left", body)
+        self.assertNotIn('action="/matrix-group-member"', body)
+        self.assertIn("group-delete?id=", body)
+        body = view(self.BOTS)
+        self.assertNotIn('method="post" action="/matrix', body)
+        self.assertNotIn('method="post" action="/matrix', view(self.BOTS, "group-delete"))
+        body = view(self.APP, "group-delete")
+        for words in ("Type the room ID", f">{self.APP}</code>", "permanent", "may keep copies"):
+            self.assertIn(words, body)
+        self.assertIn("Type the group's name", view(self.EMPTY, "group-delete"))
+        for query in ("id=!nope:x", "id=x", "id=", ""):
+            self.assertEqual(self.get("/matrix/group?" + query)[0], 400, query)
+        self.agent.replies["matrix_groups"] = {"ok": False, "message": "canary slow"}
+        self.assertIn("canary slow", self.get(f"/matrix/group?id={self.HAVEN}")[2])
+
+    def test_matrix_group_forms(self):
+        self.matrix_server_agent()
+        create = [("name", "Fam <1>"), ("admin", "sam"), ("member", "kim"), ("member", "sam"), ("member", "kim")]
+        cases = [("/matrix-group-create", create,
+                  {"op": "matrix_group_create", "name": "Fam <1>", "admin": "sam", "members": ["kim"]}),
+                 ("/matrix-group-create", [("name", "G"), ("admin", "sam")],
+                  {"op": "matrix_group_create", "name": "G", "admin": "sam", "members": []}),
+                 ("/matrix-group-member", [("group", self.HAVEN), ("add", "sam")],
+                  {"op": "matrix_group_members", "group": self.HAVEN, "add": "sam"}),
+                 ("/matrix-group-member", [("group", self.HAVEN), ("remove", "sam")],
+                  {"op": "matrix_group_members", "group": self.HAVEN, "remove": "sam"}),
+                 ("/matrix-group-delete", [("group", self.HAVEN), ("typed", "Fam")],
+                  {"op": "matrix_group_delete", "group": self.HAVEN, "confirm": "Fam"})]
+        for path, fields, request in cases:
+            status, headers, _ = self.post(path, fields)
+            self.assertEqual((status, headers.get("Location")), (303, f"/job?id={JOB}"), path)
+            self.assertEqual(self.writes()[-1], dict(request, client="192.0.2.7"), path)
+        sent = len(self.writes())
+        for path, fields, _ in cases:
+            for kwargs in ({"origin": None}, {"origin": "https://assistant-files.example.test"}, {"token": None},
+                           {"token": "x" * 43}, {"cookie": ""}, {"extra": {"Sec-Fetch-Site": "cross-site"}}):
+                self.assertEqual(self.post(path, fields, **kwargs)[0], 403, (path, kwargs))
+            self.assertEqual(self.post(path, fields + [("extra", "1")])[0], 400, path)
+        many = [("name", "G"), ("admin", "sam")] + [("member", f"p{n}") for n in range(20)]
+        bad = [("/matrix-group-create", [("name", ""), ("admin", "sam")]),
+               ("/matrix-group-create", [("name", "a\u202eb"), ("admin", "sam")]),
+               ("/matrix-group-create", [("name", "G"), ("admin", "A B")]),
+               ("/matrix-group-create", [("name", "G")]), ("/matrix-group-create", many),
+               ("/matrix-group-member", [("group", self.HAVEN)]),
+               ("/matrix-group-member", [("group", self.HAVEN), ("add", "a"), ("remove", "a")]),
+               ("/matrix-group-member", [("group", "x"), ("add", "sam")]),
+               ("/matrix-group-delete", [("group", self.HAVEN), ("typed", "")])]
+        for path, fields in bad:
+            self.assertEqual(self.post(path, fields)[0], 400, (path, fields))
+        self.assertEqual(len(self.writes()), sent)
+        # Nineteen members beside the admin still fit the form.
+        self.assertEqual(self.post("/matrix-group-create", many[:-1])[0], 303)
+        self.assertEqual(len(self.writes()[-1]["members"]), 19)
+        for path, fields, _ in cases[2:]:
+            self.agent.replies[web.FORMS[path][0]] = b"junk"
+            status, _, body = self.post(path, fields)
+            self.assertGreaterEqual(status, 500)
+            self.assertIn("It may have happened", body)
+
+    def test_matrix_group_job_page(self):
+        self.matrix_server_agent(job={"ok": True, "result": {
+            "id": JOB, "op": "matrix_group_members", "persona": None, "state": "succeeded", "message": "Done.",
+            "matrix": {"group": self.HAVEN}, "steps": [{"name": "matrix_group_members", "state": "succeeded"}]}})
+        body = self.get(f"/job?id={JOB}")[2]
+        for words in ("Change group members", "Change the members", "Back to the group"):
+            self.assertIn(words, body)
 
     def matrix_forms(self):
         return {"/matrix-account-add": {"once": "a" * 22, "account": "new", "display_name": "New", "password": "",
@@ -3978,26 +4125,39 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("The devices could not be read", self.get("/matrix/account?name=kim")[2])
 
     def test_matrix_reads_fail_apart_and_offer_no_changes(self):
-        forms = r'action="(/matrix-(?:account|restart|device)[a-z-]*)"'
+        forms = r'action="(/matrix-(?:account|restart|device|group)[a-z-]*)"'
         self.matrix_server_agent()
-        for op in ("matrix_profiles", "matrix_status", "matrix_accounts"):
+        every = ["/matrix-account-add", "/matrix-group-create", "/matrix-restart"]
+        for op in ("matrix_profiles", "matrix_status", "matrix_accounts", "matrix_groups"):
             self.matrix_server_agent()
             self.agent.replies[op] = {"ok": False, "message": "canary slow"}
             status, _, body = self.get("/matrix")
             self.assertEqual(status, 200)
             self.assertIn("canary slow", body)
             found = re.findall(forms, body)
-            self.assertEqual(found, {"matrix_profiles": ["/matrix-account-add", "/matrix-restart"],
-                                     "matrix_status": ["/matrix-account-add"],
-                                     "matrix_accounts": []}[op], op)
+            self.assertEqual(found, {"matrix_profiles": every, "matrix_status": every[:2],
+                                     "matrix_accounts": every[2:], "matrix_groups": every[::2]}[op], op)
             self.assertEqual('data-label="Profile"' in body, op != "matrix_profiles", op)
-        for state in ("matrix_off", "directory_locked", "not_answering", "not_set_up", "busy"):
+        for state in ("matrix_off", "directory_locked", "not_answering", "not_set_up", "unavailable", "busy"):
             self.matrix_server_agent()
             self.agent.replies["matrix_accounts"] = {"ok": True, "result": {"state": state}}
+            if state == "busy":
+                self.agent.replies["matrix_groups"] = {"ok": True, "result": {"state": state}}
+            self.agent.requests.clear()
             body = html.unescape(self.get("/matrix")[2])
             self.assertIn(web.MATRIX_OFF[state], body)
             self.assertIn('id="m-agents"', body)
-            self.assertEqual(re.findall(forms, body), [], state)
+            # Restart stays: it needs only Matrix on and an unlocked directory (owner decision of 2026-12-29).
+            self.assertEqual(re.findall(forms, body), ["/matrix-restart"], state)
+            self.assertEqual(any(r.get("op") == "matrix_groups" for r in self.agent.requests), state == "busy")
+            self.assertEqual("Not shown: see the message at the top." in body, state != "busy", state)
+        for change in ({"enabled": False}, {"directory": "locked"}, {"directory": "unreadable"}):
+            self.matrix_server_agent()
+            self.agent.replies["matrix_status"]["result"].update(change)
+            self.assertNotIn('action="/matrix-restart"', self.get("/matrix")[2], change)
+        self.matrix_server_agent()
+        self.agent.replies["matrix_status"]["result"].update(container="unhealthy")
+        self.assertIn('action="/matrix-restart"', self.get("/matrix")[2])
 
     def test_matrix_admin_forms_send_exact_requests(self):
         self.matrix_server_agent()
