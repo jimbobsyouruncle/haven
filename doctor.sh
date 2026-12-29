@@ -247,6 +247,7 @@ doctor_persona_hermes() {  # PERSONA
 # skip note and leaves the counters and the exit code alone -- a probe that
 # cannot answer proves nothing.
 RP_TMPDIR=""
+RP_REPORTED=0   # 1: this run gave a verdict on the RunPod key, so the key list does not repeat it
 cleanup_runpod_tmp() { [[ -n "$RP_TMPDIR" ]] && rm -rf "$RP_TMPDIR"; RP_TMPDIR=""; }
 runpod_skip() { (( QUIET )) || printf '  %s-%s RunPod API-key check skipped (%s)\n' "$C_DIM" "$C_RST" "$1"; }
 
@@ -290,19 +291,22 @@ runpod_key_check() {
         # A STOPPED pod is a PASS: asleep is the normal, money-saving state.
         desired="$(jq -r '.data.pod.desiredStatus // "UNKNOWN"' "$body" 2>/dev/null)"
         pass "RunPod API key accepted for pod ${pod} (desiredStatus: ${desired:-UNKNOWN})"
+        RP_REPORTED=1
       else
         errlow="$(jq -r '.errors[0].message // empty' "$body" 2>/dev/null | tr '[:upper:]' '[:lower:]')"
         if [[ "$errlow" == *auth* || "$errlow" == *forbidden* \
               || "$errlow" == *"invalid api key"* || "$errlow" == *unauthori* ]]; then
           fail "RUNPOD_API_KEY was rejected by the RunPod API" \
                "Rotate the key in the RunPod console (Settings -> API Keys), update RUNPOD_API_KEY in ${ENV_FILE}, then re-run ./doctor.sh."
+          RP_REPORTED=1
         else
           runpod_skip "the API answered HTTP ${code} without pod data"
         fi
       fi ;;
     401|403)
       fail "RUNPOD_API_KEY was rejected by the RunPod API" \
-           "Rotate the key in the RunPod console (Settings -> API Keys), update RUNPOD_API_KEY in ${ENV_FILE}, then re-run ./doctor.sh." ;;
+           "Rotate the key in the RunPod console (Settings -> API Keys), update RUNPOD_API_KEY in ${ENV_FILE}, then re-run ./doctor.sh."
+      RP_REPORTED=1 ;;
     *)
       # 000 is curl's "no answer"; anything else is a server or routing problem.
       # Neither says anything about the key.
@@ -625,6 +629,7 @@ if [[ -f "$ENV_FILE" ]]; then
   # already reported above, so a missing one only prints a skip note here.
   RUNPOD_KEY="$(env_get RUNPOD_API_KEY)"
   RUNPOD_POD="$(env_get RUNPOD_POD_ID)"
+  [[ -n "$RUNPOD_KEY" ]] || RP_REPORTED=1     # the empty setting is already a warning above
   if [[ -z "$RUNPOD_KEY" || -z "$RUNPOD_POD" ]]; then
     runpod_skip "RUNPOD_API_KEY or RUNPOD_POD_ID is not set"
   elif ! command -v curl >/dev/null 2>&1; then
@@ -1136,11 +1141,11 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Keys and rotation (ADR-0014, #572). The secret tool decides; it prints only
-# fixed words, names and dates. Read-only: no provider call and no rotation.
+# Keys and rotation (ADR-0014, #572, #650). The secret tool decides; it prints
+# only fixed words, names and dates. Read-only: no provider call and no rotation.
 # ---------------------------------------------------------------------------
 doctor_secrets() {
-  local store=/etc/haven/secrets out level text
+  local store=/etc/haven/secrets out level text runpod=()
   if [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]]; then store="${HAVEN_SECRETS_DIR:-$store}"; fi
   [[ -d "$store" ]] || return 0
   section "Keys and rotation"
@@ -1148,7 +1153,8 @@ doctor_secrets() {
     warn "Key rotation and expiry not checked: reading the secret store needs root" "Run sudo ./doctor.sh."
     return 0
   fi
-  if ! out="$(python3 -IB "${APP_DIR}/scripts/haven-secrets.py" health 2>/dev/null)"; then
+  if (( RP_REPORTED )); then runpod=(--runpod-checked); fi
+  if ! out="$(python3 -IB "${APP_DIR}/scripts/haven-secrets.py" health "${runpod[@]}" 2>/dev/null)"; then
     warn "Key rotation and expiry could not be checked" "Run sudo python3 -IB ${APP_DIR}/scripts/haven-secrets.py health."
     return 0
   fi
@@ -1156,7 +1162,7 @@ doctor_secrets() {
     case "$level" in
       pass) pass "$text" ;;
       warn) warn "$text" "See the Secrets page in the admin console." ;;
-      fail) fail "$text" "Open the Secrets page. For a failed rotation see journalctl -u haven-secrets.service -u haven-r2-rotation.service." ;;
+      fail) fail "$text" "Open the Secrets page. Replace a rejected key. For a failed rotation see journalctl -u haven-secrets.service -u haven-r2-rotation.service." ;;
     esac
   done <<<"$out"
   if command -v systemctl >/dev/null 2>&1 && ! systemctl is-active --quiet haven-secrets.timer; then
