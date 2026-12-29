@@ -308,6 +308,10 @@ class AgentTests(unittest.TestCase):
             response = self.call(op="job", id=job_id)
             self.assertTrue(response["ok"], response)
             if response["result"]["state"] != "running":
+                # The job's thread writes its last audit line after the state: let it end.
+                for thread in threading.enumerate():
+                    if "(run_" in thread.name:
+                        thread.join(2)
                 return response["result"]
             time.sleep(0.05)
         self.fail("job did not finish")
