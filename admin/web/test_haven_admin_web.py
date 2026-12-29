@@ -3943,6 +3943,20 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn("coming soon", body.lower())
         self.assertEqual(self.writes(), [])
 
+    def test_matrix_page_warns_of_a_connected_profile_without_a_model_key(self):
+        connected = {"state": "connected", "chat": "syncing", "account": "a"}
+        self.matrix_agent([dict(connected, model="none"), dict(connected, profile="work", account="b", model="none"),
+                           dict(connected, profile="fine", account="c", model="ok"),
+                           dict(connected, profile="unsure", account="d", model="unknown"),
+                           dict(connected, profile="odd", account="f", model="<b>"),
+                           dict(connected, profile="old", account="g"), {"profile": "idle", "model": "none"}])
+        body = self.get("/matrix")[2]
+        self.assertEqual(body.count("no model key"), 2)
+        self.assertIn("Give the persona a key on the Secrets page.", body)
+        self.assertIn("Disconnect, then Connect again, to give it the persona", body)
+        self.assertNotIn("<b>", body)
+        self.assertIn("shares its monthly limit", self.get("/matrix/connect?persona=assistant&profile=idle")[2])
+
     def test_matrix_phone_link_names_server_and_user_and_nothing_secret(self):
         self.matrix_agent()
         body = self.get("/matrix")[2]

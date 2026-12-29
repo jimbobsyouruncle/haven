@@ -327,7 +327,10 @@ persona's own key in `/etc/haven/secrets/` (root only, encrypted under a key
 derived from the Pi device key). It writes `OPENROUTER_API_KEY` in
 `research_data/persona/.env`, and in each named Hermes profile's own
 `persona/profiles/<profile>/.env` that already sets one, then restarts only that
-persona's Hermes. A pasted GitHub token goes to every profile. Run it as
+persona's Hermes. Connecting a profile to Matrix gives it the persona's current key
+if it has neither a key nor a model provider of its own; it then shares the monthly
+limit, is rotated with the rest and keeps the key after a disconnect or removal.
+A pasted GitHub token goes to every profile. Run it as
 root; it takes the persona apply lock without waiting (exit 75 if held).
 
 ```bash

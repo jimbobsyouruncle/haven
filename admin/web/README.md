@@ -293,6 +293,8 @@ style attribute is used.
   confirmed shows as **unfinished**. **Show code** is a `POST` that answers with the one-time code and a Copy button. A new code ends the
   pairing, so a paired profile offers only **Pair again**, with a ticked box. It is never in a URL, a job or a log; reload and Back do not show it again. The console keeps at
   most 256 used form tokens in memory so that a resent form makes no new code (which would unpair the device).
+  A connected profile that reports no model key has a warning and the repair; the connect form says when the
+  persona's OpenRouter key is shared with a profile, and the job says which happened.
   An account of a persona whose Hermes is off is still listed, with only Disconnect and Remove.
 - **Matrix on other pages (#632).** The delete, archive and rehydrate confirmations say what happens to Matrix accounts, without
   any read. Their jobs show what the scripts report, and a part the server has not confirmed reads **NOT finished**. Status shows

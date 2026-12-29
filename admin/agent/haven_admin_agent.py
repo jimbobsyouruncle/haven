@@ -124,6 +124,17 @@ MATRIX_SERVER = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])
 MATRIX_CODE = re.compile(r"[ABCDEFGHJKLMNPQRSTUVWXYZ2-9]{10}")
 MATRIX_STATES = ("none", "adding", "connected", "disconnected", "cleanup_pending", "missing")
 MATRIX_CHAT = ("syncing", "not-syncing", "not-connected", "unserved", "down", "stopped", "parked", "missing", "unknown")
+# Whether a profile has a model key, and what connecting did about it. Anything else says nothing.
+MATRIX_MODEL = ("ok", "none", "unknown")
+MATRIX_MODEL_DONE = {
+    "shared": " The profile uses the persona's OpenRouter key and shares its monthly limit.",
+    "own": " The profile keeps its own model key or provider.",
+    "none": " The profile has no model key and the persona has none to give, so its chats fail until one is set.",
+    "skipped": (" A change of the persona's key is unfinished, so no key was copied. When it has finished, "
+                "Disconnect, then Connect again."),
+    "unknown": (" Haven could not tell whether the profile has a model key, so it copied none. If its chats fail, "
+                "set a key or a provider for it in Hermes."),
+}
 MATRIX_PHONE_STATES = ("matrix_off", "directory_locked", "not_answering", "not_set_up", "busy")
 MATRIX_STEPS = {"matrix_profile_connect": "matrix_connect", "matrix_profile_disconnect": "matrix_disconnect",
                 "matrix_profile_remove": "matrix_remove"}
@@ -1633,6 +1644,7 @@ def matrix_rows(answer):
         rows[profile] = {"profile": profile, "account": account, "state": state,
                          "chat": chat if isinstance(chat, str) and chat in MATRIX_CHAT else None,
                          "pinned": item.get("pinned") is True,
+                         "model": item.get("model") if item.get("model") in MATRIX_MODEL else "unknown",
                          "suggested": matrix_name(item.get("suggested"), MATRIX_ACCOUNT)}
     return list(rows.values()), answer.get("truncated") is True or len(found) > MATRIX_MAX_ROWS
 
@@ -1714,11 +1726,12 @@ def matrix_report(op, rc, out):
             message += " It is safe to run this again."
         return "failed", message, {"error": code}
     if op == "matrix_profile_connect":
-        chat = answer.get("chat")
+        chat, model = answer.get("chat"), answer.get("model")
+        key = MATRIX_MODEL_DONE.get(model, "") if isinstance(model, str) else ""
         if chat == "syncing":
-            return "succeeded", "Connected.", {}
+            return "succeeded", "Connected." + key, {}
         return "succeeded", ("The account is set up, but its chat is not syncing yet. Wait a few minutes, then look "
-                             "at the Matrix page."), {}
+                             "at the Matrix page." + key), {}
     left = " Some of the profile's own files were left in place." if answer.get("local") == "left" else ""
     if op == "matrix_profile_disconnect":
         return "succeeded", "Disconnected. The account is locked; its chat and recovery key are kept." + left, {}

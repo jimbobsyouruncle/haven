@@ -233,6 +233,11 @@ command that connects a profile is not built yet.*
   never from the environment, `.env` or `config.yaml`, and refuses a store that belongs to another profile name.
 - **Restarts.** Adding or disconnecting an account can restart the persona's Hermes and interrupt its running chats and tasks.
   Haven says so and asks first.
+- **A model key** (owner decision, 2026-12-29). Connecting a named profile that has neither an OpenRouter key nor a
+  model provider of its own gives it the persona's key, whose monthly limit it then shares
+  ([ADR-0014](0014-secret-manager.md#where-values-are-written)). Profiles of one persona already share its files, so
+  this widens no boundary. Disconnect and remove leave the key: the profile is also used without Matrix, and it may
+  have been typed by hand. Whether a profile has a key is read from its own files, which the persona can change.
 - **At most four accounts per persona,** until memory use is measured on the Pi.
 - **Rooms Haven did not create** are reported and never purged.
 

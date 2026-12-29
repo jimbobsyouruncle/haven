@@ -224,7 +224,11 @@ sudo ./scripts/persona-matrix.py remove PERSONA PROFILE --confirm NAME
 ```
 
 `PROFILE` is `default` or a profile made in Hermes, and `NAME` the account to
-make. Accept the room in your app, run `code` and send the code there within 10
+make. A profile with neither an OpenRouter key nor a model provider of its own
+gets the persona's key when it connects; `add` says so in `model` (`shared`,
+`own`, `none`, `skipped` or `unknown`), and `list` shows `ok`, `none` or
+`unknown`. To repair a connected profile that shows `none`, `disconnect` it and
+`add` it again. Accept the room in your app, run `code` and send the code there within 10
 minutes: from then on the profile answers only your verified devices. `add`,
 `disconnect` and `remove` answer `restart_needed` when they would interrupt the
 persona's running chats and tasks; add `--restart` to go on. A persona's first

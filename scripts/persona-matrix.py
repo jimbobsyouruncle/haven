@@ -13,11 +13,15 @@ command that would do so answers restart_needed and changes nothing.
 
 Every command prints one JSON line: {"ok": true, ...} or {"ok": false, "error": CODE}.
 list: profiles (profile, account, state none|adding|connected|disconnected|
-cleanup_pending|missing, chat, pinned, suggested) and truncated. add: name,
-user_id, chat. code: shown, or with --json-code the code and expires_seconds.
+cleanup_pending|missing, chat, pinned, suggested, model ok|none|unknown) and
+truncated. add: name, user_id, chat, model shared|own|none|skipped|unknown.
+code: shown, or with --json-code the code and expires_seconds.
 disconnect: name, local. remove: the cleanup row of matrix-cleanup.py, local and
-network. chat and pinned are the persona's own report. Run any command that was
-interrupted again.
+network. chat, pinned and model are the persona's own report. Run any command that
+was interrupted again.
+
+add gives a named profile the persona's own OpenRouter key (the default profile's)
+only when it has neither a key nor a model provider of its own; see share_key.
 
 Locks: the persona apply lock, then the Matrix lock inside it. The Matrix lock is
 never held while Hermes is built or restarted.
@@ -30,6 +34,7 @@ import re
 import secrets
 import subprocess
 import sys
+from urllib.parse import urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -52,6 +57,116 @@ MAX_ACCOUNTS, MAX_PROFILES, MAX_ENTRIES = 4, HS.MAX_PROFILES, 1000
 ROOM_MARK = 'dev.haven.account'       # in the creation event, so an unrecorded room is found again
 TOKEN = re.compile(r'[!#-&(-\[\]-~]{1,1024}')       # printable, no space, quote or backslash
 GUARD_PATH = '/opt/hermes-agent/plugins/platforms/matrix/haven_guard.py'
+
+# What Hermes takes as a model provider of a profile's own (hermes_cli/auth.py). GH_TOKEN is not here: Haven
+# gives it to every profile.
+OWN_PROVIDER = frozenset(("""
+    AI_GATEWAY_API_KEY ALIBABA_CODING_PLAN_API_KEY ALIBABA_CODING_PLAN_CN_API_KEY ALIBABA_TOKEN_PLAN_API_KEY
+    ALIBABA_TOKEN_PLAN_CN_API_KEY ANTHROPIC_API_KEY ANTHROPIC_TOKEN ARCEEAI_API_KEY AWS_ACCESS_KEY_ID
+    AWS_BEARER_TOKEN_BEDROCK AWS_PROFILE AZURE_FOUNDRY_API_KEY CLAUDE_CODE_OAUTH_TOKEN COMMANDCODE_API_KEY
+    COPILOT_GITHUB_TOKEN DASHSCOPE_API_KEY DEEPINFRA_API_KEY DEEPSEEK_API_KEY FIREWORKS_API_KEY GEMINI_API_KEY
+    GLM_API_KEY GMI_API_KEY GOOGLE_API_KEY HF_TOKEN KILOCODE_API_KEY KIMI_API_KEY KIMI_CN_API_KEY
+    KIMI_CODING_API_KEY LM_API_KEY META_API_KEY META_MODEL_API_KEY MINIMAX_API_KEY MINIMAX_CN_API_KEY
+    MODEL_API_KEY NEBIUS_API_KEY NEBIUS_TOKEN_FACTORY_API_KEY NOVITA_API_KEY NVIDIA_API_KEY OLLAMA_API_KEY
+    OPENAI_API_KEY OPENCODE_GO_API_KEY OPENCODE_ZEN_API_KEY RAMP_ROUTER_API_KEY ROUTER_API_KEY STEPFUN_API_KEY
+    TOKENHUB_API_KEY TOKENPLAN_API_KEY UPSTAGE_API_KEY XAI_API_KEY XIAOMI_API_KEY ZAI_API_KEY Z_AI_API_KEY
+    ACTUAL_BASE_URL ANTHROPIC_BASE_URL AZURE_FOUNDRY_BASE_URL BEDROCK_BASE_URL CUSTOM_BASE_URL GEMINI_BASE_URL
+    LM_BASE_URL OLLAMA_BASE_URL OPENAI_BASE_URL
+""").split())
+MODEL_DECIDES = ('provider', 'default', 'model', 'base_url', 'api_key', 'api')
+
+
+def scalar(text):
+    """A one-line YAML value as text ('' for none), or None for anything this reader does not follow."""
+    text = text.strip()
+    if text[:1] in ('"', "'"):
+        match = re.fullmatch(r'(["\'])([^"\'\\]*)\1(\s+#.*)?', text)
+        return match[2] if match else None
+    text = re.sub(r'(^|\s)#.*', '', text).strip()
+    if text in ('~', 'null', 'Null', 'NULL', '{}', '[]'):
+        return ''
+    return None if text[:1] in tuple('{[&*!|>%@`') else text
+
+
+def model_block(config):
+    """The top-level `model` entry of a config.yaml as {key: value}, or None when it is not certain. The host
+    has no YAML library to rely on; Hermes writes plain block mappings, and anything else is left alone."""
+    found, top, indent, child, seen = {}, None, 0, None, False
+    for line in config.splitlines():
+        text = line.lstrip(' ')
+        depth = len(line) - len(text)
+        if not text.strip() or text.startswith('#'):
+            continue
+        if text.startswith('\t'):
+            return None
+        match = re.fullmatch(r'("?\'?)([A-Za-z0-9_][A-Za-z0-9_.-]*)\1[ \t]*:(?:[ \t]+(.*))?', text.rstrip())
+        if not depth:
+            if match:
+                top, indent, child = match[2], 0, None
+                if top == 'model':
+                    value = scalar(match[3] or '')
+                    if seen or value is None:
+                        return None
+                    seen = True
+                    if value:
+                        found, top = {'default': value}, 'scalar model'
+            elif not (text == '---' and top is None) and not (text.startswith('- ') and top != 'model'):
+                return None
+        elif top == 'scalar model':
+            return None
+        elif top == 'model':
+            indent = indent or depth
+            if depth > indent and child and child not in MODEL_DECIDES:
+                continue
+            value = scalar(match[3] or '') if match and depth == indent else None
+            if value is None or match[2] in found:
+                return None
+            child, found[match[2]] = None if value else match[2], value
+    return found
+
+
+def elsewhere(url):
+    return bool(url) and urlsplit(url).hostname != 'openrouter.ai'
+
+
+def model_setup(persona, profile):
+    """(its OpenRouter key or None, whether it has a provider of its own: True, False or None for unsure).
+    The persona writes these files: read as root with the env writer's checks, bounded, no link followed."""
+    file = HS.EnvFile(persona.name, persona.identity, 'openrouter-persona', '' if profile == 'default' else profile)
+    dfd = file._open_dir()
+    try:
+        texts = []
+        for name in ('.env', 'config.yaml', 'auth.json'):
+            file.parts = (file.parts[0], name)
+            texts.append(file._read(dfd) or b'')
+    finally:
+        os.close(dfd)
+    env = {name: '' if value.startswith('#') else value for name, value in HS.env_values(texts[0])}
+    key = env.get('OPENROUTER_API_KEY') or None
+    HS.SCRUB.add(key)
+    own = (any(env.get(name) for name in OWN_PROVIDER) or elsewhere(env.get('OPENROUTER_BASE_URL'))
+           or env.get('HERMES_INFERENCE_PROVIDER', '').lower() not in ('', 'auto', 'openrouter'))
+    # A login: env: and gh_cli pool rows only mirror variables, which were read above.
+    auth = json.loads(texts[2] or b'{}')
+    pool = auth.get('credential_pool') or {}
+    rows = [row for entries in pool.values() for row in entries]
+    own = own or bool(auth.get('active_provider') or any((auth.get('providers') or {}).values())
+                      or any(not str(row.get('source', '')).startswith(('env:', 'gh_cli')) for row in rows))
+    block = model_block(texts[1].decode('utf-8'))
+    if block is None:
+        return key, own or None
+    return key, bool(own or block.get('provider', '').lower() not in ('', 'auto', 'openrouter')
+                     or elsewhere(block.get('base_url')) or block.get('api_key') or block.get('api'))
+
+
+def model_word(persona, profile):
+    """Whether the profile has something to answer with: 'ok', 'none' or 'unknown'. Never a value."""
+    try:
+        key, own = model_setup(persona, profile)
+    except Exception:      # a file Haven does not read; the text is never shown
+        return 'unknown'
+    return 'ok' if key or own else 'unknown' if own is None else 'none'
+
 
 # Runs as the persona user, inside its container or, when that is stopped, on the
 # host. Root never writes in that tree. The request, token included, is on stdin.
@@ -165,6 +280,7 @@ class Persona:
         except HS.Refusal:
             raise Refused('unknown_persona') from None
         self.host, self.name, self.uid, self.gid, self.base = host, name, identity.uid, identity.gid, identity.data_dir
+        self.identity = identity
         self.data = os.path.join(self.base, name + '_data')
 
     def parts(self, profile):
@@ -300,6 +416,33 @@ class Connect:
         self.server.ready()
         return self.server.facts().get('health') == 'healthy'
 
+    def share_key(self, persona, profile):
+        """Give a named profile with neither a key nor a provider of its own the persona's OpenRouter key, the
+        default profile's current one, under the apply lock. A key is never replaced or taken from another
+        persona. Returns shared, own, none (no key to give), skipped (a change of the key is unfinished) or
+        unknown (not certain, or not written). Never raises: the connection goes on without it."""
+        try:
+            key, own = model_setup(persona, profile)
+            mine = HS.EnvFile(persona.name, persona.identity)
+            if key:
+                return 'shared' if profile != 'default' and key == mine.read_value() else 'own'
+            if own is not False:
+                return 'own' if own else 'unknown'
+            if profile == 'default':
+                return 'none'
+            secret = 'openrouter-persona-' + persona.name
+            entry = self.server.store.get('secret', secret) or {}
+            # An unfinished rotation puts the old or the new value in place; a copy made now would be missed.
+            if self.server.store.get('pending', secret) or entry.get('state') == 'deleting':
+                return 'skipped'
+            value = mine.read_value()
+            if not value:
+                return 'none'
+            HS.EnvFile(persona.name, persona.identity, 'openrouter-persona', profile).replace(value, expect=None)
+            return 'shared'
+        except Exception:      # the text could name a file's content; the word says enough
+            return 'unknown'
+
     # --- commands ---
     def listing(self, name):
         persona = Persona(self.host, name)
@@ -320,6 +463,7 @@ class Connect:
             rows.append({'profile': profile, 'account': account, 'state': state,
                          'chat': self.host.hermes(name, profile).probe() if state == 'connected' else None,
                          'pinned': exists and persona.pinned(profile),
+                         'model': model_word(persona, profile) if exists else 'unknown',
                          'suggested': suggested if not account and MA.NAME.fullmatch(suggested) else None})
         return {'profiles': rows, 'truncated': truncated}
 
@@ -377,6 +521,7 @@ class Connect:
                 # Another account's recovery key would stop a new one from making its own.
                 same = found is not None and not found.get('deactivated')
                 room = self.room(admin, account, owner)
+            model = self.share_key(persona, profile)      # before Hermes reads the profile
             restarting(lambda: hermes.launch('reconcile'))
             for _ in range(30):      # a named profile is served without another restart once the gateway is up
                 if profile == 'default' or hermes.probe() not in ('down', 'stopped'):
@@ -392,7 +537,7 @@ class Connect:
             chat = restarting(hermes.apply)
             with self.server.lock():
                 self.record(account, state='connected')
-        return {'name': account, 'user_id': user, 'chat': chat}
+        return {'name': account, 'user_id': user, 'chat': chat, 'model': model}
 
     def write(self, persona, profile, token, keep, env):
         word = self.host.files(persona, profile, 'write', token=token, keep=keep, env=env)
