@@ -275,6 +275,12 @@ profile, so the imported `ciso` profile kept its old key while the rotation repo
 
 - The OpenRouter key also replaces `OPENROUTER_API_KEY` in each named profile that sets one. A profile
   without the variable is left alone, because it may use another provider on purpose.
+- Connecting a profile to Matrix is the one exception (owner decision, 2026-12-29). A named profile with neither an
+  OpenRouter key nor a model provider of its own gets the default profile's current key, since Hermes does not
+  fall back to it and every chat would fail. A key is never replaced, another provider is left alone and nothing
+  is copied between personas. Haven copies nothing while a change of that key is unfinished, or when it cannot
+  tell. From then on the profile sets the variable, so rotation updates it like any other. Rotation itself still
+  adds no key to a profile (`every_profile` stays false).
 - A pasted `GH_TOKEN` goes to every named profile, so every profile's agent and jobs can read and use it.
 - A profile value that Haven did not write counts as changed outside Haven, so it is replaced only when
   the owner takes over. Haven does not delete that key at the provider.

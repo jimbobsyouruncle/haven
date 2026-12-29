@@ -2096,7 +2096,7 @@ def matrix_view(result):
                 suggested = row.get("suggested")
                 rows.append({"profile": profile, "account": account, "state": state,
                              "chat": row.get("chat") if row.get("chat") in MATRIX_CHAT else None,
-                             "pinned": row.get("pinned") is True, "off": item.get("hermes") is False,
+                             "pinned": row.get("pinned") is True, "no_key": row.get("model") == "none", "off": item.get("hermes") is False,
                              "suggested": suggested if isinstance(suggested, str)
                              and MATRIX_ACCOUNT.fullmatch(suggested) else ""})
         state = item.get("state")
@@ -2157,6 +2157,10 @@ def matrix_row(persona, row):
         chat = badge(row["chat"] or "unknown", "ok" if row["chat"] == "syncing" else "warn")
         pairing = (badge("paired", "ok") + ' <span class="hint">No code is needed again.</span>' if row["pinned"]
                    else badge("not paired", "warn"))
+        if row["no_key"]:      # the persona's own report; "unknown" says nothing
+            chat += (" " + badge("no model key", "warn") + ' <span class="hint">Its chats fail. '
+                     + ("Give the persona a key on the Secrets page." if row["profile"] == "default" else
+                        "Disconnect, then Connect again, to give it the persona's OpenRouter key.") + "</span>")
     buttons = " ".join(
         f'<a class="button{" danger" if action == "remove" else ""}" href="{e(matrix_link(action, persona, row["profile"]))}">'
         f'{e("Pair again" if action == "code" and row["pinned"] else label)}</a>' for action, label in actions)
@@ -2221,6 +2225,8 @@ def render_matrix_form(domain, action, persona, row, others, csrf, nav=(), error
                 f'<strong class="wrap">{e(profile)}</strong> of <strong>{e(persona)}</strong>.</p>'
                 "<p>The first connection of a persona builds Matrix support into its Hermes and can take a long "
                 "time, up to an hour on a Raspberry Pi.</p>"
+                "<p>A profile without a model key or provider of its own gets the persona's OpenRouter key and "
+                "shares its monthly limit.</p>"
                 "<p>Profiles of one persona can read each other's chats. A persona can have at most four accounts.</p>")
     elif action == "disconnect":
         title, button, extra = f"Disconnect {account}?", "Disconnect", ""

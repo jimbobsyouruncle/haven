@@ -674,6 +674,262 @@ class Leave(Base):
                                      (['research-work'], True), (kill, number))
                 self.untouched()
 
+KEY, THEIRS = 'sk-or-v1-synthetic' + 'a' * 24, 'sk-or-v1-synthetic' + 'b' * 24
+CODEX = 'model:\n  default: gpt-x\n  provider: openai-codex\n  base_url: https://chatgpt.com/backend-api/codex\n'
+
+
+class ModelKey(Base):
+    '''`add` gives a named profile with neither a key nor a provider of its own the persona's key.'''
+
+    def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o022))      # as on the host: only the owner writes the data folders
+        super().setUp()
+        self.put('.env', 'OPENROUTER_API_KEY=%s\n' % KEY, 'default')
+
+    def put(self, name, text, profile='work', persona='research'):
+        T.write(self.home(profile, persona) + '/' + name, text)
+
+    def other_lines(self, profile='work'):
+        path = self.home(profile) + '/.env'
+        lines = Path(path).read_bytes().splitlines() if os.path.exists(path) else []
+        return [line for line in lines if not line.startswith(b'MATRIX_')]
+
+    def connect(self, profile='work'):
+        return self.add(profile, 'research' if profile == 'default' else 'research-' + profile)['model']
+
+    def again(self):
+        self.assertTrue(self.tool('disconnect', 'research', 'work', '--restart')['ok'])
+        return self.connect()
+
+    def word(self, profile='work'):
+        return {row['profile']: row['model'] for row in self.tool('list', 'research')['profiles']}[profile]
+
+    def quiet(self):
+        self.silent()
+        everything = ''.join(self.printed) + str(self.stub.argv) + str(self.host.done) + str(self.rows())
+        self.assertNotIn('synthetic' + 'a' * 24, everything)
+        self.assertNotIn('synthetic' + 'b' * 24, everything)
+
+    def test_copied_before_hermes_reads_the_profile_and_kept(self):
+        self.put('.env', '# mine\nGH_TOKEN=ghp_synthetic\nOPENROUTER_API_KEY=\n')
+        self.assertEqual(self.word(), 'none')
+        seen = []
+        step = self.host.step
+        self.host.step = lambda what: (seen.append(KEY in self.read(self.home('work') + '/.env')), step(what))
+        self.assertEqual(self.connect(), 'shared')
+        self.assertTrue(seen[0], 'the key was not there at the first Hermes step')
+        self.assertEqual(self.other_lines(), [b'# mine', b'GH_TOKEN=ghp_synthetic',
+                                              b'OPENROUTER_API_KEY=' + KEY.encode()])
+        self.assertEqual(os.stat(self.home('work') + '/.env').st_mode & 0o077, 0)
+        self.assertEqual(self.word(), 'ok')
+        self.assertTrue(self.tool('disconnect', 'research', 'work', '--restart')['ok'])
+        self.assertIn(KEY.encode(), Path(self.home('work') + '/.env').read_bytes())
+        self.assertEqual(self.connect(), 'shared')
+        self.assertTrue(self.tool('remove', 'research', 'work', '--confirm', 'research-work', '--restart')['ok'])
+        self.assertIn(KEY.encode(), Path(self.home('work') + '/.env').read_bytes())
+        self.quiet()
+
+    def test_connecting_again_repairs_a_profile_connected_without_a_key(self):
+        os.remove(self.home() + '/.env')
+        self.assertEqual(self.connect(), 'none')
+        self.put('.env', 'OPENROUTER_API_KEY=%s\n' % KEY, 'default')
+        self.assertEqual(self.again(), 'shared')
+        self.assertIn(KEY.encode(), Path(self.home('work') + '/.env').read_bytes())
+        self.quiet()
+
+    def test_a_key_is_never_replaced(self):
+        for text in ('OPENROUTER_API_KEY=%s\n' % THEIRS, 'export OPENROUTER_API_KEY=%s\n' % THEIRS,
+                     'OPENROUTER_API_KEY="hand typed"\n'):
+            with self.subTest(text[:25]):
+                self.put('.env', text)
+                self.assertEqual(self.connect(), 'own')
+                self.assertEqual(self.other_lines(), text.encode().splitlines())
+                self.assertEqual(self.word(), 'ok')
+                self.assertTrue(self.tool('remove', 'research', 'work', '--confirm', 'research-work', '--restart')['ok'])
+                self.stub.users.pop('research-work')
+        self.quiet()
+
+    def test_a_key_written_after_the_look_is_not_replaced(self):
+        self.put('.env', 'OPENROUTER_API_KEY=%s\n' % THEIRS)
+        with mock.patch.object(pm, 'model_setup', lambda *_: (None, False)):
+            connect = pm.Connect(self.server(), self.host)
+            self.assertEqual(connect.share_key(pm.Persona(self.host, 'research'), 'work'), 'unknown')
+        self.assertEqual(self.other_lines(), [b'OPENROUTER_API_KEY=' + THEIRS.encode()])
+
+    def test_a_profile_with_a_provider_of_its_own_is_left_alone(self):
+        login = {'version': 1, 'active_provider': 'openai-codex', 'providers': {'openai-codex': {'t': 'x'}}}
+        pool = {'credential_pool': {'anthropic': [{'source': 'manual'}]}}
+        cases = [('config.yaml', CODEX), ('config.yaml', 'model:\n  provider: "anthropic"  # mine\n'),
+                 ('config.yaml', 'model:\n  provider: custom\n  base_url: http://llm:1/v1\n'),
+                 ('config.yaml', 'model:\n  base_url: http://llm:1/v1\n'),
+                 ('config.yaml', 'model:\n  api_key: abc\n'),
+                 ('.env', 'OPENAI_API_KEY=abc\n'), ('.env', 'export ANTHROPIC_API_KEY="abc"\n'),
+                 ('.env', 'OLLAMA_BASE_URL=http://llm:1\n'), ('.env', 'OPENROUTER_BASE_URL=http://mirror/v1\n'),
+                 ('.env', 'HERMES_INFERENCE_PROVIDER=nous\n'),
+                 ('auth.json', json.dumps(login)), ('auth.json', json.dumps(pool))]
+        for name, text in cases:
+            with self.subTest(text=text):
+                self.put(name, text)
+                self.assertEqual((self.word(), self.connect()), ('ok', 'own'))
+                self.assertNotIn(KEY.encode(), b''.join(self.other_lines()))
+                for file in ('.env', 'config.yaml', 'auth.json'):
+                    os.path.exists(self.home('work') + '/' + file) and os.remove(self.home('work') + '/' + file)
+                self.assertTrue(self.tool('remove', 'research', 'work', '--confirm', 'research-work', '--restart')['ok'])
+                self.stub.users.pop('research-work')
+        self.quiet()
+
+    def test_settings_that_choose_no_provider_get_the_key(self):
+        seeded = {'version': 1, 'providers': {}, 'active_provider': None,
+                  'credential_pool': {'copilot': [{'source': 'gh_cli'}], 'openrouter': [{'source': 'env:X'}], 'z': []}}
+        cases = [('config.yaml', ''), ('config.yaml', 'model: anthropic/claude\n'), ('config.yaml', 'model: {}\n'),
+                 ('config.yaml', "model: ''\nterminal:\n  cwd: /tmp\n"),
+                 ('config.yaml', '# top\ntoolsets:\n- web\nmodel:\n  default: a/b\n  provider: openrouter\n'
+                                 '  base_url: https://openrouter.ai/api/v1\n  extra:\n    deep: 1\nagent:\n  x: |\n'
+                                 '    model:\n      provider: nous\n'),
+                 ('config.yaml', 'model:\n  provider: auto\n'),
+                 ('config.yaml', 'onboarding:\n  seen:\n    profile_build_offered: true\n'),
+                 ('.env', 'GH_TOKEN=x\nGITHUB_TOKEN=x\nTAVILY_API_KEY=x\nOPENAI_API_KEY=\nXAI_API_KEY= # none\n'),
+                 ('auth.json', json.dumps(seeded))]
+        for name, text in cases:
+            with self.subTest(text=text):
+                self.put(name, text)
+                self.assertEqual((self.word(), self.connect()), ('none', 'shared'))
+                for file in ('.env', 'config.yaml', 'auth.json'):
+                    os.path.exists(self.home('work') + '/' + file) and os.remove(self.home('work') + '/' + file)
+                self.assertTrue(self.tool('remove', 'research', 'work', '--confirm', 'research-work', '--restart')['ok'])
+                self.stub.users.pop('research-work')
+        self.quiet()
+
+    def test_what_cannot_be_read_for_certain_is_left_alone(self):
+        outside = W + '/outside'
+        T.write(outside, '')
+        cases = [('config.yaml', text) for text in (
+            '{model: {provider: nous}}\n', 'model: {provider: nous}\n', 'model: *other\n', 'model: &a\n  provider: x\n',
+            'model:\n\tprovider: nous\n', 'model:\n  <<: *base\n', 'model:\n  provider: >\n    nous\n',
+            'model:\n  default:\n    provider: nous\n', 'model:\n  provider: auto\n  provider: nous\n',
+            'model: a\nmodel:\n  provider: nous\n', 'model: a\n  provider: nous\n', 'a: 1\n---\nmodel: b\n',
+            'model:\n    provider: auto\n  base_url: x\n', '? model\n: {}\n', 'x' * (pm.HS.MAX_ENV + 1))]
+        cases += [('auth.json', text) for text in ('[', '[]', '{"credential_pool": [1]}', '[' * 100000)]
+        cases += [('config.yaml', os.symlink), ('config.yaml', os.link), ('auth.json', os.symlink),
+                  ('.env', os.symlink), ('.env', os.link), ('config.yaml', os.mkfifo)]
+        for name, text in cases:
+            with self.subTest(name=name, text=str(text)[:40]):
+                path = self.home('work') + '/' + name
+                if text is os.mkfifo:
+                    os.mkfifo(path)
+                elif callable(text):
+                    text(outside, path)
+                else:
+                    self.put(name, text)
+                persona = pm.Persona(self.host, 'research')
+                connect = pm.Connect(self.server(), self.host)
+                self.assertEqual((pm.model_word(persona, 'work'), connect.share_key(persona, 'work')),
+                                 ('unknown', 'unknown'))
+                self.assertNotIn(KEY.encode(), Path(outside).read_bytes())
+                if name != '.env':
+                    self.assertFalse(os.path.exists(self.home('work') + '/.env'))
+                os.remove(path)
+
+    def test_nothing_to_give(self):
+        os.remove(self.home() + '/.env')
+        self.put('.env', 'OPENROUTER_API_KEY=%s\n' % THEIRS, 'work', 'writer')      # another persona's
+        self.assertEqual((self.connect(), self.connect('default')), ('none', 'none'))
+        self.assertNotIn(THEIRS.encode(), Path(self.home('work') + '/.env').read_bytes())
+        self.assertEqual((self.word(), self.word('default')), ('none', 'none'))
+        self.quiet()
+
+    def test_a_change_of_the_key_that_is_unfinished_is_waited_for(self):
+        for kind, record in (('pending', {'step': 'recorded'}), ('secret', {'state': 'deleting', 'value': KEY})):
+            with self.subTest(kind):
+                self.store.put(kind, 'openrouter-persona-research', record)
+                persona = pm.Persona(self.host, 'research')
+                self.assertEqual(pm.Connect(self.server(), self.host).share_key(persona, 'work'), 'skipped')
+                self.assertFalse(os.path.exists(self.home('work') + '/.env'))
+                del self.store[kind, 'openrouter-persona-research']
+        self.store.put('pending', 'openrouter-persona-writer', {'step': 'recorded'})      # another persona's
+        self.assertEqual(self.connect(), 'shared')
+
+    def test_rotation_and_every_interrupted_step_of_it_keep_the_copy_in_step(self):
+        keys, made = {}, []      # ident: value, what the provider still accepts
+
+        class Provider:
+            def create_key(self, management, label, limit, expires, workspace=None):
+                made.append(1)
+                ident = 'k%d' % len(made)
+                keys[ident] = 'sk-or-v1-synthetic' + ident.rjust(24, '0')
+                return keys[ident], ident
+
+            def delete_key(self, management, ident):
+                keys.pop(ident, None)
+
+            test_key = find_by_label = workspace_of = lambda *_: None
+
+        class Restarts(Host):
+            restart = lambda *_: None
+            running = lambda *_: True
+
+            def stack_env(self):
+                raise OSError
+
+        Provider.find_by_label = lambda *_: []
+        # Plain records: this job has no cryptography package, and test-haven-secrets.py covers the encryption.
+        for name, plain in (('derive_store_key', lambda key: key),
+                            ('seal', lambda key, kind, name, data: json.dumps(data).encode()),
+                            ('unseal', lambda key, kind, name, record: json.loads(record))):
+            patch = mock.patch.object(pm.HS, name, plain)
+            patch.start()
+            self.addCleanup(patch.stop)
+        store = pm.HS.Store(W + '/secrets', device_key_reader=lambda: b'S' * 32, owner_uid=os.geteuid())
+        store.put('secret', 'openrouter-management', {'value': 'synthetic-management'})
+        step = None
+
+        def checkpoint(name):
+            if name == step:
+                raise T.Killed
+
+        manager = pm.HS.Manager(store, Provider(), Restarts(), checkpoint=checkpoint)
+        manager.limit = 5
+        manager.rotate('research', create=True, take_over=True)
+        self.assertEqual(self.connect(), 'shared')
+
+        def in_step():
+            values = [pm.model_setup(pm.Persona(self.host, 'research'), name)[0] for name in ('default', 'work')]
+            self.assertEqual(values[0], values[1])
+            self.assertIn(values[0], keys.values())
+            self.assertNotIn('changed', [row['code'] for row in manager.check()['findings']])
+            return values[0]
+
+        for step in ('lock', 'intent', 'created', 'recorded', 'tested', 'written', 'restarted', 'checked', 'stored',
+                     'committed', 'deleted-old', None):
+            with self.subTest(step=step):
+                before = in_step()
+                if step:
+                    with self.assertRaises(T.Killed):
+                        manager.rotate('research')      # without --take-over
+                    step_was, step = step, None
+                    manager.recover('research')
+                else:
+                    manager.rotate('research')
+                    self.assertNotEqual(in_step(), before)
+                in_step()
+
+    def test_a_copy_that_fails_half_way_does_not_break_the_connection(self):
+        self.put('.env', 'LAST=1\n')
+        rename = os.rename
+
+        def fail(src, dst, **where):
+            if str(src).startswith('.haven-') and str(src).endswith('.tmp'):
+                raise OSError('disk full near %s' % KEY)
+            return rename(src, dst, **where)
+
+        with mock.patch.object(os, 'rename', fail):
+            self.assertEqual(self.connect(), 'unknown')
+        self.connected('research-work', 'work')
+        self.assertEqual(self.other_lines(), [b'LAST=1'])
+        self.assertEqual([name for name in os.listdir(self.home('work')) if name.startswith('.haven')], [])
+        self.quiet()
+        self.assertEqual(self.again(), 'shared')
+
 
 class Arguments(Base):
     def test_usage_echoes_nothing(self):

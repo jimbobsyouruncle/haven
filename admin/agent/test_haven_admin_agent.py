@@ -3595,17 +3595,29 @@ class AgentTests(unittest.TestCase):
         self.assertEqual((job["state"], job["matrix"]["error"]), ("failed", "timeout"))
         self.assertIn("Run it again", job["message"])
 
+    def test_matrix_connect_says_what_happened_to_the_model_key(self):
+        def message(**answer):
+            return agent.matrix_report("matrix_profile_connect", 0, json.dumps(dict({"ok": True, "chat": "syncing"}, **answer)).encode())
+        for word, text in agent.MATRIX_MODEL_DONE.items():
+            self.assertEqual(message(model=word), ("succeeded", "Connected." + text, {}))
+            self.assertTrue(message(model=word, chat="down")[1].endswith("at the Matrix page." + text))
+        self.assertIn("monthly limit", agent.MATRIX_MODEL_DONE["shared"])
+        for hostile in (None, "sk-or-canary", ["shared"], {"shared": 1}, 1):
+            self.assertEqual(message(model=hostile), ("succeeded", "Connected.", {}))
+
     def test_matrix_profiles_rebuilds_rows_and_one_bad_persona_hides_nothing(self):
         self.matrix_setup()
         for name in ("beta", "gamma", "delta"):
             self.declare(name, f"PERSONA_ID={name}\nPERSONA_APPS=hermes\n")
         self.declare("plain", "PERSONA_ID=plain\nPERSONA_APPS=files\n")
         self.declare("broken", "nonsense\n")
-        row = {"profile": "default", "account": None, "state": "none", "chat": None, "pinned": False, "suggested": "alpha"}
+        row = {"profile": "default", "account": None, "state": "none", "chat": None, "pinned": False, "suggested": "alpha",
+               "model": "none"}
         hostile = [dict(row, profile=p) for p in ('<script>x</script>', "../x", "A", "x" * 65, 5, None)]
         self.matrix_answer("persona-matrix-list-alpha", truncated=False, token="canary", profiles=[
             dict(row, extra="canary"), row, "junk", *hostile,
-            dict(row, profile="work", account="alpha-work", state="connected", chat="<b>", pinned="yes", suggested="B A D"),
+            dict(row, profile="work", account="alpha-work", state="connected", chat="<b>", pinned="yes", suggested="B A D",
+                 model="sk-or-canary"),
             dict(row, profile="bad-state", state="canary"), dict(row, profile="bad-account", account="X", state="connected"),
             dict(row, profile="none-with-account", account="a")])
         self.matrix_answer("persona-matrix-list-beta", ok=False, error="persona_locked")
@@ -3618,7 +3630,8 @@ class AgentTests(unittest.TestCase):
         found = {p["persona"]: p for p in response["result"]["personas"]}
         self.assertEqual(sorted(found), ["alpha", "beta", "broken", "delta", "gamma"])  # "plain" holds no account
         self.assertEqual(found["alpha"]["profiles"], [row, {"profile": "work", "account": "alpha-work", "state": "connected",
-                                                            "chat": None, "pinned": False, "suggested": None}])
+                                                            "chat": None, "pinned": False, "suggested": None,
+                                                            "model": "unknown"}])
         self.assertEqual([found[n]["state"] for n in ("alpha", "beta", "gamma", "broken")],
                          ["ok", "locked", "unavailable", "unavailable"])
         self.assertEqual((len(found["delta"]["profiles"]), found["delta"]["truncated"]), (agent.MATRIX_MAX_ROWS, True))
@@ -3635,7 +3648,7 @@ class AgentTests(unittest.TestCase):
         self.matrix_setup()
         self.declare("plain", "PERSONA_ID=plain\nPERSONA_APPS=\n")
         row = {"profile": "default", "account": "plain", "state": "disconnected", "chat": None, "pinned": False,
-               "suggested": None}
+               "suggested": None, "model": "unknown"}
         self.matrix_answer("persona-matrix-list-plain",
                            profiles=[row, dict(row, profile="work", account=None, state="none")])
         found = {p["persona"]: p for p in self.call(op="matrix_profiles")["result"]["personas"]}

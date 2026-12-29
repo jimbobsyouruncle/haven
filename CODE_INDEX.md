@@ -1601,6 +1601,11 @@
 
 ## scripts/persona-matrix.py
 - def load(name, path)
+- def scalar(text)
+- def model_block(config)
+- def elsewhere(url)
+- def model_setup(persona, profile)
+- def model_word(persona, profile)
 - def below(base, *parts)
 - class Persona()
   - def parts(profile)
@@ -1621,6 +1626,7 @@
   - def record(name, **change)
   - def persona(name, profile)
   - def healthy()
+  - def share_key(persona, profile)
   - def listing(name)
   - def add(name, profile, account, restart)
   - def write(persona, profile, token, keep, env)
