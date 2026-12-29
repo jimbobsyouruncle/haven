@@ -682,9 +682,8 @@ class ModelKey(Base):
     '''`add` gives a named profile with neither a key nor a provider of its own the persona's key.'''
 
     def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o022))      # as on the host: only the owner writes the data folders
         super().setUp()
-        for persona in ('research', 'writer'):      # as on the host: nothing but root writes these
-            os.chmod(W + '/data/%s_data' % persona, 0o700)
         self.put('.env', 'OPENROUTER_API_KEY=%s\n' % KEY, 'default')
 
     def put(self, name, text, profile='work', persona='research'):
