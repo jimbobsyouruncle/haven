@@ -478,7 +478,7 @@ class Code(Base):
         with mock.patch.object(host, 'hermes', return_value=hermes), mock.patch.object(pm.subprocess, 'run', run):
             persona = mock.Mock()
             persona.name = 'research'
-            self.assertEqual(host.files(persona, 'work', 'write', token='syt_secret', env={}), 'ok')
+            self.assertEqual(host.files(persona, 'work', 'write', token='syt_secret', keep=False, env={}), 'ok')
         self.assertNotIn('syt_secret', str(seen['argv']))
         self.assertIn('syt_secret', seen['input'])
         self.assertEqual((seen['argv'][1:5], 'user' in seen), (['--host', 'unix:///var/run/docker.sock', 'exec', '-i'],
@@ -509,6 +509,49 @@ class Leave(Base):
         haven = self.home() + '/platforms/matrix/haven'
         self.assertFalse(os.path.exists(haven + '/pin.json'))
         self.assertEqual(os.path.exists(haven + '/files.txt'), listed)
+
+    def test_the_recovery_key_stays_for_the_same_account_only(self):
+        self.two()
+        key, store = self.store_file('recovery-key'), os.path.dirname(self.store_file('x'))
+
+        def connected_with(mode=0o600, text='EsTc keep me'):
+            T.write(key, text)
+            os.chmod(key, mode)
+            T.write(store + '/crypto.db', 'old device')
+            os.makedirs(store + '/more/deep', exist_ok=True)
+
+        connected_with()
+        self.tool('disconnect', 'research', 'default', '--restart')
+        self.assertEqual((os.listdir(store), os.stat(store).st_mode & 0o777), (['recovery-key'], 0o700))
+        self.add()
+        self.assertEqual(self.read(key), 'EsTc keep me')
+        self.assertEqual(sorted(os.listdir(store)), ['access-token', 'profile', 'recovery-key'])
+        self.untouched()
+        # The guard would refuse these, so they go.
+        for mode, text in ((0o644, 'EsTc'), (0o600, ''), (0o600, 'x' * 5000)):
+            connected_with(mode, text)
+            self.tool('disconnect', 'research', 'default', '--restart')
+            self.assertFalse(os.path.lexists(store), (mode, len(text)))
+            self.add()
+        for make in (os.symlink, os.link):
+            T.write(W + '/outside', 'not yours')
+            os.path.lexists(key) and os.remove(key)
+            make(W + '/outside', key)
+            self.tool('disconnect', 'research', 'default', '--restart')
+            self.assertFalse(os.path.lexists(store))
+            self.assertEqual(self.read(W + '/outside'), 'not yours')
+            self.add()
+        # Remove deletes it, and a new account never inherits one that was left behind.
+        connected_with()
+        self.tool('remove', 'research', 'default', '--confirm', 'research', '--restart')
+        self.assertFalse(os.path.lexists(store))
+        for name in ('research', 'fresh'):      # a reused name, then a new one
+            os.makedirs(store, exist_ok=True)
+            connected_with()
+            self.add('default', name)
+            self.assertEqual(sorted(os.listdir(store)), ['access-token', 'profile'])
+            self.tool('remove', 'research', 'default', '--confirm', name, '--restart')
+        self.silent()
 
     def test_disconnect_keeps_the_chat_and_add_reconnects(self):
         self.two()
