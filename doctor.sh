@@ -247,6 +247,7 @@ doctor_persona_hermes() {  # PERSONA
 # skip note and leaves the counters and the exit code alone -- a probe that
 # cannot answer proves nothing.
 RP_TMPDIR=""
+RP_REPORTED=0   # 1: this run gave a verdict on the RunPod key, so the key list does not repeat it
 cleanup_runpod_tmp() { [[ -n "$RP_TMPDIR" ]] && rm -rf "$RP_TMPDIR"; RP_TMPDIR=""; }
 runpod_skip() { (( QUIET )) || printf '  %s-%s RunPod API-key check skipped (%s)\n' "$C_DIM" "$C_RST" "$1"; }
 
@@ -290,19 +291,22 @@ runpod_key_check() {
         # A STOPPED pod is a PASS: asleep is the normal, money-saving state.
         desired="$(jq -r '.data.pod.desiredStatus // "UNKNOWN"' "$body" 2>/dev/null)"
         pass "RunPod API key accepted for pod ${pod} (desiredStatus: ${desired:-UNKNOWN})"
+        RP_REPORTED=1
       else
         errlow="$(jq -r '.errors[0].message // empty' "$body" 2>/dev/null | tr '[:upper:]' '[:lower:]')"
         if [[ "$errlow" == *auth* || "$errlow" == *forbidden* \
               || "$errlow" == *"invalid api key"* || "$errlow" == *unauthori* ]]; then
           fail "RUNPOD_API_KEY was rejected by the RunPod API" \
                "Rotate the key in the RunPod console (Settings -> API Keys), update RUNPOD_API_KEY in ${ENV_FILE}, then re-run ./doctor.sh."
+          RP_REPORTED=1
         else
           runpod_skip "the API answered HTTP ${code} without pod data"
         fi
       fi ;;
     401|403)
       fail "RUNPOD_API_KEY was rejected by the RunPod API" \
-           "Rotate the key in the RunPod console (Settings -> API Keys), update RUNPOD_API_KEY in ${ENV_FILE}, then re-run ./doctor.sh." ;;
+           "Rotate the key in the RunPod console (Settings -> API Keys), update RUNPOD_API_KEY in ${ENV_FILE}, then re-run ./doctor.sh."
+      RP_REPORTED=1 ;;
     *)
       # 000 is curl's "no answer"; anything else is a server or routing problem.
       # Neither says anything about the key.
@@ -368,7 +372,7 @@ PATH_IS_EXPLICIT=" ${HAVEN_EXPLICIT_SETTINGS:-} "
 for _name in HAVEN_APP_DIR HAVEN_ENV_FILE HAVEN_STACK_ENV_FILE \
              HAVEN_DATA_DIR \
              HAVEN_LOG_DIR HAVEN_WORK_DIR OPENHANDS_WORKSPACE \
-             AGENT_REPOS_DIR OPENHANDS_STATE_DIR BACKUP_CONF_DIR \
+             AGENT_REPOS_DIR BACKUP_CONF_DIR \
              HAVEN_BACKUP_CRED_DIR \
              RESTIC_CACHE_DIR BACKUP_LOG; do
   _p="${!_name}"
@@ -552,17 +556,6 @@ if [[ -f "$ENV_FILE" ]]; then
     fi
   done
 
-  # Open WebUI falls back to OpenRouter when no GPU pod is warm. Presence only
-  # -- the value is never printed.
-  OR_KEY="$(env_get OPENROUTER_API_KEY)"
-  if [[ -n "$OR_KEY" ]]; then
-    pass "OPENROUTER_API_KEY is set in the env file"
-  else
-    warn "OPENROUTER_API_KEY is empty in the env file" \
-         "Open WebUI's OpenRouter fallback needs it. Set it (see .env.example), then: ${COMPOSE_CMD} up -d"
-  fi
-  unset OR_KEY
-
   # --- GPU pod MagicDNS name resolves inside the mesh ----------------------
   # The deployment stores the pod's MagicDNS NAME (RUNPOD_HOST), never an
   # address: a pod address changes whenever the pod is recreated, so a stored
@@ -625,6 +618,7 @@ if [[ -f "$ENV_FILE" ]]; then
   # already reported above, so a missing one only prints a skip note here.
   RUNPOD_KEY="$(env_get RUNPOD_API_KEY)"
   RUNPOD_POD="$(env_get RUNPOD_POD_ID)"
+  [[ -n "$RUNPOD_KEY" ]] || RP_REPORTED=1     # the empty setting is already a warning above
   if [[ -z "$RUNPOD_KEY" || -z "$RUNPOD_POD" ]]; then
     runpod_skip "RUNPOD_API_KEY or RUNPOD_POD_ID is not set"
   elif ! command -v curl >/dev/null 2>&1; then
@@ -636,10 +630,28 @@ if [[ -f "$ENV_FILE" ]]; then
   fi
   unset RUNPOD_KEY RUNPOD_POD
 
-  # --- Legacy agent state directory (retained, ADR-0012) -------------------
-  # Holds the provider key entered in the retired 1.10 UI. Outside the repo
-  # so it is never committed and never visible to an agent workspace.
+  # --- Leftover keys nothing uses (#650) -----------------------------------
+  # Presence only, never a value. Haven deletes none of them: the owner does.
+  LEFTOVER_ENV="${HAVEN_STACK_ENV_FILE:-$ENV_FILE}"
+  if [[ -n "$(env_get OPENROUTER_API_KEY)" ]]; then
+    warn "Leftover key nothing uses: OPENROUTER_API_KEY in ${LEFTOVER_ENV}" \
+         "In this order: (1) on the Secrets page, confirm ciso has rotated its key; (2) confirm Open WebUI's own settings do not use the old key; (3) sudo sed -i '/^OPENROUTER_API_KEY=/d' '${LEFTOVER_ENV}'; (4) last, revoke the old key at openrouter.ai."
+  fi
+  if [[ -n "$(env_get CANVAS_STATE_KEY)" ]]; then
+    CANVAS_STEP=""
+    if [[ -e "$HAVEN_DATA_DIR/canvas_data" || -L "$HAVEN_DATA_DIR/canvas_data" ]]; then
+      CANVAS_STEP="Backups still need this key: first keep what you need from ${HAVEN_DATA_DIR}/canvas_data and delete that folder. Then: "
+    fi
+    warn "Leftover key nothing uses: CANVAS_STATE_KEY in ${LEFTOVER_ENV}" \
+         "${CANVAS_STEP}sudo sed -i '/^CANVAS_STATE_KEY=/d' '${LEFTOVER_ENV}'"
+    unset CANVAS_STEP
+  fi
+  unset LEFTOVER_ENV
+
+  # The retired 1.10 UI kept the provider key typed into it in this folder.
   if [[ -d "$OPENHANDS_STATE_DIR" ]]; then
+    warn "Leftover folder with a stored key nothing uses: ${OPENHANDS_STATE_DIR}" \
+         "It can also hold old OpenHands conversations (v1_conversations) that were never backed up: copy out anything you want first, because deleting is permanent. Confirm ciso has rotated its key on the Secrets page, then: sudo rm -rf -- '${OPENHANDS_STATE_DIR}' . Last, revoke at the provider any key that only the old app used (the old stack OpenRouter key too)."
     OH_PERMS="$(stat -c '%a' "$OPENHANDS_STATE_DIR" 2>/dev/null)"
     if [[ "$OH_PERMS" == "700" ]]; then
       pass "${OPENHANDS_STATE_DIR} permissions correct (700)"
@@ -1136,11 +1148,11 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Keys and rotation (ADR-0014, #572). The secret tool decides; it prints only
-# fixed words, names and dates. Read-only: no provider call and no rotation.
+# Keys and rotation (ADR-0014, #572, #650). The secret tool decides; it prints
+# only fixed words, names and dates. Read-only: no provider call and no rotation.
 # ---------------------------------------------------------------------------
 doctor_secrets() {
-  local store=/etc/haven/secrets out level text
+  local store=/etc/haven/secrets out level text runpod=()
   if [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]]; then store="${HAVEN_SECRETS_DIR:-$store}"; fi
   [[ -d "$store" ]] || return 0
   section "Keys and rotation"
@@ -1148,7 +1160,8 @@ doctor_secrets() {
     warn "Key rotation and expiry not checked: reading the secret store needs root" "Run sudo ./doctor.sh."
     return 0
   fi
-  if ! out="$(python3 -IB "${APP_DIR}/scripts/haven-secrets.py" health 2>/dev/null)"; then
+  if (( RP_REPORTED )); then runpod=(--runpod-checked); fi
+  if ! out="$(python3 -IB "${APP_DIR}/scripts/haven-secrets.py" health "${runpod[@]}" 2>/dev/null)"; then
     warn "Key rotation and expiry could not be checked" "Run sudo python3 -IB ${APP_DIR}/scripts/haven-secrets.py health."
     return 0
   fi
@@ -1156,7 +1169,7 @@ doctor_secrets() {
     case "$level" in
       pass) pass "$text" ;;
       warn) warn "$text" "See the Secrets page in the admin console." ;;
-      fail) fail "$text" "Open the Secrets page. For a failed rotation see journalctl -u haven-secrets.service -u haven-r2-rotation.service." ;;
+      fail) fail "$text" "Open the Secrets page. Replace a rejected key. For a failed rotation see journalctl -u haven-secrets.service -u haven-r2-rotation.service." ;;
     esac
   done <<<"$out"
   if command -v systemctl >/dev/null 2>&1 && ! systemctl is-active --quiet haven-secrets.timer; then

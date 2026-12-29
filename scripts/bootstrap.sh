@@ -460,7 +460,6 @@ make_dir 0755 root:root "$LOG_DIR"
 # sandbox and the Hermes mount both read them.
 make_dir 0755 "${STACK_ACCOUNT}:${STACK_ACCOUNT}" "$AGENT_WS"
 make_dir 0755 "${STACK_ACCOUNT}:${STACK_ACCOUNT}" "$AGENT_REPOS"
-make_dir 0755 root:root "$OPENHANDS_STATE"
 # Empty, owned by the stack account: it is that account's per-user Hermes home.
 make_dir 0700 "${STACK_ACCOUNT}:${STACK_ACCOUNT}" "$HERMES_HOME"
 make_dir 0755 "${BACKUP_ACCOUNT}:${BACKUP_ACCOUNT}" "$RESTIC_CACHE"

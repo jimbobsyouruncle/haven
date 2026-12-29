@@ -56,7 +56,7 @@ BIN="$WORK/bin"
 BIN_ROOT="$WORK/bin-root"
 SYSD="$WORK/systemd"
 mkdir -p "$APP/scripts/lib" "$APP/deploy" "$BIN" "$BIN_ROOT" "$SYSD" "$WORK/data" "$WORK/log" "$WORK/work" \
-         "$WORK/ws" "$WORK/repos" "$WORK/ohstate" "$WORK/conf" "$WORK/restic" \
+         "$WORK/ws" "$WORK/repos" "$WORK/conf" "$WORK/restic" \
          "$WORK/etc/haven"
 cp "$REPO/install.sh" "$APP/install.sh"
 cp "$REPO/scripts/lib/haven-env.sh" "$APP/scripts/lib/"
@@ -300,6 +300,7 @@ run_install() {
       -u BACKUP_CONF_DIR -u RESTIC_CACHE_DIR -u HAVEN_HERMES_HOME_DIR \
       -u HAVEN_BACKUP_MODE -u BACKUP_CONTAINER_CONTROL \
       -u HAVEN_UID -u HAVEN_GID -u HAVEN_LAYOUT_UID -u HAVEN_LAYOUT_GID \
+      -u OPENROUTER_API_KEY -u CANVAS_STATE_KEY \
       PATH="$run_path" \
       HAVEN_ENV_FILE="$LAYOUT" \
       HAVEN_SYSTEMD_UNIT_DIR="$unit_dir" \
@@ -317,7 +318,7 @@ run_install() {
       SYSTEMCTL_STATE="$WORK/sysstate" \
       SYSTEMCTL_UNIT_DIR="$unit_dir" \
       WEBUI_HEALTH="$health" \
-      LOCAL_DOMAIN=example.test OPENROUTER_API_KEY=stub RUNPOD_API_KEY=stub \
+      LOCAL_DOMAIN=example.test RUNPOD_API_KEY=stub \
       RUNPOD_POD_ID=stub RUNPOD_HOST=stub PI_HOST=stub \
       PEER_HOSTNAMES="none" \
       USER=fixture \
@@ -327,6 +328,16 @@ run_install() {
 ROOT_PATH="$BIN_ROOT:$BIN:$PATH"
 
 INSTALL_LOG="$WORK/log/install.log"
+
+# ---------------------------------------------------------------------------
+# Keys nothing uses (#650). No run above or below is given an OpenRouter or
+# Canvas key, so a prompt for one would fail a --non-interactive run.
+leftover_fresh_checks() {
+  check "a fresh install writes no unused key" "0" \
+    "$(grep -cE '^(OPENROUTER_API_KEY|CANVAS_STATE_KEY)=' "$STACK")"
+  check "a fresh install creates no OpenHands state folder" "no" \
+    "$([[ -e "$WORK/ohstate" ]] && echo yes || echo no)"
+}
 
 # ---------------------------------------------------------------------------
 echo "== the retired apps are not waited for =="
@@ -348,6 +359,7 @@ echo "== a healthy open-webui exits 0 and logs install_success =="
 rc=0
 run_install ok "$WORK/healthy.log" || rc=$?
 check "install.sh exits 0 when every service is healthy" "0" "$rc"
+leftover_fresh_checks
 if grep -q '^compose -p haven .* up ' "$WORK/docker-compose.argv"; then
   ok "installer keeps the haven Compose project from a haven checkout"
 else
@@ -1107,6 +1119,33 @@ if grep -qF 'haven-prune.timer' "$SYSTEMCTL_ARGV"; then
   bad "systemctl was asked about haven-prune.timer on a host without it"
 else
   ok "nothing is disabled on a host without the retired timer"
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "== an upgrade keeps leftover keys and the old folder as they are (#650) =="
+# Synthetic values, in forms a rewrite would change: quotes and spaces.
+LEFTOVERS=('OPENROUTER_API_KEY="sk-or-v1-SYNTHETIC-leftover"' "CANVAS_STATE_KEY='SYNTHETIC leftover='")
+printf '%s\n' "${LEFTOVERS[@]}" >> "$STACK"
+mkdir -p "$WORK/ohstate/.keys"
+printf 'synthetic\n' > "$WORK/ohstate/.keys/provider"
+chmod 700 "$WORK/ohstate"
+state_snapshot() { (cd "$WORK/ohstate" && find . -type f -exec sha256sum {} + | sort); }
+BEFORE_STATE="$(state_snapshot)"
+for run in first second; do
+  rc=0
+  run_install ok "$WORK/leftover-$run.log" || rc=$?
+  check "$run deploy with leftovers exits 0" "0" "$rc"
+  for line in "${LEFTOVERS[@]}"; do
+    check "$run deploy keeps the ${line%%=*} line byte for byte, once" "1 1" \
+      "$(grep -cxF -- "$line" "$STACK") $(grep -c "^${line%%=*}=" "$STACK")"
+  done
+  check "$run deploy leaves the OpenHands state folder unchanged" "$BEFORE_STATE" "$(state_snapshot)"
+done
+if grep -qF 'SYNTHETIC' "$WORK"/leftover-*.log "$INSTALL_LOG"; then
+  bad "the installer printed a leftover value"
+else
+  ok "the installer prints no leftover value"
 fi
 
 # ---------------------------------------------------------------------------

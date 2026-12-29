@@ -140,7 +140,8 @@ printf 'ACCOUNT_ID=fixture\n' > "$CRED/r2.env"
 printf 'fixture\n' > "$CRED/repo-password"
 chmod 600 "$CRED/r2.env" "$CRED/repo-password"
 
-chmod 700 "$WORK/ohstate"
+# The baseline is a host without leftover keys or folders (#650).
+rmdir "$WORK/ohstate"
 ( cd "$WORK/ws" && git init -q && touch .keep ) >/dev/null 2>&1
 
 # Minimal env so the Configuration checks pass rather than fail. Placeholders
@@ -150,7 +151,6 @@ WEBUI_SECRET_KEY=fixture
 RUNPOD_API_KEY=fixture
 RUNPOD_POD_ID=fixture
 PEER_HOSTNAME=fixture
-OPENROUTER_API_KEY=fixture
 OPENHANDS_WORKSPACE=$WORK/ws
 OPENHANDS_STATE_DIR=$WORK/ohstate
 EOF
@@ -245,6 +245,50 @@ if cmp -s "$APPD/.env" "$WORK/env.with-old-vars"; then
 else
   fail "(10) doctor rewrote the .env"
 fi
+
+# (11) Keys nothing uses (#650): silent without them (the baseline), one warning
+# each with them, no value printed, nothing changed.
+cp "$WORK/env.before-old-vars" "$APPD/.env"
+if ! grep -qF 'Leftover' "$WORK/out.fresh" && ! grep -qF 'does not exist: '"$WORK/ohstate" "$WORK/out.fresh"; then
+  pass "(11) no leftover: doctor says nothing, also about the absent folder"
+else
+  fail "(11) doctor reported a leftover on a clean host"
+fi
+# An empty line holds no key.
+printf 'OPENROUTER_API_KEY=\nCANVAS_STATE_KEY=""\n' >> "$APPD/.env"
+run_doctor empty-lines
+if [[ "$WARNED" == "$BASE_WARNED" ]] && ! grep -qF 'Leftover' "$OUT"; then
+  pass "(11) empty lines are not reported"
+else
+  fail "(11) empty lines were reported as leftover keys"
+fi
+cp "$WORK/env.before-old-vars" "$APPD/.env"
+printf 'OPENROUTER_API_KEY=SENTINEL-openrouter\nCANVAS_STATE_KEY=SENTINEL-canvas\n' >> "$APPD/.env"
+cp "$APPD/.env" "$WORK/env.leftovers"
+mkdir -m 700 "$WORK/ohstate"
+printf 'SENTINEL-state\n' > "$WORK/ohstate/settings.json"
+run_doctor leftovers
+expect "(11) stack OpenRouter key" 3 "Leftover key nothing uses: OPENROUTER_API_KEY"
+expect "(11) Canvas state key" 3 "sed -i '/^CANVAS_STATE_KEY=/d' '$APPD/.env'"
+expect "(11) OpenHands folder" 3 "sudo rm -rf -- '$WORK/ohstate'"
+if ! grep -qF 'SENTINEL' "$OUT" && ! grep -qF 'Backups still need' "$OUT"; then
+  pass "(11) no value is printed"
+else
+  fail "(11) doctor printed a value or a Canvas data step without Canvas data"
+fi
+if cmp -s "$APPD/.env" "$WORK/env.leftovers" && [[ "$(cat "$WORK/ohstate/settings.json")" == SENTINEL-state ]]; then
+  pass "(11) doctor changes nothing"
+else
+  fail "(11) doctor changed a leftover"
+fi
+mkdir "$APPD/canvas_data"
+run_doctor canvas-data
+if grep -qF "Backups still need this key: first keep what you need from $APPD/canvas_data" "$OUT"; then
+  pass "(11) with canvas_data present, the key is removed only after the folder"
+else
+  fail "(11) the Canvas key step ignores canvas_data"
+fi
+rm -rf -- "${APPD:?}/canvas_data"
 
 echo "---"
 if (( FAILURES != 0 )); then

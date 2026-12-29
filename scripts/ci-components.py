@@ -141,8 +141,8 @@ def select_path(path):
         # The console's unit and Compose file are privileged wiring: full.
         selected.add('admin')
     elif path in ('scripts/haven-secrets.py', 'scripts/test-haven-secrets.py'):
-        # The console runs the tool, and the deploy wiring installs its timer (#572).
-        selected.update(('secrets', 'admin'))
+        # The console runs the tool, the deploy wiring installs its timer (#572) and doctor reads its report (#650).
+        selected.update(('secrets', 'admin', 'doctor'))
     elif PERSONA.fullmatch(path):
         # persona-firewall.py, persona-keys.py, the boot scripts and the shared
         # libraries are isolation or deploy boundaries and stay full.

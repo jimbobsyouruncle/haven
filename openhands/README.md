@@ -3,9 +3,10 @@
 > **The legacy OpenHands 1.10 service is retired** ([ADR-0012](../docs/haven/adr/0012-retire-legacy-openhands.md)).
 > Its compose overlay, derived agent-server image build, control script, sandbox git
 > config and prompt templates are removed from the tree. The published images are not
-> deleted from the registry, and `OPENHANDS_STATE_DIR` and
-> `${OPENHANDS_WORKSPACE}/conversations/` stay on the host until a separately approved
-> deletion (ADR-0012 step 4). To bring the service back, revert the retirement PRs.
+> deleted from the registry. `OPENHANDS_STATE_DIR` holds a key nothing uses: delete it
+> as `./doctor.sh` describes (#650). `${OPENHANDS_WORKSPACE}/conversations/` stays on the
+> host until a separately approved deletion (ADR-0012 step 4). To bring the service back,
+> revert the retirement PRs.
 
 ## Agent Canvas
 
