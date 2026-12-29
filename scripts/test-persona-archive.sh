@@ -313,7 +313,7 @@ grep -q '"helper": {"persona": "kappa", "profile": "default", "archive": "kappa-
 grep -q '"writer": {"persona": "other", "profile": "default"}' "$HAVEN_MATRIX_STATE/profiles.json"
 grep -q '"listed": \["kept1"\]' "$HAVEN_MATRIX_STATE/held/helper.json"
 [[ "$(stat -c '%u:%a' "$HAVEN_MATRIX_STATE/held" "$HAVEN_MATRIX_STATE/held/helper.json")" == $'0:700\n0:600' ]]
-! grep -qE 'kept1|mxc:' "$scratch/output"
+! grep -qE 'kept1|mxc:' "$scratch/output" || { echo 'The archive output names a file.' >&2; exit 1; }
 printf 'Matrix accounts at archive passed.\n'
 
 # No code path deletes persona data: the only removals are stopped containers,
