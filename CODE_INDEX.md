@@ -1364,12 +1364,14 @@
 
 ## scripts/persona-firewall.py
 - def egress(mode)
+- def connected(persona)
+- def matrix_client(name, subnet, routes)
 - def network(name, bridge)
-- def policy(bridge, uplink, blocked, backends, allowed)
+- def policy(bridge, uplink, blocked, backends, allowed, matrix)
 - def verify(listing, bridge, hooks, chains)
 - def apply(family, table, bridge, hooks, chains)
-- def proxy_policy(bridge, backends)
-- def apply_proxy_prerouting(bridge, backends)
+- def proxy_policy(bridge, backends, matrix)
+- def apply_proxy_prerouting(bridge, backends, matrix)
 - def bridge_name(name)
 - def strip(family, table, bridge, chains)
 - def remove(name)

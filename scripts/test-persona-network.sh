@@ -15,6 +15,8 @@ server="server-$$"
 webui="webui-$$"
 peer="peer-$$"
 published="published-$$"
+synapse="synapse-$$"
+hermes="hermes-$$"
 proxy="proxy-$$"
 auth="auth-$$"
 proxy_net="haven-persona-proxy"
@@ -22,7 +24,7 @@ auth_net="auth-net-$$"
 scratch="$(mktemp -d)"
 
 cleanup() {
-  docker rm -f "$client" "$server" "$webui" "$peer" "$published" "$proxy" "$auth" >/dev/null 2>&1 || true
+  docker rm -f "$client" "$server" "$webui" "$peer" "$published" "$synapse" "$hermes" "$proxy" "$auth" >/dev/null 2>&1 || true
   docker network rm "$alpha" "$beta" "$proxy_net" "$auth_net" >/dev/null 2>&1 || true
   rm -rf -- "$scratch"
 }
@@ -114,7 +116,7 @@ repo="$(dirname "$script_dir")"
 (
   # shellcheck source=scripts/lib/tls.sh
   source "$script_dir/lib/tls.sh"
-  tls_render_to_file "$repo/status/Caddyfile.tmpl" "on auth" "$scratch/rendered"
+  tls_render_to_file "$repo/status/Caddyfile.tmpl" "on auth matrix matrixroute" "$scratch/rendered"
 )
 for section in trusted_only secure_headers auth same_origin_guard persona_files persona_app; do
   sed -n "/^(${section}) {$/,/^}$/p" "$scratch/rendered"
@@ -123,9 +125,12 @@ cat >> "$scratch/proxy.caddy" <<'EOF'
 (tls_dns) {
 	tls internal
 }
+http://:8010 {
+	respond "another port"
+}
 EOF
 # shellcheck disable=SC2016 # Match the literal Caddy environment placeholder.
-sed -n '/^https:\/\/\*\.{$TLS_DOMAIN} {$/,/^}$/p' "$scratch/rendered" >> "$scratch/proxy.caddy"
+sed -n -e '/^http:\/\/:8009 {$/,/^}$/p' -e '/^https:\/\/\*\.{$TLS_DOMAIN} {$/,/^}$/p' "$scratch/rendered" >> "$scratch/proxy.caddy"
 mkdir "$scratch/routes"
 # A route file saved before #337 keeps working beside the generic form.
 printf 'import persona_files test %s\nimport persona_app test web %s 8000\n' \
@@ -188,6 +193,79 @@ if docker exec "$proxy" wget -q -T 4 -O /dev/null "http://$webui_ip:9000"; then
   printf 'Caddy reached an undeclared persona port\n' >&2
   exit 1
 fi
+
+# The route to Matrix (#631): only a connected persona's Hermes, only that
+# address and port. A stub stands in for Synapse and echoes what reached it.
+cat > "$scratch/synapse.caddy" <<'EOF'
+:8008 {
+	respond "stub xff={http.request.header.X-Forwarded-For} real={http.request.header.X-Real-IP} fwd={http.request.header.Forwarded} cookie={http.request.header.Cookie}
+"
+}
+EOF
+docker run -d --name "$synapse" --network "$auth_net" --network-alias synapse \
+  -v "$scratch/synapse.caddy:/etc/caddy/Caddyfile:ro" "$caddy_image" >/dev/null
+docker run -d --name "$hermes" --network "$alpha" --ip 10.231.120.68 \
+  --entrypoint /bin/sh "$caddy_image" -c \
+  'mkdir -p /tmp/www && echo ready >/tmp/www/index.html && exec caddy file-server --listen :8501 --root /tmp/www' >/dev/null
+synapse_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$synapse")"
+matrix_url='http://10.231.32.2:8009/_matrix/client/versions'
+from() { docker exec "$1" wget -q -T 4 -O /dev/null "$2"; }
+closed() {
+  if from "$1" "$2"; then
+    printf 'Unexpected access from %s to %s\n' "$1" "$2" >&2
+    exit 1
+  fi
+}
+mkdir -m 0755 "$scratch/matrix"
+fw=(env HAVEN_MATRIX_TEST=1 "HAVEN_MATRIX_STATE=$scratch/matrix" python3 -B "$script_dir/persona-firewall.py")
+fw_args=("$alpha" false 900 2:8080 3:8000 4:8501 5:8000)
+closed "$hermes" "$matrix_url"
+printf '{"version":1,"accounts":{"fixture":{"persona":"%s","profile":"default"}}}\n' \
+  "${alpha#haven-persona-}" > "$scratch/matrix/profiles.json"
+chmod 0600 "$scratch/matrix/profiles.json"
+"${fw[@]}" "${fw_args[@]}" >/dev/null
+"${fw[@]}" "${fw_args[@]}" >/dev/null # repair is idempotent
+[[ "$("${fw[@]}" --check "${fw_args[@]}")" == verified ]]
+for _ in {1..5}; do if from "$hermes" "$matrix_url"; then break; fi; sleep 1; done
+from "$hermes" "$matrix_url"
+# Every target and source below is live, so a refusal is the firewall's.
+from "$proxy" 'http://10.231.32.2:8010/'
+from "$synapse" 'http://127.0.0.1:8008/'
+from "$webui" "http://$backend:8080"
+from "$peer" "http://$peer_ip:8080"
+closed "$hermes" 'http://10.231.32.2:8009/_synapse/admin/v1/server_version'
+closed "$hermes" 'http://10.231.32.2:8010/' # another Caddy port
+# The sign-in page: served to Caddy's own namespace, not to Hermes.
+sign_in() {
+  nsenter -t "$(docker inspect -f '{{.State.Pid}}' "$1")" -n curl --silent --insecure --noproxy '*' \
+    --max-time 4 --output /dev/null --resolve 'test-files.fixture.test:443:10.231.32.2' \
+    'https://test-files.fixture.test/auth/login'
+}
+sign_in "$proxy"
+if sign_in "$hermes"; then
+  printf 'Hermes reached the sign-in page\n' >&2
+  exit 1
+fi
+closed "$hermes" "http://$synapse_ip:8008/_matrix/client/versions"
+closed "$hermes" "http://$peer_ip:8080"
+closed "$webui" "$matrix_url" # another app of the same persona
+closed "$peer" "$matrix_url" # another persona
+closed "$peer" 'http://10.231.120.68:8501'
+closed "$synapse" 'http://10.231.120.68:8501'
+from "$proxy" 'http://10.231.120.68:8501' # the existing browser route still works
+# Path rules. From Hermes the listener sees the bridge gateway and serves it;
+# from any other source, here Caddy's own namespace, it serves nothing.
+docker run --rm --network "container:$hermes" \
+  -v "$script_dir/test-matrix-route.py:/probe.py:ro" --entrypoint python3 \
+  haven-auth:persona-fixture -I /probe.py 10.231.32.2 8009 --echo
+docker run --rm --network "container:$proxy" \
+  -v "$script_dir/test-matrix-route.py:/probe.py:ro" --entrypoint python3 \
+  haven-auth:persona-fixture -I /probe.py 10.231.32.2 8009 --outsider
+rm "$scratch/matrix/profiles.json"
+"${fw[@]}" "${fw_args[@]}" >/dev/null
+[[ "$("${fw[@]}" --check "${fw_args[@]}")" == verified ]]
+closed "$hermes" "$matrix_url"
+docker rm -f "$hermes" >/dev/null
 
 # Archive (#402): removal is refused while a container is attached and changes
 # nothing. Then it removes the network and every rule for its bridge, and the
