@@ -3395,6 +3395,24 @@ class KeyHealth(RotationBase):
         self.assertEqual(sum('TAILSCALE' in r['credential'] for r in self.rows().values()), 1)
         self.assertEqual(self.rows()['pr-update-token']['health'], hs.ABSENT)
 
+    def test_a_date_for_a_key_used_elsewhere_warns_and_never_fails_doctor(self):
+        # #677: nothing on this host uses these keys, so a passed date must not stop a deploy.
+        today = hs.datetime.datetime.fromtimestamp(self.now, hs.datetime.timezone.utc).date()
+        day = lambda days: (today + hs.datetime.timedelta(days)).isoformat()
+        rows = lambda name: [row for row in self.manager().health() if row[1].startswith(name + ':')]
+        for name, use in (('tailscale-auth-key', 'pod key'), ('pr-update-token', 'train'),
+                          ('pod-tailscale', 'RunPod pod Tailscale auth key')):
+            for days, word in ((-5, 'expired'), (5, 'expires'), (20, 'expires')):
+                self.manager().set_reminder(name, use, day(days))
+                self.assertEqual(rows(name), [('warn', f'{name}: the key {word} {day(days)}')], days)
+            self.manager().set_reminder(name, use, day(200))
+            self.assertEqual(rows(name), [])
+            self.tree.store().delete('reminder', name)
+        # A date for a key Haven holds, or one it does not know, still fails.
+        for name in ('openrouter-management', 'runpod-api', 'own-key'):
+            self.manager().set_reminder(name, 'a key', day(-5))
+            self.assertEqual(rows(name), [('fail', f'{name}: the key expired {day(-5)}')])
+
     def test_the_call_follows_no_redirect_and_no_proxy_and_is_short(self):
         with mock.patch.object(hs.urllib.request, 'build_opener') as build:
             build.return_value.open.side_effect = OSError('secret header')

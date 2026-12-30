@@ -130,7 +130,10 @@ owner's copy of the repository password still matches the Pi: `reminder-set NAME
 `reminder-done NAME` after each check. Doctor warns from 7 days before it is due. The daily timer refreshes the dates, so opening the page
 makes no provider call, and a date older than 3 days is marked stale. An automated key appears here
 only when its rotation failed or is overdue. Doctor reports the same states: a warning for renew soon
-and no date, a failure for renew now and expired.
+and no date, a failure for renew now and expired. For the two listed keys used only elsewhere (the pod's
+Tailscale key and `PR_UPDATE_TOKEN`), doctor only warns, also once expired: they cannot break this host,
+and a doctor failure stops every deploy (#677, owner decision, 2026-12-30). The console still shows them
+as expired.
 
 **OpenRouter lookup (#592).** The tool asks `GET /key` for each held key's own `expires_at`, right after the
 management key is stored and, as a bounded exception to "opening the page makes no provider call", when the

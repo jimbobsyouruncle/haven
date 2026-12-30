@@ -2225,10 +2225,10 @@ class Manager:
         today = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date()
         found = []
 
-        def date_row(name, date, what):
+        def date_row(name, date, what, late='fail'):
             days = (datetime.date.fromisoformat(date) - today).days
             if days <= 7:
-                found.append(('fail', f'{name}: {what} {"expired" if days < 0 else "expires"} {date}'))
+                found.append((late, f'{name}: {what} {"expired" if days < 0 else "expires"} {date}'))
             elif days <= 30:
                 found.append(('warn', f'{name}: {what} expires {date}'))
 
@@ -2275,9 +2275,12 @@ class Manager:
         for name in pasted:
             if name not in reminders:
                 found.append(('warn', f'{name}: no replace-by date is recorded'))
+        # A key only used elsewhere cannot break this host, so its date never stops a deploy (#677).
+        elsewhere = {filling_reminder(dict(name=key[0], credential=key[1], handling=key[4]), reminders)
+                     for key in KEYS if key[4] == 'reminder'}
         for name, reminder in sorted(reminders.items()):
             if not reminder['every']:
-                date_row(name, reminder['date'], 'the key')
+                date_row(name, reminder['date'], 'the key', 'warn' if name in elsewhere else 'fail')
             elif (datetime.date.fromisoformat(reminder['date']) - today).days <= 7:
                 found.append(('warn', f'{name}: due {reminder["date"]}: {reminder["use"]}. Afterwards run reminder-done {name}'))
         found += [('warn', f'{name}: a first rotation is waiting to finish') for name in data['waiting']]
