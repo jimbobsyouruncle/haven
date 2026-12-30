@@ -290,7 +290,7 @@ def real():
             if docker(kind, 'inspect', name, good=False).returncode == 0:
                 sys.exit(f'{name} already exists; not touching it')
     image = re.search(r'image: (docker\.io/kanidm/\S+)', open(APP + '/kanidm/docker-compose.kanidm.yml').read())[1]
-    os.chmod(W, 0o755)
+    os.chmod(W, 0o711)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
     os.makedirs(W + '/state')
     os.makedirs(W + '/data')
     for name, text in (('state/domain', 'haven.test\n'), ('state/enabled', ''), ('env', 'TLS_DOMAIN=haven.test\n')):

@@ -379,7 +379,8 @@ def _enable():
             if terminal.readline().strip() != 'id.' + domain:
                 raise Refused('the name did not match. Nothing was changed')
         os.makedirs(STATE, exist_ok=True)
-        os.chmod(STATE, 0o755)
+        # A non-root install.sh must read the two files by name (the domain guard). Neither is secret.
+        os.chmod(STATE, 0o711)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
         for name, text in (('domain', domain + '\n'), ('enabled', '')):
             _put(os.path.join(STATE, name), text, 0, 0o644)
         prepare()
