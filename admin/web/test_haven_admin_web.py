@@ -3627,6 +3627,22 @@ class ConsoleTests(unittest.TestCase):
                 self.assertIn('action="/secret-set"', page)      # the existing forms still work
                 self.assertIn("Key health is unavailable", self.get("/status")[2])
 
+    def test_the_runpod_section_takes_its_state_from_the_key_row_only(self):
+        # #675: a key typed on the host is in no "secrets" entry, but it works.
+        for keys, word in (([key_row("runpod-api")], ">Works<"), ([key_row("runpod-api", "not set up")], ">Not set up<"),
+                           (None, None)):
+            with self.subTest(word=word):
+                self.reply(keys)
+                page = self.get("/secrets")[2]
+                section = page[page.index('id="s-sec-runpod"'):]
+                section = section[:section.index("</section>")]
+                self.assertNotIn("installed here", page)
+                self.assertIn('name="secret" value="runpod-api"', section)
+                if word:
+                    self.assertIn(word, self.row(section, "runpod-api"))
+                else:
+                    self.assertNotIn('class="badge', section)
+
     def test_the_key_test_takes_nothing_but_the_token(self):
         self.agent.replies["secrets_test"] = {"ok": True, "result": {"job": JOB}}
         for fields, more in (([("name", "runpod-api")], {}), ([("value", "x")], {}), ([("url", "https://evil.example")], {}),
