@@ -3,8 +3,8 @@
 **Status:** Proposed. Approved, with the defaults below, when the owner merges it. Nothing here is implemented.
 Epics: [#514](https://github.com/jimbobsyouruncle/haven/issues/514) (sign-in) and
 [#679](https://github.com/jimbobsyouruncle/haven/issues/679) (roles).
-**Already decided by the owner on 2026-12-30:** the two roles and what each may do, an open source login service, and Kanidm as
-that service.
+**Already decided by the owner on 2026-12-30:** the two roles and what each may do, an open source login service, Kanidm as
+that service, and that admins manage other people's personas but open them only with that person's permission, for at most 24 hours.
 **Amends, when each part is built:** [ADR-0008](0008-persona-runtime-isolation.md) (one owner login for every persona),
 [ADR-0009](0009-web-admin-console.md) (owner-only console, password re-entry, no accounts or roles for Haven) and
 [ADR-0015](0015-matrix-chat.md) (every persona answers to one Matrix account). Until then those texts describe what runs.
@@ -19,6 +19,7 @@ console asks.
 On 2026-12-30 the owner asked for multi-user login:
 
 - An **admin** sees all admin features and all personas, whoever they belong to, and manages users.
+- **Admins manage other users' personas but cannot access them** unless the user grants it in their own portal, for at most 24 hours.
 - A **standard user** can only create and manage their own personas, and the Matrix accounts of those personas and their profiles.
 - Sign-in supports FIDO security keys, passkeys and one-time codes, through an open source service where possible.
 
@@ -64,27 +65,53 @@ Two groups in Kanidm, `haven_admins` and `haven_users`. Anyone in neither is ref
 
 | | Admin | Standard user |
 | --- | --- | --- |
-| Personas and their apps | All, whoever owns them | Their own |
-| Matrix accounts of Hermes profiles | All | Those of their own personas |
+| Manage personas | All, whoever owns them | Their own |
+| Open a persona's apps | Their own. Another person's only while a [grant](#admin-access-to-another-persons-persona) lasts | Their own |
+| Matrix accounts of Hermes profiles | All, except pairing, which only the persona's owner can do | Those of their own personas |
 | Matrix server, people's accounts, groups | Yes | No |
 | Users | Invite, change role, reset sign-in, disable, remove | No. They manage their own passkeys and codes in Kanidm |
 | Secrets, encryption, backups, deploys, doctor, logs, status | Yes | No |
 | Open WebUI and Ollama | Yes | No |
 
-**An admin can open any persona's apps, chats and files.** This follows the owner's request. It replaces the rule in
-[ARCHITECTURE.md](../ARCHITECTURE.md) that administration must not imply reading private data. The invitation page tells new users so.
+### Admin access to another person's persona
+
+An admin can list, create, configure, disable, archive, restore and delete anyone's persona. Opening its apps, and so its chats and
+files, needs the owner's permission. This keeps the rule in [ARCHITECTURE.md](../ARCHITECTURE.md) that administration does not
+imply reading private data.
+
+- **Only the persona's owner can grant it**, on that persona's page in the console. It covers that one persona and every admin.
+- **It lasts 24 hours at most.** The owner can choose less and can end it early. It is never renewed by itself.
+- **The auth service checks the end time on every request**, so a grant ends even if nothing else runs. A live connection opened under a
+  grant must close within 5 minutes of its end.
+- **It is visible.** The page shows the owner that a grant is on and until when, and which admin opened the persona. The audit log keeps both.
+- **It covers opening apps only.** It does not allow pairing with the persona over Matrix.
+
+Several management actions would otherwise be a way around this, so they have rules of their own:
+
+| Action | Rule |
+| --- | --- |
+| Reveal, set or reset an app password | The owner only, or an admin while a grant lasts |
+| Pair a Matrix account with a persona | The persona's owner only |
+| Move a persona to another person | Its owner must accept first. If the owner is gone, an admin can archive or delete it, not take it over |
+| Give an owner to a persona that has none | Allowed for an admin, and recorded in the audit log. Needed after a lost login database |
+| Change which Matrix account a person is linked to | That person must accept first |
+| Reset a person's sign-in or Matrix password | Allowed, because people do lose their keys. An admin could use it to sign in as that person, so their next sign-in shows who reset it and when, until they dismiss it |
+
+**What this cannot stop.** The last row leaves a trace but does not prevent misuse. Root on Jarvis can read a running persona's data. The rule
+holds against the console and the web, not against whoever runs the Pi.
 
 ### Persona ownership
 
 - Every persona has exactly one owner, stored in its root-owned declaration as Kanidm's permanent user ID. Names can change
   and be reused, so they are never used for access.
 - All personas and archives that exist when this is built become the owner's.
-- The owner stays with a persona through disable, archive, restore and backup. Only an admin can move one to another person.
-- **A missing or unreadable owner means admin-only.** So does a hostname or operation that has no rule.
+- The owner stays with a persona through disable, archive, restore and backup. Moving one to another person follows the [rules above](#admin-access-to-another-persons-persona).
+- **With a missing or unreadable owner**, nobody can open the persona and only admins can manage it. A hostname or operation that has no
+  rule is admin-only.
 
 ### Where access is checked
 
-1. **At the proxy.** For every request, the auth service maps the hostname to a persona and its owner, and answers yes or no. The map comes
+1. **At the proxy.** For every request, the auth service maps the hostname to a persona, its owner and any grant, and answers yes or no. The map comes
    from a file that root writes and the auth service can only read. Shared services are admin-only.
 2. **In the root agent.** Every operation has a rule for each role, and the agent applies it itself.
 
@@ -108,6 +135,7 @@ operation until this table names it.
 | `set_internet` | Internet or Off. "LAN only" and "Tailscale only" reach the owner's other devices, so an admin must set those |
 | `app_credential_reveal`, `app_credential_set`, `app_credential_reset` | |
 | `archive_persona`, `delete_persona` | Without `remove_from_backups`, which rewrites every snapshot |
+| New: grant and end admin access | The persona's owner only |
 | `matrix_profiles`, `matrix_cleanups`, `matrix_profile_connect`, `matrix_profile_code`, `matrix_profile_disconnect`, `matrix_profile_remove` | Only once an admin has linked the user to their own Matrix account |
 
 - **A taken persona name is refused**, so a standard user can learn that a name exists, but not whose it is.
@@ -120,9 +148,9 @@ operation until this table names it.
 - Each person can have one Matrix account of their own, linked by an admin. It keeps its own password, because Matrix apps
   cannot use the Haven sign-in.
 - **A persona obeys its owner's Matrix account**, in place of one account for all of Haven. Existing personas keep the account they obey now.
-- Moving a persona to another person ends the old pairing. The new owner needs a new one-time code. The old owner is removed from
+- Moving a persona to another person, once its owner accepts, ends the old pairing. The new owner needs a new one-time code. The old owner is removed from
   the room, and keeps what their phone has already stored.
-- An admin can manage a persona's Matrix account but cannot chat as its owner.
+- An admin can disconnect or remove a persona's Matrix account but cannot pair with it.
 
 ### Managing users
 
@@ -144,7 +172,7 @@ The last enabled admin cannot be disabled, demoted or removed.
 - If Kanidm does not work at all, a root command on Jarvis switches back to today's password login. That login is for the
   owner only, and standard users are locked out while it is on.
 - The login database is in the nightly backup, with a tested restore. If it is lost for good, everyone enrols again and gets a new
-  user ID. Personas are then admin-only until an admin assigns them.
+  user ID. Nobody can open the personas until an admin assigns them.
 
 ## Order
 
@@ -173,7 +201,7 @@ this ADR is revised.
 ## Risks the owner accepts by merging
 
 - **An upgrade every quarter.** A release that is not taken loses security fixes after 4 months.
-- **Admins can read every user's data**, and root on Jarvis can too.
+- **Root on Jarvis can read every user's data**, and an admin who resets someone's sign-in could sign in as them, though not unnoticed.
 - **If Kanidm is down**, nobody can start a session without the switch on Jarvis.
 - **Some authenticator apps will not work.** Kanidm's one-time codes use SHA-256, which some apps ignore and then show wrong codes.
 - **An open live connection can outlast its session.** Haven restarts a disabled user's persona apps to close them.
