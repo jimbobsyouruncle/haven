@@ -33,6 +33,7 @@
 #   Hermes gateway autostart pin  scripts/check-repo-static.sh hermes-autostart
 #   WebUI /opt agent pin          scripts/check-repo-static.sh webui-pin
 #   Matrix server files           scripts/check-repo-static.sh matrix-server
+#   Kanidm login server           scripts/test-kanidm.py (offline; CI adds --real)
 #   No tracked secrets            scripts/check-repo-static.sh no-tracked-secrets
 #   No display-masked literals    scripts/check-no-masked-literals.sh
 #   IP literals (warn only)       scripts/check-no-ip-literals.sh
@@ -220,6 +221,7 @@ run_gate "Assert secure_headers coverage" "${STATIC[@]}" secure-headers
 run_gate "Assert Hermes gateway autostart is pinned" "${STATIC[@]}" hermes-autostart
 run_gate "Assert the WebUI is pinned to the /opt agent" "${STATIC[@]}" webui-pin
 run_gate "Matrix server file tests" "${STATIC[@]}" matrix-server
+run_gate "Kanidm login server tests" python3 -B scripts/test-kanidm.py
 run_gate "Assert no secrets are tracked" "${STATIC[@]}" no-tracked-secrets
 run_gate "Assert no display-masked literals" bash scripts/check-no-masked-literals.sh
 run_gate "Report IP literals (warn only)" bash scripts/check-no-ip-literals.sh

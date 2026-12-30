@@ -517,6 +517,11 @@ tls_variants() {
     # the login render has: without it Caddy could not start.
     [[ " $variants " != *" auth "* ]] || variants="${variants} matrixroute"
   fi
+  # The login server (#681). Its overlay also joins the auth service, so it needs
+  # the login build.
+  if [[ "$variants" == "on dns auth"* && "${HAVEN_KANIDM_ACTIVE:-0}" == 1 ]]; then
+    variants="${variants} kanidm"
+  fi
   printf '%s\n' "$variants"
 }
 
@@ -524,7 +529,8 @@ tls_variants() {
 # input, never from free text handed in by the operator.
 tls_substitute() {  # stdin -> stdout
   awk -v secret="${TLS_RENDER_SECRET_NAME:-}" -v solver="${TLS_RENDER_SOLVER:-}" \
-      -v auto_https="${ACME_AUTO_HTTPS:-disable_redirects}" '
+      -v auto_https="${ACME_AUTO_HTTPS:-disable_redirects}" \
+      -v kanidm_ca="${HAVEN_KANIDM_CA:-}" '
     function swap(line, token, value,   out, i, len) {
       out = ""; len = length(token)
       while ((i = index(line, token)) > 0) {
@@ -533,7 +539,7 @@ tls_substitute() {  # stdin -> stdout
       }
       return out line
     }
-    { print swap(swap(swap($0, "%TLS_SECRET_NAME%", secret), "%TLS_SOLVER_BLOCK%", solver), "{$ACME_AUTO_HTTPS:disable_redirects}", auto_https) }
+    { print swap(swap(swap(swap($0, "%TLS_SECRET_NAME%", secret), "%TLS_SOLVER_BLOCK%", solver), "{$ACME_AUTO_HTTPS:disable_redirects}", auto_https), "%KANIDM_CA%", kanidm_ca) }
   '
 }
 
@@ -995,4 +1001,54 @@ tls_load_env_file_values() {  # FILE
     val="${val%\'}"; val="${val#\'}"
     printf -v "$key" '%s' "$val"
   done < "$file"
+}
+
+# ---------------------------------------------------------------------------
+# The Kanidm login server (ADR-0016, #681): an HTTPS route, so its two install
+# gates live here. State, readable without root:
+#   /etc/haven/kanidm/domain   the permanent TLS_DOMAIN, written by scripts/kanidm.py
+#   /etc/haven/kanidm/enabled  present while the owner has Kanidm on
+# HAVEN_KANIDM_STATE moves them, only with HAVEN_KANIDM_TEST=1.
+# ---------------------------------------------------------------------------
+kanidm_state_dir() {
+  if [[ "${HAVEN_KANIDM_TEST:-}" == 1 && -n "${HAVEN_KANIDM_STATE:-}" ]]; then
+    printf '%s\n' "$HAVEN_KANIDM_STATE"
+  else
+    printf '/etc/haven/kanidm\n'
+  fi
+}
+
+kanidm_enabled() { [[ -f "$(kanidm_state_dir)/enabled" ]]; }
+
+# Passkeys belong to id.<TLS_DOMAIN>, so the domain cannot change, even while
+# Kanidm is off. Uses die.
+kanidm_refuse_domain_change() {
+  local file recorded=""
+  file="$(kanidm_state_dir)/domain"
+  [[ ! -f "$file" ]] || recorded="$(head -n1 -- "$file")"
+  if [[ -n "$recorded" && -n "${TLS_DOMAIN:-}" && "$TLS_DOMAIN" != "$recorded" ]]; then
+    die "TLS_DOMAIN is ${TLS_DOMAIN}, but every passkey belongs to id.${recorded}. Set TLS_DOMAIN back."
+  fi
+}
+
+# For install.sh: Kanidm is included only while enabled, served over HTTPS by
+# DNS and behind the login build (which has the auth service). Anything else
+# leaves it out. Uses tls_is_on, tls_auth_is_on, warn and event. The results are
+# read by tls.sh (route) and install.sh (overlay).
+# shellcheck disable=SC2034
+kanidm_deploy_gate() {  # APP_DIR
+  HAVEN_KANIDM_ACTIVE=0
+  export HAVEN_KANIDM_CONFIG_HASH="" HAVEN_KANIDM_CA=""
+  kanidm_enabled || return 0
+  local prepared
+  if tls_is_on && tls_auth_is_on && [[ "${TLS_VALIDATION:-dns}" == dns ]] &&
+     prepared="$(python3 -IB "$1/scripts/kanidm.py" prepare)"; then
+    read -r HAVEN_KANIDM_CONFIG_HASH HAVEN_KANIDM_CA <<< "$prepared"
+    HAVEN_KANIDM_ACTIVE=1
+    event "kanidm_included"
+    return 0
+  fi
+  warn "Kanidm is enabled but left out of this deploy (needs root, HTTPS by DNS and AUTH_ENABLED=on)."
+  warn "Check: sudo ./scripts/kanidm.py status, then run ./install.sh again."
+  event "kanidm_left_out"
 }

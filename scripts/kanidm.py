@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""The owner's root tool for the Kanidm login server (ADR-0016, #681).
+
+    sudo ./scripts/kanidm.py enable              turn it on (asks for the name)
+    sudo ./scripts/kanidm.py status
+    sudo ./scripts/kanidm.py create-admin NAME   first admin, prints a setup link
+    sudo ./scripts/kanidm.py setup-link NAME     recovery: a new setup link
+    sudo ./scripts/kanidm.py disable             turn it off, keep the data
+
+install.sh runs `prepare`: it writes the config, renews the certificate for the
+hop from Caddy when it has less than a year left, and prints a config hash and
+the CA certificate (public).
+
+Secrets (the recovered idm_admin password, the API token, setup links) are never
+printed, logged, or put in arguments or the environment. The one exception is a
+setup link, written once to the terminal. Every step can be run again.
+"""
+import base64
+import contextlib
+import fcntl
+import hashlib
+import http.client
+import importlib.util
+import json
+import os
+import re
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APP = os.path.dirname(HERE)
+TEST = os.environ.get('HAVEN_KANIDM_TEST') == '1'
+
+
+def _seam(variable, default):
+    return (TEST and os.environ.get(variable)) or default
+
+
+STATE = _seam('HAVEN_KANIDM_STATE', '/etc/haven/kanidm')
+TTY = _seam('HAVEN_KANIDM_TTY', '/dev/tty')
+INSTALL = [_seam('HAVEN_KANIDM_INSTALL', os.path.join(APP, 'install.sh')), '--non-interactive']
+LOCKS = ([STATE + '.lock'] if TEST else ['/run/lock/hybrid-ai-deploy.lock', '/run/lock/haven-deploy.lock'])
+TOOL_LOCK = STATE + '.tool.lock' if TEST else '/run/lock/haven-kanidm.lock'
+CONTAINER, ADDRESS, PORT = 'haven-kanidm', '172.28.252.2', 8443
+PROXY_ADDRESS = '172.28.252.3'          # the only peer whose X-Forwarded-For counts
+UID = 10001                             # Kanidm's user in the container
+SERVICE, ADMINS, USERS, CLIENT = 'haven_service', 'haven_admins', 'haven_users', 'haven'
+RECORD = ('service', 'kanidm-admin')    # ADR-0014 root-only store
+LINK_SECONDS = 3600                     # ADR-0016 allows 24 hours at most
+CERT_DAYS, RENEW_SECONDS = 825, 365 * 86400
+NAME = re.compile(r'[a-z][a-z0-9_-]{0,31}')
+RESERVED = re.compile(r'(admin|idm_.*|haven.*|anonymous)')
+LABEL = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+DOMAIN = re.compile(rf'(?:{LABEL}\.)+[a-z]{{2,63}}')
+
+
+class Refused(Exception):
+    """A fixed message that holds nothing secret."""
+
+
+def _run(argv, **options):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=120, check=False, **options)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise Refused(f'could not run {os.path.basename(argv[0])}') from None
+
+
+def _read(path):
+    try:
+        with open(path) as handle:
+            return handle.read()
+    except OSError:
+        return ''
+
+
+def _recorded_domain():
+    return _read(os.path.join(STATE, 'domain')).strip()
+
+
+def _enabled():
+    return os.path.isfile(os.path.join(STATE, 'enabled'))
+
+
+def _settings():
+    """Paths, TLS settings and the mapped-ID offset, from the same helpers install.sh uses."""
+    script = ('source "$1/haven-env.sh"; source "$1/userns-base.sh"; base="$(haven_userns_base --file)"; '
+              'f="$HAVEN_STACK_ENV_FILE"; printf "%s\\n" "$HAVEN_DATA_DIR" "$base"; '
+              'for k in TLS_ENABLED TLS_VALIDATION TLS_DOMAIN AUTH_ENABLED; do '
+              'printf "%s\\n" "$(_haven_file_get "$f" "$k")"; done')
+    result = _run(['bash', '-euc', script, 'kanidm', os.path.join(HERE, 'lib')])
+    values = result.stdout.split('\n')[:-1]
+    if result.returncode or len(values) != 6:
+        raise Refused('could not read the Haven settings or the mapped-ID offset')
+    keys = ('data', 'base', 'tls', 'validation', 'domain', 'auth')
+    return dict(zip(keys, values))
+
+
+def _own(path, uid, gid, mode):
+    if not TEST or os.geteuid() == 0:
+        os.chown(path, uid, gid)
+    os.chmod(path, mode)
+
+
+def _put(path, text, gid, mode):
+    handle, temporary = tempfile.mkstemp(prefix='.new.', dir=os.path.dirname(path))
+    with os.fdopen(handle, 'w') as out:
+        out.write(text)
+    _own(temporary, 0, gid, mode)
+    os.replace(temporary, path)
+
+
+def _openssl(*args):
+    result = _run(['openssl', *args])
+    if result.returncode:
+        raise Refused('openssl failed')
+    return result.stdout
+
+
+def _certificate_good(directory, host):
+    ca, chain = os.path.join(directory, 'ca.pem'), os.path.join(directory, 'config', 'chain.pem')
+    key = os.path.join(directory, 'config', 'key.pem')
+    try:
+        _openssl('x509', '-in', chain, '-noout', '-checkend', str(RENEW_SECONDS))
+        _openssl('verify', '-CAfile', ca, '-verify_hostname', host, chain)
+        return _openssl('x509', '-in', chain, '-noout', '-pubkey') == _openssl('pkey', '-in', key, '-pubout')
+    except Refused:
+        return False
+
+
+def _issue_certificate(directory, host, gid):
+    """A new CA and server certificate. The CA key is thrown away, so only this pair is ever trusted."""
+    with tempfile.TemporaryDirectory() as work:
+        def at(name):
+            return os.path.join(work, name)
+        curve = ('-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes')
+        _openssl('req', '-x509', *curve, '-days', str(CERT_DAYS), '-subj', '/CN=Haven Kanidm CA',
+                '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign',
+                '-keyout', at('ca.key'), '-out', at('ca.pem'))
+        _openssl('req', *curve, '-subj', '/CN=Haven Kanidm', '-keyout', at('key.pem'), '-out', at('csr'))
+        with open(at('ext'), 'w') as out:
+            out.write(f'subjectAltName=DNS:{host}\nbasicConstraints=critical,CA:FALSE\n'
+                      'keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n'
+                      'authorityKeyIdentifier=keyid\n')
+        _openssl('x509', '-req', '-in', at('csr'), '-CA', at('ca.pem'), '-CAkey', at('ca.key'),
+                '-CAcreateserial', '-days', str(CERT_DAYS), '-extfile', at('ext'), '-out', at('leaf.pem'))
+        _put(os.path.join(directory, 'config', 'key.pem'), _read(at('key.pem')), gid, 0o640)
+        _put(os.path.join(directory, 'config', 'chain.pem'), _read(at('leaf.pem')) + _read(at('ca.pem')), gid, 0o640)
+        _put(os.path.join(directory, 'ca.pem'), _read(at('ca.pem')), 0, 0o644)
+
+
+def _server_toml(host):
+    return (f'version = "2"\nbindaddress = "0.0.0.0:{PORT}"\ndb_path = "/data/kanidm.db"\n'
+            'adminbindpath = "/data/kanidmd.sock"\ntls_chain = "/config/chain.pem"\n'
+            f'tls_key = "/config/key.pem"\ndomain = "{host}"\norigin = "https://{host}"\n\n'
+            f'[http_client_address_info]\nx-forward-for = ["{PROXY_ADDRESS}/32"]\n')
+
+
+def prepare():
+    """Write the config and certificate; return (config hash, CA as base64 DER)."""
+    config = _settings()
+    domain = _recorded_domain()
+    if not _enabled() or not DOMAIN.fullmatch(domain):
+        raise Refused('Kanidm is not enabled')
+    host, directory = 'id.' + domain, os.path.join(config['data'], 'kanidm')
+    uid = int(config['base']) + UID
+    for path, user, group, mode in ((directory, 0, 0, 0o711), (os.path.join(directory, 'data'), uid, uid, 0o700),
+                                    (os.path.join(directory, 'config'), 0, uid, 0o750)):
+        if os.path.islink(path):
+            raise Refused(f'{path} is a symlink')
+        os.makedirs(path, exist_ok=True)
+        _own(path, user, group, mode)
+    if not _certificate_good(directory, host):
+        _issue_certificate(directory, host, uid)
+    _put(os.path.join(directory, 'config', 'server.toml'), _server_toml(host), uid, 0o640)
+    ca = _read(os.path.join(directory, 'ca.pem'))
+    digest = hashlib.sha256((_server_toml(host) + _read(os.path.join(directory, 'config', 'chain.pem'))).encode())
+    return digest.hexdigest(), base64.b64encode(ssl.PEM_cert_to_DER_cert(ca)).decode()
+
+
+class Api:
+    """Kanidm's REST API over its internal network, with its certificate checked."""
+
+    def __init__(self, host, cafile):
+        self.host, self.context = host, ssl.create_default_context(cafile=cafile)
+
+    def _request(self, method, path, body, headers):
+        context, host = self.context, self.host
+
+        class Direct(http.client.HTTPSConnection):
+            def connect(self):
+                raw = socket.create_connection((ADDRESS, PORT), 30)
+                self.sock = context.wrap_socket(raw, server_hostname=host)
+
+        link = Direct(host, PORT, timeout=30)
+        try:
+            link.request(method, path, None if body is None else json.dumps(body),
+                         {'Content-Type': 'application/json', **headers})
+            reply = link.getresponse()
+            data = reply.read()
+            session = reply.getheader('X-KANIDM-AUTH-SESSION-ID')
+            return reply.status, json.loads(data) if reply.status == 200 and data else None, session
+        except (OSError, ValueError, http.client.HTTPException):
+            raise Refused('Kanidm is not answering') from None
+        finally:
+            link.close()
+
+    def wait(self, seconds=120):
+        """Until the web server answers: the health command can succeed a little before it."""
+        deadline = time.monotonic() + seconds
+        while True:
+            with contextlib.suppress(Refused):
+                if self._request('GET', '/status', None, {})[0] == 200:
+                    return
+            if time.monotonic() > deadline:
+                raise Refused('Kanidm did not answer. See "If it does not start" in docs/haven/kanidm-login.md')
+            time.sleep(2)
+
+    def call(self, method, path, token, body=None):
+        status, answer, _ = self._request(method, path, body, {'Authorization': 'Bearer ' + token})
+        if status != 200:
+            # The path names only fixed words and account names; bodies are never shown.
+            raise Refused(f'Kanidm refused {method} {path.split("/_credential")[0]} ({status})')
+        return answer
+
+    def password_token(self, username, password):
+        headers, answer = {}, None
+        for step in ({'init2': {'username': username, 'issue': 'token', 'privileged': True}},
+                     {'begin': 'password'}, {'cred': {'password': password}}):
+            status, answer, session = self._request('POST', '/v1/auth', {'step': step}, headers)
+            if status != 200:
+                raise Refused('the recovered account could not sign in')
+            if session:
+                headers['X-KANIDM-AUTH-SESSION-ID'] = session
+        try:
+            return answer['state']['success']
+        except (TypeError, KeyError):
+            raise Refused('the recovered account could not sign in') from None
+
+
+class Kanidm:
+    def __init__(self, domain, store, api, command=_run):
+        self.domain, self.store, self.api, self.command = domain, store, api, command
+
+    def _admin_token(self):
+        """A short session as idm_admin. Recovery sets a new random password that is never stored."""
+        result = self.command(['docker', 'exec', CONTAINER, '/sbin/kanidmd', 'scripting', 'recover-account',
+                               '-c', '/config/server.toml', 'idm_admin'])
+        secret = None
+        for line in result.stdout.splitlines():
+            with contextlib.suppress(ValueError, AttributeError):
+                secret = json.loads(line).get('output') or secret
+        if result.returncode or not isinstance(secret, str):
+            raise Refused('could not recover idm_admin. Is Kanidm running?')
+        return self.api.password_token('idm_admin', secret)
+
+    def _token_works(self, token):
+        with contextlib.suppress(Refused, TypeError, KeyError):
+            return self.api.call('GET', '/v1/self', token)['youare']['attrs']['name'] == [SERVICE]
+        return False
+
+    def setup(self):
+        """Make Kanidm match ADR-0016, then return a working service token."""
+        admin = self._admin_token()
+
+        def call(method, path, body=None):
+            return self.api.call(method, path, admin, body)
+
+        if call('GET', f'/v1/service_account/{SERVICE}') is None:
+            call('POST', '/v1/service_account',
+                 {'attrs': {'name': [SERVICE], 'displayname': ['Haven'], 'entry_managed_by': ['idm_admins']}})
+        call('POST', '/v1/group/idm_people_admins/_attr/member', [SERVICE])
+        for group in (ADMINS, USERS):
+            if call('GET', f'/v1/group/{group}') is None:
+                call('POST', '/v1/group', {'attrs': {'name': [group], 'entry_managed_by': [SERVICE]}})
+            call('POST', f'/v1/group/{group}/_attr/class', ['account_policy'])
+            call('PUT', f'/v1/group/{group}/_attr/credential_type_minimum', ['mfa'])
+            if (call('GET', f'/v1/group/{group}') or {}).get('attrs', {}).get('credential_type_minimum') != ['mfa']:
+                raise Refused(f'two factors are not required for {group}')
+        self._register_client(call)
+
+        record = self.store.get(*RECORD) or {}
+        if record.get('value') and self._token_works(record['value']):
+            return record['value']
+        path = f'/v1/service_account/{SERVICE}/_api_token'
+        for old in call('GET', path) or []:
+            call('DELETE', f'{path}/{old["token_id"]}')
+        token = call('POST', path, {'label': 'haven', 'expiry': None, 'read_write': True, 'compact': False})
+        self.store.put(*RECORD, {'value': token, 'stored': int(time.time())})
+        return token
+
+    def _register_client(self, call):
+        """Haven as an OpenID Connect client (#683 uses it). PKCE stays on."""
+        home, path = f'https://{self.domain}/', f'/v1/oauth2/{CLIENT}'
+        if call('GET', path) is None:
+            call('POST', '/v1/oauth2/_basic', {'attrs': {
+                'name': [CLIENT], 'displayname': ['Haven'], 'oauth2_rs_origin_landing': [home],
+                'oauth2_strict_redirect_uri': ['true']}})
+        if 'oauth2_allow_insecure_client_disable_pkce' in call('GET', path).get('attrs', {}):
+            call('DELETE', f'{path}/_attr/oauth2_allow_insecure_client_disable_pkce')
+        call('POST', f'{path}/_attr/oauth2_rs_origin', [home + 'auth/oidc/callback'])
+        # Only admins get scopes, so Kanidm refuses anyone else until #679 adds haven_users.
+        call('POST', f'{path}/_scopemap/{ADMINS}', ['openid', 'profile', 'groups_name'])
+        for group, role in ((ADMINS, 'admin'), (USERS, 'user')):
+            call('POST', f'{path}/_claimmap/haven_role/{group}', [role])
+
+    def _groups_of(self, token, name):
+        person = self.api.call('GET', f'/v1/person/{name}', token)
+        if person is None:
+            return None
+        return {group.split('@')[0] for group in person.get('attrs', {}).get('memberof', [])}
+
+    def create_admin(self, token, name):
+        groups = self._groups_of(token, name)
+        if groups is None:
+            self.api.call('POST', '/v1/person', token, {'attrs': {'name': [name], 'displayname': [name]}})
+        elif USERS in groups:
+            raise Refused(f'{name} is a standard user; this command does not promote anyone')
+        self.api.call('POST', f'/v1/group/{ADMINS}/_attr/member', token, [name])
+
+    def setup_link(self, token, name, terminal):
+        """Only for members of a Haven group, so the two-factor policy always applies."""
+        if not {ADMINS, USERS} & (self._groups_of(token, name) or set()):
+            raise Refused(f'{name} is not a Haven person')
+        made = self.api.call('GET', f'/v1/person/{name}/_credential/_update_intent/{LINK_SECONDS}', token)
+        terminal.write(f'\nSetup link for {name}, valid for 1 hour and shown only now:\n\n'
+                       f'  https://id.{self.domain}/ui/reset?token={made["token"]}\n\n')
+        terminal.flush()
+
+
+@contextlib.contextmanager
+def _lock(paths, message):
+    handles = []
+    try:
+        for path in paths:
+            handles.append(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600))
+            try:
+                fcntl.flock(handles[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise Refused(message) from None
+        yield
+    finally:
+        for handle in handles:
+            os.close(handle)
+
+
+def _connect():
+    domain, config = _recorded_domain(), _settings()
+    if not _enabled() or not domain:
+        raise Refused('Kanidm is off. Run: sudo ./scripts/kanidm.py enable')
+    api = Api('id.' + domain, os.path.join(config['data'], 'kanidm', 'ca.pem'))
+    spec = importlib.util.spec_from_file_location('haven_secrets', os.path.join(HERE, 'haven-secrets.py'))
+    secrets = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(secrets)
+    return Kanidm(domain, secrets.Store(), api)
+
+
+def _deploy():
+    if subprocess.run(INSTALL, check=False).returncode:
+        raise Refused('the deploy failed. Fix the cause and run this command again')
+
+
+def _enable():
+    with _lock(LOCKS, 'a deploy is running. Wait for it to finish'):
+        config = _settings()
+        domain = config['domain']
+        if (config['tls'].lower() not in ('1', 'yes', 'true') or config['validation'] not in ('', 'dns')
+                or config['auth'].lower() not in ('1', 'yes', 'true', 'on') or not DOMAIN.fullmatch(domain)):
+            raise Refused('needs TLS_ENABLED=yes, TLS_VALIDATION=dns, TLS_DOMAIN and AUTH_ENABLED=on')
+        if _recorded_domain() not in ('', domain):
+            raise Refused(f'passkeys belong to id.{_recorded_domain()}. Set TLS_DOMAIN back')
+        print(f'The login server will be https://id.{domain}. This name can NEVER be changed:\n'
+              'changing it breaks every passkey.', file=sys.stderr)
+        print(f'Type id.{domain} to confirm: ', end='', file=sys.stderr, flush=True)
+        with open(TTY) as terminal:
+            if terminal.readline().strip() != 'id.' + domain:
+                raise Refused('the name did not match. Nothing was changed')
+        os.makedirs(STATE, exist_ok=True)
+        os.chmod(STATE, 0o755)
+        for name, text in (('domain', domain + '\n'), ('enabled', '')):
+            _put(os.path.join(STATE, name), text, 0, 0o644)
+        prepare()
+        _deploy()
+    with _lock([TOOL_LOCK], 'another kanidm command is running'):
+        kanidm = _connect()
+        kanidm.api.wait()
+        kanidm.setup()
+    print(f'Kanidm runs at https://id.{domain}. Next: sudo ./scripts/kanidm.py create-admin NAME')
+
+
+def _disable():
+    with _lock(LOCKS, 'a deploy is running. Wait for it to finish'):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(os.path.join(STATE, 'enabled'))
+        _run(['docker', 'rm', '-f', CONTAINER])
+        print('Off. The database, its token and the name are kept.')
+        _deploy()
+
+
+def _status():
+    config, domain = _settings(), _recorded_domain()
+    state = _run(['docker', 'inspect', '-f', '{{.State.Status}}', CONTAINER])
+    print(f'enabled: {"yes" if _enabled() else "no"}')
+    print(f'address: {"https://id." + domain if domain else "not set"}')
+    print(f'container: {state.stdout.strip() if state.returncode == 0 else "none"}')
+    chain = os.path.join(config['data'], 'kanidm', 'config', 'chain.pem')
+    ends = _run(['openssl', 'x509', '-in', chain, '-noout', '-enddate']).stdout.strip().partition('=')[2]
+    print(f'internal certificate ends: {ends or "none"}')
+
+
+def _person(action, name):
+    if not NAME.fullmatch(name) or RESERVED.fullmatch(name):
+        raise Refused('a name is lowercase letters, digits, - or _, and not a built-in one')
+    with _lock([TOOL_LOCK], 'another kanidm command is running'), open(TTY, 'w') as terminal:
+        kanidm = _connect()
+        kanidm.api.wait(10)
+        token = kanidm.setup()
+        if action == 'create-admin':
+            kanidm.create_admin(token, name)
+        kanidm.setup_link(token, name, terminal)
+
+
+def main(argv):
+    os.umask(0o077)
+    commands = {'enable': _enable, 'disable': _disable, 'status': _status}
+    try:
+        if not TEST and os.geteuid() != 0:
+            raise Refused('run as root')
+        if len(argv) == 1 and argv[0] in commands:
+            commands[argv[0]]()
+        elif argv == ['prepare']:
+            print(*prepare())
+        elif len(argv) == 2 and argv[0] in ('create-admin', 'setup-link'):
+            _person(*argv)
+        else:
+            raise Refused('usage: kanidm.py enable|disable|status|create-admin NAME|setup-link NAME')
+    except Refused as error:
+        print(f'kanidm: {error}', file=sys.stderr)
+        return 1
+    except Exception as error:      # the type only: a message could quote a secret
+        print(f'kanidm: failed: {type(error).__name__}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

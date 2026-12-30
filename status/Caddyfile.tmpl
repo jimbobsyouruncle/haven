@@ -21,7 +21,24 @@
 	log {
 		output stdout
 		format json
+#@kanidm
+		exclude http.log.error http.handlers.reverse_proxy
+#@on
 	}
+#@kanidm
+	# #681: a Kanidm setup link carries its token in the URL, and Caddy logs the
+	# URL of a request it could not proxy. Those two loggers redact it.
+	log kanidm_redacted {
+		output stdout
+		include http.log.error http.handlers.reverse_proxy
+		format filter {
+			wrap json
+			request>uri query {
+				replace token REDACTED
+			}
+		}
+	}
+#@on
 }
 #@end
 
@@ -466,6 +483,39 @@ http://:8009 {
 			}
 		}
 		respond 404
+	}
+}
+
+#@kanidm
+# --- Kanidm login server (ADR-0016, #681) ----------------------------------
+# No Haven sign-in: this is where people sign in. Caddy reaches it on their own
+# internal network over TLS and trusts only the CA written here by install.sh
+# (public). Haven uses the /v1 and /scim admin APIs from the root tool only, so
+# browsers get a 404. Persona networks are private ranges that trusted_only
+# would pass, so they are refused first.
+https://id.{$TLS_DOMAIN} {
+	import trusted_only
+	import secure_headers
+	import hsts
+	import tls_dns
+
+	route {
+		@from_persona remote_ip 10.231.0.0/16
+		abort @from_persona
+		@kanidm_admin_api path /v1 /v1/* /scim /scim/*
+		respond @kanidm_admin_api 404
+		reverse_proxy https://kanidm:8443 {
+			header_up Host {host}
+			header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""
+			header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""
+			header_down -Clear-Site-Data
+			transport http {
+				tls_server_name id.{$TLS_DOMAIN}
+				tls_trust_pool inline {
+					trust_der %KANIDM_CA%
+				}
+			}
+		}
 	}
 }
 
