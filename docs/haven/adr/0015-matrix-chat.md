@@ -24,6 +24,8 @@ effect with the owner's merge): the path to the server, limits on persona accoun
 merge): see [QR code](#qr-code).
 **Amends:** [ADR-0008](0008-persona-runtime-isolation.md): no Matrix Authentication Service at first, and one narrow
 network path from a connected persona to the Matrix server.
+**To be amended by [ADR-0016](0016-multi-user-login.md)** (2026-12-30) when its epics are built: a persona answers to its own owner's Matrix account.
+Until then this text describes what runs.
 **Related:** [ADR-0009](0009-web-admin-console.md#matrix), [ADR-0011](0011-persona-encryption-at-rest.md),
 [ADR-0014](0014-secret-manager.md).
 

@@ -20,7 +20,7 @@ multi-user authorization, isolation or inference policy. See the
 5. Support Hermes for persistent persona coordination; Pi and Codex as independent execution adapters; Agent Canvas optional for coding workflows. No engine is automatically authorized to run under a given inference policy: prove provider compatibility and network restrictions first.
 6. Keep the RunPod inference image repository separate by default, with versioned API contracts, pinned image digests, and independent CI. An explicitly authorized multi-repository task may coordinate work across both without merging workspaces.
 7. Existing Caddy/Cloudflare DNS-01 ACME, Tailscale, CI, and Restic/R2 investments should be reused and upgraded where compatible; avoid replacing them by default.
-8. Invite-only local OIDC identity, passkeys preferred, password + TOTP fallback; no SMS/email MFA. Separate persona/project roles, and platform administration must not imply private-data read access.
+8. Invite-only local OIDC identity, passkeys preferred, password + TOTP fallback; no SMS/email MFA. Two roles, admin and standard user ([ADR-0016](adr/0016-multi-user-login.md), 2026-12-30), and platform administration must not imply private-data read access: an admin opens another person's persona only with that person's permission, for at most 24 hours. Project roles remain a later target.
 9. Minimal operational/security logging: authentication and errors, plus necessary authorization grants, approvals, deletion receipts, and budget reservations; no general prompt-content audit trail.
 10. User-private memory is not promoted to project/shared memory without explicit authorization. Canonical conversations and memory belong to Haven, not to an engine's internal history.
 
@@ -31,7 +31,7 @@ Human clients (LAN / Tailscale)        Matrix clients (LAN / Tailscale, ADR-0015
                  |                                    |
           Caddy 2 / existing DNS-01 ACME -------- Matrix Synapse
                  |                                    |
-      OIDC IdP (Authentik or Kanidm PoC)       authorized E2EE bridge
+      OIDC IdP (Kanidm, ADR-0016)              authorized E2EE bridge
                  |                                    |
         Haven control plane <--------------------------+
   - identity/session validation

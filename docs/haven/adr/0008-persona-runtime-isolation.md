@@ -1,6 +1,8 @@
 # ADR-0008 — Persona runtime, host filesystem, and secret isolation
 
 **Status:** Approved owner requirement (2026-11-19), clarified for coding tasks (2026-11-22). Implemented and deployed through epic #294 and the admin console (ADR-0009); runtime enforcement is only partly verified. See [Implementation status (2026-12-22)](#implementation-status-2026-12-22-556) for what is implemented, deployed, verified and unproven. *History: until 2026-12-22 this line read "Implementation and runtime enforcement are unverified." The text below is kept as written, and the sections it dates to 2026-11 are history.*
+**To be amended by [ADR-0016](0016-multi-user-login.md)** (2026-12-30) when its epics are built: one owner login for every persona gives way to an owner for each persona.
+Until then this text describes what runs.
 **Related:** [HAVEN-SEC-012](../DECISIONS.md), [ADR-0001](0001-project-scoped-coder.md), [ADR-0002](0002-persona-credentials.md), [ADR-0003](0003-ciso-persona.md), and the [architecture](../ARCHITECTURE.md).
 
 ## Isolation boundary
