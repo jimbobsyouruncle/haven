@@ -3460,10 +3460,10 @@ RUNPOD_NOTICE = ("The key was tested and installed, and Open WebUI was restarted
 
 
 def render_runpod_section(result, csrf):
-    stored = any(isinstance(i, dict) and i.get("name") == RUNPOD_SECRET for i in result.get("secrets") or [])
+    # The key's row above the form shows its state, also for a key typed on the host (#675).
     return (f'<form method="post" action="/secret-set" class="panel" autocomplete="off">{hidden("csrf", csrf)}'
             f'{hidden("secret", RUNPOD_SECRET)}'
-            f'<p><strong>RunPod API key</strong> {badge("installed here" if stored else "not installed here", "ok" if stored else "muted")}</p>'
+            '<p><strong>RunPod API key</strong></p>'
             '<label for="rk">Paste a RunPod key</label>'
             '<input id="rk" name="value" type="password" required maxlength="200" autocomplete="new-password" '
             'autocapitalize="none" spellcheck="false">'
