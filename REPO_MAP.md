@@ -152,6 +152,7 @@
 - docs/haven/adr/0013-rootless-container-runtime.md - ADR-0013 — Rootless container runtime: options and feasibility
 - docs/haven/adr/0014-secret-manager.md - ADR-0014 — Secret manager in the admin console
 - docs/haven/adr/0015-matrix-chat.md - ADR-0015 — Encrypted Matrix chat with personas
+- docs/haven/adr/0016-multi-user-login.md - ADR-0016 — Multi-user login, roles and persona ownership
 ## docs/haven/identity
 
 - docs/haven/identity/CONFIGURATION.md - Canonical source and configuration handoff

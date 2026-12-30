@@ -39,6 +39,8 @@ section and five operations (seven since #622, nine since #625, ten since #651) 
 They are not deployed or verified until the owner check on Jarvis. Amended on 2026-12-28 and 2026-12-29 to add the Matrix operations
 (owner requests; in effect with the owner's merge; built in
 #632 and #646); see [Matrix server operations](#matrix-server-operations).
+**To be amended by [ADR-0016](0016-multi-user-login.md)** (2026-12-30) when its epics are built: the console serves two roles, and the agent checks who is asking.
+Until then this text describes what runs.
 **Related:** [ADR-0008](0008-persona-runtime-isolation.md),
 [ADR-0006](0006-installation-root.md),
 [epic #294](https://github.com/jimbobsyouruncle/haven/issues/294) and the
