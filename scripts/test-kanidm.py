@@ -497,8 +497,8 @@ def doctor():
     script = ('SCRIPT_DIR=$PWD; pass() { echo "pass $1"; }; warn() { echo "warn $1|$2"; }\n'
               'fail() { echo "fail $1|$2"; }\n' + block)
     stubs = W + '/bin'
-    put(stubs + '/docker', '#!/bin/sh\nexit 1\n')
-    os.chmod(stubs + '/docker', 0o700)
+    os.makedirs(stubs, exist_ok=True)
+    os.symlink(shutil.which('false'), stubs + '/docker')     # every docker call fails
     result = sh(script, PATH=stubs + ':' + os.environ['PATH'])
     check('doctor.sh reports what the helper says',
           result.returncode == 0 and 'fail Kanidm is down (no container)|Run sudo' in result.stdout)
