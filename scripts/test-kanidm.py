@@ -20,6 +20,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import types
@@ -182,6 +183,8 @@ def offline_render():
     check('Kanidm keeps no logs, which would hold setup links',
           'driver: "none"' in open(APP + '/kanidm/docker-compose.kanidm.yml').read())
     check('Caddy redacts the link from what it logs', 'replace token REDACTED' in render('on dns auth kanidm'))
+    check('the pictures are Haven\'s own', '/srv/kanidm-branding' in block and block.index('@kanidm_brand')
+          < block.index('reverse_proxy'))
     check('admin APIs are not reachable', 'path /v1 /v1/* /scim /scim/*' in block)
     check('the Haven cookie is stripped both ways',
           'header_up Cookie' in block and 'header_down Set-Cookie' in block)
@@ -335,6 +338,9 @@ def merged():
     services = json.loads(result.stdout)['services']
     members = sorted(name for name, service in services.items() if 'kanidm-net' in service.get('networks', {}))
     check('only Caddy and the auth service share Kanidm\'s network', members == ['auth', 'kanidm', 'proxy'])
+    mounts = {mount['target']: mount for mount in services['proxy']['volumes']}
+    check('Caddy reads the branding folder, and keeps its own mounts', {'/etc/caddy/Caddyfile', '/data'} <= set(mounts)
+          and mounts['/srv/kanidm-branding'].get('read_only') and os.path.isdir(mounts['/srv/kanidm-branding']['source']))
     check('the proxy keeps its other networks', {'default', 'persona-proxy'} <= set(services['proxy']['networks']))
 
 
@@ -375,6 +381,35 @@ def flows(directory, ca):
     made = api.call('GET', '/v1/person/bob/_credential/_update_intent/600', token)
     enrol(made['token'], K.USERS)
 
+    def branding(address, link):
+        """Haven's name and pictures, never Kanidm's."""
+        def body(path):
+            return subprocess.run(['curl', '-skf', '--compressed', '--resolve', f'id.haven.test:443:{address}',
+                                   'https://id.haven.test' + path], capture_output=True, check=False).stdout
+
+        ours = {}
+        for name in os.listdir(APP + '/kanidm/branding'):
+            with open(f'{APP}/kanidm/branding/{name}', 'rb') as file:
+                ours[file.read()] = name
+        # Kanidm's own pictures, from the running image. img/icons/ holds plain symbols, not Kanidm's.
+        archive = subprocess.run(['docker', 'cp', 'haven-kanidm:/hpkg/img', '-'], capture_output=True, check=True).stdout
+        names = tarfile.open(fileobj=io.BytesIO(archive)).getnames()
+        pictures = sorted(name for name in names if re.fullmatch(r'img/[^/]+\.(svg|png|jpe?g|gif|webp)', name))
+        missed = [name for name in pictures if body('/pkg/' + name) not in ours]
+        check(f'all {len(pictures)} Kanidm pictures are replaced {missed or ""}', pictures and not missed)
+        check('the sign-in logo is the Haven logo', ours.get(body('/pkg/img/logo-square.svg?v=x')) == 'logo.svg')
+        check('the style file and the app name are ours', ours.get(body('/pkg/override.css')) == 'override.css'
+              and ours.get(body('/manifest.webmanifest')) == 'manifest.webmanifest')
+        check('other page files still come from Kanidm', b'<svg' in body('/pkg/img/icons/key.svg')
+              and len(body('/pkg/style.css')) > 1000)
+        # override.css finds Kanidm's own name by its place on the page.
+        named = r'class="kanidm_logo" />\s*<h[23]>Kanidm id\.haven\.test</h[23]>'
+        check('Kanidm\'s name is where the style file replaces it', re.search(named, body('/ui/login').decode())
+              and re.search(named, body('/ui/reset').decode()))
+        setup = body('/ui/reset?token=' + link).decode()
+        check('and on the setup page', re.search(r'<div class="text-center">\s*<h3>[^<]*</h3>\s*<p>.*?</p>\s*'
+                                                 r'<p><strong>Kanidm domain:</strong>[^<]*</p>\s*</div>', setup, re.S))
+
     print('--- Caddy')
     rendered = render('on dns auth kanidm', ca=ca)
     snippets = ''.join(re.search(rf'^\({name}\) \{{\n.*?^\}}\n', rendered, re.S | re.M)[0]
@@ -394,7 +429,8 @@ def flows(directory, ca):
     docker('network', 'create', '--subnet', prefix + '.251.0/28', 'haven-kanidm-persona')
     docker('create', '--name', 'haven-kanidm-caddy', '--network', 'haven-kanidm-persona', '--ip', persona,
            '--add-host', 'kanidm:172.28.252.2', '-e', 'TLS_DOMAIN=haven.test',
-           '-v', config + ':/etc/caddy/Caddyfile:ro,Z', 'docker.io/library/caddy:2.11.9-alpine')
+           '-v', config + ':/etc/caddy/Caddyfile:ro,Z', '-v', APP + '/kanidm/branding:/srv/kanidm-branding:ro',
+           'docker.io/library/caddy:2.11.9-alpine')
     docker('network', 'connect', '--ip', '172.28.252.3', 'haven-kanidm', 'haven-kanidm-caddy')
     os.chmod(config, 0o644)
     docker('start', 'haven-kanidm-caddy')
@@ -404,6 +440,9 @@ def flows(directory, ca):
             break
         time.sleep(1)
     check('the sign-in page is served over the checked hop', ' 200' in curl(address, '/ui/login'))
+    fresh = io.StringIO()
+    kanidm.setup_link(token, 'ann', fresh)
+    branding(address, re.search(r'token=(\S+)', fresh.getvalue())[1])
     check('OpenID discovery is served',
           ' 200' in curl(address, '/oauth2/openid/haven/.well-known/openid-configuration'))
     for path in ('/v1/auth', '/v1/self', '/%76%31/self', '//v1/self', '/V1/self', '/scim/v1/Entry'):

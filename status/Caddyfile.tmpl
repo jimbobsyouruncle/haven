@@ -504,6 +504,23 @@ https://id.{$TLS_DOMAIN} {
 		abort @from_persona
 		@kanidm_admin_api path /v1 /v1/* /scim /scim/*
 		respond @kanidm_admin_api 404
+		# Haven's logo and icons in place of Kanidm's pictures, and the style file
+		# Kanidm leaves for its owner. test-kanidm.py --real fails if an upgrade adds
+		# a Kanidm picture that this list misses.
+		@kanidm_brand path /manifest.webmanifest /pkg/override.css /pkg/img/logo*.svg /pkg/img/logo-*.png /pkg/img/favicon.png /pkg/img/apple-touch-icon.png /pkg/img/kani-waving.svg /pkg/img/icon-*.svg
+		handle @kanidm_brand {
+			root * /srv/kanidm-branding
+			rewrite /pkg/override.css /override.css
+			rewrite /pkg/img/favicon.png /favicon.png
+			rewrite /pkg/img/*.png /icon.png
+			rewrite /pkg/img/icon-groups.svg /groups.svg
+			rewrite /pkg/img/icon-oauth2.svg /apps.svg
+			rewrite /pkg/img/icon-*.svg /person.svg
+			rewrite /pkg/img/*.svg /logo.svg
+			header Cache-Control "private, max-age=3600"
+			header /manifest.webmanifest Content-Type application/manifest+json
+			file_server
+		}
 		reverse_proxy https://kanidm:8443 {
 			header_up Host {host}
 			header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""
