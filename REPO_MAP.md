@@ -60,6 +60,7 @@
 
 - admin/web/static/console.css
 - admin/web/static/console.js
+- admin/web/static/logo.svg
 ## auth
 
 - auth/Dockerfile
@@ -235,6 +236,14 @@
 ## kanidm
 
 - kanidm/docker-compose.kanidm.yml - The Kanidm login server (ADR-0016, #681) as a Compose overlay, passed by
+## kanidm/branding
+
+- kanidm/branding/apps.svg
+- kanidm/branding/groups.svg
+- kanidm/branding/logo.svg
+- kanidm/branding/manifest.webmanifest
+- kanidm/branding/override.css
+- kanidm/branding/person.svg
 ## matrix
 
 - matrix/docker-compose.matrix.yml - The private Matrix server (ADR-0015, #629) as a Compose overlay, passed by

@@ -30,7 +30,8 @@ On 2026-12-30 the owner asked for multi-user login:
 Kanidm runs as one container at `https://id.<TLS_DOMAIN>`, on the home network and Tailscale only.
 
 - **Kanidm proves who someone is. Haven decides what they may open.** Haven's auth service signs people in through OpenID
-  Connect and keeps its own sessions. No app or persona talks to Kanidm, and the service can be replaced later.
+  Connect and keeps its own sessions. No app or persona talks to Kanidm, except
+  [apps that need it for their own sign-in](#amendment-2026-12-31--single-sign-on-for-apps-with-their-own-login), and the service can be replaced later.
 - **The hostname is permanent.** Passkeys belong to `id.<TLS_DOMAIN>`. Changing it breaks all of them. Persona apps
   are on sibling hostnames, so a browser does not let them use these passkeys.
 - **Every person needs a passkey or security key, or a password plus a one-time code.** Kanidm enforces this for the whole
@@ -226,3 +227,57 @@ login. Each needs a new owner decision.
 
 Before #679, the switch on Jarvis brings back the password login and nothing else changes. After it, the same switch works, but
 standard users cannot sign in. Persona data is never changed by either epic. Owners stay in the declarations and are ignored.
+
+## Amendment 2026-12-31 — single sign-on for apps with their own login
+
+On 2026-12-31 the owner asked that Haven's apps may reach Kanidm for single sign-on, "only when needed"; that an app without a login
+gets no access, because the Haven sign-in and Caddy already protect it; and that any app with its own login uses single sign-on if
+possible. Approved when the owner merges this text. Nothing here is implemented yet.
+
+It replaces "No app or persona talks to Kanidm" with this order. An app uses the first that fits:
+
+1. **No login of its own.** The Haven sign-in in front of it is enough. No access to Kanidm.
+2. **It accepts an identity that Haven signed.** The auth service signs a short statement of who is asking, Caddy passes it on, and the app
+   checks it with a public key. No access to Kanidm and no secret in the app. An app that would believe an unsigned header does not
+   qualify, because other apps on its network could fake one.
+3. **It can only sign in through OpenID Connect.** Then, and only then, it gets access to Kanidm.
+4. **None of these.** It keeps its own login behind the Haven sign-in.
+
+| App | Today | Becomes |
+| --- | --- | --- |
+| Persona Hermes, status pages, sample app | No login of their own | 1. No change |
+| Admin console | Uses the Haven sign-in | No change. #683 covers its fresh sign-in |
+| Persona file browser (FileBrowser) | Own `admin` password | 2, in [#695](https://github.com/jimbobsyouruncle/haven/issues/695) |
+| Open WebUI | Own accounts | 3, in [#693](https://github.com/jimbobsyouruncle/haven/issues/693). Admins only, as above |
+| Persona Agent Canvas | A key for its server, entered once per browser | 4. No single sign-on found in its documentation |
+| Matrix | Own passwords | 4 for now. Element X needs an extra login service for it, which [ADR-0015](0015-matrix-chat.md) left out at first |
+
+A new app, or a move to 3, is added to this table in a PR that the owner merges.
+
+### Rules for every app
+
+- **The Haven sign-in in front stays**, and decides on every request. An app's own session never opens it by itself, so persona ownership,
+  the 24-hour limit of a grant, and disabling a person all still apply. Inside a persona's app, an admin with a grant can do what the owner can.
+- **The app's own password sign-in is turned off** once single sign-on works. The switch on Jarvis that brings back Haven's password
+  login brings these back too.
+- **An existing account and its data are kept**, or the PR says what is lost before the owner merges it.
+
+### Rules for a signed identity (2)
+
+- It names the person, the one app and persona it is for, and expires within 60 seconds. It is signed with a key that is not the one
+  used for the console, so an app cannot reuse it to act as an admin in the console or the agent.
+- Caddy drops any copy a browser sends, and sends it to no other app.
+
+### Rules for access to Kanidm (3)
+
+- **A client for each app**, and for each persona if it is a persona app, with PKCE and one exact redirect address. An app without PKCE does not
+  get access. Its scopes go only to the groups that may use the app.
+- **Its secret** is in the root-only store of [ADR-0014](0014-secret-manager.md) and given to that app only.
+- **It reaches only `https://id.<TLS_DOMAIN>`, through Caddy.** It never joins Kanidm's internal network, and never holds the service token. The
+  admin APIs stay closed. Persona networks stay refused; a persona app that needs access gets an opening for its own reserved
+  address only, never for the persona's agents.
+- **The browser gets no Kanidm token.** The app may keep the tokens from its own sign-ins, and they are not valid for Haven.
+
+**Not tested:** Kanidm with Open WebUI, and FileBrowser with a signed identity. FileBrowser's support was read in the source of the pinned version.
+It could also use Kanidm directly, but that version does not send PKCE. Each issue starts by proving its sign-in. If that fails, the
+work stops and comes back to the owner.

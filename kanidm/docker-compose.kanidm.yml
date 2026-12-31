@@ -46,6 +46,14 @@ services:
 
   # Caddy and the auth service are the only other members.
   proxy:
+    # Haven's logo and icons, which the Caddy route serves in place of Kanidm's.
+    volumes:
+      - type: bind
+        source: ./kanidm/branding
+        target: /srv/kanidm-branding
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       default: {}
       kanidm-net:
