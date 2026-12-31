@@ -498,7 +498,7 @@ def doctor():
               'fail() { echo "fail $1|$2"; }\n' + block)
     stubs = W + '/bin'
     put(stubs + '/docker', '#!/bin/sh\nexit 1\n')
-    os.chmod(stubs + '/docker', 0o755)
+    os.chmod(stubs + '/docker', 0o700)
     result = sh(script, PATH=stubs + ':' + os.environ['PATH'])
     check('doctor.sh reports what the helper says',
           result.returncode == 0 and 'fail Kanidm is down (no container)|Run sudo' in result.stdout)
@@ -531,6 +531,7 @@ def curl(address, path, *more):
 def start(directory, image):
     docker('run', '-d', '--name', 'haven-kanidm', '--network', 'haven-kanidm', '--ip', '172.28.252.2',
            '--user', '10001:10001', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+           '--no-healthcheck',      # the image's own looks for /data/server.toml; Compose sets ours
            '--memory', '512m', '--log-driver', 'none', '-v', directory + '/data:/data:Z',
            '-v', directory + '/config:/config:ro,Z', image, '/sbin/kanidmd', 'server', '-c', '/config/server.toml')
     K.Api('id.haven.test', directory + '/ca.pem').wait()
@@ -560,8 +561,11 @@ def recovery(directory, image, secret):
     while not any(map(U.ONLINE.fullmatch, os.listdir(backups))) and time.monotonic() < deadline:
         time.sleep(3)
     check('Kanidm writes its own backup into the backup directory', any(map(U.ONLINE.fullmatch, os.listdir(backups))))
-    check('doctor passes on the running server', [level for level, _, _ in U.doctor()][:1] == ['pass']
-          and 'fail' not in [level for level, _, _ in U.doctor()])
+    report = U.doctor()
+    healthy = [level for level, _, _ in report][:1] == ['pass'] and 'fail' not in [level for level, _, _ in report]
+    check('doctor passes on the running server', healthy)
+    if not healthy:
+        print(report)       # fixed messages only
 
     os.environ['HAVEN_KANIDM_COMPOSE'] = U.COMPOSE = W + '/pin.yml'
     with open(U.COMPOSE, 'w') as out:                   # the same release under another name: an image change
