@@ -401,8 +401,7 @@ class ConsoleTests(unittest.TestCase):
             self.assertNotIn("https://", text)
             self.assertNotIn("@import", text)
         self.assertLess(total, 24 * 1024)
-
-    def test_logo_is_self_contained_and_on_every_page(self):
+        # The logo is self-contained and on every page.
         logo = (HERE / "static" / "logo.svg").read_text(encoding="utf-8")
         self.assertLess(len(logo), 2 * 1024)
         self.assertEqual(logo.count("http"), 1)  # the SVG namespace only
