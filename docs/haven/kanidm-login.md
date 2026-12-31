@@ -19,6 +19,38 @@ refuses it.
 
 The setup link is shown once, on the terminal only, and works for 1 hour. Treat it like a password.
 
+## The Applications page
+
+Kanidm's Applications page shows three tiles to members of `haven_admins`, and nothing to anyone else:
+
+| Tile | Opens |
+| --- | --- |
+| **Hub** | `https://hub.<TLS_DOMAIN>/`, the console's hub page |
+| **Open WebUI** | `https://<TLS_DOMAIN>/` |
+| **Administration** | `https://admin.<TLS_DOMAIN>/` |
+
+Haven still asks for its own password at each one until [#683](https://github.com/jimbobsyouruncle/haven/issues/683).
+Each tile is a registered client. Hub is the `haven` client that Haven will sign in with. The other two are only links:
+Haven never reads their secrets.
+
+A deploy does not change what Kanidm has registered. After an update, apply it once. This prints no setup link:
+
+```bash
+sudo /opt/haven/scripts/kanidm.py setup
+```
+
+## Dead ends go to the hub
+
+With the Haven sign-in on, opening a page ends at `https://hub.<TLS_DOMAIN>/`, after sign-in if needed, when:
+
+- the `http://` name is unknown, such as another name under `<LOCAL_DOMAIN>` or the bare IP address;
+- the name under `<TLS_DOMAIN>` has no app;
+- the app cannot be reached.
+
+Everything else gets a plain error: POSTs, WebSockets, scripts, images and `curl`, an error the app sent itself, and an
+outage of the sign-in service or the console. An `https://` name outside `<TLS_DOMAIN>` still shows a certificate
+warning. `hub.<TLS_DOMAIN>` must resolve to Jarvis, like the other Haven names.
+
 ## Enrol two passkeys or security keys
 
 1. Open the setup link on your computer, choose **Add Passkey**, then **Save**.
@@ -44,8 +76,8 @@ A new setup link for yourself, without signing in:
 sudo /opt/haven/scripts/kanidm.py setup-link YOURNAME
 ```
 
-Kanidm must be running. The command repeats the setup first (groups, two-factor rule, Haven's registration, API
-token), so it also repairs those.
+Kanidm must be running. The command repeats the setup first (groups, two-factor rule, the tiles and their
+registrations, API token), so it also repairs those. `setup` does only that.
 
 ## Status and off
 

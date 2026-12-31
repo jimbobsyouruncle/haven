@@ -99,10 +99,12 @@ def fake_api():
         elif method == 'POST' and not name or name == '_basic':
             new = body['attrs']['name'][0]
             assert (kind, new) not in fake.entries, 'created twice'
-            fake.entries[(kind, new)] = {}
+            fake.entries[(kind, new)] = dict(body['attrs'])
         elif method == 'GET':
             attrs = fake.entries.get((kind, name))
             return None if attrs is None else {'attrs': attrs}
+        elif method == 'PATCH':
+            fake.entries[(kind, name)].update(body['attrs'])
         elif tail == '_attr/credential_type_minimum':
             fake.entries[(kind, name)]['credential_type_minimum'] = body
         elif tail == '_attr/member':
@@ -116,6 +118,15 @@ def fake_api():
     return fake
 
 
+TILES = {'haven': ('Hub', 'https://hub.haven.test/'),
+         'haven_webui': ('Open WebUI', 'https://haven.test/'),
+         'haven_console': ('Administration', 'https://admin.haven.test/')}
+
+
+tiles = lambda entries: {name: (attrs['displayname'][0], attrs['oauth2_rs_origin_landing'][0])   # noqa: E731
+                         for (kind, name), attrs in entries.items() if kind == 'oauth2'}
+
+
 def offline():
     fake, store, argvs = fake_api(), new_store(), []
 
@@ -124,6 +135,8 @@ def offline():
         return subprocess.CompletedProcess(argv, 0, 'noise\n{"output": "RECOVERED-PW"}\n', '')
 
     kanidm = K.Kanidm('haven.test', store, fake, command)
+    # The registration #681 made, as it is on a host that already runs Kanidm.
+    fake.entries[('oauth2', 'haven')] = {'displayname': ['Haven'], 'oauth2_rs_origin_landing': ['https://haven.test/']}
     out, terminal = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
         token = kanidm.setup()
@@ -140,6 +153,12 @@ def offline():
     check('the client uses a strict redirect and PKCE is never turned off',
           any(body == ['https://haven.test/auth/oidc/callback'] for _, _, body, _ in fake.log)
           and not any('disable_pkce' in path and method != 'DELETE' for method, path, _, _ in fake.log))
+    check('three tiles, the existing client updated to the hub', tiles(fake.entries) == TILES)
+    check('a link tile has no redirect a service answers', {
+        (path.split('/')[3], body[0]) for _, path, body, _ in fake.log if path.endswith('_attr/oauth2_rs_origin')}
+        == {('haven', 'https://haven.test/auth/oidc/callback'), ('haven_console', K.NO_CALLBACK),
+            ('haven_webui', K.NO_CALLBACK)})
+    check('no client secret is read', not any('secret' in path for _, path, _, _ in fake.log))
     check('the link is on the terminal only', 'token=LINK-TOKEN' in terminal.getvalue() and not out.getvalue())
     seen = json.dumps(argvs)
     check('no secret is in a command line', not any(s in seen for s in ('RECOVERED-PW', token, 'LINK-TOKEN')))
@@ -254,6 +273,11 @@ def owner():
           and not os.path.exists(W + '/state'))
     check('enable records the domain and deploys', command('enable', typed='id.haven.test\n')[0] == 0
           and open(W + '/state/domain').read() == 'haven.test\n' and os.path.exists(W + '/state/enabled'))
+    logged = len(fake.log)
+    code, said = command('setup')
+    check('setup applies a new version and shows no link or token', code == 0 and len(fake.log) > logged
+          and 'LINK-TOKEN' not in said + open(W + '/tty').read() and 'SERVICE-TOKEN' not in said
+          and not any('_update_intent' in path for _, path, _, _ in fake.log[logged:]))
     check('status reports it', 'enabled: yes\naddress: https://id.haven.test' in command('status')[1])
     code, said = command('create-admin', 'ann')
     check('the first admin gets a link on the terminal, not on stdout',
@@ -354,7 +378,9 @@ def flows(directory, ca):
     anonymous = api._request('POST', '/v1/person', {'attrs': {'name': ['mallory'], 'displayname': ['m']}}, {})[0]
     check('there is no public sign-up', anonymous in (401, 403))
 
-    def enrol(intent, group):
+    passwords = {}
+
+    def enrol(name, intent, group):
         status, answer = post('/v1/credential/_exchange_intent', intent)
         assert status == 200, status
         session = answer[0]
@@ -364,16 +390,45 @@ def flows(directory, ca):
               and post('/v1/credential/_commit', session)[0] != 200)
         _, state = post('/v1/credential/_update', ['totpgenerate', session])
         secret = state['mfaregstate']['TotpCheck']
+        passwords[name] = secret
         _, state = post('/v1/credential/_update', [{'totpverify': [totp(secret), 'phone']}, session])
         check(f'{group}: password plus a one-time code is saved', state['can_commit']
               and post('/v1/credential/_commit', session)[0] == 200)
 
-    enrol(link, K.ADMINS)
+    enrol('ann', link, K.ADMINS)
     # A haven_users member cannot be made by this tool yet (#679); make one as the service would.
     api.call('POST', '/v1/person', token, {'attrs': {'name': ['bob'], 'displayname': ['bob']}})
     api.call('POST', f'/v1/group/{K.USERS}/_attr/member', token, ['bob'])
     made = api.call('GET', '/v1/person/bob/_credential/_update_intent/600', token)
-    enrol(made['token'], K.USERS)
+    enrol('bob', made['token'], K.USERS)
+
+    def applinks(name):
+        """What this person's Applications page lists, after a password and one-time code sign-in."""
+        headers = {}
+        for step in ({'init2': {'username': name, 'issue': 'token', 'privileged': False}}, {'begin': 'passwordmfa'},
+                     {'cred': {'totp': totp(passwords[name])}},
+                     {'cred': {'password': 'Correct-horse-battery-staple-42'}}):
+            status, answer, session = api._request('POST', '/v1/auth', {'step': step}, headers)
+            assert status == 200, status
+            if session:
+                headers['X-KANIDM-AUTH-SESSION-ID'] = session
+        listed = api.call('GET', '/v1/self/_applinks', answer['state']['success'])
+        return {link['Oauth2']['name']: (link['Oauth2']['display_name'], link['Oauth2']['redirect_url'])
+                for link in listed}
+
+    check('an admin sees exactly the three tiles', applinks('ann') == TILES)
+    check('a person outside haven_admins sees none', applinks('bob') == {})
+    # Back to what #681 registered, as on a host that already runs Kanidm; then setup twice.
+    admin = kanidm._admin_token()
+    api.call('PATCH', '/v1/oauth2/haven', admin,
+             {'attrs': {'displayname': ['Haven'], 'oauth2_rs_origin_landing': ['https://haven.test/']}})
+    kanidm.setup()
+    kanidm.setup()
+    check('setup updates an existing registration and can run twice', applinks('ann') == TILES)
+    client = api.call('GET', '/v1/oauth2/haven', kanidm._admin_token())['attrs']
+    check('the sign-in client keeps its name, callback and claim map',
+          'https://haven.test/auth/oidc/callback' in client['oauth2_rs_origin']
+          and any('haven_role' in value for value in client['oauth2_rs_claim_map']))
 
     print('--- Caddy')
     rendered = render('on dns auth kanidm', ca=ca)
