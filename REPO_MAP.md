@@ -60,6 +60,7 @@
 
 - admin/web/static/console.css
 - admin/web/static/console.js
+- admin/web/static/logo.svg
 ## auth
 
 - auth/Dockerfile

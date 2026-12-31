@@ -373,7 +373,8 @@ class ConsoleTests(unittest.TestCase):
     def test_static_files_are_a_fixed_allowlist(self):
         static = HERE / "static"
         for path, kind in (("/static/console.js", "text/javascript; charset=utf-8"),
-                           ("/static/console.css", "text/css; charset=utf-8")):
+                           ("/static/console.css", "text/css; charset=utf-8"),
+                           ("/static/logo.svg", "image/svg+xml; charset=utf-8")):
             status, headers, body = self.get(path)
             self.assertEqual((status, headers["Content-Type"]), (200, kind), path)
             self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
@@ -382,7 +383,7 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(self.get(path, method="HEAD")[:2][0], 200)
         self.assertIn('mode: "no-cors"', self.get("/static/console.js")[2])
         # The server serves nothing else from the directory, nor outside it.
-        self.assertEqual(sorted(p.name for p in static.iterdir()), ["console.css", "console.js"])
+        self.assertEqual(sorted(p.name for p in static.iterdir()), ["console.css", "console.js", "logo.svg"])
         for path in ("/static/", "/static", "/static/console.css/", "/static/Console.css", "/static/console.css%00",
                      "/static/%63onsole.css", "/static/../haven_admin_web.py", "/static/../static/console.css",
                      "/static/%2e%2e/haven_admin_web.py", "/static/..%2fhaven_admin_web.py",
@@ -400,6 +401,18 @@ class ConsoleTests(unittest.TestCase):
             self.assertNotIn("https://", text)
             self.assertNotIn("@import", text)
         self.assertLess(total, 24 * 1024)
+
+    def test_logo_is_self_contained_and_on_every_page(self):
+        logo = (HERE / "static" / "logo.svg").read_text(encoding="utf-8")
+        self.assertLess(len(logo), 2 * 1024)
+        self.assertEqual(logo.count("http"), 1)  # the SVG namespace only
+        for bad in ("<script", "style", "href", "url(", "<image", "<text"):
+            self.assertNotIn(bad, logo)
+        for path in ("/", "/create", "/system"):
+            body = self.get(path)[2]
+            self.assertIn('<link rel="icon" type="image/svg+xml" href="/static/logo.svg">', body, path)
+            self.assertIn('<a class="brand" href="/"><span>Haven</span></a>', body, path)
+        self.assertIn(".brand::before{", (HERE / "static" / "console.css").read_text(encoding="utf-8"))
 
     def test_pages_have_no_inline_script_style_or_style_attribute(self):
         self.agent.reply = {"ok": True, "result": {"personas": [persona("research"), persona("lab", apps=())]}}

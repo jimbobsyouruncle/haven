@@ -1097,9 +1097,9 @@ ensure_admin_identity || true
 # unusable hash = console not deployed.
 HAVEN_ADMIN_CODE_SHA=""
 if [[ -n "${HAVEN_ADMIN_UID:-}" ]]; then
-  admin_sums="$(cd "$APP_DIR/admin/web" 2>/dev/null && sha256sum haven_admin_web.py qr_code.py static/console.css static/console.js 2>/dev/null)" || admin_sums=""
+  admin_sums="$(cd "$APP_DIR/admin/web" 2>/dev/null && sha256sum haven_admin_web.py qr_code.py static/console.css static/console.js static/logo.svg 2>/dev/null)" || admin_sums=""
   HAVEN_ADMIN_CODE_SHA="$(printf '%s\n' "$admin_sums" | sha256sum | cut -d' ' -f1)"
-  if [[ "$(printf '%s\n' "$admin_sums" | wc -l)" -ne 4 || ! "$HAVEN_ADMIN_CODE_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+  if [[ "$(printf '%s\n' "$admin_sums" | wc -l)" -ne 5 || ! "$HAVEN_ADMIN_CODE_SHA" =~ ^[0-9a-f]{64}$ ]]; then
     warn "Cannot hash the console source; the console is not deployed."; HAVEN_ADMIN_CODE_SHA=""; HAVEN_ADMIN_UID=""; HAVEN_ADMIN_GID=""
   fi
 fi
