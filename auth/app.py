@@ -187,7 +187,15 @@ def _call(domain, signin, path, form=None):
     try:
         context = ssl.create_default_context(cadata=signin["ca"])
         context.minimum_version = ssl.TLSVersion.TLSv1_2
-        link = _Direct(host, context)
+
+        class Direct(http.client.HTTPSConnection):
+            """Kanidm's fixed address, with its certificate checked for id.<TLS_DOMAIN>."""
+
+            def connect(self):
+                raw = socket.create_connection(KANIDM_ADDRESS, KANIDM_TIMEOUT)
+                self.sock = context.wrap_socket(raw, server_hostname=host)
+
+        link = Direct(host, KANIDM_ADDRESS[1], timeout=KANIDM_TIMEOUT, context=context)
         try:
             headers, body = {"Host": host}, None
             if form is not None:
@@ -222,18 +230,6 @@ def _signed_claims(keys, token, issuer):
         )
     except (jwt.PyJWTError, StopIteration, KeyError, TypeError, AttributeError, ValueError):
         raise _Refused() from None
-
-
-class _Direct(http.client.HTTPSConnection):
-    """HTTPS to Kanidm's fixed address, checking its certificate for id.<TLS_DOMAIN>."""
-
-    def __init__(self, host, context):
-        super().__init__(host, KANIDM_ADDRESS[1], timeout=KANIDM_TIMEOUT, context=context)
-        self._tls = context
-
-    def connect(self):
-        raw = socket.create_connection(KANIDM_ADDRESS, KANIDM_TIMEOUT)
-        self.sock = self._tls.wrap_socket(raw, server_hostname=self.host)
 
 
 class _Kanidm:
