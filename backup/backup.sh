@@ -1396,17 +1396,24 @@ fi
 # files/kanidm/, readable by this account alone. Nothing happens on a host that
 # never turned Kanidm on. The files hold password hashes and passkeys.
 local login_state=/etc/haven/kanidm login_dir="$HAVEN_DATA_DIR/kanidm/data/backup"
-local login_kind login_file login_online=0
+local login_kind login_file login_real login_online=0
 [[ "${HAVEN_KANIDM_TEST:-}" != 1 || -z "${HAVEN_KANIDM_STATE:-}" ]] || login_state="$HAVEN_KANIDM_STATE"
 if [[ "$MODE" != dryrun && -f "$login_state/domain" ]]; then
+  # Kanidm can write there, so a link is never followed: a linked directory
+  # lists nothing, and the copy starts from inside the directory it verified.
+  login_real="$(cd -P -- "$HAVEN_DATA_DIR" 2>/dev/null && pwd -P)/kanidm/data/backup" || login_real=""
   for login_kind in backup pre-upgrade; do
     # The names hold a fixed-width UTC time or a version before it, so the newest is picked by age.
     login_file="$(find "$login_dir" -maxdepth 1 -type f -name "${login_kind}-*.json.gz" -printf '%T@\t%f\n' \
       2>/dev/null | sort -n | tail -n1 | cut -f2)" || login_file=""
     [[ "$login_file" =~ ^[A-Za-z0-9.:-]+$ ]] || continue
     if { [[ -d "$STAGING_DIR/files/kanidm" ]] || mkdir -m 0700 -- "$STAGING_DIR/files/kanidm"; } &&
-       (umask 077; cp --no-dereference -- "$login_dir/$login_file" "$STAGING_DIR/files/kanidm/$login_file") 2>/dev/null; then
+       (umask 077; to="$(cd -- "$STAGING_DIR/files/kanidm" && pwd)" && cd -P -- "$login_dir" &&
+          [[ "$(pwd -P)" == "$login_real" ]] && cp --no-dereference -- "./$login_file" "$to/$login_file") 2>/dev/null &&
+       [[ -f "$STAGING_DIR/files/kanidm/$login_file" && ! -L "$STAGING_DIR/files/kanidm/$login_file" ]]; then
       [[ "$login_kind" != backup ]] || login_online=1
+    else
+      rm -f -- "$STAGING_DIR/files/kanidm/$login_file"
     fi
   done
   if [[ -f "$login_state/enabled" ]] && (( ! login_online )); then

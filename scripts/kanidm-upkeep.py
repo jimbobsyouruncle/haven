@@ -13,6 +13,9 @@ The rest is for install.sh, kanidm.py and doctor.sh:
 
 The login database holds password hashes, passkeys and one-time code secrets.
 Backups stay in its root-only directory, and Kanidm's output is never printed.
+
+Kanidm can write under data/, so nothing there is trusted: root changes it only
+while the server is stopped, and never follows a link in it.
 """
 import contextlib
 import datetime
@@ -22,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -111,11 +115,40 @@ def _directory():
     return os.path.join(config['data'], 'kanidm'), int(config['base']) + K.UID
 
 
+def _expect(path, kind):
+    """Refuse a link, or anything else that is not the file or directory expected there."""
+    if os.path.lexists(path) and not kind(os.lstat(path).st_mode):
+        raise K.Refused(f'{path} is not what Kanidm makes (a link?). It was left alone')
+
+
+def _check_data(data):
+    """Before root changes anything under data/, with the server stopped."""
+    for name in DATABASE:
+        _expect(os.path.join(data, name), stat.S_ISREG)
+    for name in ('restore', 'previous', 'backup'):
+        _expect(os.path.join(data, name), stat.S_ISDIR)
+
+
 def _private(path, uid):
-    if os.path.islink(path):
-        raise K.Refused(f'{path} is a symlink')
-    os.makedirs(path, exist_ok=True)
-    K._own(path, uid, uid, 0o700)
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(path, 0o700)
+    handle = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        K._own(handle, uid, uid, 0o700)
+    finally:
+        os.close(handle)
+
+
+def _open(path):
+    """A regular file, never through a link."""
+    try:
+        handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        raise K.Refused(f'{path} is missing or is a link') from None
+    if not stat.S_ISREG(os.fstat(handle).st_mode):
+        os.close(handle)
+        raise K.Refused(f'{path} is not a file')
+    return os.fdopen(handle, 'rb')
 
 
 def _docker(*args):
@@ -136,8 +169,7 @@ def _kanidmd(image, root, *args):
 def _backup_series(path):
     """The release that wrote a backup; refuses anything that is not a whole Kanidm backup."""
     try:
-        opener = gzip.open if path.endswith('.gz') else open
-        with opener(path, 'rb') as handle:
+        with _open(path) as raw, (gzip.GzipFile(fileobj=raw) if path.endswith('.gz') else raw) as handle:
             found = json.load(handle)['version']
     except (OSError, EOFError, ValueError, KeyError, TypeError):
         raise K.Refused('that is not a complete Kanidm backup') from None
@@ -151,7 +183,8 @@ def pre_upgrade():
     if not K._enabled():
         return
     root, uid = _directory()
-    if not os.path.isfile(os.path.join(root, 'data', 'kanidm.db')):
+    data = os.path.join(root, 'data')
+    if not os.path.lexists(os.path.join(data, 'kanidm.db')):
         return
     _check_release()
     # A container already on the pinned image has had its backup; the database may be migrated.
@@ -159,23 +192,26 @@ def pre_upgrade():
     if old == _pinned():
         return
     _allowed(old, _pinned())
-    backups = os.path.join(root, 'data', 'backup')
-    _private(backups, uid)
+    backups = os.path.join(data, 'backup')
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     name = 'pre-upgrade-%s-%s.json.gz' % ('.'.join(map(str, _version(old))), stamp)
     running = _inspect('{{.State.Status}}') in ('running', 'restarting')
     if running:
         _docker('stop', K.CONTAINER)
     try:
+        _check_data(data)
+        _private(backups, uid)
         result = _kanidmd(old, root, 'backup', '/data/backup/' + name)
+        _check_data(data)       # again: that command could write there
         if result.returncode or _backup_series(os.path.join(backups, name)) != _series(old):
             raise K.Refused('the backup before the upgrade failed. Nothing was upgraded')
+        kept = sorted((os.path.join(backups, n) for n in os.listdir(backups) if PRE.fullmatch(n)),
+                      key=lambda path: os.lstat(path).st_mtime)
+        for path in kept[:-PRE_KEPT]:
+            os.remove(path)
     finally:
         if running:
             _docker('start', K.CONTAINER)
-    kept = sorted((os.path.join(backups, n) for n in os.listdir(backups) if PRE.fullmatch(n)), key=os.path.getmtime)
-    for path in kept[:-PRE_KEPT]:
-        os.remove(path)
     print(f'Kanidm: backed up as {name} before the upgrade to {_series(_pinned())}', file=sys.stderr)
 
 
@@ -192,9 +228,14 @@ def deployed():
     _record(image)
 
 
-def _replace(source, target, uid, mode=0o600):
-    shutil.copyfile(source, target)
-    K._own(target, uid, uid, mode)
+def _replace(source, target, uid):
+    """Copy to a new file of Kanidm's own; a link at either end is never followed."""
+    with _open(source) as original:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(target)
+        with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), 'wb') as copy:
+            shutil.copyfileobj(original, copy)
+            K._own(copy.fileno(), uid, uid, 0o600)
 
 
 def restore(path):
@@ -218,15 +259,16 @@ def restore(path):
         data = os.path.join(root, 'data')
         incoming, previous = os.path.join(data, 'restore'), os.path.join(data, 'previous')
         name = 'restore.json.gz' if path.endswith('.gz') else 'restore.json'
-        shutil.rmtree(incoming, ignore_errors=True)
-        _private(incoming, uid)
-        _replace(path, os.path.join(incoming, name), uid)
         _docker('stop', K.CONTAINER)
         try:
+            _check_data(data)
+            shutil.rmtree(incoming, ignore_errors=True)
+            _private(incoming, uid)
+            _replace(path, os.path.join(incoming, name), uid)
             shutil.rmtree(previous, ignore_errors=True)
             _private(previous, uid)
             for item in DATABASE:
-                if os.path.isfile(os.path.join(data, item)):
+                if os.path.lexists(os.path.join(data, item)):
                     _replace(os.path.join(data, item), os.path.join(previous, item), uid)
             good = False
             try:
@@ -235,10 +277,11 @@ def restore(path):
                 good = result.returncode == 0 and 'Restore Success' in result.stdout + result.stderr
             finally:
                 if not good:
+                    _expect(previous, stat.S_ISDIR)     # the restore could write there
                     for item in DATABASE:
                         with contextlib.suppress(FileNotFoundError):
                             os.remove(os.path.join(data, item))
-                        if os.path.isfile(os.path.join(previous, item)):
+                        if os.path.lexists(os.path.join(previous, item)):
                             _replace(os.path.join(previous, item), os.path.join(data, item), uid)
             if not good:
                 raise K.Refused('the restore failed. The database from before is back in place')
@@ -352,7 +395,7 @@ def main(argv):
             with K._lock([K.TOOL_LOCK], 'another kanidm command is running'):
                 pre_upgrade()
         elif len(argv) == 2 and argv[0] == 'restore':
-            restore(os.path.realpath(argv[1]))
+            restore(os.path.abspath(argv[1]))     # a link is refused, not resolved
         else:
             raise K.Refused('usage: kanidm-upkeep.py restore FILE')
     except K.Refused as error:

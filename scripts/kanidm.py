@@ -170,7 +170,6 @@ def prepare():
     host, directory = 'id.' + domain, os.path.join(config['data'], 'kanidm')
     uid = int(config['base']) + UID
     for path, user, group, mode in ((directory, 0, 0, 0o711), (os.path.join(directory, 'data'), uid, uid, 0o700),
-                                    (os.path.join(directory, 'data', 'backup'), uid, uid, 0o700),
                                     (os.path.join(directory, 'config'), 0, uid, 0o750)):
         if os.path.islink(path):
             raise Refused(f'{path} is a symlink')

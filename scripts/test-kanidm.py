@@ -446,6 +446,97 @@ def restore_refusals():
     U.K._run = real_run
 
 
+def planted_links():
+    """Kanidm can write under data/. A link planted there is refused, its target is untouched."""
+    real_run, real_private = U.K._run, U._private
+    calls, leave = [], {}
+    data, outside = W + '/data/kanidm/data', W + '/outside'
+    put(outside + '/file', 'HOST FILE')
+    put(outside + '/dir/kanidm.db', 'HOST DIRECTORY')
+    good = W + '/good.json.gz'
+
+    def state():
+        return [(path, open(path).read() if os.path.isfile(path) else sorted(os.listdir(path)),
+                 os.lstat(path).st_mode, os.lstat(path).st_uid, os.lstat(path).st_gid)
+                for path in (outside + '/file', outside + '/dir', outside + '/dir/kanidm.db')]
+
+    def run(argv, **options):
+        if argv[0] != 'docker':
+            return real_run(argv, **options)
+        calls.append(argv[1])
+        if argv[1] == 'inspect':
+            answer = 'running' if 'Status' in argv[3] else U._pinned() if not leave.get('old') else leave['old']
+            return subprocess.CompletedProcess(argv, 0, answer, '')
+        if argv[1] == 'run' and leave.get('act'):
+            leave['act']()
+        return subprocess.CompletedProcess(argv, 1 if argv[1] == 'run' else 0, '', '')
+
+    def plant(name):
+        shutil.rmtree(data, ignore_errors=True)
+        put(data + '/kanidm.db', 'DATABASE')
+        if name:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(f'{data}/{name}')
+            os.symlink(outside + ('/dir' if name in ('restore', 'previous', 'backup') else '/file'), f'{data}/{name}')
+
+    def attempt(action):
+        del calls[:]
+        before = state()
+        with contextlib.redirect_stderr(io.StringIO()):
+            stopped_it = refused_by(U.K, action)
+        return stopped_it and state() == before
+
+    U.K._run, U.K.TTY = run, W + '/tty'
+    put(W + '/tty', 'id.haven.test\n')
+    for name in (*U.DATABASE, 'restore', 'previous', 'backup'):
+        plant(name)
+        check(f'restore refuses a link at {name}, changes nothing and starts Kanidm again',
+              attempt(lambda: U.restore(good)) and calls[-2:] == ['stop', 'start'] and 'run' not in calls)
+        pin('1.13.0')
+        leave['old'] = image('1.12.4')
+        plant(name)
+        check(f'the backup before an upgrade refuses a link at {name}',
+              attempt(U.pre_upgrade) and calls[-2:] == ['stop', 'start'] and 'run' not in calls)
+        unpin()
+        leave.clear()
+
+    plant(None)
+    os.symlink(good, W + '/link.json.gz')
+    check('a linked backup file is refused before anything stops',
+          attempt(lambda: U.restore(W + '/link.json.gz')) and 'stop' not in calls)
+
+    def swap():         # the old image leaves a link where its backup should be
+        shutil.rmtree(data + '/backup')
+        os.symlink(outside + '/dir', data + '/backup')
+
+    pin('1.13.0')
+    leave.update(old=image('1.12.4'), act=swap)
+    plant(None)
+    check('a link left by the backup command is not followed', attempt(U.pre_upgrade) and calls[-1] == 'start')
+    unpin()
+
+    def swap_previous():
+        shutil.rmtree(data + '/previous')
+        os.symlink(outside + '/dir', data + '/previous')
+
+    leave.clear()
+    leave['act'] = swap_previous
+    plant(None)
+    check('a link left by a failed restore is not copied back',
+          attempt(lambda: U.restore(good)) and calls[-1] == 'start'
+          and open(data + '/kanidm.db').read() == 'DATABASE')
+
+    def cannot(*_):
+        raise U.K.Refused('no space')
+
+    leave.clear()
+    plant(None)
+    U._private = cannot
+    check('a failure while preparing the restore starts Kanidm again',
+          attempt(lambda: U.restore(good)) and calls[-2:] == ['stop', 'start'])
+    U.K._run, U._private = real_run, real_private
+
+
 def doctor():
     """Silent while off; fails when Kanidm is down or its backup is too old."""
     real_run = U.K._run
@@ -462,7 +553,7 @@ def doctor():
     K.prepare()
     released, U.RELEASE = U.RELEASE, (U._series(U._pinned()), datetime.date(2026, 11, 1))     # fixed dates below
     backups = W + '/data/kanidm/data/backup'
-    shutil.rmtree(backups)
+    shutil.rmtree(backups, ignore_errors=True)      # Kanidm makes it
     newest = backups + '/backup-2026-01-01T00:00:00Z.json.gz'
     put(newest, 'x')
     early = U.RELEASE[1] + datetime.timedelta(days=10)
@@ -753,6 +844,7 @@ if __name__ == '__main__':
             owner()
             releases()
             restore_refusals()
+            planted_links()
             doctor()
     finally:
         subprocess.run(['rm', '-rf', '--', W], check=False)

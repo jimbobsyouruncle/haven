@@ -52,7 +52,7 @@
 #      expected docker argv stream (pause open-webui then hermes-agent, unpause
 #      both); external dry run issues no docker command at all and reports the
 #      helper's consistency
-#   l1-l5) the Kanidm login database (#682): nothing while Kanidm was never on;
+#   l1-l6) the Kanidm login database (#682): nothing while Kanidm was never on;
 #      only its own newest scheduled and pre-upgrade backups, never its live
 #      files; incomplete when it is on and has none; a full restore never
 #      downloads them and stops if they arrive anyway
@@ -2602,7 +2602,7 @@ assert "#667 clean-scratch: symlinks are not followed, the cache stays" \
   test -f "$VSC/outside/sentinel" -a -f "$VSC/cache/sentinel"
 
 # ---------------------------------------------------------------------------
-# Cases l1-l5: the Kanidm login database (#682).
+# Cases l1-l6: the Kanidm login database (#682).
 # ---------------------------------------------------------------------------
 LOGIN_WORK="$TMPROOT/login-work"
 LOGIN_DATA="$TMPROOT/login-data"
@@ -2632,6 +2632,20 @@ assert "case l2: the newest scheduled and the pre-upgrade backup, and no other f
   "backup-2026-01-02T00:00:00Z.json.gz 600 pre-upgrade-1.12.4-20260101T000000Z.json.gz 600 "
 assert "case l2: the live database is staged nowhere" test -z \
   "$(find "$LOGIN_STAGE" -name 'kanidm.db*' -print -quit)"
+# Kanidm can write under data/: a link there must not bring other files in.
+mkdir -p "$TMPROOT/login-elsewhere"
+printf 'elsewhere-marker\n' > "$TMPROOT/login-elsewhere/backup-2026-01-03T00:00:00Z.json.gz"
+ln -s "$TMPROOT/login-elsewhere/backup-2026-01-03T00:00:00Z.json.gz" "$LOGIN_DIR/backup-2026-01-03T00:00:00Z.json.gz"
+login_backup
+check "case l6: a linked file is passed over" 0 "$RUN_RC"
+assert "case l6: nothing from behind it is staged" test -z "$(grep -rlF elsewhere-marker "$LOGIN_STAGE/files" 2>/dev/null)"
+mv "$LOGIN_DIR" "$LOGIN_DIR.real"
+ln -s "$TMPROOT/login-elsewhere" "$LOGIN_DIR"
+login_backup
+check "case l6: a linked backup directory is refused" 3 "$RUN_RC"
+assert "case l6: and nothing from behind it is staged" test -z "$(grep -rlF elsewhere-marker "$LOGIN_STAGE/files" 2>/dev/null)"
+rm "$LOGIN_DIR"
+mv "$LOGIN_DIR.real" "$LOGIN_DIR"
 rm "$LOGIN_DIR"/backup-*
 login_backup
 check "case l3: on without a backup is incomplete" 3 "$RUN_RC"
