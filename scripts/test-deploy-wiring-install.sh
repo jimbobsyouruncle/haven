@@ -103,7 +103,7 @@ mkdir -p "$APP/admin/web"
 cp "$REPO/admin/web/haven_admin_web.py" "$REPO/admin/web/qr_code.py" "$APP/admin/web/"
 cp -R "$REPO/admin/web/static" "$APP/admin/web/"
 # The console hash: sha256 over the sha256sum lines of the two sources and both static files (#438, #632).
-admin_code_sha() { (cd "$APP/admin/web" && sha256sum haven_admin_web.py qr_code.py static/console.css static/console.js | sha256sum | cut -d' ' -f1); }
+admin_code_sha() { (cd "$APP/admin/web" && sha256sum haven_admin_web.py qr_code.py static/console.css static/console.js static/logo.svg | sha256sum | cut -d' ' -f1); }
 if [[ -f "$REPO/scripts/lib/progress.sh" ]]; then
   cp "$REPO/scripts/lib/progress.sh" "$APP/scripts/lib/"
 fi

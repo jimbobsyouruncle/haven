@@ -1,0 +1,8 @@
+{
+  "name": "Haven Identity",
+  "short_name": "Haven",
+  "start_url": "/",
+  "display": "minimal-ui",
+  "background_color": "white",
+  "icons": [{"src": "/pkg/img/logo-256.png", "type": "image/png", "sizes": "256x256"}]
+}

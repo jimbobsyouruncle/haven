@@ -1,0 +1,8 @@
+/* Kanidm's own hook for site styles, served by Caddy (status/Caddyfile.tmpl).
+   The heading under the logo is Kanidm's display name, "Kanidm <address>". Only its
+   built-in admin account can change that, so the pages show ours instead. */
+.kanidm_logo + h2, .kanidm_logo + h3 { visibility: hidden; font-size: 0 }
+.kanidm_logo + h2::after, .kanidm_logo + h3::after { content: "Haven Identity"; visibility: visible; font-size: 1.75rem }
+/* "Kanidm domain: <display name>" on the setup page, and "Powered by Kanidm". */
+main > .text-center > h3 + p + p:last-child { display: none }
+body > footer.footer { display: none }
