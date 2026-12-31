@@ -71,6 +71,31 @@
 	}
 }
 
+# #690: a person is opening a page. Never a WebSocket, a POST or an app's own
+# request. Browsers send Sec-Fetch-* only over HTTPS, so without them the
+# request has to ask for HTML, which scripts and images do not.
+(page_request) {
+	method GET
+	not header Upgrade *
+	expression `{http.request.header.Sec-Fetch-Dest} == 'document' || ({http.request.header.Sec-Fetch-Dest} == '' && {http.request.header.Sec-Fetch-Mode} == '' && {http.request.header.Accept}.contains('text/html'))`
+}
+
+# #690: a page on an app that cannot be reached goes to the hub. Only a failed
+# connection counts, never an error the app answered with. The login, console
+# and status services are not apps, so their outages stay plain errors and the
+# hub cannot redirect in a loop.
+(dead_app) {
+	handle_errors 502 504 {
+		@dead_app {
+			import page_request
+			vars_regexp {http.error.message} ^dial[[:space:]]
+			not vars {http.reverse_proxy.upstream.hostport} auth:8080 haven-admin:8090 status:8088
+		}
+		header @dead_app Cache-Control no-store
+		redir @dead_app https://hub.{$TLS_DOMAIN}/ 302
+	}
+}
+
 # Install a root-controlled import inside the authenticated wildcard route.
 (persona_files) {
 	@files_{args[0]} host {args[0]}-files.{$TLS_DOMAIN}
@@ -247,6 +272,9 @@ https://{$TLS_DOMAIN} {
 	import secure_headers
 	import hsts
 	import tls_dns
+	#@auth
+	import dead_app
+	#@on
 
 #@matrix
 	# #629: tells Matrix apps where the server is. No Haven sign-in: they cannot.
@@ -366,11 +394,16 @@ https://status.{$TLS_DOMAIN} {
 }
 
 https://*.{$TLS_DOMAIN} {
-	import trusted_only
 	import secure_headers
 	import tls_dns
+	#@auth
+	import dead_app
+	#@on
 
 	route {
+		# Inside the route: at site level Caddy orders abort after route and
+		# handle, so it would never run.
+		import trusted_only
 		#@auth
 		# #412: before the login gate, so a refused request never reaches auth.
 		# Every host here except the admin console, which keeps its own handling.
@@ -416,7 +449,45 @@ https://*.{$TLS_DOMAIN} {
 			}
 		}
 		import /data/persona-files/*.caddy
+		# #690: the hub address opens the console's hub page, after the login above.
+		@haven_hub host hub.{$TLS_DOMAIN}
+		handle @haven_hub {
+			route {
+				@hub_get method GET HEAD
+				redir @hub_get https://admin.{$TLS_DOMAIN}/hub 302
+				respond 404
+			}
+		}
+		# #690: any other name that got this far has no app.
+		@dead_end {
+			import page_request
+		}
+		header @dead_end Cache-Control no-store
+		redir @dead_end https://hub.{$TLS_DOMAIN}/ 302
 		#@on
+		respond 404
+	}
+}
+
+#@auth
+# --- Dead ends on port 80 (#690) ------------------------------------------
+# A name no other site lists, the bare address included. Without this Caddy
+# answers an empty 200, a white page. The target is the configured hub only.
+http:// {
+	route {
+		import trusted_only
+		import secure_headers
+		# The proxy's own healthcheck uses such a name and needs a 2xx.
+		@healthcheck {
+			remote_ip 127.0.0.1/8 ::1
+			path /status/healthz
+		}
+		respond @healthcheck 200
+		@dead_end {
+			import page_request
+		}
+		header @dead_end Cache-Control no-store
+		redir @dead_end https://hub.{$TLS_DOMAIN}/ 302
 		respond 404
 	}
 }
@@ -429,12 +500,12 @@ https://*.{$TLS_DOMAIN} {
 # Haven hosts, so the Haven cookie is stripped in both directions. Caddy
 # replaces any X-Forwarded-For the client sent.
 https://matrix.{$TLS_DOMAIN} {
-	import trusted_only
 	import secure_headers
 	import hsts
 	import tls_dns
 
 	route {
+		import trusted_only
 		@matrix_api path_regexp ^/_matrix/(client|media)/
 		handle @matrix_api {
 			request_body {
@@ -494,12 +565,12 @@ http://:8009 {
 # browsers get a 404. Persona networks are private ranges that trusted_only
 # would pass, so they are refused first.
 https://id.{$TLS_DOMAIN} {
-	import trusted_only
 	import secure_headers
 	import hsts
 	import tls_dns
 
 	route {
+		import trusted_only
 		@from_persona remote_ip 10.231.0.0/16
 		abort @from_persona
 		@kanidm_admin_api path /v1 /v1/* /scim /scim/*

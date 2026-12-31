@@ -52,6 +52,10 @@
 #      expected docker argv stream (pause open-webui then hermes-agent, unpause
 #      both); external dry run issues no docker command at all and reports the
 #      helper's consistency
+#   l1-l6) the Kanidm login database (#682): nothing while Kanidm was never on;
+#      only its own newest scheduled and pre-upgrade backups, never its live
+#      files; incomplete when it is on and has none; a full restore never
+#      downloads them and stops if they arrive anyway
 #
 # Every case runs the CURRENT backup/backup.sh only. No historical revision is
 # read from Git history, so the suite needs no particular clone depth.
@@ -133,6 +137,9 @@ case "$1" in
         # case sets RESTORE_IGNORE_EXCLUDE=1 to prove restore.sh fails closed.
         if [[ " $* " == *" --exclude /**/files/personas "* && "${RESTORE_IGNORE_EXCLUDE:-0}" != 1 ]]; then
           find "$target" -path '*/files/personas' -prune -exec rm -rf {} + 2>/dev/null
+        fi
+        if [[ " $* " == *" --exclude /**/files/kanidm "* && "${RESTORE_IGNORE_EXCLUDE:-0}" != 1 ]]; then
+          find "$target" -path '*/files/kanidm' -prune -exec rm -rf {} + 2>/dev/null
         fi
       fi
     fi
@@ -2593,6 +2600,70 @@ assert "#667 clean-scratch: check caches and old copies are gone" \
   test ! -e "$VSC/cache/restic-check-cache-1" -a ! -e "$VSC/cache-root/restic-check-cache-2" -a ! -e "$RTWORK/.restore-test-OLD"
 assert "#667 clean-scratch: symlinks are not followed, the cache stays" \
   test -f "$VSC/outside/sentinel" -a -f "$VSC/cache/sentinel"
+
+# ---------------------------------------------------------------------------
+# Cases l1-l6: the Kanidm login database (#682).
+# ---------------------------------------------------------------------------
+LOGIN_WORK="$TMPROOT/login-work"
+LOGIN_DATA="$TMPROOT/login-data"
+LOGIN_STATE="$TMPROOT/login-state"
+LOGIN_DIR="$LOGIN_DATA/kanidm/data/backup"
+LOGIN_STAGE="$LOGIN_WORK/.backup-staging"
+mkdir -p "$LOGIN_WORK" "$LOGIN_DIR" "$LOGIN_STATE" "$LOGIN_DATA/webui_data" "$LOGIN_DATA/hermes_data"
+"$REAL_SQLITE3" "$LOGIN_DATA/webui_data/webui.db" 'CREATE TABLE base(k);'
+printf 'live\n' > "$LOGIN_DATA/kanidm/data/kanidm.db"
+printf 'old\n' > "$LOGIN_DIR/backup-2026-01-01T00:00:00.1Z.json.gz"
+printf 'new\n' > "$LOGIN_DIR/backup-2026-01-02T00:00:00Z.json.gz"
+printf 'pre\n' > "$LOGIN_DIR/pre-upgrade-1.12.4-20260101T000000Z.json.gz"
+touch -d '2 days ago' "$LOGIN_DIR/backup-2026-01-01T00:00:00.1Z.json.gz"
+login_backup() {
+  run_backup_env HAVEN_DATA_DIR="$LOGIN_DATA" HAVEN_WORK_DIR="$LOGIN_WORK" BACKUP_CONF_DIR="$TMPROOT/login-noconf" \
+    HAVEN_KANIDM_TEST=1 HAVEN_KANIDM_STATE="$LOGIN_STATE" BACKUP_NO_PAUSE=1 -- --non-interactive --stage-only
+}
+login_backup
+check "case l1: Kanidm never on: a complete run" 0 "$RUN_RC"
+assert "case l1: nothing of the login database is staged" test ! -e "$LOGIN_STAGE/files/kanidm"
+printf 'haven.test\n' > "$LOGIN_STATE/domain"
+: > "$LOGIN_STATE/enabled"
+login_backup
+check "case l2: a complete run" 0 "$RUN_RC"
+assert "case l2: the newest scheduled and the pre-upgrade backup, and no other file" test \
+  "$(find "$LOGIN_STAGE/files/kanidm" -type f -printf '%f %m\n' | sort | tr '\n' ' ')" = \
+  "backup-2026-01-02T00:00:00Z.json.gz 600 pre-upgrade-1.12.4-20260101T000000Z.json.gz 600 "
+assert "case l2: the live database is staged nowhere" test -z \
+  "$(find "$LOGIN_STAGE" -name 'kanidm.db*' -print -quit)"
+# Kanidm can write under data/: a link there must not bring other files in.
+mkdir -p "$TMPROOT/login-elsewhere"
+printf 'elsewhere-marker\n' > "$TMPROOT/login-elsewhere/backup-2026-01-03T00:00:00Z.json.gz"
+ln -s "$TMPROOT/login-elsewhere/backup-2026-01-03T00:00:00Z.json.gz" "$LOGIN_DIR/backup-2026-01-03T00:00:00Z.json.gz"
+login_backup
+check "case l6: a linked file is passed over" 0 "$RUN_RC"
+assert "case l6: nothing from behind it is staged" test -z "$(grep -rlF elsewhere-marker "$LOGIN_STAGE/files" 2>/dev/null)"
+mv "$LOGIN_DIR" "$LOGIN_DIR.real"
+ln -s "$TMPROOT/login-elsewhere" "$LOGIN_DIR"
+login_backup
+check "case l6: a linked backup directory is refused" 3 "$RUN_RC"
+assert "case l6: and nothing from behind it is staged" test -z "$(grep -rlF elsewhere-marker "$LOGIN_STAGE/files" 2>/dev/null)"
+rm "$LOGIN_DIR"
+mv "$LOGIN_DIR.real" "$LOGIN_DIR"
+rm "$LOGIN_DIR"/backup-*
+login_backup
+check "case l3: on without a backup is incomplete" 3 "$RUN_RC"
+assert "case l3: says why" log_has 'login_backup_missing'
+rm "$LOGIN_STATE/enabled"
+login_backup
+check "case l4: turned off without a backup is complete" 0 "$RUN_RC"
+
+mkdir -p "$PERSONA_SNAP/files/kanidm"
+rm -rf "$PERSONA_SNAP/files/personas"
+printf 'login-marker\n' > "$PERSONA_SNAP/files/kanidm/backup-x.json.gz"
+persona_restore
+assert "case l5: a full restore excludes the login database" grep -Fxq -- '/**/files/kanidm' "$TMPROOT/persona-restore.args"
+assert "case l5: none of it reaches an application directory" test -z \
+  "$(grep -rlF login-marker "$DATA2" 2>/dev/null)"
+persona_restore RESTORE_IGNORE_EXCLUDE=1
+check "case l5: a download that arrives anyway stops the restore" 1 "$persona_restore_rc"
+assert "case l5: and is removed" test -z "$(grep -rlF login-marker "$WORK2/.restore-work" 2>/dev/null)"
 
 # ---------------------------------------------------------------------------
 if [[ "$FAILURES" -ne 0 ]]; then

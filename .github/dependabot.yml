@@ -54,8 +54,11 @@ updates:
       default-days: 7
     open-pull-requests-limit: 5
   # Persona app and Matrix server Compose image pins (tag@sha256). #475, #629
+  # The login server (#682) takes one release at a time, and an upgrade also
+  # records its release date: docs/haven/kanidm-login.md, "Upgrades".
   - package-ecosystem: "docker-compose"
     directories:
+      - "/kanidm"
       - "/matrix"
       - "/persona-apps/files"
       - "/persona-apps/sample-web"

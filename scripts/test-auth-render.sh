@@ -234,7 +234,7 @@ admin_route_expected="$(printf '%s\n' \
   '				}' \
   '			}' \
   '		}')"
-n_admin_on="$(grep -c 'haven-admin:8090' "$WORK/on" || true)"
+n_admin_on="$(grep -c 'reverse_proxy haven-admin:8090' "$WORK/on" || true)"
 if [[ "$n_admin_on" == "1" ]] &&
    [[ "$(wildcard_block "$WORK/on" | grep -v '^[[:space:]]*#' | grep -A21 '@haven_admin host')" == "$admin_route_expected" ]]; then
   pass "auth-on render routes admin.{\$TLS_DOMAIN} to haven-admin:8090 once, in the wildcard site, with haven_auth/Authorization stripped"

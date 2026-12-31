@@ -1105,6 +1105,13 @@
 - def check(condition, text)
 - def call(name, args)
 
+## scripts/kanidm-upkeep.py
+- def pre_upgrade()
+- def deployed()
+- def restore(path)
+- def doctor(today)
+- def main(argv)
+
 ## scripts/kanidm.py
 - class Refused(Exception)
 - def prepare()
@@ -1241,6 +1248,8 @@
 - kanidm_state_dir()
 - kanidm_enabled()
 - kanidm_refuse_domain_change()
+- kanidm_refuse_release_skip()
+- kanidm_record_release()
 - kanidm_deploy_gate()
 
 ## scripts/lib/userns-base.sh
