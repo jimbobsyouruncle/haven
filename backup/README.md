@@ -76,6 +76,13 @@ Open WebUI stores essentially all of its state in SQLite, not in config files. T
 
 **Net effect:** a bare new Pi needs the prerequisites installed, the repo cloned, your backup credentials recreated, and one `restore.sh` run. Then `sudo tailscale up` and `./install.sh`. Everything else returns on its own.
 
+### The login database
+
+While [Kanidm](../docs/haven/kanidm-login.md#backups) has been turned on, its own newest scheduled and pre-upgrade
+backups are captured as `files/kanidm/`, never its live files. They hold password hashes and passkeys. A full
+`restore.sh` does not download them: use [the restore command](../docs/haven/kanidm-login.md#restore). A run that
+finds none while Kanidm is on is incomplete (`login_backup_missing`).
+
 ### Persona Matrix keys
 
 The capture leaves these directories out of `<persona>_data/persona` (the Hermes

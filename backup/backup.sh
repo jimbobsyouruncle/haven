@@ -116,6 +116,8 @@
 #                  left out. Non-SQLite files named *.db are copied as plain files.
 #   - hermes/      Durable ~/.hermes state (caches/runtimes excluded)
 #   - host/        Compose files, scripts, Caddyfile, model list, metadata
+#   - files/kanidm/ Kanidm's own backups of the login database, while Kanidm has
+#                  been turned on (restored with scripts/kanidm-upkeep.py).
 #   - env/         Your .env configuration; stack.env (API keys, 0600) when it is
 #                  a separate file; personas/<name>.env declarations. Nothing
 #                  else under /etc/haven is read -- never persona-keys/ (ADR-0011).
@@ -211,7 +213,7 @@ for arg in "$@"; do
     --upload-only)     RUN_PHASE="upload" ;;
     --forget-personas) MODE="forget"; RUN_PHASE="forget" ;;
     --non-interactive) ;;
-    -h|--help) sed -n '2,136p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,138p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -1387,6 +1389,31 @@ if [[ -d "${HAVEN_HERMES_HOME_DIR}" ]]; then
     --exclude='*.db' --exclude='*.sqlite' --exclude='*.sqlite3' \
     "${HAVEN_HERMES_HOME_DIR}/" "${STAGING_DIR}/hermes/" 2>/dev/null || rc=$?
   rsync_classify "$rc" "the .hermes durable state" "dot_hermes"
+fi
+
+# The Kanidm login database (#682): only Kanidm's own consistent backups, never
+# its live files. The newest scheduled one and the newest pre-upgrade one go to
+# files/kanidm/, readable by this account alone. Nothing happens on a host that
+# never turned Kanidm on. The files hold password hashes and passkeys.
+local login_state=/etc/haven/kanidm login_dir="$HAVEN_DATA_DIR/kanidm/data/backup"
+local login_kind login_file login_online=0
+[[ "${HAVEN_KANIDM_TEST:-}" != 1 || -z "${HAVEN_KANIDM_STATE:-}" ]] || login_state="$HAVEN_KANIDM_STATE"
+if [[ "$MODE" != dryrun && -f "$login_state/domain" ]]; then
+  for login_kind in backup pre-upgrade; do
+    # The names hold a fixed-width UTC time or a version before it, so the newest is picked by age.
+    login_file="$(find "$login_dir" -maxdepth 1 -type f -name "${login_kind}-*.json.gz" -printf '%T@\t%f\n' \
+      2>/dev/null | sort -n | tail -n1 | cut -f2)" || login_file=""
+    [[ "$login_file" =~ ^[A-Za-z0-9.:-]+$ ]] || continue
+    if { [[ -d "$STAGING_DIR/files/kanidm" ]] || mkdir -m 0700 -- "$STAGING_DIR/files/kanidm"; } &&
+       (umask 077; cp --no-dereference -- "$login_dir/$login_file" "$STAGING_DIR/files/kanidm/$login_file") 2>/dev/null; then
+      [[ "$login_kind" != backup ]] || login_online=1
+    fi
+  done
+  if [[ -f "$login_state/enabled" ]] && (( ! login_online )); then
+    mark_incomplete "login_backup_missing"
+    event "login_backup_missing" "severity=high"
+    warn "Kanidm is on, but none of its backups could be captured."
+  fi
 fi
 
 # OPENHANDS_STATE_DIR is no longer captured: the legacy OpenHands runtime is

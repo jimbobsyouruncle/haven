@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the Kanidm login server wiring (ADR-0016, #681).
+"""Tests for the Kanidm login server (ADR-0016, #681) and its upgrades, restore and checks (#682).
 
     python3 -B scripts/test-kanidm.py               offline: a fake API, stubs and the renderer
     sudo python3 -B scripts/test-kanidm.py --real   real Kanidm and Caddy containers
@@ -9,6 +9,8 @@
 existing haven-kanidm and removes only what it made.
 """
 import contextlib
+import datetime
+import gzip
 import hashlib
 import hmac
 import importlib.util
@@ -34,7 +36,14 @@ spec = importlib.util.spec_from_file_location('kanidm_tool', HERE + '/kanidm.py'
 K = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(K)
 
+spec = importlib.util.spec_from_file_location('kanidm_upkeep', HERE + '/kanidm-upkeep.py')
+U = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(U)
+
+OVERLAY = APP + '/kanidm/docker-compose.kanidm.yml'
+
 FAILED = []
+PASSWORD = 'Correct-horse-battery-staple-42'
 
 
 def check(what, good):
@@ -264,6 +273,242 @@ def owner():
     check('an unknown command is refused', command('nonsense')[0] == 1)
 
 
+def refused_by(module, action):
+    with contextlib.suppress(module.Refused):
+        action()
+        return False
+    return True
+
+
+def image(number):
+    return 'docker.io/kanidm/server:' + number
+
+
+def pin(number):
+    """A Compose file that pins another release, for the tool and for install.sh."""
+    os.environ['HAVEN_KANIDM_COMPOSE'] = U.COMPOSE = f'{W}/pin-{number}.yml'
+    with open(U.COMPOSE, 'w') as out:
+        out.write(f'services:\n  kanidm:\n    image: {image(number)}\n')
+
+
+def unpin():
+    os.environ.pop('HAVEN_KANIDM_COMPOSE', None)
+    U.COMPOSE = OVERLAY
+
+
+def put(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as out:
+        out.write(text)
+
+
+def releases():
+    """An upgrade that skips a release is refused before anything changes; others back up first."""
+    shutil.rmtree(W + '/state', ignore_errors=True)
+    shutil.rmtree(W + '/data', ignore_errors=True)
+    put(W + '/env', 'TLS_DOMAIN=haven.test\n')
+
+    check('the release date of the pinned release is recorded', U._series(U._pinned()) == U.RELEASE[0])
+    check('the recorded first image is what #681 shipped', U.BASELINE.startswith(image('1.12.4@sha256:')))
+    for old, new, good in (('1.12.4', '1.12.9', True), ('1.12.4', '1.13.0', True), ('1.13.0', '1.12.4', True),
+                           ('1.12.4', '1.14.0', False), ('1.14.0', '1.12.4', False), ('1.12.4', '2.13.0', False)):
+        check(f'{old} to {new} is {"accepted" if good else "refused"}',
+              refused_by(U.K, lambda: U._allowed(image(old), image(new))) != good)
+
+    gate = ('die() { echo "die: $*"; exit 1; }; warn() { echo warn; }; event() { echo "$1"; }\n'
+            'source scripts/lib/tls.sh\n')
+    on = {'TLS_ENABLED': 'yes', 'AUTH_ENABLED': 'on', 'TLS_DOMAIN': 'haven.test'}
+    pin('1.14.0')
+    check('off: a skipped release is ignored', sh(gate + 'kanidm_refuse_release_skip .', **on).returncode == 0)
+    put(W + '/state/domain', 'haven.test\n')
+    put(W + '/state/enabled', '')
+    put(W + '/data/kanidm/data/kanidm.db', 'DATABASE')
+
+    install = open(APP + '/install.sh').read()
+    refusal = install.index('( tls_load_env_file_values "$ENV_FILE"; tls_apply_flags; matrix_refuse_domain_change )')
+    check('install.sh refuses it before the first thing it writes', 'kanidm_refuse_release_skip "$SCRIPT_DIR"' in
+          install[:refusal] and refusal < install.index('if (( DRY_RUN )); then'))
+    env = W + '/install.env'
+    put(env, 'TLS_ENABLED=yes\nTLS_VALIDATION=dns\nTLS_DOMAIN=haven.test\nAUTH_ENABLED=on\n')
+    before = (open(env).read(), sorted(os.walk(W + '/state')), sorted(os.walk(W + '/data')))
+    result = sh('./install.sh --dry-run', HAVEN_ENV_FILE=env, HAVEN_STACK_ENV_FILE=env)
+    check('install.sh stops on a skipped release and changes nothing',
+          result.returncode != 0 and 'one release at a time' in result.stderr
+          and before == (open(env).read(), sorted(os.walk(W + '/state')), sorted(os.walk(W + '/data'))))
+    result = sh(gate + 'kanidm_deploy_gate .', **on)
+    check('the deploy gate stops too, before it writes a config or a backup',
+          result.returncode == 1 and 'die:' in result.stdout
+          and os.listdir(W + '/data/kanidm/data') == ['kanidm.db'] and not os.path.exists(W + '/data/kanidm/config'))
+    check('kanidm.py enable is refused too', refused_by(U.K, U._before_enable))
+
+    calls, running, broken = [], {'image': image('1.12.4'), 'status': 'running'}, []
+    real_run = U.K._run
+
+    def run(argv, **options):
+        if argv[0] != 'docker':
+            return real_run(argv, **options)
+        calls.append(argv[1])
+        if argv[1] == 'inspect':
+            template = argv[3]
+            return subprocess.CompletedProcess(argv, 0, running['image' if 'Image' in template else 'status'], '')
+        if argv[1] == 'run':
+            calls.append(argv[argv.index('/sbin/kanidmd') - 1])
+            target = W + '/data/kanidm' + argv[argv.index('backup', argv.index('/sbin/kanidmd')) + 1]
+            with gzip.open(target, 'wt') as out:
+                out.write('{"version": "1.12", "entries": []}' if not broken else '{"vers')
+        return subprocess.CompletedProcess(argv, 0, '', '')
+
+    U.K._run = run
+    pin('1.13.0')
+    backups = lambda: sorted(os.listdir(W + '/data/kanidm/data/backup'))       # noqa: E731
+    quiet = contextlib.redirect_stderr(io.StringIO())
+    with quiet:
+        U.pre_upgrade()
+    order = [c for c in calls if c != 'inspect']
+    check('an upgrade stops the server, backs up with the old image and starts it again',
+          order == ['stop', 'run', image('1.12.4'), 'start'] and len(backups()) == 1
+          and backups()[0].startswith('pre-upgrade-1.12.4-'))
+    broken.append(True)
+    del calls[:]
+    check('a backup that is not complete stops the upgrade, with the server started again',
+          refused_by(U.K, U.pre_upgrade) and calls[-1] == 'start')
+    broken.clear()
+    running['image'] = image('1.13.0')
+    del calls[:]
+    U.pre_upgrade()
+    check('a container already on the new image is not backed up again', set(calls) == {'inspect'})
+    running['image'] = image('1.12.4')
+    with contextlib.redirect_stderr(io.StringIO()):
+        for _ in range(U.PRE_KEPT + 2):
+            U.pre_upgrade()
+    check('only the newest pre-upgrade backups are kept', len(backups()) == U.PRE_KEPT)
+
+    check('before the first record, the image of #681 counts', U._recorded() == U.BASELINE)
+    answered = types.SimpleNamespace(wait=lambda *_: None)
+    real_api, U._api = U._api, lambda *_: answered
+    running['image'] = image('1.13.0')
+    U.deployed()
+    check('the running image is recorded once it answers', U._recorded() == image('1.13.0'))
+    pin('1.14.0')
+    check('and the next release is then accepted', not refused_by(U.K, U._check_release))
+
+    def silent(*_):
+        raise U.K.Refused('Kanidm did not answer')
+
+    U._api = lambda *_: types.SimpleNamespace(wait=silent)
+    running['image'] = image('1.14.0')
+    check('an image that never answers is not recorded',
+          refused_by(U.K, U.deployed) and U._recorded() == image('1.13.0'))
+    U._api, U.K._run = real_api, real_run
+    unpin()
+
+
+def restore_refusals():
+    """What `restore` checks before it stops anything."""
+    real_run, calls = U.K._run, []
+
+    def run(argv, **options):
+        if argv[0] != 'docker':
+            return real_run(argv, **options)
+        calls.append(argv[1])
+        return subprocess.CompletedProcess(argv, 0, U._pinned() if argv[1] == 'inspect' else '', '')
+
+    U.K._run, U.K.TTY = run, W + '/tty'
+    good, old, cut = W + '/good.json.gz', W + '/old.json.gz', W + '/cut.json.gz'
+    whole = '{"version": "%s", "entries": []}' % U._series(U._pinned())
+    for path, text in ((good, whole), (old, '{"version": "0.9", "entries": []}'), (cut, whole[:-5])):
+        with gzip.open(path, 'wt') as out:
+            out.write(text)
+    put(W + '/tty', 'yes\n')
+    with contextlib.redirect_stderr(io.StringIO()):
+        check('a backup of another release is refused', refused_by(U.K, lambda: U.restore(old)))
+        check('an incomplete backup is refused', refused_by(U.K, lambda: U.restore(cut)))
+        check('a restore needs the address typed', refused_by(U.K, lambda: U.restore(good)))
+    check('none of them stopped or ran anything', set(calls) == {'inspect'})
+
+    put(W + '/tty', 'id.haven.test\n')
+    database = W + '/data/kanidm/data/kanidm.db'
+    for name, answer in (('a failed restore', (1, '')), ('a restore that does nothing', (0, 'setup failed'))):
+        def failing(argv, **options):
+            if argv[0] != 'docker' or argv[1] != 'run':
+                return run(argv, **options)
+            put(database, 'HALF WRITTEN')
+            return subprocess.CompletedProcess(argv, answer[0], answer[1], '')
+
+        U.K._run = failing
+        put(database, 'DATABASE')
+        del calls[:]
+        with contextlib.redirect_stderr(io.StringIO()):
+            refused_it = refused_by(U.K, lambda: U.restore(good))
+        check(f'{name} puts the old database back and starts the server',
+              refused_it and open(database).read() == 'DATABASE' and calls[-2:] == ['stop', 'start']
+              and not os.path.exists(W + '/data/kanidm/data/restore'))
+    U.K._run = real_run
+
+
+def doctor():
+    """Silent while off; fails when Kanidm is down or its backup is too old."""
+    real_run = U.K._run
+    state = {'status': 'running', 'health': 'healthy', 'started': '2020-01-01T00:00:00.5Z'}
+
+    def run(argv, **options):
+        if argv[0] != 'docker':
+            return real_run(argv, **options)
+        template = argv[3]
+        key = 'started' if 'StartedAt' in template else 'health' if 'Health' in template else 'status'
+        return subprocess.CompletedProcess(argv, 0 if state['status'] else 1, state[key], '')
+
+    U.K._run = run
+    K.prepare()
+    released, U.RELEASE = U.RELEASE, (U._series(U._pinned()), datetime.date(2026, 11, 1))     # fixed dates below
+    backups = W + '/data/kanidm/data/backup'
+    shutil.rmtree(backups)
+    newest = backups + '/backup-2026-01-01T00:00:00Z.json.gz'
+    put(newest, 'x')
+    early = U.RELEASE[1] + datetime.timedelta(days=10)
+
+    def levels(today=early):
+        return [level for level, _, _ in U.doctor(today)]
+
+    def says(word, today=early):
+        return ' '.join(level for level, message, _ in U.doctor(today) if word in message)
+
+    check('a healthy server with a fresh backup passes', levels() == ['pass'] * 4)
+    os.utime(newest, (time.time() - U.MAX_AGE - 60,) * 2)
+    check('a backup that is too old fails', says('backup') == 'fail')
+    state['started'] = time.strftime('%Y-%m-%d %H:%M:%S.000000001 +0000 UTC', time.gmtime())
+    check('just after a start it only warns', says('backup') == 'warn')
+    state['started'] = '2020-01-01T00:00:00Z'
+    os.remove(newest)
+    check('no backup at all fails', says('backup') == 'fail')
+    put(newest, 'x')
+    state['health'] = 'unhealthy'
+    check('an unhealthy server fails', says('down') == 'fail')
+    state['status'] = 'exited'
+    check('a stopped server fails', says('down') == 'fail')
+    state['status'], state['health'] = 'running', 'healthy'
+    check('support ends four months after the release', U._support_ends() == datetime.date(2027, 3, 1))
+    check('a release near its end warns', says('support', datetime.date(2027, 2, 10)) == 'warn')
+    check('an ended release warns', says('ended', datetime.date(2027, 4, 1)) == 'warn')
+    os.remove(W + '/data/kanidm/config/chain.pem')
+    check('a missing certificate fails', says('certificate') == 'fail')
+
+    block = re.search(r'^KANIDM_STATE=.*?^unset KANIDM_STATE\n', open(APP + '/doctor.sh').read(), re.M | re.S)[0]
+    script = ('SCRIPT_DIR=$PWD; pass() { echo "pass $1"; }; warn() { echo "warn $1|$2"; }\n'
+              'fail() { echo "fail $1|$2"; }\n' + block)
+    stubs = W + '/bin'
+    put(stubs + '/docker', '#!/bin/sh\nexit 1\n')
+    os.chmod(stubs + '/docker', 0o755)
+    result = sh(script, PATH=stubs + ':' + os.environ['PATH'])
+    check('doctor.sh reports what the helper says',
+          result.returncode == 0 and 'fail Kanidm is down (no container)|Run sudo' in result.stdout)
+    os.remove(W + '/state/enabled')
+    result = sh(script, PATH=stubs + ':' + os.environ['PATH'])
+    check('doctor.sh says nothing while Kanidm is off',
+          U.doctor() == [] and result.stdout == '' and result.returncode == 0)
+    U.K._run, U.RELEASE = real_run, released
+
+
 def totp(secret):
     counter = struct.pack('>Q', int(time.time()) // secret['step'])
     digest = hmac.new(bytes(secret['secret']), counter, getattr(hashlib, secret['algo'])).digest()
@@ -283,6 +528,79 @@ def curl(address, path, *more):
                            *more, 'https://id.haven.test' + path], capture_output=True, text=True, check=False).stdout
 
 
+def start(directory, image):
+    docker('run', '-d', '--name', 'haven-kanidm', '--network', 'haven-kanidm', '--ip', '172.28.252.2',
+           '--user', '10001:10001', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+           '--memory', '512m', '--log-driver', 'none', '-v', directory + '/data:/data:Z',
+           '-v', directory + '/config:/config:ro,Z', image, '/sbin/kanidmd', 'server', '-c', '/config/server.toml')
+    K.Api('id.haven.test', directory + '/ca.pem').wait()
+
+
+def sign_in(api, name, secret):
+    """Password plus one-time code, as a person does; returns the account's permanent ID."""
+    headers = {}
+    for step in ({'init2': {'username': name, 'issue': 'token', 'privileged': False}}, {'begin': 'passwordmfa'},
+                 {'cred': {'totp': totp(secret)}}, {'cred': {'password': PASSWORD}}):
+        status, answer, session = api._request('POST', '/v1/auth', {'step': step}, headers)
+        assert status == 200, status
+        if session:
+            headers['X-KANIDM-AUTH-SESSION-ID'] = session
+    return api.call('GET', '/v1/self', answer['state']['success'])['youare']['attrs']['uuid']
+
+
+def recovery(directory, image, secret):
+    """Kanidm's own backups, the backup before an upgrade, and a restore into a scratch server."""
+    print('--- backup and restore')
+    docker('start', 'haven-kanidm')
+    api = K.Api('id.haven.test', directory + '/ca.pem')
+    api.wait()
+    identity = sign_in(api, 'ann', secret)
+    backups = directory + '/data/backup'
+    deadline = time.monotonic() + 90
+    while not any(map(U.ONLINE.fullmatch, os.listdir(backups))) and time.monotonic() < deadline:
+        time.sleep(3)
+    check('Kanidm writes its own backup into the backup directory', any(map(U.ONLINE.fullmatch, os.listdir(backups))))
+    check('doctor passes on the running server', [level for level, _, _ in U.doctor()][:1] == ['pass']
+          and 'fail' not in [level for level, _, _ in U.doctor()])
+
+    os.environ['HAVEN_KANIDM_COMPOSE'] = U.COMPOSE = W + '/pin.yml'
+    with open(U.COMPOSE, 'w') as out:                   # the same release under another name: an image change
+        out.write(f'services:\n  kanidm:\n    image: {image.split("@")[0]}\n')
+    U.pre_upgrade()
+    saved = W + '/saved.json.gz'
+    name = next(n for n in os.listdir(backups) if U.PRE.fullmatch(n))
+    shutil.copyfile(backups + '/' + name, saved)
+    check('the backup before an upgrade is complete and the server runs again',
+          U._backup_series(saved) == U.RELEASE[0] and sign_in_after_wait(api, 'ann', secret) == identity)
+    check('the backup directory is closed to others', os.stat(directory + '/data').st_mode & 0o77 == 0)
+
+    docker('rm', '-f', 'haven-kanidm')                  # the database is lost
+    shutil.rmtree(directory)
+    K.prepare()
+    start(directory, image)
+    api = K.Api('id.haven.test', directory + '/ca.pem')
+    store = new_store()
+    fresh = K.Kanidm('haven.test', store, api)
+    token = fresh.setup()
+    fresh.create_admin(token, 'later')
+    U.K._connect = lambda: U.K.Kanidm('haven.test', store, U.K.Api('id.haven.test', directory + '/ca.pem'))
+    U.K.TTY = W + '/tty'
+    with open(U.K.TTY, 'w') as out:
+        out.write('id.haven.test\n')
+    U.restore(saved)
+    check('the account from the backup signs in to the scratch server with the same user ID',
+          sign_in_after_wait(api, 'ann', secret) == identity)
+    service = store.records[K.RECORD]['value']
+    check('the service token works after the restore, and what came after the backup is gone',
+          api.call('GET', '/v1/person/later', service) is None
+          and api.call('GET', '/v1/person/bob', service) is not None)
+
+
+def sign_in_after_wait(api, name, secret):
+    api.wait()
+    return sign_in(api, name, secret)
+
+
 def real():
     mine = {'network': ['haven-kanidm', 'haven-kanidm-persona'], 'container': ['haven-kanidm', 'haven-kanidm-caddy']}
     for kind, names in mine.items():
@@ -300,16 +618,16 @@ def real():
     directory = W + '/data/kanidm'
     try:
         docker('network', 'create', '--internal', '--subnet', '172.28.252.0/28', 'haven-kanidm')
-        docker('run', '-d', '--name', 'haven-kanidm', '--network', 'haven-kanidm', '--ip', '172.28.252.2',
-               '--user', '10001:10001', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-               '--memory', '512m', '--log-driver', 'none', '-v', directory + '/data:/data:Z', '-v', directory + '/config:/config:ro,Z',
-               image, '/sbin/kanidmd', 'server', '-c', '/config/server.toml')
-        K.Api('id.haven.test', directory + '/ca.pem').wait()
+        with open(directory + '/config/server.toml') as out:
+            config = out.read()
+        with open(directory + '/config/server.toml', 'w') as out:       # every minute, not every 6 hours
+            out.write(config.replace('00 */6 * * *', '* * * * *'))
+        start(directory, image)
         health = re.search(r'test: \["CMD", (.*)\]', open(APP + '/kanidm/docker-compose.kanidm.yml').read())[1]
         check('Kanidm runs unprivileged, read-only and without capabilities, and its health check passes',
               docker('exec', 'haven-kanidm', *json.loads(f'[{health}]'), good=False).returncode == 0)
         merged()
-        flows(directory, ca)
+        recovery(directory, image, flows(directory, ca))
     finally:
         for name in mine['container']:
             docker('rm', '-f', name, good=False)
@@ -358,7 +676,7 @@ def flows(directory, ca):
         status, answer = post('/v1/credential/_exchange_intent', intent)
         assert status == 200, status
         session = answer[0]
-        status, state = post('/v1/credential/_update', [{'password': 'Correct-horse-battery-staple-42'}, session])
+        status, state = post('/v1/credential/_update', [{'password': PASSWORD}, session])
         assert status == 200, status
         check(f'{group}: a password alone cannot be saved', not state['can_commit']
               and post('/v1/credential/_commit', session)[0] != 200)
@@ -367,8 +685,9 @@ def flows(directory, ca):
         _, state = post('/v1/credential/_update', [{'totpverify': [totp(secret), 'phone']}, session])
         check(f'{group}: password plus a one-time code is saved', state['can_commit']
               and post('/v1/credential/_commit', session)[0] == 200)
+        return secret
 
-    enrol(link, K.ADMINS)
+    ann = enrol(link, K.ADMINS)
     # A haven_users member cannot be made by this tool yet (#679); make one as the service would.
     api.call('POST', '/v1/person', token, {'attrs': {'name': ['bob'], 'displayname': ['bob']}})
     api.call('POST', f'/v1/group/{K.USERS}/_attr/member', token, ['bob'])
@@ -417,6 +736,7 @@ def flows(directory, ca):
     check('Caddy logged the failure with the link redacted', 'token=REDACTED' in logs)
     check('no token or setup link is in any container log', link not in logs and token not in logs
           and link not in str(docker('logs', 'haven-kanidm', good=False)))
+    return ann
 
 
 if __name__ == '__main__':
@@ -427,6 +747,9 @@ if __name__ == '__main__':
             offline_render()
             offline()
             owner()
+            releases()
+            restore_refusals()
+            doctor()
     finally:
         subprocess.run(['rm', '-rf', '--', W], check=False)
     sys.exit(1 if FAILED else 0)

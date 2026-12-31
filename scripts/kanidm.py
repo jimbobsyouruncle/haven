@@ -156,7 +156,9 @@ def _server_toml(host):
     return (f'version = "2"\nbindaddress = "0.0.0.0:{PORT}"\ndb_path = "/data/kanidm.db"\n'
             'adminbindpath = "/data/kanidmd.sock"\ntls_chain = "/config/chain.pem"\n'
             f'tls_key = "/config/key.pem"\ndomain = "{host}"\norigin = "https://{host}"\n\n'
-            f'[http_client_address_info]\nx-forward-for = ["{PROXY_ADDRESS}/32"]\n')
+            f'[http_client_address_info]\nx-forward-for = ["{PROXY_ADDRESS}/32"]\n\n'
+            # #682: Kanidm's own consistent backup, which the nightly backup takes.
+            '[online_backup]\npath = "/data/backup"\nschedule = "00 */6 * * *"\nversions = 8\n')
 
 
 def prepare():
@@ -168,6 +170,7 @@ def prepare():
     host, directory = 'id.' + domain, os.path.join(config['data'], 'kanidm')
     uid = int(config['base']) + UID
     for path, user, group, mode in ((directory, 0, 0, 0o711), (os.path.join(directory, 'data'), uid, uid, 0o700),
+                                    (os.path.join(directory, 'data', 'backup'), uid, uid, 0o700),
                                     (os.path.join(directory, 'config'), 0, uid, 0o750)):
         if os.path.islink(path):
             raise Refused(f'{path} is a symlink')
@@ -381,6 +384,10 @@ def _enable():
         os.makedirs(STATE, exist_ok=True)
         # A non-root install.sh must read the two files by name (the domain guard). Neither is secret.
         os.chmod(STATE, 0o711)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+        # #682: never turn on a release that the kept database cannot take.
+        upkeep = os.path.join(HERE, 'kanidm-upkeep.py')
+        if subprocess.run([sys.executable, '-IB', upkeep, 'before-enable'], check=False).returncode:
+            raise Refused('Kanidm was not turned on')
         for name, text in (('domain', domain + '\n'), ('enabled', '')):
             _put(os.path.join(STATE, name), text, 0, 0o644)
         prepare()
