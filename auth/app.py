@@ -894,6 +894,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, _REAUTH_PAGE.format(next=html.escape(target, quote=True)))
             else:
                 self._kanidm_start(signin, target, True)
+        elif parsed.path == "/auth/admin-signout":
+            # The console's link. The admin host only passes /auth/admin-* on.
+            self._redirect(self.targets.default + "auth/logout")
         elif parsed.path == "/auth/oidc/callback":
             self._callback(urllib.parse.parse_qs(parsed.query))
         elif parsed.path == "/auth/logout":

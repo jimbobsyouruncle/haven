@@ -265,6 +265,10 @@ class SignInTests(SignInCase):
         self.assertIn("Max-Age=0", headers["Set-Cookie"])
         self.assertEqual(self.check(cookie), 302)
 
+    def test_console_sign_out_link(self):
+        status, headers, _ = self.get("/auth/admin-signout", host=ADMIN)
+        self.assertEqual((status, headers["Location"]), (302, ROOT + "auth/logout"))
+
     def test_two_cookies(self):
         cookie = self.session()
         for on in (True, False):

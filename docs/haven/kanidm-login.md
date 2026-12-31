@@ -66,7 +66,7 @@ While it is on:
   `sign-in off`.
 - **The admin console asks you to sign in again**, unless you authenticated moments ago on the way there. Its 30-minute
   idle and 8-hour limits stay.
-- **Sign out** at `https://<TLS_DOMAIN>/auth/logout`. Kanidm may still know your browser; sign out there too to end that.
+- **Sign out** with the link in the console, or at `https://<TLS_DOMAIN>/auth/logout`. Kanidm may still know your browser; sign out there too to end that.
 - A deploy that recreates the auth service ends all Haven sessions. Sign in again.
 
 A browser that sends two Haven cookies is refused. Clear the cookies for `<TLS_DOMAIN>` and sign in again.
