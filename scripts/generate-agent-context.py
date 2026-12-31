@@ -15,7 +15,8 @@ MAX_BYTES = 49152
 # Normalization removes test case names, shell boilerplate and image pins, so
 # the raw upstream output can be much larger than the result. Give upstream a
 # wide sanity bound so it never fails a map that fits after normalization.
-UPSTREAM_MAX_BYTES = 3 * MAX_BYTES
+# 4x since #682: the raw index had reached 3x to within 3 bytes.
+UPSTREAM_MAX_BYTES = 4 * MAX_BYTES
 
 
 def main():

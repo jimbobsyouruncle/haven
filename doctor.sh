@@ -815,6 +815,26 @@ elif [[ -n "$ADMIN_STATE" ]]; then
        "It needs TLS, AUTH_ENABLED=on and the haven-admin identity. Re-run ./install.sh to remove it."
 fi
 
+# The Kanidm login server (#682): service, certificate, backup age and support.
+# The helper prints nothing while Kanidm is off, and then so does this.
+KANIDM_STATE=/etc/haven/kanidm
+[[ "${HAVEN_KANIDM_TEST:-}" != 1 || -z "${HAVEN_KANIDM_STATE:-}" ]] || KANIDM_STATE="$HAVEN_KANIDM_STATE"
+if [[ -f "$KANIDM_STATE/enabled" ]]; then
+  if KANIDM_REPORT="$(python3 -IB "${SCRIPT_DIR}/scripts/kanidm-upkeep.py" doctor 2>/dev/null)"; then
+    while IFS=$'\t' read -r level message remedy; do
+      case "$level" in
+        pass) pass "$message" ;;
+        warn) warn "$message" "$remedy" ;;
+        fail) fail "$message" "$remedy" ;;
+      esac
+    done <<< "$KANIDM_REPORT"
+  else
+    fail "Kanidm could not be checked" "Run: sudo ./scripts/kanidm.py status"
+  fi
+  unset KANIDM_REPORT level message remedy
+fi
+unset KANIDM_STATE
+
 # ---------------------------------------------------------------------------
 # 4. Services actually responding
 # ---------------------------------------------------------------------------
