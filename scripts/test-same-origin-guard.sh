@@ -20,6 +20,9 @@
 #   and sends requests. Two stub backends record every hit, so a refused
 #   request is proven not to reach auth or the app. Admin, apex and status
 #   sites are checked to be unaffected.
+#   Part 3 (same Caddy): the #690 dead ends. Opening a page under an unknown
+#   name, or on an app that cannot be reached, goes to hub.<TLS_DOMAIN>;
+#   nothing else does, and an outage of auth or the console never redirects.
 #
 #   Caddy comes from CADDY_BIN, then `caddy` on PATH, then docker (the pinned
 #   caddy:2.11.9-alpine image, host networking). With none of them, Part 2 is
@@ -43,10 +46,14 @@ source "${HAVEN_APP_DIR}/scripts/lib/tls.sh"
 WORK="$(mktemp -d)"
 PIDS=()
 CADDY_CONTAINER=''
+STRICT_CONTAINER=''
 cleanup() {
   local pid
   for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
-  if [[ -n "$CADDY_CONTAINER" ]]; then docker rm -f "$CADDY_CONTAINER" >/dev/null 2>&1 || true; fi
+  local container
+  for container in "$CADDY_CONTAINER" "$STRICT_CONTAINER"; do
+    [[ -z "$container" ]] || docker rm -f "$container" >/dev/null 2>&1 || true
+  done
   rm -rf -- "$WORK"
 }
 trap cleanup EXIT
@@ -113,6 +120,13 @@ for host in status canvas; do
 done
 (( other_sites )) || pass "no other site imports the guard"
 
+# Caddy orders abort after route and handle, so an allowlist written at site
+# level next to either never runs. Every site, in every optional variant.
+render "on dns auth matrix matrixroute kanidm" "$WORK/all.Caddyfile"
+late="$(awk '/^[^\t#}].*\{$/ {site=$0; t=0; h=0} /^\timport trusted_only$/ {t=1} /^\t(route|handle[^ ]*)( [^{]*)? \{$/ {h=1}
+  /^}$/ {if (t && h) print site; t=0; h=0}' "$WORK/all.Caddyfile")"
+ok_if "no site puts the network allowlist where it cannot run${late:+: $late}" test -z "$late"
+
 # #479, offline: every proxy line to the status service sits behind a path
 # allowlist matcher, and no render names the internal paths at all.
 render "off" "$WORK/off.Caddyfile"
@@ -144,6 +158,7 @@ fi
 
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 CADDY_PORT="$(free_port)"; AUTH_PORT="$(free_port)"; APP_PORT="$(free_port)"; STATUS_PORT="$(free_port)"
+WEBUI_PORT="$(free_port)"; ADMIN_PORT="$(free_port)"; DEAD_PORT="$(free_port)"
 
 cat > "$WORK/stub.py" <<'EOF'
 import http.server, sys
@@ -155,7 +170,14 @@ class H(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         if n: self.rfile.read(n)
         body = b"ok"
-        self.send_response(200)
+        if "hangup" in self.path:  # a running app that drops the connection
+            self.close_connection = True
+            return
+        if role == "auth" and self.headers.get("X-Signed-Out"):
+            self.send_response(302)
+            self.send_header("Location", "http://login.invalid/")
+        else:
+            self.send_response(502 if "own502" in self.path else 200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD": self.wfile.write(body)
@@ -164,14 +186,19 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 EOF
 : > "$WORK/hits"
-python3 -I "$WORK/stub.py" auth "$AUTH_PORT" "$WORK/hits" & PIDS+=($!)
+python3 -I "$WORK/stub.py" auth "$AUTH_PORT" "$WORK/hits" & PIDS+=($!); AUTH_PID=$!
+python3 -I "$WORK/stub.py" app "$WEBUI_PORT" "$WORK/hits" & PIDS+=($!); WEBUI_PID=$!
+python3 -I "$WORK/stub.py" app "$ADMIN_PORT" "$WORK/hits" & PIDS+=($!); ADMIN_PID=$!
 python3 -I "$WORK/stub.py" app "$APP_PORT" "$WORK/hits" & PIDS+=($!)
 # #479: the status service gets its own stub so a hit on it is told apart.
 python3 -I "$WORK/stub.py" status "$STATUS_PORT" "$WORK/hits" & PIDS+=($!)
 
 mkdir -p "$WORK/routes"
+# gamma-web is a stopped app; delta-web is one whose container name is gone.
 printf 'import persona_app alpha hermes 127.0.0.1 %s\nimport persona_app beta files 127.0.0.1 %s\n' \
   "$APP_PORT" "$APP_PORT" > "$WORK/routes/personas.caddy"
+printf 'import persona_app gamma web 127.0.0.1 %s\nimport persona_app delta web gone.invalid 80\n' \
+  "$DEAD_PORT" >> "$WORK/routes/personas.caddy"
 
 # Only environment-shaped edits: scheme, upstreams, TLS solver, global options.
 {
@@ -181,12 +208,15 @@ printf 'import persona_app alpha hermes 127.0.0.1 %s\nimport persona_app beta fi
     grep -v '^[[:space:]]*import tls_dns$' |
     sed -E -e 's#^https://#http://#' \
       -e "s#auth:8080#127.0.0.1:${AUTH_PORT}#g" \
-      -e "s#(hermes:8501|haven-admin:8090|open-webui:8080|ollama:11434)#127.0.0.1:${APP_PORT}#g" \
+      -e "s#haven-admin:8090#127.0.0.1:${ADMIN_PORT}#g" \
+      -e "s#open-webui:8080#127.0.0.1:${WEBUI_PORT}#g" \
+      -e "s#(hermes:8501|ollama:11434)#127.0.0.1:${APP_PORT}#g" \
       -e "s#status:8088#127.0.0.1:${STATUS_PORT}#g" \
       -e "s#/data/persona-files/#${WORK}/routes/#"
 } > "$WORK/test.Caddyfile"
 export TLS_DOMAIN LOCAL_DOMAIN ACME_EMAIL ACME_CA
 
+CADDY_TEST_IMAGE='caddy@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b'
 if [[ "$run_mode" == bin ]]; then
   "$CADDY_BIN" run --config "$WORK/test.Caddyfile" --adapter caddyfile >"$WORK/caddy.log" 2>&1 & PIDS+=($!)
 else
@@ -194,7 +224,7 @@ else
   docker run -d --rm --name "$CADDY_CONTAINER" --network host \
     -e TLS_DOMAIN -e LOCAL_DOMAIN -e ACME_EMAIL -e ACME_CA \
     -v "$WORK:$WORK:ro" \
-    caddy@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b \
+    "$CADDY_TEST_IMAGE" \
     caddy run --config "$WORK/test.Caddyfile" --adapter caddyfile >/dev/null
 fi
 up=0
@@ -287,8 +317,8 @@ for host in "alpha-hermes.${TLS_DOMAIN}" "beta-files.${TLS_DOMAIN}"; do
 done
 
 # Unknown persona host under the wildcard: guarded before login, GET still 404s.
-refused "[gamma-app] cross-site POST to an unrouted persona host" "gamma-app.${TLS_DOMAIN}" POST -H 'Sec-Fetch-Site: same-site'
-send "gamma-app.${TLS_DOMAIN}" GET
+refused "[omega-app] cross-site POST to an unrouted persona host" "omega-app.${TLS_DOMAIN}" POST -H 'Sec-Fetch-Site: same-site'
+send "omega-app.${TLS_DOMAIN}" GET
 ok_if "unrouted persona host GET still falls through to 404" test "$CODE" = 404
 
 # Everything else is unchanged: no Sec-Fetch-Site or Origin needed.
@@ -303,7 +333,7 @@ passes "apex POST is unaffected" "${TLS_DOMAIN}" POST
 # status service through Caddy, on any host, and /status, /hub and the status
 # host's / redirect to the console built from the configured domain only.
 hosts=("${TLS_DOMAIN}" "status.${TLS_DOMAIN}" "admin.${TLS_DOMAIN}"
-  "alpha-hermes.${TLS_DOMAIN}" "gamma-app.${TLS_DOMAIN}" "unknown.example" "127.0.0.1")
+  "alpha-hermes.${TLS_DOMAIN}" "omega-app.${TLS_DOMAIN}" "unknown.example" "127.0.0.1")
 tricks=(/status/full /status/full/ /status/FULL /STATUS/full //status/full /status//full
   /status/./full /status/api/../full /status%2Ffull /status%2ffull /status/%66ull
   '/status/full?x=1' /status/full%00 /status/full%20 /status/diagnostic /status/diagnostic/
@@ -345,26 +375,128 @@ REQ_PATH=/health send "${TLS_DOMAIN}" GET
 ok_if "apex /health still reaches the status service" test "$STATUS_HITS" = 1
 
 console="https://admin.${TLS_DOMAIN}"
-redirects() {  # DESC HOST PATH WANT_LOCATION [curl header args...]
-  local desc="$1" host="$2" path="$3" want="$4"; shift 4
-  REQ_PATH="$path" send "$host" GET "$@"
-  if [[ "$CODE" == 302 && "$LOCATION" == "$want" && "$STATUS_HITS" == 0 ]]; then pass "302 to $want: $desc"
-  else fail "$desc: want 302 to $want; got $CODE ${LOCATION:-no Location} (status hits $STATUS_HITS)"; fi
+# One checker: WANT is `hub` (302 to exactly the configured hub, not cached),
+# another URL (302 to exactly it, without touching the status service) or a
+# status code that must come with no Location at all.
+HUB="https://hub.${TLS_DOMAIN}/"
+ends() {  # WANT DESC HOST METHOD [curl args...]
+  local want="$1" desc="$2"; shift 2
+  send "$@"
+  if [[ "$want" == hub ]]; then
+    if [[ "$CODE" == 302 && "$LOCATION" == "$HUB" ]] && grep -qi '^cache-control: no-store' "$WORK/hdrs"; then
+      pass "to the hub: $desc"
+    else fail "$desc: want 302 to $HUB, not cached; got $CODE ${LOCATION:-no Location}"; fi
+  elif [[ "$want" == https://* ]]; then
+    if [[ "$CODE" == 302 && "$LOCATION" == "$want" && "$STATUS_HITS" == 0 ]]; then pass "302 to $want: $desc"
+    else fail "$desc: want 302 to $want; got $CODE ${LOCATION:-no Location} (status hits $STATUS_HITS)"; fi
+  elif [[ "$CODE" == "$want" && -z "$LOCATION" ]]; then pass "$want, no redirect: $desc"
+  else fail "$desc: want $want with no Location; got $CODE ${LOCATION:-no Location}"; fi
 }
-redirects "status host /" "status.${TLS_DOMAIN}" / "${console}/status"
-redirects "status host /status" "status.${TLS_DOMAIN}" /status "${console}/status"
-redirects "status host /status/" "status.${TLS_DOMAIN}" /status/ "${console}/status"
-redirects "apex /status" "${TLS_DOMAIN}" /status "${console}/status"
-redirects "apex /hub" "${TLS_DOMAIN}" /hub "${console}/hub"
-redirects "apex /hub/" "${TLS_DOMAIN}" /hub/ "${console}/hub"
+REQ_PATH=/ ends "${console}/status" "status host /" "status.${TLS_DOMAIN}" GET
+REQ_PATH=/status ends "${console}/status" "status host /status" "status.${TLS_DOMAIN}" GET
+REQ_PATH=/status/ ends "${console}/status" "status host /status/" "status.${TLS_DOMAIN}" GET
+REQ_PATH=/status ends "${console}/status" "apex /status" "${TLS_DOMAIN}" GET
+REQ_PATH=/hub ends "${console}/hub" "apex /hub" "${TLS_DOMAIN}" GET
+REQ_PATH=/hub/ ends "${console}/hub" "apex /hub/" "${TLS_DOMAIN}" GET
 # The target comes from the configured domain only, never from request headers.
-redirects "forged X-Forwarded-Host is ignored" "status.${TLS_DOMAIN}" /status "${console}/status" -H 'X-Forwarded-Host: evil.example'
-redirects "forged Forwarded header is ignored" "${TLS_DOMAIN}" /hub "${console}/hub" -H 'Forwarded: host=evil.example'
-redirects "query string is not copied into the target" "${TLS_DOMAIN}" '/hub?next=https://evil.example' "${console}/hub"
+REQ_PATH=/status ends "${console}/status" "forged X-Forwarded-Host is ignored" "status.${TLS_DOMAIN}" GET -H 'X-Forwarded-Host: evil.example'
+REQ_PATH=/hub ends "${console}/hub" "forged Forwarded header is ignored" "${TLS_DOMAIN}" GET -H 'Forwarded: host=evil.example'
+REQ_PATH='/hub?next=https://evil.example' ends "${console}/hub" "query string is not copied into the target" "${TLS_DOMAIN}" GET
 REQ_TARGET="http://evil.example/hub" send "${TLS_DOMAIN}" GET
 ok_if "absolute-form request target to another host never redirects off-site" \
   bash -c '[[ -z "$1" || "$1" == "$2"/* ]]' _ "$LOCATION" "$console"
 unset REQ_PATH REQ_TARGET
+
+# --- #690: dead ends go to the hub -------------------------------------------
+# Every line below is one request: WANT is `hub` (302 to exactly the configured
+# hub) or a status code that must come with no Location at all.
+# A browser opening a page over HTTPS, and over plain HTTP (no Sec-Fetch-*).
+OPEN=(-H 'Sec-Fetch-Dest: document' -H 'Sec-Fetch-Mode: navigate' -H 'Sec-Fetch-Site: none')
+PLAIN=(-H 'Accept: text/html,application/xhtml+xml,*/*;q=0.8')
+
+for host in "hermes.${LOCAL_DOMAIN}" "a.b.${LOCAL_DOMAIN}" "a.b.${TLS_DOMAIN}" unknown.example 192.0.2.10 127.0.0.1; do
+  ends hub "unknown http name ${host}" "$host" GET "${PLAIN[@]}"
+done
+ends 404 "unknown http name, a script or image request" "hermes.${LOCAL_DOMAIN}" GET
+ends 404 "unknown http name, POST" "hermes.${LOCAL_DOMAIN}" POST "${PLAIN[@]}"
+ends 404 "unknown http name, WebSocket" "hermes.${LOCAL_DOMAIN}" GET "${PLAIN[@]}" -H 'Connection: Upgrade' -H 'Upgrade: websocket'
+REQ_PATH=/status/healthz ends 200 "the proxy healthcheck (loopback, unlisted name) still answers" 127.0.0.1 GET
+ok_if "the healthcheck answer comes from Caddy, not the status service" test "$STATUS_HITS" = 0
+
+unknown="omega-app.${TLS_DOMAIN}"
+ends hub "unknown name under the domain, signed in" "$unknown" GET "${OPEN[@]}"
+ends hub "unknown name under the domain, no Sec-Fetch headers" "$unknown" GET "${PLAIN[@]}"
+send "$unknown" GET "${OPEN[@]}" -H 'X-Signed-Out: 1'
+ok_if "signed out, an unknown name goes to the sign-in and not the hub" test "$CODE $LOCATION" = "302 http://login.invalid/"
+ends 404 "unknown name, fetch()" "$unknown" GET -H 'Sec-Fetch-Dest: empty' -H 'Sec-Fetch-Mode: cors' -H 'Accept: text/html'
+ends 404 "unknown name, a frame" "$unknown" GET -H 'Sec-Fetch-Dest: iframe' -H 'Sec-Fetch-Mode: navigate' -H 'Accept: text/html'
+ends 404 "unknown name, a request that does not ask for HTML" "$unknown" GET
+ends 404 "unknown name, same-origin POST" "$unknown" POST "${PLAIN[@]}" -H 'Sec-Fetch-Site: same-origin'
+ends 403 "unknown name, cross-site POST is still refused by the guard" "$unknown" POST "${OPEN[@]}" -H 'Sec-Fetch-Site: cross-site'
+ends 404 "unknown name, same-origin WebSocket" "$unknown" GET -H 'Sec-Fetch-Site: same-origin' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Accept: text/html'
+REQ_PATH='/x?next=https://evil.example' ends hub "the request cannot choose the target" "$unknown" GET "${PLAIN[@]}" \
+  -H 'X-Forwarded-Host: evil.example' -H 'Forwarded: host=evil.example'
+ends hub "a forged Host picks nothing but the configured hub" evil.example GET "${PLAIN[@]}"
+
+hub="hub.${TLS_DOMAIN}"
+send "$hub" GET "${OPEN[@]}"
+ok_if "the hub address opens the console's hub page, after the sign-in" \
+  test "$CODE $LOCATION $AUTH_HITS" = "302 https://admin.${TLS_DOMAIN}/hub 1"
+send "$hub" GET "${OPEN[@]}" -H 'X-Signed-Out: 1'
+ok_if "the hub address asks for the sign-in" test "$CODE $LOCATION" = "302 http://login.invalid/"
+ends 404 "POST to the hub" "$hub" POST -H 'Sec-Fetch-Site: same-origin'
+
+for dead in "gamma-web.${TLS_DOMAIN}" "delta-web.${TLS_DOMAIN}"; do
+  own=(-H 'Sec-Fetch-Site: same-origin')
+  ends hub "stopped app ${dead}" "$dead" GET "${OPEN[@]}"
+  ends hub "stopped app ${dead}, no Sec-Fetch headers" "$dead" GET "${PLAIN[@]}"
+  ends 502 "stopped app ${dead}, background request" "$dead" GET -H 'Sec-Fetch-Dest: empty' -H 'Sec-Fetch-Mode: cors'
+  ends 502 "stopped app ${dead}, image request" "$dead" GET -H 'Accept: image/*'
+  ends 502 "stopped app ${dead}, POST" "$dead" POST "${own[@]}" "${PLAIN[@]}"
+  ends 502 "stopped app ${dead}, WebSocket" "$dead" GET "${own[@]}" "${PLAIN[@]}" -H 'Connection: Upgrade' -H 'Upgrade: websocket'
+done
+for host in "alpha-hermes.${TLS_DOMAIN}" "${TLS_DOMAIN}"; do
+  REQ_PATH=/own502 ends 502 "${host}: an app's own 502 is left alone" "$host" GET "${OPEN[@]}"
+  REQ_PATH=/hangup ends 502 "${host}: a running app that drops the connection" "$host" GET "${OPEN[@]}"
+done
+
+# Each outage: a plain error, never a redirect, so the hub cannot loop.
+kill "$WEBUI_PID"; wait "$WEBUI_PID" 2>/dev/null || true
+ends hub "stopped Open WebUI" "${TLS_DOMAIN}" GET "${OPEN[@]}"
+ends 502 "stopped Open WebUI, API POST" "${TLS_DOMAIN}" POST
+kill "$ADMIN_PID"; wait "$ADMIN_PID" 2>/dev/null || true
+REQ_PATH=/hub ends 502 "console down: its hub page is a plain error" "admin.${TLS_DOMAIN}" GET "${OPEN[@]}"
+send "$hub" GET "${OPEN[@]}"
+ok_if "console down: the hub still points at the console, once" test "$CODE $LOCATION" = "302 https://admin.${TLS_DOMAIN}/hub"
+kill "$AUTH_PID"; wait "$AUTH_PID" 2>/dev/null || true
+for host in "$hub" "admin.${TLS_DOMAIN}" "${TLS_DOMAIN}" "alpha-hermes.${TLS_DOMAIN}" "gamma-web.${TLS_DOMAIN}" "$unknown"; do
+  ends 502 "auth down: ${host}" "$host" GET "${OPEN[@]}"
+done
+unset REQ_PATH
+
+# Untrusted networks: the same config with loopback taken off the allowlist, so
+# these requests are the outsider's. Every dead end must still just hang up.
+STRICT_PORT="$(free_port)"
+sed -e "s/http_port ${CADDY_PORT}/http_port ${STRICT_PORT}/" -e 's#remote_ip 127\.0\.0\.1/8 ::1 #remote_ip #' \
+  "$WORK/test.Caddyfile" > "$WORK/strict.Caddyfile"
+ok_if "the untrusted-source fixture dropped loopback" bash -c '! grep -q "not remote_ip 127" "$1"' _ "$WORK/strict.Caddyfile"
+if [[ "$run_mode" == bin ]]; then
+  "$CADDY_BIN" run --config "$WORK/strict.Caddyfile" --adapter caddyfile >"$WORK/strict.log" 2>&1 & PIDS+=($!)
+else
+  STRICT_CONTAINER="haven-guard-strict-$$"
+  docker run -d --rm --name "$STRICT_CONTAINER" --network host \
+    -e TLS_DOMAIN -e LOCAL_DOMAIN -e ACME_EMAIL -e ACME_CA \
+    -v "$WORK:$WORK:ro" "$CADDY_TEST_IMAGE" \
+    caddy run --config "$WORK/strict.Caddyfile" --adapter caddyfile >/dev/null
+fi
+for _ in $(seq 1 60); do
+  (exec 3<>"/dev/tcp/127.0.0.1/${STRICT_PORT}") 2>/dev/null && break
+  sleep 0.5
+done
+CADDY_PORT="$STRICT_PORT"
+for host in "hermes.${LOCAL_DOMAIN}" 192.0.2.10 "$unknown" "gamma-web.${TLS_DOMAIN}" "$hub" "admin.${TLS_DOMAIN}" "status.${TLS_DOMAIN}"; do
+  ends 000 "untrusted source is aborted: ${host}" "$host" GET "${OPEN[@]}" "${PLAIN[@]}"
+done
 
 sleep 0.5
 ok_if "no backend hit arrived after its request was counted" test "$(wc -l < "$WORK/hits")" = "$SEEN"
