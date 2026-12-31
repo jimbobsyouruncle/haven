@@ -226,6 +226,7 @@ matrix_refuse_domain_change() {
   if matrix_domain_conflict "${TLS_DOMAIN:-}"; then
     die "TLS_DOMAIN is ${TLS_DOMAIN}, but the Matrix server name is $(matrix_server_name) for good. Set TLS_DOMAIN back."
   fi
+  kanidm_refuse_domain_change   # #681: passkeys are tied to it too
 }
 ( tls_load_env_file_values "$ENV_FILE"; tls_apply_flags; matrix_refuse_domain_change ) || exit 1
 
@@ -1333,6 +1334,8 @@ canvas_retire stop
 
 # #629: decides whether this deploy includes the Matrix server.
 matrix_deploy_gate "$APP_DIR"
+# #681: and the Kanidm login server, only while the owner has it on.
+kanidm_deploy_gate "$APP_DIR"
 
 tls_render_and_install
 
@@ -2090,6 +2093,10 @@ fi
 if (( HAVEN_MATRIX_ACTIVE )); then
   COMPOSE+=(-f "$APP_DIR/matrix/docker-compose.matrix.yml")
   export HAVEN_MATRIX_CONFIG_HASH
+fi
+# The Kanidm overlay (#681), pinned by digest. Without it the orphan is removed.
+if (( HAVEN_KANIDM_ACTIVE )); then
+  COMPOSE+=(-f "$APP_DIR/kanidm/docker-compose.kanidm.yml")
 fi
 # No profile is enabled here, whatever the caller's shell exports.
 export COMPOSE_PROFILES=''

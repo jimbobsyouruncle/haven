@@ -1,0 +1,69 @@
+# The Kanidm login server (ADR-0016, #681) as a Compose overlay, passed by
+# install.sh only while the owner has turned it on (scripts/kanidm.py). The
+# mounts must already exist: a missing one stops the start.
+services:
+  kanidm:
+    image: docker.io/kanidm/server:1.12.4@sha256:d806c9b1ed39ee066b4128afc09d9b5ede5dd815e6b9ee272aef44f21976677f
+    container_name: haven-kanidm
+    restart: unless-stopped
+    command: ["/sbin/kanidmd", "server", "-c", "/config/server.toml"]
+    # A changed config or certificate recreates the container.
+    labels:
+      dev.haven.kanidm-config: ${HAVEN_KANIDM_CONFIG_HASH:-unset}
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 256
+    volumes:
+      - type: bind
+        source: ${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/kanidm/data
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/kanidm/config
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      kanidm-net:
+        ipv4_address: 172.28.252.2
+    healthcheck:
+      test: ["CMD", "/sbin/kanidmd", "scripting", "healthcheck", "-c", "/config/server.toml"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    # Kanidm logs every request URL, which for a setup link holds its token, and
+    # it has no setting to stop that. So nothing it writes is kept.
+    logging:
+      driver: "none"
+
+  # Caddy and the auth service are the only other members.
+  proxy:
+    networks:
+      default: {}
+      kanidm-net:
+        ipv4_address: 172.28.252.3
+
+  auth:
+    networks:
+      default: {}
+      kanidm-net:
+        ipv4_address: 172.28.252.4
+
+networks:
+  # No route off the host and no published port. The host itself keeps an
+  # address here, which is how the root tool reaches the API.
+  kanidm-net:
+    name: haven-kanidm
+    internal: true
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: 172.28.252.0/28

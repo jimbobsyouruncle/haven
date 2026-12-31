@@ -662,6 +662,11 @@
 - setup_backups()
 - run_backup()
 
+## kanidm/docker-compose.kanidm.yml
+- kanidm
+- proxy
+- auth
+
 ## matrix/docker-compose.matrix.yml
 - synapse
 - proxy
@@ -1100,6 +1105,19 @@
 - def check(condition, text)
 - def call(name, args)
 
+## scripts/kanidm.py
+- class Refused(Exception)
+- def prepare()
+- class Api()
+  - def wait(seconds)
+  - def call(method, path, token, body)
+  - def password_token(username, password)
+- class Kanidm()
+  - def setup()
+  - def create_admin(token, name)
+  - def setup_link(token, name, terminal)
+- def main(argv)
+
 ## scripts/lib/admin-network.sh
 - admin_network_pinned_subnet()
 - admin_network_pinned_addrs()
@@ -1220,6 +1238,10 @@
 - tls_print_ca_caution()
 - tls_check_dns()
 - tls_load_env_file_values()
+- kanidm_state_dir()
+- kanidm_enabled()
+- kanidm_refuse_domain_change()
+- kanidm_deploy_gate()
 
 ## scripts/lib/userns-base.sh
 - haven_userns_base()

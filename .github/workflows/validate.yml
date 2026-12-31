@@ -1056,6 +1056,11 @@ jobs:
         # Offline (#629): the refusals, config by value and the overlay.
         run: bash scripts/check-repo-static.sh matrix-server
 
+      - name: Kanidm login server tests
+        if: matrix.group == 'services'
+        # #681: offline, then real Kanidm and Caddy containers (two-factor rule, routes, logs).
+        run: python3 -B scripts/test-kanidm.py && sudo python3 -B scripts/test-kanidm.py --real
+
       - name: Assert no secrets are tracked
         if: matrix.group == 'services'
         # Last line of defence. If .env or a data folder ever got committed,
