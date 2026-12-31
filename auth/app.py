@@ -673,7 +673,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
         for name, value in extra_headers or ():
-            self.send_header(name, value)
+            # A sign-in cookie holds what the browser sent: no line break gets into a header.
+            self.send_header(name, value.replace("\r", "").replace("\n", ""))
         self.end_headers()
 
     def _cookies(self, wanted):
