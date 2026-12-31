@@ -634,8 +634,14 @@ rm -rf "$RESTORE_WORK"; mkdir -p "$RESTORE_WORK"; chmod 700 "$RESTORE_WORK"
 # files/personas is never downloaded: this scratch directory is unencrypted storage
 # and a full restore never uses persona trees (a persona is restored from its
 # snapshot with the steps in README.md, into its own encrypted directory). #561.
+# files/kanidm (the login database, #682) is not downloaded either: it has its
+# own restore, and must never be copied into an application's data directory.
 restic restore "$SNAPSHOT_ID" --tag haven --tag hybrid-ai --target "$RESTORE_WORK" \
-  --exclude '/**/files/personas' || die "Download failed."
+  --exclude '/**/files/personas' --exclude '/**/files/kanidm' || die "Download failed."
+if [[ -n "$(find "$RESTORE_WORK" -path '*/files/kanidm' -print -quit 2>/dev/null)" ]]; then
+  rm -rf -- "$RESTORE_WORK"
+  die "The login database was downloaded into the restore scratch; it was removed and the restore stopped."
+fi
 if [[ -n "$(find "$RESTORE_WORK" -path '*/files/personas' -print -quit 2>/dev/null)" ]]; then
   rm -rf -- "$RESTORE_WORK"
   die "Persona data was downloaded into unencrypted scratch storage; it was removed and the restore stopped."

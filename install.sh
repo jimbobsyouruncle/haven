@@ -227,6 +227,7 @@ matrix_refuse_domain_change() {
     die "TLS_DOMAIN is ${TLS_DOMAIN}, but the Matrix server name is $(matrix_server_name) for good. Set TLS_DOMAIN back."
   fi
   kanidm_refuse_domain_change   # #681: passkeys are tied to it too
+  kanidm_refuse_release_skip "$SCRIPT_DIR"   # #682
 }
 ( tls_load_env_file_values "$ENV_FILE"; tls_apply_flags; matrix_refuse_domain_change ) || exit 1
 
@@ -1097,9 +1098,9 @@ ensure_admin_identity || true
 # unusable hash = console not deployed.
 HAVEN_ADMIN_CODE_SHA=""
 if [[ -n "${HAVEN_ADMIN_UID:-}" ]]; then
-  admin_sums="$(cd "$APP_DIR/admin/web" 2>/dev/null && sha256sum haven_admin_web.py qr_code.py static/console.css static/console.js 2>/dev/null)" || admin_sums=""
+  admin_sums="$(cd "$APP_DIR/admin/web" 2>/dev/null && sha256sum haven_admin_web.py qr_code.py static/console.css static/console.js static/logo.svg 2>/dev/null)" || admin_sums=""
   HAVEN_ADMIN_CODE_SHA="$(printf '%s\n' "$admin_sums" | sha256sum | cut -d' ' -f1)"
-  if [[ "$(printf '%s\n' "$admin_sums" | wc -l)" -ne 4 || ! "$HAVEN_ADMIN_CODE_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+  if [[ "$(printf '%s\n' "$admin_sums" | wc -l)" -ne 5 || ! "$HAVEN_ADMIN_CODE_SHA" =~ ^[0-9a-f]{64}$ ]]; then
     warn "Cannot hash the console source; the console is not deployed."; HAVEN_ADMIN_CODE_SHA=""; HAVEN_ADMIN_UID=""; HAVEN_ADMIN_GID=""
   fi
 fi
@@ -2185,11 +2186,13 @@ if ! "${COMPOSE[@]}" up "${UP_ARGS[@]}"; then
   PHASE_UP=$(( SECONDS - _phase_mark ))
   event "stack_start_failed"
   warn "docker compose up failed. Recent logs:"
+  kanidm_record_release "$APP_DIR"   # #682: it may have migrated all the same
   "${COMPOSE[@]}" logs --tail 40 2>/dev/null || true
   die "Control plane did not start."
 fi
 PHASE_UP=$(( SECONDS - _phase_mark )); _phase_mark=$SECONDS
 event "stack_started"
+kanidm_record_release "$APP_DIR"   # #682
 # The proxy has left the Canvas networks, so they and their rules can go.
 canvas_retire clean
 # Compose leaves an unchanged running container (Caddy) off a network that was

@@ -60,6 +60,7 @@
 
 - admin/web/static/console.css
 - admin/web/static/console.js
+- admin/web/static/logo.svg
 ## auth
 
 - auth/Dockerfile
@@ -233,6 +234,14 @@
 ## kanidm
 
 - kanidm/docker-compose.kanidm.yml - The Kanidm login server (ADR-0016, #681) as a Compose overlay, passed by
+## kanidm/branding
+
+- kanidm/branding/apps.svg
+- kanidm/branding/groups.svg
+- kanidm/branding/logo.svg
+- kanidm/branding/manifest.webmanifest
+- kanidm/branding/override.css
+- kanidm/branding/person.svg
 ## matrix
 
 - matrix/docker-compose.matrix.yml - The private Matrix server (ADR-0015, #629) as a Compose overlay, passed by
@@ -301,6 +310,7 @@
 - scripts/generate-agent-context.py - Generate Haven's architectural maps with the pinned shared generator.
 - scripts/haven-secrets.py - Root-only secret store and OpenRouter key rotation for personas (ADR-0014, #570).
 - scripts/hermes-capabilities-probe.py - Runs inside a Hermes image built with both Finance capabilities (#602).
+- scripts/kanidm-upkeep.py - Upgrades, restore and health checks for the Kanidm login server (#682).
 - scripts/kanidm.py - The owner's root tool for the Kanidm login server (ADR-0016, #681).
 - scripts/matrix-admin.py - Manage the private Matrix server's accounts, devices and groups, as root on the host (ADR-0015, #645
 - scripts/matrix-cleanup.py - Delete a Hermes profile's Matrix account and what it left on the server, as root (ADR-0015, #631).
@@ -373,7 +383,7 @@
 - scripts/test-install-auth-env-leak.sh - FILE: scripts/test-install-auth-env-leak.sh
 - scripts/test-install-health.sh - FILE: scripts/test-install-health.sh
 - scripts/test-install-tailscale-migration.sh - FILE: scripts/test-install-tailscale-migration.sh
-- scripts/test-kanidm.py - Tests for the Kanidm login server wiring (ADR-0016, #681).
+- scripts/test-kanidm.py - Tests for the Kanidm login server (ADR-0016, #681) and its upgrades, restore and checks (#682).
 - scripts/test-matrix-admin.py - Offline tests for scripts/matrix-admin.py (#645): a stub server behind the real client code. No root
 - scripts/test-matrix-cleanup.py - Offline tests for scripts/matrix-cleanup.py (#631), on the stub server of test-matrix-admin.py.
 - scripts/test-matrix-route.py - Probe the path rules of the persona route to Matrix (#631) on a live Caddy.

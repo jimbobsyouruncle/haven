@@ -19,6 +19,38 @@ refuses it.
 
 The setup link is shown once, on the terminal only, and works for 1 hour. Treat it like a password.
 
+## The Applications page
+
+Kanidm's Applications page shows three tiles to members of `haven_admins`, and nothing to anyone else:
+
+| Tile | Opens |
+| --- | --- |
+| **Hub** | `https://hub.<TLS_DOMAIN>/`, the console's hub page |
+| **Open WebUI** | `https://<TLS_DOMAIN>/` |
+| **Administration** | `https://admin.<TLS_DOMAIN>/` |
+
+Haven still asks for its own password at each one until [#683](https://github.com/jimbobsyouruncle/haven/issues/683).
+Each tile is a registered client. Hub is the `haven` client that Haven will sign in with. The other two are only links:
+Haven never reads their secrets.
+
+A deploy does not change what Kanidm has registered. After an update, apply it once. This prints no setup link:
+
+```bash
+sudo /opt/haven/scripts/kanidm.py setup
+```
+
+## Dead ends go to the hub
+
+With the Haven sign-in on, opening a page ends at `https://hub.<TLS_DOMAIN>/`, after sign-in if needed, when:
+
+- the `http://` name is unknown, such as another name under `<LOCAL_DOMAIN>` or the bare IP address;
+- the name under `<TLS_DOMAIN>` has no app;
+- the app cannot be reached.
+
+Everything else gets a plain error: POSTs, WebSockets, scripts, images and `curl`, an error the app sent itself, and an
+outage of the sign-in service or the console. An `https://` name outside `<TLS_DOMAIN>` still shows a certificate
+warning. `hub.<TLS_DOMAIN>` must resolve to Jarvis, like the other Haven names.
+
 ## Enrol two passkeys or security keys
 
 1. Open the setup link on your computer, choose **Add Passkey**, then **Save**.
@@ -36,6 +68,12 @@ without a second factor cannot be saved.
 Kanidm's codes use SHA-256. **Some authenticator apps ignore that and show wrong codes.** Test your app by signing in
 with a code before you rely on it.
 
+## Name and logo
+
+The pages say **Haven Identity** and show the Haven logo. The files are in `kanidm/branding/`; Caddy serves them in
+place of Kanidm's pictures, and `override.css` replaces the name on the page. Kanidm itself still calls the site
+`Kanidm id.<TLS_DOMAIN>`, so a passkey prompt or an authenticator app may show that name.
+
 ## Recovery
 
 A new setup link for yourself, without signing in:
@@ -44,8 +82,8 @@ A new setup link for yourself, without signing in:
 sudo /opt/haven/scripts/kanidm.py setup-link YOURNAME
 ```
 
-Kanidm must be running. The command repeats the setup first (groups, two-factor rule, Haven's registration, API
-token), so it also repairs those.
+Kanidm must be running. The command repeats the setup first (groups, two-factor rule, the tiles and their
+registrations, API token), so it also repairs those. `setup` does only that.
 
 ## Status and off
 
@@ -72,5 +110,72 @@ sudo docker start haven-kanidm
 
 Caddy checks Kanidm with a private certificate that Haven makes for that one connection. It lasts 825 days. Every
 deploy replaces it once less than a year is left, so it renews as long as Haven is deployed at least once a year (the
-quarterly Kanidm upgrades do that). `status` shows the end date; a doctor check comes with
-[#682](https://github.com/jimbobsyouruncle/haven/issues/682). The certificate browsers see is Caddy's usual one.
+quarterly Kanidm upgrades do that). `status` shows the end date, and `doctor.sh` warns when fewer than 30 days are
+left. The certificate browsers see is Caddy's usual one.
+
+## Checks
+
+`sudo /opt/haven/doctor.sh` reports these while Kanidm is on, and nothing while it is off:
+
+| Check | Fails | Warns |
+| --- | --- | --- |
+| Server | Stopped, missing or unhealthy | Still starting |
+| Certificate | Expired or missing | Fewer than 30 days left |
+| Backup | None, or older than 26 hours | The same, within 7 hours of a server start |
+| Release | | Fewer than 30 days of Kanidm support left |
+
+## Backups
+
+Kanidm writes its own consistent backup every 6 hours (UTC) to `$HAVEN_DATA_DIR/kanidm/data/backup` and keeps 8. The
+directory is open to root and Kanidm only. The nightly [backup](../../backup/README.md) takes the newest one and the
+newest pre-upgrade one into the encrypted repository, and nothing else from Kanidm. **The files hold password hashes,
+passkeys and one-time code secrets**: copy them nowhere else. A full `restore.sh` does not download them.
+
+The nightly run can read them only in system mode, or when run as root; otherwise it reports itself incomplete.
+
+## Restore
+
+A restore **replaces every account and passkey** with what the backup holds. It needs a backup from the same Kanidm
+release as the one deployed. It asks for the address, keeps the database it replaces in `kanidm/data/previous`, and
+puts that back if the restore fails.
+
+From a backup on this host:
+
+```bash
+sudo ls /srv/haven/data/kanidm/data/backup     # your HAVEN_DATA_DIR
+sudo /opt/haven/scripts/kanidm-upkeep.py restore /srv/haven/data/kanidm/data/backup/FILE
+```
+
+From the nightly backup, through memory only (`/run`):
+
+```bash
+sudo install -d -m 0700 /run/haven-login-restore
+sudo sh -c 'set -a; . /etc/credstore/haven-backup/r2.env; RESTIC_PASSWORD_FILE=/etc/credstore/haven-backup/repo-password
+  restic restore latest --tag haven --target /run/haven-login-restore --include "/**/files/kanidm"'
+sudo find /run/haven-login-restore -name '*.json.gz'
+sudo /opt/haven/scripts/kanidm-upkeep.py restore /run/haven-login-restore/PATH_FROM_ABOVE
+sudo rm -rf /run/haven-login-restore
+```
+
+On a new Pi: restore Haven, run `sudo /opt/haven/scripts/kanidm.py enable` with the same `TLS_DOMAIN`, then restore as
+above. Recovery of one account does not need a restore: see [Recovery](#recovery).
+
+## Upgrades
+
+Kanidm releases every 3 months, supports each release for 4, and **cannot skip one**. An upgrade is a change of the
+image in `kanidm/docker-compose.kanidm.yml` (Dependabot proposes it) together with `RELEASE` in
+`scripts/kanidm-upkeep.py`, which holds the new release and its publication date from Kanidm's release notes. Read
+those notes; before merging,
+`sudo docker exec haven-kanidm /sbin/kanidmd domain upgrade-check -c /config/server.toml` asks the running server
+about data that would block the next release, and prints the answer.
+
+On deploy, `install.sh`:
+
+1. Refuses an image more than one release away from the one last running, before it writes anything. The whole deploy
+   stops. Deploy the release in between first.
+2. Stops Kanidm for a moment and backs up with the old image (`pre-upgrade-*.json.gz`, the last 5 are kept). If that
+   fails, nothing is upgraded.
+3. Records the new image once Kanidm answers.
+
+**To undo a failed upgrade,** revert the image change and deploy. The older server does not open an upgraded database,
+so restore the `pre-upgrade-*` file afterwards, with the command above.

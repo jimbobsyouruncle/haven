@@ -3,6 +3,7 @@
 
     sudo ./scripts/kanidm.py enable              turn it on (asks for the name)
     sudo ./scripts/kanidm.py status
+    sudo ./scripts/kanidm.py setup              apply a new version's tiles and settings
     sudo ./scripts/kanidm.py create-admin NAME   first admin, prints a setup link
     sudo ./scripts/kanidm.py setup-link NAME     recovery: a new setup link
     sudo ./scripts/kanidm.py disable             turn it off, keep the data
@@ -50,6 +51,7 @@ PROXY_ADDRESS = '172.28.252.3'          # the only peer whose X-Forwarded-For co
 UID = 10001                             # Kanidm's user in the container
 SERVICE, ADMINS, USERS, CLIENT = 'haven_service', 'haven_admins', 'haven_users', 'haven'
 RECORD = ('service', 'kanidm-admin')    # ADR-0014 root-only store
+NO_CALLBACK = 'https://link-only.invalid/'  # a redirect address nothing can serve
 LINK_SECONDS = 3600                     # ADR-0016 allows 24 hours at most
 CERT_DAYS, RENEW_SECONDS = 825, 365 * 86400
 NAME = re.compile(r'[a-z][a-z0-9_-]{0,31}')
@@ -156,7 +158,9 @@ def _server_toml(host):
     return (f'version = "2"\nbindaddress = "0.0.0.0:{PORT}"\ndb_path = "/data/kanidm.db"\n'
             'adminbindpath = "/data/kanidmd.sock"\ntls_chain = "/config/chain.pem"\n'
             f'tls_key = "/config/key.pem"\ndomain = "{host}"\norigin = "https://{host}"\n\n'
-            f'[http_client_address_info]\nx-forward-for = ["{PROXY_ADDRESS}/32"]\n')
+            f'[http_client_address_info]\nx-forward-for = ["{PROXY_ADDRESS}/32"]\n\n'
+            # #682: Kanidm's own consistent backup, which the nightly backup takes.
+            '[online_backup]\npath = "/data/backup"\nschedule = "00 */6 * * *"\nversions = 8\n')
 
 
 def prepare():
@@ -293,19 +297,30 @@ class Kanidm:
         return token
 
     def _register_client(self, call):
-        """Haven as an OpenID Connect client (#683 uses it). PKCE stays on."""
-        home, path = f'https://{self.domain}/', f'/v1/oauth2/{CLIENT}'
-        if call('GET', path) is None:
-            call('POST', '/v1/oauth2/_basic', {'attrs': {
-                'name': [CLIENT], 'displayname': ['Haven'], 'oauth2_rs_origin_landing': [home],
-                'oauth2_strict_redirect_uri': ['true']}})
-        if 'oauth2_allow_insecure_client_disable_pkce' in call('GET', path).get('attrs', {}):
-            call('DELETE', f'{path}/_attr/oauth2_allow_insecure_client_disable_pkce')
-        call('POST', f'{path}/_attr/oauth2_rs_origin', [home + 'auth/oidc/callback'])
-        # Only admins get scopes, so Kanidm refuses anyone else until #679 adds haven_users.
-        call('POST', f'{path}/_scopemap/{ADMINS}', ['openid', 'profile', 'groups_name'])
+        """Haven as an OpenID Connect client (#683 uses it), shown as the Hub tile, and two link tiles (#690).
+
+        A Kanidm tile is a client, so the links are clients nothing signs in with: their secrets are never read.
+        PKCE stays on. Only admins get scopes, so Kanidm refuses and shows nothing to anyone else until #679.
+        """
+        home = f'https://{self.domain}/'
+        for name, title, landing, callback, scopes in (
+                (CLIENT, 'Hub', f'https://hub.{self.domain}/', home + 'auth/oidc/callback',
+                 ['openid', 'profile', 'groups_name']),
+                ('haven_webui', 'Open WebUI', home, NO_CALLBACK, ['openid']),
+                ('haven_console', 'Administration', f'https://admin.{self.domain}/', NO_CALLBACK, ['openid'])):
+            path = f'/v1/oauth2/{name}'
+            shown = {'displayname': [title], 'oauth2_rs_origin_landing': [landing]}
+            if call('GET', path) is None:
+                call('POST', '/v1/oauth2/_basic',
+                     {'attrs': {'name': [name], 'oauth2_strict_redirect_uri': ['true'], **shown}})
+            else:
+                call('PATCH', path, {'attrs': shown})
+            if 'oauth2_allow_insecure_client_disable_pkce' in call('GET', path).get('attrs', {}):
+                call('DELETE', f'{path}/_attr/oauth2_allow_insecure_client_disable_pkce')
+            call('POST', f'{path}/_attr/oauth2_rs_origin', [callback])
+            call('POST', f'{path}/_scopemap/{ADMINS}', scopes)
         for group, role in ((ADMINS, 'admin'), (USERS, 'user')):
-            call('POST', f'{path}/_claimmap/haven_role/{group}', [role])
+            call('POST', f'/v1/oauth2/{CLIENT}/_claimmap/haven_role/{group}', [role])
 
     def _groups_of(self, token, name):
         person = self.api.call('GET', f'/v1/person/{name}', token)
@@ -381,6 +396,10 @@ def _enable():
         os.makedirs(STATE, exist_ok=True)
         # A non-root install.sh must read the two files by name (the domain guard). Neither is secret.
         os.chmod(STATE, 0o711)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+        # #682: never turn on a release that the kept database cannot take.
+        upkeep = os.path.join(HERE, 'kanidm-upkeep.py')
+        if subprocess.run([sys.executable, '-IB', upkeep, 'before-enable'], check=False).returncode:
+            raise Refused('Kanidm was not turned on')
         for name, text in (('domain', domain + '\n'), ('enabled', '')):
             _put(os.path.join(STATE, name), text, 0, 0o644)
         prepare()
@@ -432,12 +451,18 @@ def main(argv):
             raise Refused('run as root')
         if len(argv) == 1 and argv[0] in commands:
             commands[argv[0]]()
+        elif argv == ['setup']:
+            with _lock([TOOL_LOCK], 'another kanidm command is running'):
+                kanidm = _connect()
+                kanidm.api.wait(10)
+                kanidm.setup()
+            print('Kanidm matches this version of Haven.')
         elif argv == ['prepare']:
             print(*prepare())
         elif len(argv) == 2 and argv[0] in ('create-admin', 'setup-link'):
             _person(*argv)
         else:
-            raise Refused('usage: kanidm.py enable|disable|status|create-admin NAME|setup-link NAME')
+            raise Refused('usage: kanidm.py enable|disable|status|setup|create-admin NAME|setup-link NAME')
     except Refused as error:
         print(f'kanidm: {error}', file=sys.stderr)
         return 1

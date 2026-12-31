@@ -1031,6 +1031,20 @@ kanidm_refuse_domain_change() {
   fi
 }
 
+# Kanidm cannot skip a release (#682). Read-only, so install.sh calls it before
+# anything is written. Silent while Kanidm is off. Uses die.
+kanidm_refuse_release_skip() {  # APP_DIR
+  kanidm_enabled || return 0
+  python3 -IB "$1/scripts/kanidm-upkeep.py" check-release || die "Kanidm: this upgrade is refused."
+}
+
+# After `compose up`: remember which image now runs on the login database.
+kanidm_record_release() {  # APP_DIR
+  (( ${HAVEN_KANIDM_ACTIVE:-0} )) || return 0
+  python3 -IB "$1/scripts/kanidm-upkeep.py" deployed ||
+    warn "Kanidm did not answer. Check: sudo ./scripts/kanidm.py status"
+}
+
 # For install.sh: Kanidm is included only while enabled, served over HTTPS by
 # DNS and behind the login build (which has the auth service). Anything else
 # leaves it out. Uses tls_is_on, tls_auth_is_on, warn and event. The results are
@@ -1041,6 +1055,12 @@ kanidm_deploy_gate() {  # APP_DIR
   export HAVEN_KANIDM_CONFIG_HASH="" HAVEN_KANIDM_CA=""
   kanidm_enabled || return 0
   local prepared
+  if tls_is_on && tls_auth_is_on && [[ "${TLS_VALIDATION:-dns}" == dns ]]; then
+    # #682: a changed image is backed up with the old one first. A failure stops the deploy.
+    if (( ! ${NO_START:-0} )) && [[ $EUID == 0 || "${HAVEN_KANIDM_TEST:-}" == 1 ]]; then
+      python3 -IB "$1/scripts/kanidm-upkeep.py" pre-upgrade || die "Kanidm was not upgraded."
+    fi
+  fi
   if tls_is_on && tls_auth_is_on && [[ "${TLS_VALIDATION:-dns}" == dns ]] &&
      prepared="$(python3 -IB "$1/scripts/kanidm.py" prepare)"; then
     read -r HAVEN_KANIDM_CONFIG_HASH HAVEN_KANIDM_CA <<< "$prepared"
