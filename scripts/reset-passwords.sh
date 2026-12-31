@@ -55,6 +55,8 @@ APP_DIR="$HAVEN_APP_DIR"
 ENV_FILE="$HAVEN_STACK_ENV_FILE"
 COMPOSE=(docker compose -p haven --env-file "$ENV_FILE" --project-directory "$APP_DIR"
          -f "$APP_DIR/docker-compose.yml")
+# #683: without this, recreating the auth service would take it off Kanidm's network.
+! kanidm_enabled || COMPOSE+=(-f "$APP_DIR/kanidm/docker-compose.kanidm.yml")
 
 AUTH_CONTAINER="haven-auth"
 WEBUI_CONTAINER="open-webui"

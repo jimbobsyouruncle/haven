@@ -6,15 +6,20 @@
     sudo ./scripts/kanidm.py setup              apply a new version's tiles and settings
     sudo ./scripts/kanidm.py create-admin NAME   first admin, prints a setup link
     sudo ./scripts/kanidm.py setup-link NAME     recovery: a new setup link
+    sudo ./scripts/kanidm.py sign-in on          Haven signs you in through Kanidm (#683)
+    sudo ./scripts/kanidm.py sign-in off         back to the old password; works with Kanidm down
     sudo ./scripts/kanidm.py disable             turn it off, keep the data
 
 install.sh runs `prepare`: it writes the config, renews the certificate for the
 hop from Caddy when it has less than a year left, and prints a config hash and
 the CA certificate (public).
 
-Secrets (the recovered idm_admin password, the API token, setup links) are never
-printed, logged, or put in arguments or the environment. The one exception is a
-setup link, written once to the terminal. Every step can be run again.
+Secrets (the recovered idm_admin password, the API token, setup links, the
+sign-in client secret) are never printed, logged, or put in arguments or the
+environment. The one exception is a setup link, written once to the terminal.
+The client secret is in signin/client, readable by root and the auth service
+only; while that file exists, Haven signs people in through Kanidm.
+Every step can be run again.
 """
 import base64
 import contextlib
@@ -49,6 +54,8 @@ TOOL_LOCK = STATE + '.tool.lock' if TEST else '/run/lock/haven-kanidm.lock'
 CONTAINER, ADDRESS, PORT = 'haven-kanidm', '172.28.252.2', 8443
 PROXY_ADDRESS = '172.28.252.3'          # the only peer whose X-Forwarded-For counts
 UID = 10001                             # Kanidm's user in the container
+AUTH_UID, AUTH_CONTAINER = 10002, 'haven-auth'
+SIGNIN = os.path.join(STATE, 'signin')  # mounted read-only into the auth service
 SERVICE, ADMINS, USERS, CLIENT = 'haven_service', 'haven_admins', 'haven_users', 'haven'
 RECORD = ('service', 'kanidm-admin')    # ADR-0014 root-only store
 NO_CALLBACK = 'https://link-only.invalid/'  # a redirect address nothing can serve
@@ -154,6 +161,27 @@ def _issue_certificate(directory, host, gid):
         _put(os.path.join(directory, 'ca.pem'), _read(at('ca.pem')), 0, 0o644)
 
 
+def _signed_in_through_kanidm():
+    return os.path.isfile(os.path.join(SIGNIN, 'client'))
+
+
+def _publish(directory, base):
+    """What the auth service reads: Kanidm's CA, and the client secret while sign-in is on."""
+    if os.path.islink(SIGNIN):
+        raise Refused(f'{SIGNIN} is a symlink')
+    os.makedirs(SIGNIN, exist_ok=True)
+    _own(SIGNIN, 0, 0, 0o755)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+    _put(os.path.join(SIGNIN, 'ca.pem'), _read(os.path.join(directory, 'ca.pem')), 0, 0o644)
+    if _signed_in_through_kanidm():
+        _own(os.path.join(SIGNIN, 'client'), 0, int(base) + AUTH_UID, 0o640)
+
+
+def _sign_in_off():
+    """Needs nothing but root and this disk, so it works when Kanidm or Docker does not."""
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(os.path.join(SIGNIN, 'client'))
+
+
 def _server_toml(host):
     return (f'version = "2"\nbindaddress = "0.0.0.0:{PORT}"\ndb_path = "/data/kanidm.db"\n'
             'adminbindpath = "/data/kanidmd.sock"\ntls_chain = "/config/chain.pem"\n'
@@ -180,6 +208,7 @@ def prepare():
     if not _certificate_good(directory, host):
         _issue_certificate(directory, host, uid)
     _put(os.path.join(directory, 'config', 'server.toml'), _server_toml(host), uid, 0o640)
+    _publish(directory, config['base'])
     ca = _read(os.path.join(directory, 'ca.pem'))
     digest = hashlib.sha256((_server_toml(host) + _read(os.path.join(directory, 'config', 'chain.pem'))).encode())
     return digest.hexdigest(), base64.b64encode(ssl.PEM_cert_to_DER_cert(ca)).decode()
@@ -322,6 +351,23 @@ class Kanidm:
         for group, role in ((ADMINS, 'admin'), (USERS, 'user')):
             call('POST', f'/v1/oauth2/{CLIENT}/_claimmap/haven_role/{group}', [role])
 
+    def _write_client(self, base):
+        """Hand the auth service its client secret. From then on it asks for no password."""
+        secret = self.api.call('GET', f'/v1/oauth2/{CLIENT}/_basic_secret', self._admin_token())
+        if not isinstance(secret, str) or not secret:
+            raise Refused('Kanidm did not give the client secret')
+        _put(os.path.join(SIGNIN, 'client'), secret + '\n', int(base) + AUTH_UID, 0o640)
+
+    def _an_admin_can_sign_in(self):
+        admin = self._admin_token()
+        group = self.api.call('GET', f'/v1/group/{ADMINS}', admin) or {}
+        for member in group.get('attrs', {}).get('member', []):
+            path = f'/v1/person/{member.split("@")[0]}/_credential/_status'
+            with contextlib.suppress(Refused, AttributeError):
+                if self.api.call('GET', path, admin).get('creds'):
+                    return True
+        return False
+
     def _groups_of(self, token, name):
         person = self.api.call('GET', f'/v1/person/{name}', token)
         if person is None:
@@ -413,10 +459,11 @@ def _enable():
 
 def _disable():
     with _lock(LOCKS, 'a deploy is running. Wait for it to finish'):
+        _sign_in_off()
         with contextlib.suppress(FileNotFoundError):
             os.remove(os.path.join(STATE, 'enabled'))
         _run(['docker', 'rm', '-f', CONTAINER])
-        print('Off. The database, its token and the name are kept.')
+        print('Off. The database, its token and the name are kept. Haven asks for its own password.')
         _deploy()
 
 
@@ -426,9 +473,39 @@ def _status():
     print(f'enabled: {"yes" if _enabled() else "no"}')
     print(f'address: {"https://id." + domain if domain else "not set"}')
     print(f'container: {state.stdout.strip() if state.returncode == 0 else "none"}')
+    print(f'Haven sign-in: {"Kanidm" if _signed_in_through_kanidm() else "password"}')
     chain = os.path.join(config['data'], 'kanidm', 'config', 'chain.pem')
     ends = _run(['openssl', 'x509', '-in', chain, '-noout', '-enddate']).stdout.strip().partition('=')[2]
     print(f'internal certificate ends: {ends or "none"}')
+
+
+def _refresh_client(kanidm):
+    """A restore or a re-made registration can change the secret."""
+    if _signed_in_through_kanidm():
+        kanidm._write_client(_settings()['base'])
+
+
+def _sign_in_on():
+    with _lock([TOOL_LOCK], 'another kanidm command is running'):
+        kanidm = _connect()
+        kanidm.api.wait(10)
+        kanidm.setup()
+        if not kanidm._an_admin_can_sign_in():
+            raise Refused('no admin has a passkey or code yet. Run create-admin NAME and finish the setup link')
+        config = _settings()
+        _publish(os.path.join(config['data'], 'kanidm'), config['base'])
+        was_on = _signed_in_through_kanidm()
+        kanidm._write_client(config['base'])
+        check = ['docker', 'exec', AUTH_CONTAINER, 'python3', '-IB', '/app/app.py', 'check-sign-in']
+        try:
+            works = _run(check).returncode == 0
+        except Refused:
+            works = False
+        if not works:
+            if not was_on:
+                _sign_in_off()
+            raise Refused('the auth service cannot reach Kanidm. Deploy this version first: ./install.sh')
+    print('Haven now signs you in through Kanidm. If that fails: sudo ./scripts/kanidm.py sign-in off')
 
 
 def _person(action, name):
@@ -438,6 +515,7 @@ def _person(action, name):
         kanidm = _connect()
         kanidm.api.wait(10)
         token = kanidm.setup()
+        _refresh_client(kanidm)
         if action == 'create-admin':
             kanidm.create_admin(token, name)
         kanidm.setup_link(token, name, terminal)
@@ -456,13 +534,19 @@ def main(argv):
                 kanidm = _connect()
                 kanidm.api.wait(10)
                 kanidm.setup()
+                _refresh_client(kanidm)
             print('Kanidm matches this version of Haven.')
+        elif argv == ['sign-in', 'on']:
+            _sign_in_on()
+        elif argv == ['sign-in', 'off']:
+            _sign_in_off()
+            print('Haven asks for its old password again.')
         elif argv == ['prepare']:
             print(*prepare())
         elif len(argv) == 2 and argv[0] in ('create-admin', 'setup-link'):
             _person(*argv)
         else:
-            raise Refused('usage: kanidm.py enable|disable|status|setup|create-admin NAME|setup-link NAME')
+            raise Refused('usage: kanidm.py enable|disable|status|setup|sign-in on|off|create-admin NAME|setup-link NAME')
     except Refused as error:
         print(f'kanidm: {error}', file=sys.stderr)
         return 1

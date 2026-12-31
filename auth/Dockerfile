@@ -1,16 +1,14 @@
-# Auth service dependencies.
-#
-# bcrypt is pinned exactly and to the same version as auth/requirements-test.txt.
-# The hash format and the timing behaviour matter here, so a silent minor bump
-# is not acceptable.
+# Auth service dependencies: auth/requirements.txt, pinned by hash.
 FROM python:3.12.16-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc
 
-RUN addgroup -S auth && adduser -S -G auth -H -s /sbin/nologin auth
+# A fixed ID: scripts/kanidm.py gives this group, and nobody else, the client secret.
+RUN addgroup -S -g 10002 auth && adduser -S -u 10002 -G auth -H -s /sbin/nologin auth
 
 WORKDIR /app
 
-# Only bcrypt is needed at run time; the rest is the Python standard library.
-RUN pip install --no-cache-dir "bcrypt==4.2.1"
+# The rest is the Python standard library.
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir --require-hashes --no-deps --only-binary :all: -r /app/requirements.txt
 
 COPY app.py /app/app.py
 

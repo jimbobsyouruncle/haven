@@ -71,6 +71,7 @@ updates:
   # code in the image: read the diff, and the wheel where no source is linked.
   - package-ecosystem: "pip"
     directories:
+      - "/auth"
       - "/hermes/capabilities/finance-calc"
       - "/hermes/capabilities/owl-retirement"
     schedule:

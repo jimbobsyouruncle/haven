@@ -1,7 +1,8 @@
 # The login server (Kanidm)
 
-The first part of [ADR-0016](adr/0016-multi-user-login.md). Kanidm runs at `https://id.<TLS_DOMAIN>`, on the home
-network and Tailscale only. It is off until you turn it on. **Haven's own sign-in does not change yet.**
+Part of [ADR-0016](adr/0016-multi-user-login.md). Kanidm runs at `https://id.<TLS_DOMAIN>`, on the home
+network and Tailscale only. It is off until you turn it on. **Haven keeps its own password until you also
+[turn on Kanidm sign-in](#sign-in-to-haven-through-kanidm).**
 
 All commands run on Jarvis.
 
@@ -29,8 +30,8 @@ Kanidm's Applications page shows three tiles to members of `haven_admins`, and n
 | **Open WebUI** | `https://<TLS_DOMAIN>/` |
 | **Administration** | `https://admin.<TLS_DOMAIN>/` |
 
-Haven still asks for its own password at each one until [#683](https://github.com/jimbobsyouruncle/haven/issues/683).
-Each tile is a registered client. Hub is the `haven` client that Haven will sign in with. The other two are only links:
+With [Kanidm sign-in](#sign-in-to-haven-through-kanidm) on, a tile opens Haven without its old password.
+Each tile is a registered client. Hub is the `haven` client that Haven signs in with. The other two are only links:
 Haven never reads their secrets.
 
 A deploy does not change what Kanidm has registered. After an update, apply it once. This prints no setup link:
@@ -38,6 +39,37 @@ A deploy does not change what Kanidm has registered. After an update, apply it o
 ```bash
 sudo /opt/haven/scripts/kanidm.py setup
 ```
+
+## Sign in to Haven through Kanidm
+
+A deploy changes nothing about how you sign in. Once you have [enrolled](#enrol-two-passkeys-or-security-keys), turn it
+on, and keep the terminal open until you have signed in from a new private window:
+
+```bash
+sudo /opt/haven/scripts/kanidm.py sign-in on     # switch to Kanidm
+sudo /opt/haven/scripts/kanidm.py sign-in off    # back to the old password
+sudo /opt/haven/scripts/kanidm.py status         # "Haven sign-in: Kanidm" or "password"
+```
+
+`sign-in on` refuses, and changes nothing, unless Kanidm runs, a member of `haven_admins` has a passkey or code, and the
+auth service reaches Kanidm with the client secret. `sign-in off` needs neither Kanidm nor Docker: it removes one file,
+and the next request uses the password. Both stay as set through a reboot and a deploy. Nothing on the web can switch.
+
+While it is on:
+
+- No Haven page asks for the old password, and sessions made with it stop working. Open WebUI, Hermes and File Browser
+  keep their own logins.
+- **Only members of `haven_admins` get in.** Everyone else is refused.
+- A session lasts up to 24 hours. Kanidm is asked about it again at least once a minute while it is used, so a disabled
+  account or a removed group ends it within a minute. An open live connection is not cut.
+- If Kanidm cannot be reached, open sessions work for at most 15 more minutes and nobody new can sign in. Use
+  `sign-in off`.
+- **The admin console asks you to sign in again**, unless you authenticated moments ago on the way there. Its 30-minute
+  idle and 8-hour limits stay.
+- **Sign out** at `https://<TLS_DOMAIN>/auth/logout`. Kanidm may still know your browser; sign out there too to end that.
+- A deploy that recreates the auth service ends all Haven sessions. Sign in again.
+
+A browser that sends two Haven cookies is refused. Clear the cookies for `<TLS_DOMAIN>` and sign in again.
 
 ## Dead ends go to the hub
 
@@ -83,7 +115,7 @@ registrations, API token), so it also repairs those. `setup` does only that.
 
 ```bash
 sudo /opt/haven/scripts/kanidm.py status
-sudo /opt/haven/scripts/kanidm.py disable     # keeps the database
+sudo /opt/haven/scripts/kanidm.py disable     # keeps the database, and switches back to the old password
 ```
 
 ## If it does not start
@@ -150,6 +182,9 @@ sudo find /run/haven-login-restore -name '*.json.gz'
 sudo /opt/haven/scripts/kanidm-upkeep.py restore /run/haven-login-restore/PATH_FROM_ABOVE
 sudo rm -rf /run/haven-login-restore
 ```
+
+After a restore with Kanidm sign-in on, run `sudo /opt/haven/scripts/kanidm.py setup` to hand the auth service the
+restored client secret.
 
 On a new Pi: restore Haven, run `sudo /opt/haven/scripts/kanidm.py enable` with the same `TLS_DOMAIN`, then restore as
 above. Recovery of one account does not need a restore: see [Recovery](#recovery).

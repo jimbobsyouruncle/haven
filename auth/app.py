@@ -20,14 +20,29 @@ re-entry, so a stolen haven_auth alone cannot mint one. /verify-admin is the
 admin route's gate. Sessions live in memory with an absolute and an idle limit,
 are bound to the haven_auth value that created them and die on logout or restart.
 
+Sign-in through Kanidm (#683, ADR-0016): while the owner's root tool has put
+the client secret and Kanidm's CA in HAVEN_AUTH_SIGNIN_DIR (scripts/kanidm.py
+sign-in on), nothing asks for a password. This service is then an OpenID Connect
+client (code flow, PKCE S256, state, nonce) of Kanidm, only members of
+haven_admins get a session, haven_auth is a random ID for a row held here, and
+the role is read again from Kanidm at least once a minute while it is used.
+Kanidm's tokens never leave this process. Removing the secret
+(kanidm.py sign-in off) brings the password login back.
+
 Always unauthenticated: GET /healthz.
 """
 
+import base64
 import hashlib
 import hmac
 import html
+import http.client
+import json
 import os
+import re
 import secrets
+import socket
+import ssl
 import sys
 import threading
 import time
@@ -51,6 +66,18 @@ ADMIN_COOKIE_NAME = "__Host-haven_admin"
 # secret under this label, so a haven_auth signature is never valid here.
 ADMIN_KEY_LABEL = b"haven-auth/admin-session/v1"
 MAX_FORM_BYTES = 16384
+DEFAULT_SIGNIN_DIR = "/signin"
+KANIDM_ADDRESS = ("172.28.252.2", 8443)   # its fixed place on haven-kanidm
+KANIDM_TIMEOUT = 5
+CLIENT_ID, ADMIN_GROUP = "haven", "haven_admins"
+SIGNIN_COOKIE_NAME = "__Host-haven_oidc"   # ties a sign-in to the browser that began it
+SIGNIN_SECONDS = 600
+RECHECK_SECONDS = 45                      # so a change in Kanidm is seen within a minute
+RETRY_SECONDS = 10
+OUTAGE_SECONDS = 900
+CLOCK_SLACK = 2
+MAX_PENDING = 1024
+MAX_SESSIONS = 256
 # Built from octets so no literal wildcard address is spelled out in tracked text.
 WILDCARD = ".".join(["0"] * 4)
 
@@ -107,6 +134,235 @@ _ERROR_PAGE = """<!DOCTYPE html>
 """
 
 
+_NOTICE_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="referrer" content="same-origin"><title>{title}</title></head>
+<body>
+<h1>{title}</h1>
+<p>{text}</p>
+{extra}
+</body>
+</html>
+"""
+
+_SIGNOUT_FORM = """<form method="post" action="/auth/logout">
+<button type="submit">Sign out</button>
+</form>"""
+
+_BROKEN = ("Sign-in through Kanidm is on, but its settings cannot be read. "
+           "On Jarvis: sudo /opt/haven/scripts/kanidm.py sign-in off")
+
+
+class _Refused(Exception):
+    """Kanidm, or what it sent, says no. The message is fixed text."""
+
+    def __init__(self, status=0):
+        super().__init__("refused")
+        self.status = status
+
+
+class _Unreachable(Exception):
+    """No usable answer from Kanidm."""
+
+
+def _signin(directory):
+    """None while the password login is on; {} if Kanidm is on but unreadable."""
+    values = []
+    for name in ("client", "ca.pem"):
+        try:
+            with open(os.path.join(directory, name), encoding="ascii") as handle:
+                values.append(handle.read().strip())
+        except FileNotFoundError:
+            if name == "client":
+                return None
+            return {}
+        except (OSError, UnicodeError):
+            return {}
+    return {"secret": values[0], "ca": values[1]} if all(values) else {}
+
+
+def _call(domain, signin, path, form=None):
+    """One request to Kanidm over its own network, with its certificate checked."""
+    host = "id." + domain
+    try:
+        context = ssl.create_default_context(cadata=signin["ca"])
+        link = http.client.HTTPSConnection(host, KANIDM_ADDRESS[1], timeout=KANIDM_TIMEOUT)
+        raw = socket.create_connection(KANIDM_ADDRESS, KANIDM_TIMEOUT)
+        link.sock = context.wrap_socket(raw, server_hostname=host)
+        try:
+            headers, body = {"Host": host}, None
+            if form is not None:
+                basic = base64.b64encode((CLIENT_ID + ":" + signin["secret"]).encode()).decode()
+                headers["Authorization"] = "Basic " + basic
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+                body = urllib.parse.urlencode(form)
+            link.request("GET" if form is None else "POST", path, body, headers)
+            reply = link.getresponse()
+            data = reply.read(1 << 20)
+        finally:
+            link.close()
+        if reply.status in (400, 401, 403):
+            raise _Refused(reply.status)
+        if reply.status != 200:
+            raise _Unreachable()
+        return json.loads(data)
+    except (OSError, ValueError, http.client.HTTPException):
+        raise _Unreachable() from None
+
+
+def _signed_claims(keys, token, issuer):
+    """The claims of an ID token whose signature, algorithm, issuer, audience and expiry hold."""
+    import jwt  # only the Kanidm sign-in needs it; the image pins it by hash
+
+    try:
+        kid = jwt.get_unverified_header(token).get("kid")
+        key = next(k for k in keys["keys"] if k.get("kid") == kid)
+        return jwt.decode(
+            token, jwt.PyJWK(key, algorithm="ES256").key, algorithms=["ES256"], audience=CLIENT_ID,
+            issuer=issuer, leeway=10, options={"require": ["exp", "iat", "iss", "aud", "sub"]},
+        )
+    except (jwt.PyJWTError, StopIteration, KeyError, TypeError, AttributeError, ValueError):
+        raise _Refused() from None
+
+
+class _Kanidm:
+    """Sign-ins under way and open sessions. In memory: a restart ends them all."""
+
+    def __init__(self, domain, redirect_uri, max_age):
+        self.domain, self.redirect_uri, self.max_age = domain, redirect_uri, max_age
+        self.issuer = "https://id.%s/oauth2/openid/%s" % (domain, CLIENT_ID)
+        self._lock = threading.Lock()
+        self._pending = {}
+        self._rows = {}
+
+    @staticmethod
+    def _key(value):
+        return hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()
+
+    def _start(self, browser, target, again):
+        """The address at Kanidm to send this browser to. `again` asks for a new sign-in."""
+        state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
+        now = time.time()
+        with self._lock:
+            for key in [k for k, v in self._pending.items() if now - v["started"] >= SIGNIN_SECONDS]:
+                del self._pending[key]
+            while len(self._pending) >= MAX_PENDING:
+                del self._pending[next(iter(self._pending))]
+            self._pending[state] = {"browser": self._key(browser), "nonce": nonce, "verifier": verifier,
+                                    "target": target, "again": again, "started": now}
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        query = {"response_type": "code", "client_id": CLIENT_ID, "redirect_uri": self.redirect_uri,
+                 "scope": "openid profile groups_name", "state": state, "nonce": nonce,
+                 "code_challenge": challenge, "code_challenge_method": "S256"}
+        if again:
+            query.update(max_age="0", prompt="login")
+        return "https://id.%s/ui/oauth2?%s" % (self.domain, urllib.parse.urlencode(query))
+
+    def _claim(self, state, browser):
+        """The sign-in this callback finishes, once only, or None."""
+        with self._lock:
+            flow = self._pending.pop(state, None)
+        if (flow is None or time.time() - flow["started"] >= SIGNIN_SECONDS
+                or not hmac.compare_digest(flow["browser"], self._key(browser))):
+            return None
+        return flow
+
+    def _grant(self, signin, form):
+        answer = _call(self.domain, signin, "/oauth2/token", form)
+        try:
+            return str(answer["id_token"]), str(answer["refresh_token"])
+        except (KeyError, TypeError):
+            raise _Refused() from None
+
+    def _admin(self, signin, token, nonce):
+        """The claims, only for a member of the admin group whose token answers our nonce."""
+        keys = _call(self.domain, signin, "/oauth2/openid/%s/public_key.jwk" % CLIENT_ID)
+        claims = _signed_claims(keys, token, self.issuer)
+        groups = claims.get("groups")
+        if (claims.get("azp", CLIENT_ID) != CLIENT_ID or not isinstance(claims.get("sub"), str)
+                or not isinstance(groups, list) or ADMIN_GROUP not in groups
+                or not hmac.compare_digest(str(claims.get("nonce", "")).encode(), nonce.encode())):
+            raise _Refused()
+        return claims
+
+    def _finish(self, signin, flow, code):
+        """(session ID, expiry, whether the person has just signed in at Kanidm)."""
+        started = time.monotonic()
+        token, refresh = self._grant(signin, {
+            "grant_type": "authorization_code", "code": code,
+            "redirect_uri": self.redirect_uri, "code_verifier": flow["verifier"]})
+        claims = self._admin(signin, token, flow["nonce"])
+        # Kanidm's own record of when the person last authenticated, never our prompt parameter.
+        auth_time = claims.get("auth_time")
+        fresh = isinstance(auth_time, int) and auth_time >= int(flow["started"]) - CLOCK_SLACK
+        if flow["again"] and not fresh:
+            raise _Refused()
+        sid = secrets.token_urlsafe(32)
+        expires = int(time.time()) + self.max_age
+        with self._lock:
+            for key in [k for k, row in self._rows.items() if row["expires"] <= time.time()]:
+                del self._rows[key]
+            while len(self._rows) >= MAX_SESSIONS:
+                del self._rows[next(iter(self._rows))]
+            self._rows[self._key(sid)] = {
+                "user": claims["sub"], "nonce": flow["nonce"], "refresh": refresh, "expires": expires,
+                "checked": started, "tried": started, "lock": threading.Lock()}
+        return sid, expires, fresh
+
+    def _drop(self, sid):
+        with self._lock:
+            self._rows.pop(self._key(sid), None)
+
+    def _live(self, signin, sid):
+        """The session's expiry while Kanidm still vouches for it, else None."""
+        with self._lock:
+            row = self._rows.get(self._key(sid))
+        if row is None or not signin:
+            return None
+        with row["lock"]:       # a refresh token works once, so one request refreshes at a time
+            now = time.monotonic()
+            if row["expires"] <= time.time() or row.get("ended"):
+                return self._end(sid, row)
+            if now - row["checked"] < RECHECK_SECONDS:
+                return row["expires"]
+            if now - row["tried"] >= RETRY_SECONDS:
+                row["tried"] = now
+                try:
+                    token, row["refresh"] = self._grant(
+                        signin, {"grant_type": "refresh_token", "refresh_token": row["refresh"]})
+                    if self._admin(signin, token, row["nonce"])["sub"] != row["user"]:
+                        raise _Refused()
+                    row["checked"] = now
+                    return row["expires"]
+                except _Refused:
+                    return self._end(sid, row)
+                except _Unreachable:
+                    pass
+            if time.monotonic() - row["checked"] >= OUTAGE_SECONDS:
+                return self._end(sid, row)
+            return row["expires"]
+
+    def _end(self, sid, row):
+        row["ended"] = True
+        self._drop(sid)
+
+
+def _check_signin(config):
+    """For `kanidm.py sign-in on`: can this container reach Kanidm, and is the secret right?"""
+    signin = _signin(config.signin_dir)
+    try:
+        if not signin:
+            return 1
+        _call(config.tls_domain, signin, "/oauth2/openid/%s/public_key.jwk" % CLIENT_ID)
+        _call(config.tls_domain, signin, "/oauth2/token",
+              {"grant_type": "refresh_token", "refresh_token": "check"})
+    except _Refused as answer:
+        return 0 if answer.status == 400 else 1     # 401 is a wrong client secret
+    except _Unreachable:
+        pass
+    return 1
+
+
 def _positive_int(raw, default):
     try:
         value = int(str(raw).strip())
@@ -161,6 +417,7 @@ class Config:
         self.admin_idle = _positive_int(
             environ.get("HAVEN_AUTH_ADMIN_IDLE"), DEFAULT_ADMIN_IDLE
         )
+        self.signin_dir = environ.get("HAVEN_AUTH_SIGNIN_DIR") or DEFAULT_SIGNIN_DIR
         self.admin_host = "admin." + self.tls_domain
         self.admin_key = hmac.new(
             self.cookie_secret, ADMIN_KEY_LABEL, hashlib.sha256
@@ -374,12 +631,15 @@ class Handler(BaseHTTPRequestHandler):
     targets = None
     fresh = None
     admin = None
+    kanidm = None
 
     def log_message(self, fmt, *args):
-        # Method and path only. No cookies, no bodies, no credentials.
+        # Method and path only. No cookies, no bodies, no credentials, and no
+        # query: a sign-in callback carries its code there.
         sys.stderr.write(
             "%s - - [%s] %s\n"
-            % (self.address_string(), self.log_date_time_string(), fmt % args)
+            % (self.address_string(), self.log_date_time_string(),
+               re.sub(r"\?[^ \"']*", "", fmt % args))
         )
 
     def _send(self, status, body="", headers=None, close=False):
@@ -409,21 +669,110 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.end_headers()
 
+    def _cookies(self, wanted):
+        found = []
+        for header in self.headers.get_all("Cookie") or ():
+            for item in header.split(";"):
+                name, sep, candidate = item.partition("=")
+                if sep and name.strip() == wanted:
+                    found.append(candidate.strip())
+        return found
+
     def _session_cookie(self):
-        value = None
-        for item in self.headers.get("Cookie", "").split(";"):
-            name, sep, candidate = item.partition("=")
-            if sep and name.strip() == COOKIE_NAME:
-                value = candidate.strip()
-        return value
+        found = self._cookies(COOKIE_NAME)
+        return found[0] if len(found) == 1 else None
 
     def _admin_cookie(self):
-        value = None
-        for item in self.headers.get("Cookie", "").split(";"):
-            name, sep, candidate = item.partition("=")
-            if sep and name.strip() == ADMIN_COOKIE_NAME:
-                value = candidate.strip()
-        return value
+        found = self._cookies(ADMIN_COOKIE_NAME)
+        return found[-1] if found else None
+
+    def _session(self):
+        """(haven_auth value, its expiry); the expiry is None unless the session is live."""
+        value = self._session_cookie()
+        if value is None:
+            return None, None
+        signin = _signin(self.config.signin_dir)
+        if signin is None:
+            return value, verified_expiry(value, self.config.cookie_secret)
+        return value, self.kanidm._live(signin, value)
+
+    def _two_cookies(self):
+        """A persona's page can plant a second haven_auth, so two are refused (ADR-0016)."""
+        if len(self._cookies(COOKIE_NAME)) < 2:
+            return False
+        self._notice(403, "Two sign-in cookies", "This browser sent two Haven cookies. Clear the cookies for %s "
+                     "and sign in again." % html.escape(self.config.tls_domain), close=True)
+        return True
+
+    def _notice(self, status, title, text, extra="", close=False, headers=None):
+        self._send(status, _NOTICE_PAGE.format(title=title, text=text, extra=extra), headers, close=close)
+
+    def _session_header(self, value, max_age):
+        return (
+            "%s=%s; Domain=%s; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=%d"
+            % (COOKIE_NAME, value, self.config.tls_domain, max_age)
+        )
+
+    def _kanidm_start(self, signin, target, again):
+        if not signin:
+            self._notice(503, "Sign-in is not available", _BROKEN)
+            return
+        found = self._cookies(SIGNIN_COOKIE_NAME)
+        browser = found[0] if found else ""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", browser):   # kept, so two tabs both work
+            browser = secrets.token_urlsafe(32)
+        self._redirect(
+            self.kanidm._start(browser, target, again),
+            [("Set-Cookie", "%s=%s; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=%d"
+              % (SIGNIN_COOKIE_NAME, browser, SIGNIN_SECONDS))],
+        )
+
+    def _callback(self, query):
+        """GET /auth/oidc/callback: Kanidm sends the browser back here."""
+        signin = _signin(self.config.signin_dir)
+        if signin is None:
+            self._send(404, "not found\n")
+            return
+        if not signin:
+            self._notice(503, "Sign-in is not available", _BROKEN)
+            return
+        again = '<p><a href="%s">Sign in again</a></p>' % html.escape(self.targets.default, quote=True)
+        found = self._cookies(SIGNIN_COOKIE_NAME)
+        flow = self.kanidm._claim((query.get("state") or [""])[0], found[0] if found else "")
+        code = (query.get("code") or [""])[0]
+        if flow is None or not code:
+            self._notice(403, "Sign-in failed", "This sign-in is old, was already used or was not started "
+                         "in this browser.", again)
+            return
+        try:
+            sid, expires, fresh = self.kanidm._finish(signin, flow, code)
+        except _Refused:
+            self._notice(403, "Sign-in refused", "Only Haven admins can sign in.", again)
+            return
+        except _Unreachable:
+            self._notice(503, "Sign-in is not available", "Kanidm did not answer. Try again in a moment.", again)
+            return
+        old = self._session_cookie()
+        if old is not None:
+            self.kanidm._drop(old)
+        if fresh:
+            self.fresh.mark(sid, expires)
+        self._redirect(flow["target"], [("Set-Cookie", self._session_header(sid, self.config.cookie_max_age))])
+
+    def _logout(self):
+        """POST /auth/logout: end this Haven session."""
+        if not self._origin_allowed():
+            self._send(403, "forbidden\n", close=True)
+            return
+        value = self._session_cookie()
+        if value is not None and self.kanidm is not None:
+            self.kanidm._drop(value)
+        admin_value = self._admin_cookie()
+        headers = [("Set-Cookie", self._session_header("", 0))]
+        if admin_value is not None:
+            self.admin.revoke(admin_value)
+            headers.append(("Set-Cookie", self._admin_cookie_header("", 0)))
+        self._redirect(self.targets.default + "auth/logout?done=1", headers)
 
     def _on_admin_host(self):
         host = (self.headers.get("Host") or "").strip().lower().rstrip(".")
@@ -444,8 +793,7 @@ class Handler(BaseHTTPRequestHandler):
         the window the browser is sent to the apex re-entry form and comes back.
         """
         admin_root = "https://" + self.config.admin_host + "/"
-        value = self._session_cookie()
-        exp = verified_expiry(value, self.config.cookie_secret) if value else None
+        value, exp = self._session()
         target = (query.get("next") or [""])[0].strip()
         if not self.targets.is_allowed(target) or not target.startswith(admin_root):
             target = admin_root
@@ -466,8 +814,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _verify_admin(self):
         """Gate for the admin route: haven_auth AND a live bound admin cookie."""
-        value = self._session_cookie()
-        if value is None or not verified_expiry(value, self.config.cookie_secret):
+        value, exp = self._session()
+        if not exp:
             self._verify()
             return
         admin_value = self._admin_cookie()
@@ -517,18 +865,35 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/healthz":
             self._send(200, "ok\n")
-        elif parsed.path == "/auth/login":
+            return
+        if self._two_cookies():
+            return
+        if parsed.path == "/auth/login":
             query = urllib.parse.parse_qs(parsed.query)
             target = self.targets.sanitize((query.get("next") or [""])[0])
-            self._send(200, _LOGIN_PAGE.format(next=html.escape(target, quote=True)))
+            signin = _signin(self.config.signin_dir)
+            if signin is None:
+                self._send(200, _LOGIN_PAGE.format(next=html.escape(target, quote=True)))
+            else:
+                self._kanidm_start(signin, target, False)
         elif parsed.path == "/auth/reauth":
             query = urllib.parse.parse_qs(parsed.query)
             target = self.targets.sanitize((query.get("next") or [""])[0])
-            value = self._session_cookie()
-            if value is None or not verified_expiry(value, self.config.cookie_secret):
+            signin = _signin(self.config.signin_dir)
+            if not self._session()[1]:
                 self._login_redirect(target)
-                return
-            self._send(200, _REAUTH_PAGE.format(next=html.escape(target, quote=True)))
+            elif signin is None:
+                self._send(200, _REAUTH_PAGE.format(next=html.escape(target, quote=True)))
+            else:
+                self._kanidm_start(signin, target, True)
+        elif parsed.path == "/auth/oidc/callback":
+            self._callback(urllib.parse.parse_qs(parsed.query))
+        elif parsed.path == "/auth/logout":
+            if "done" in urllib.parse.parse_qs(parsed.query):
+                self._notice(200, "Signed out", "You are signed out of Haven.",
+                             '<p><a href="%s">Sign in</a></p>' % html.escape(self.targets.default, quote=True))
+            else:
+                self._notice(200, "Sign out", "End your Haven session on this browser.", _SIGNOUT_FORM)
         elif parsed.path == "/auth/admin-session":
             self._admin_session(urllib.parse.parse_qs(parsed.query))
         elif parsed.path == "/verify-admin":
@@ -539,8 +904,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, "not found\n")
 
     def _verify(self):
-        value = self._session_cookie()
-        if value is not None and verified_expiry(value, self.config.cookie_secret):
+        if self._session()[1]:
             self._send(200, "ok\n")
             return
         # Rebuild what Caddy asked for, but only trust it if it is https on
@@ -567,10 +931,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._origin_allowed():
             self._send(403, "forbidden\n", close=True)
             return
-        value = self._session_cookie()
-        session_exp = (
-            verified_expiry(value, self.config.cookie_secret) if value is not None else None
-        )
+        value, session_exp = self._session()
         if not session_exp:
             self._send(401, _ERROR_PAGE, close=True)
             return
@@ -597,6 +958,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlsplit(self.path)
+        if self._two_cookies():
+            return
+        if parsed.path == "/auth/logout":
+            self._logout()
+            return
+        if parsed.path in ("/auth/login", "/auth/reauth") and _signin(self.config.signin_dir) is not None:
+            # No page asks for a password while Kanidm sign-in is on.
+            self._send(403, "forbidden\n", close=True)
+            return
         if parsed.path == "/auth/reauth":
             self._reauth()
             return
@@ -643,15 +1013,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         exp = int(time.time()) + self.config.cookie_max_age
-        cookie = (
-            "%s=%s; Domain=%s; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=%d"
-            % (
-                COOKIE_NAME,
-                sign_expiry(self.config.cookie_secret, exp),
-                self.config.tls_domain,
-                self.config.cookie_max_age,
-            )
-        )
+        cookie = self._session_header(sign_expiry(self.config.cookie_secret, exp), self.config.cookie_max_age)
         self._redirect(target, [("Set-Cookie", cookie)])
 
 
@@ -678,6 +1040,11 @@ def build_server(config):
             "admin": AdminSessions(
                 config.admin_key, config.admin_max_age, config.admin_idle
             ),
+            "kanidm": _Kanidm(
+                config.tls_domain,
+                "https://%s/auth/oidc/callback" % config.tls_domain,
+                config.cookie_max_age,
+            ),
         },
     )
     return ThreadingHTTPServer((config.host, config.port), handler)
@@ -691,6 +1058,8 @@ def main(argv=None):
             % ", ".join(config.missing)
         )
         return 2
+    if (sys.argv[1:] if argv is None else argv) == ["check-sign-in"]:
+        return _check_signin(config)
     server = build_server(config)
     try:
         server.serve_forever()

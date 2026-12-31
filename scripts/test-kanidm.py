@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for the Kanidm login server (ADR-0016, #681) and its upgrades, restore and checks (#682).
+"""Tests for the Kanidm login server (ADR-0016, #681), its upgrades, restore and checks (#682), and
+Haven's sign-in through it (#683).
 
     python3 -B scripts/test-kanidm.py               offline: a fake API, stubs and the renderer
     sudo python3 -B scripts/test-kanidm.py --real   real Kanidm and Caddy containers
@@ -13,18 +14,22 @@ import datetime
 import gzip
 import hashlib
 import hmac
+import http.client
 import importlib.util
 import io
 import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import struct
 import subprocess
 import sys
 import tempfile
 import time
 import types
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.dirname(HERE)
@@ -41,6 +46,7 @@ U = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(U)
 
 OVERLAY = APP + '/kanidm/docker-compose.kanidm.yml'
+AUTH_IMAGE, BOB = 'haven-kanidm-test-auth', []
 
 FAILED = []
 PASSWORD = 'Correct-horse-battery-staple-42'
@@ -223,6 +229,9 @@ def offline_render():
     check('no published port, LDAP, or the shared network on Kanidm',
           not re.search(r'ports:|ldap|expose:', overlay) and 'default' not in overlay.split('  proxy:')[0])
 
+    check('a password reset keeps the auth service on Kanidm\'s network',
+          '! kanidm_enabled || COMPOSE+=(-f "$APP_DIR/kanidm/docker-compose.kanidm.yml")'
+          in open(APP + '/scripts/reset-passwords.sh').read())
     gate = ('die() { echo "die: $*"; exit 1; }; warn() { echo warn; }; event() { echo "$1"; }\n'
             'source scripts/lib/tls.sh\n')
     result = sh(gate + 'kanidm_deploy_gate .; echo "$HAVEN_KANIDM_ACTIVE"; tls_variants',
@@ -264,6 +273,51 @@ def owner():
         out = '{"output": "RECOVERED-PW"}' if 'recover-account' in argv else 'running'
         return subprocess.CompletedProcess(argv, 0, out, '')
 
+    def switch(command, fake, docker_calls):
+        """`sign-in on|off` (#683)."""
+        client, plain, enrolled, works = K.SIGNIN + '/client', fake.call, [], [True]
+
+        def call(method, path, token, body=None):
+            if path == '/v1/oauth2/haven/_basic_secret':
+                return 'CLIENT-SECRET'
+            if path.endswith('/_credential/_status'):
+                return {'creds': enrolled}
+            if (method, path) == ('GET', '/v1/group/haven_admins'):
+                return {'attrs': {**plain(method, path, token)['attrs'], 'member': ['ann@id.haven.test']}}
+            return plain(method, path, token, body)
+
+        fake.call, stubbed = call, K._run
+        K._run = lambda argv, **options: (subprocess.CompletedProcess(argv, 0 if works[0] else 1, '', '')
+                                          if 'check-sign-in' in argv else stubbed(argv, **options))
+        check('deploying prepares the directory, with sign-in off',
+              os.stat(K.SIGNIN + '/ca.pem').st_mode & 0o777 == 0o644 and not os.path.exists(client))
+        check('sign-in stays off until an admin has a passkey or code',
+              command('sign-in', 'on')[0] == 1 and not os.path.exists(client))
+        enrolled.append({'uuid': 'x'})
+        works[0] = False
+        check('and when the auth service cannot reach Kanidm, nothing is changed',
+              command('sign-in', 'on')[0] == 1 and not os.path.exists(client))
+        works[0] = True
+        code, said = command('sign-in', 'on')
+        check('sign-in on writes the client secret for the auth group and shows it nowhere',
+              code == 0 and open(client).read() == 'CLIENT-SECRET\n' and os.stat(client).st_mode & 0o777 == 0o640
+              and 'CLIENT-SECRET' not in said + open(W + '/tty').read() + json.dumps(docker_calls))
+        check('a deploy and setup keep it on', K.prepare() and command('setup')[0] == 0 and os.path.exists(client)
+              and 'Haven sign-in: Kanidm' in command('status')[1])
+        gate = ('die() { exit 1; }; warn() { echo "$1"; }; event() { :; }; source scripts/lib/tls.sh\n'
+                'kanidm_deploy_gate .')
+        check('a deploy that leaves Kanidm out says how to get back in',
+              'sign-in off' in sh(gate, TLS_ENABLED='yes', AUTH_ENABLED='off').stdout)
+        connect, K._connect = K._connect, lambda: (_ for _ in ()).throw(K.Refused('Kanidm is not answering'))
+        stubbed_run, K._run = K._run, lambda *_, **__: (_ for _ in ()).throw(K.Refused('docker is down'))
+        check('sign-in off needs neither Kanidm nor Docker',
+              command('sign-in', 'off')[0] == 0 and not os.path.exists(client)
+              and command('sign-in', 'off')[0] == 0)
+        K._connect, K._run = connect, stubbed_run
+        check('a deploy keeps it off', K.prepare() and not os.path.exists(client))
+        command('sign-in', 'on')
+        fake.call = plain
+
     K._run, K.INSTALL, K.TTY = run, ['true'], W + '/tty'
     K._connect = lambda: K.Kanidm('haven.test', new_store(), fake, run)
 
@@ -291,7 +345,9 @@ def owner():
     code, said = command('create-admin', 'ann')
     check('the first admin gets a link on the terminal, not on stdout',
           code == 0 and 'LINK-TOKEN' in open(W + '/tty').read() and 'LINK-TOKEN' not in said)
-    check('disable removes the container and keeps the data', command('disable')[0] == 0
+    switch(command, fake, docker_calls)
+    check('disable switches sign-in off, removes the container and keeps the data', command('disable')[0] == 0
+          and not os.path.exists(K.SIGNIN + '/client')
           and not os.path.exists(W + '/state/enabled') and os.path.isdir(W + '/data/kanidm/data')
           and ['docker', 'rm', '-f', 'haven-kanidm'] in docker_calls)
     check('an unknown command is refused', command('nonsense')[0] == 1)
@@ -721,7 +777,8 @@ def sign_in_after_wait(api, name, secret):
 
 
 def real():
-    mine = {'network': ['haven-kanidm', 'haven-kanidm-persona'], 'container': ['haven-kanidm', 'haven-kanidm-caddy']}
+    mine = {'network': ['haven-kanidm', 'haven-kanidm-persona'],
+            'container': ['haven-kanidm', 'haven-kanidm-caddy', 'haven-auth']}
     for kind, names in mine.items():
         for name in names:
             if docker(kind, 'inspect', name, good=False).returncode == 0:
@@ -746,12 +803,204 @@ def real():
         check('Kanidm runs unprivileged, read-only and without capabilities, and its health check passes',
               docker('exec', 'haven-kanidm', *json.loads(f'[{health}]'), good=False).returncode == 0)
         merged()
-        recovery(directory, image, flows(directory, ca))
+        secret = flows(directory, ca)
+        signing_in(directory, secret)
+        recovery(directory, image, secret)
     finally:
         for name in mine['container']:
             docker('rm', '-f', name, good=False)
         for name in mine['network']:
             docker('network', 'rm', name, good=False)
+        docker('image', 'rm', AUTH_IMAGE, good=False)
+
+
+class Browser:
+    """A person's browser, as far as a sign-in needs one: cookies, redirects and Kanidm's forms."""
+
+    def __init__(self, directory, name, secret):
+        self.name, self.secret, self.kanidm, self.haven, self.asked = name, secret, {}, {}, []
+        self.context = ssl.create_default_context(cafile=directory + '/ca.pem')
+
+    def send(self, jar, link, method, path, host, form=None):
+        headers = {'Host': host, 'Accept': 'text/html', 'Origin': 'https://' + host}
+        if jar:
+            headers['Cookie'] = '; '.join(f'{key}={value}' for key, value in jar.items())
+        body = None
+        if form is not None:
+            body, headers['Content-Type'] = urllib.parse.urlencode(form), 'application/x-www-form-urlencoded'
+        try:
+            link.request(method, path, body, headers)
+            reply = link.getresponse()
+            page = reply.read().decode()
+        finally:
+            link.close()
+        for value in reply.headers.get_all('Set-Cookie') or ():
+            key, _, rest = value.partition(';')[0].partition('=')
+            jar[key] = rest
+            if not rest or 'Max-Age=0' in value:
+                del jar[key]
+        return reply.status, reply.headers.get('Location'), page, reply.headers
+
+    def auth(self, path, host='haven.test', method='GET'):
+        link = http.client.HTTPConnection('172.28.252.4', 8080, timeout=30)
+        return self.send(self.haven, link, method, path, host)[:3]
+
+    def at_kanidm(self, url):
+        """Follow Kanidm's pages from its authorisation address back to Haven, or to a refusal."""
+        context, method, form = self.context, 'GET', None
+
+        class Direct(http.client.HTTPSConnection):
+            def connect(self):
+                raw = socket.create_connection(('172.28.252.2', 8443), 30)
+                self.sock = context.wrap_socket(raw, server_hostname='id.haven.test')
+
+        for _ in range(20):
+            parts = urllib.parse.urlsplit(url)
+            path = parts.path + ('?' + parts.query if parts.query else '')
+            status, location, page, headers = self.send(
+                self.kanidm, Direct('id.haven.test', timeout=30), method, path, 'id.haven.test', form)
+            location = location or headers.get('HX-Redirect')
+            method, form = 'GET', None
+            if location:
+                if location.startswith('https://haven.test/'):
+                    return location
+                url = urllib.parse.urljoin(url, location)
+                continue
+            action = re.search(r'action="(/ui/(?:login/\w+|oauth2/consent))"', page)
+            if not action:
+                return None
+            step, method = action[1], 'POST'
+            url = 'https://id.haven.test' + step
+            self.asked.append(step.rsplit('/', 1)[1])
+            hidden = dict(re.findall(r'name="(consent_token|redirect|mech)" value="([^"]*)"', page))
+            form = {'begin': {'username': self.name}, 'totp': {'totp': totp(self.secret)}, 'pw': {'password': PASSWORD},
+                    'consent': hidden, 'mech_choose': hidden}[self.asked[-1]]
+        return None
+
+    def visit(self, path):
+        """Start at a Haven sign-in address; returns the status Haven answers Kanidm's callback with."""
+        del self.asked[:]
+        status, location, _ = self.auth(path)
+        assert status == 302 and location.startswith('https://id.haven.test/ui/oauth2?'), status
+        self.callback = self.at_kanidm(location)
+        if self.callback is None:
+            return None
+        return self.auth(self.callback[len('https://haven.test'):])[0]
+
+
+def signing_in(directory, secret):
+    """The built auth image signs in against the real Kanidm, and the root switch moves both ways."""
+    print('--- Haven sign-in')
+    docker('start', 'haven-kanidm')
+    api = K.Api('id.haven.test', directory + '/ca.pem')
+    api.wait()
+    docker('build', '-q', '-t', AUTH_IMAGE, APP + '/auth')
+    result = docker('run', '--rm', '--network', 'none', '-v', APP + '/auth:/t:ro,z', '-w', '/t', AUTH_IMAGE,
+                    'python3', '-B', '-m', 'unittest', 'test_oidc', good=False)
+    check('the sign-in tests, signatures included, pass inside the image',
+          result.returncode == 0 and 'skipped' not in result.stderr)
+    if result.returncode:
+        print(result.stderr[-3000:])
+
+    old = 'the-old-haven-password'
+    hashed = docker('run', '--rm', '--network', 'none', AUTH_IMAGE, 'python3', '-c',
+                    f'import bcrypt; print(bcrypt.hashpw(b"{old}", bcrypt.gensalt(4)).decode())').stdout.strip()
+    signin = W + '/state/signin'
+    ann = Browser(directory, 'ann', secret)
+
+    def deploy_auth():
+        docker('rm', '-f', 'haven-auth', good=False)
+        docker('run', '-d', '--name', 'haven-auth', '--network', 'haven-kanidm', '--ip', '172.28.252.4',
+               '--read-only', '--cap-drop', 'ALL', '-e', 'TLS_DOMAIN=haven.test', '-e', 'HAVEN_AUTH_USER=owner',
+               '-e', 'HAVEN_AUTH_HASH=' + hashed, '-e', 'HAVEN_AUTH_COOKIE_SECRET=dummy-cookie-secret',
+               '-e', 'HAVEN_AUTH_RATE_LIMIT=50', '-v', signin + ':/signin:ro,z', AUTH_IMAGE)
+        for _ in range(30):
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                if ann.auth('/healthz')[0] == 200:
+                    return
+            time.sleep(1)
+
+    deploy_auth()
+
+    def password_login():
+        link = http.client.HTTPConnection('172.28.252.4', 8080, timeout=30)
+        jar = {}
+        status = ann.send(jar, link, 'POST', '/auth/login', 'haven.test',
+                          {'username': 'owner', 'password': old, 'next': 'https://haven.test/'})[0]
+        return status, jar
+
+    check('before the switch, the password login works', password_login()[0] == 302 and ann.auth('/auth/login')[0] == 200)
+    store = new_store()
+    K._connect = lambda: K.Kanidm('haven.test', store, K.Api('id.haven.test', directory + '/ca.pem'))
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+        code = K.main(['sign-in', 'on'])
+    check('sign-in on: an admin is enrolled, and the auth service reaches Kanidm with its secret', code == 0)
+    if code:
+        print(said.getvalue())
+    client = signin + '/client'
+    info = os.stat(client)
+    check('the client secret is for root and the auth service only, and is not shown',
+          (info.st_mode & 0o777, info.st_uid, info.st_gid) == (0o640, 0, K.AUTH_UID)
+          and open(client).read().strip() not in said.getvalue())
+    check('now the password is refused', password_login() == (403, {}))
+
+    check('an admin signs in through Kanidm and the callback opens a session',
+          ann.visit('/auth/login?next=https://hub.haven.test/') == 302 and 'haven_auth' in ann.haven
+          and ann.auth('/verify')[0] == 200)
+    check('the same callback cannot be used twice', ann.auth(ann.callback[len('https://haven.test'):])[0] == 403)
+    first = ann.haven['haven_auth']
+    time.sleep(3)       # past the clock slack, so the earlier sign-in is old
+    check('a plain sign-in reuses Kanidm\'s session', ann.visit('/auth/login?next=https://haven.test/') == 302
+          and not {'totp', 'pw'} & set(ann.asked))
+    check('which the console does not accept',
+          ann.auth('/auth/admin-session', 'admin.haven.test')[1].startswith('https://haven.test/auth/reauth?'))
+    check('the console asks Kanidm for the factors again and then opens',
+          ann.visit('/auth/reauth?next=https://admin.haven.test/') == 302 and {'totp', 'pw'} <= set(ann.asked)
+          and ann.auth('/auth/admin-session', 'admin.haven.test')[1] == 'https://admin.haven.test/'
+          and ann.auth('/verify-admin', 'admin.haven.test')[0] == 200 and ann.haven['haven_auth'] != first)
+
+    token = store.records[K.RECORD]['value']
+    made = api.call('GET', '/v1/person/bob/_credential/_status', token)
+    bob = Browser(directory, 'bob', BOB[0])
+    check('bob has a passkey or code, as a standard user', bool(made['creds']) and bob.visit('/auth/login') is None
+          and 'haven_auth' not in bob.haven)
+    api.call('POST', f'/v1/group/{K.ADMINS}/_attr/member', token, ['bob'])
+    bob = Browser(directory, 'bob', BOB[0])
+    time.sleep(31)      # a one-time code cannot be used twice
+    check('made an admin, the same person signs in', bob.visit('/auth/login') == 302 and bob.auth('/verify')[0] == 200)
+
+    gone = ['1970-01-01T00:00:00+00:00']
+    api.call('DELETE', f'/v1/group/{K.ADMINS}/_attr/member', token, ['bob'])
+    api.call('PUT', '/v1/person/ann/_attr/account_expire', token, gone)
+    time.sleep(47)
+    check('a disabled account loses its session within a minute', ann.auth('/verify')[0] == 302)
+    logs = docker('logs', 'haven-auth')
+    logs = logs.stdout + logs.stderr
+    check('the auth log holds no code, state or token',
+          'GET /auth/oidc/callback' in logs and not re.search(r'code=|state=|eyJ', logs))
+    check('so does a person removed from the admin group', bob.auth('/verify')[0] == 302)
+    api.call('DELETE', '/v1/person/ann/_attr/account_expire', token, gone)
+
+    time.sleep(1)
+    check('ann signs in again once enabled', ann.visit('/auth/login') == 302)
+    docker('stop', 'haven-kanidm')
+    check('with Kanidm down an open session still works', ann.auth('/verify')[0] == 200)
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = K.main(['sign-in', 'off'])
+    status, jar = password_login()
+    check('sign-in off works with Kanidm down, and the old password opens a session at once',
+          code == 0 and status == 302 and 'haven_auth' in jar and ann.auth('/verify')[0] == 302)
+    deploy_auth()
+    check('and stays off when the container is made again', password_login()[0] == 302)
+    docker('start', 'haven-kanidm')
+    api.wait()
+    with contextlib.redirect_stdout(io.StringIO()):
+        K.main(['sign-in', 'on'])
+    deploy_auth()
+    check('on stays on when the container is made again',
+          password_login() == (403, {}) and ann.visit('/auth/login') == 302)
+    docker('rm', '-f', 'haven-auth')
 
 
 def merged():
@@ -814,7 +1063,7 @@ def flows(directory, ca):
     api.call('POST', '/v1/person', token, {'attrs': {'name': ['bob'], 'displayname': ['bob']}})
     api.call('POST', f'/v1/group/{K.USERS}/_attr/member', token, ['bob'])
     made = api.call('GET', '/v1/person/bob/_credential/_update_intent/600', token)
-    enrol('bob', made['token'], K.USERS)
+    BOB.append(enrol('bob', made['token'], K.USERS))
 
     def applinks(name):
         """What this person's Applications page lists, after a password and one-time code sign-in."""

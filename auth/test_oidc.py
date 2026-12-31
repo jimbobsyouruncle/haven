@@ -1,0 +1,396 @@
+"""Offline tests for the sign-in through Kanidm (#683).
+
+A fake Kanidm stands in for the one connection the service makes to it. The
+signature tests need PyJWT and cryptography, which the image pins; where they
+are missing those tests are skipped and the rest use unsigned tokens.
+scripts/test-kanidm.py --real runs this file inside the built image, then signs
+in against a real Kanidm.
+"""
+
+import base64
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import time
+import unittest
+from unittest import mock
+import urllib.parse
+
+import app
+from test_auth import DOMAIN, PASSWORD, ROOT, SECRET, USER, ServerCase
+
+try:
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import ec
+except ImportError:
+    jwt = None
+
+ISSUER = "https://id.%s/oauth2/openid/haven" % DOMAIN
+CLIENT_SECRET = "dummy-client-secret-not-real"
+APEX = "https://" + DOMAIN
+ADMIN = "admin." + DOMAIN
+
+
+class FakeKanidm:
+    def __init__(self):
+        self.people = {"ann": ["haven_admins"], "bob": ["haven_users"], "eve": []}
+        self.disabled, self.codes, self.refresh, self.issued = set(), {}, {}, []
+        self.down, self.extra, self.counter = False, {}, 0
+        if jwt:
+            self.key = ec.generate_private_key(ec.SECP256R1())
+            public = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(self.key.public_key()))
+            self.jwks = {"keys": [dict(public, kid="one", alg="ES256", use="sig")]}
+        else:
+            self.jwks = {"keys": []}
+
+    def token(self, person, nonce, auth_time, **changes):
+        now = int(time.time())
+        claims = {"iss": ISSUER, "aud": "haven", "azp": "haven", "sub": "uuid-" + person, "iat": now,
+                  "exp": now + 900, "nonce": nonce, "auth_time": auth_time, "groups": self.people[person]}
+        claims.update(self.extra)
+        claims.update(changes)
+        if not jwt:
+            return json.dumps(claims)
+        return jwt.encode(claims, self.key, algorithm="ES256", headers={"kid": "one"})
+
+    def authorize(self, location, person, auth_time=None):
+        """What Kanidm does in the browser: the callback's code and state."""
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(location).query))
+        self.counter += 1
+        code = "code-%d" % self.counter
+        self.codes[code] = (person, query, int(time.time()) if auth_time is None else auth_time)
+        return code, query["state"]
+
+    def issue(self, person, nonce, auth_time):
+        self.counter += 1
+        refresh = "refresh-token-%d" % self.counter
+        self.refresh[refresh] = (person, nonce, auth_time)
+        token = self.token(person, nonce, auth_time)
+        self.issued += [refresh, token]
+        return {"id_token": token, "refresh_token": refresh, "access_token": "unused"}
+
+    def call(self, domain, signin, path, form=None):
+        if self.down:
+            raise app._Unreachable()
+        if path.endswith("public_key.jwk"):
+            return self.jwks
+        if signin["secret"] != CLIENT_SECRET:
+            raise app._Refused(401)
+        if form["grant_type"] == "authorization_code":
+            person, query, auth_time = self.codes.pop(form["code"], (None, None, None))
+            digest = hashlib.sha256(form["code_verifier"].encode()).digest()
+            if (person is None or form["redirect_uri"] != query["redirect_uri"]
+                    or base64.urlsafe_b64encode(digest).decode().rstrip("=") != query["code_challenge"]):
+                raise app._Refused(400)
+            return self.issue(person, query["nonce"], auth_time)
+        person, nonce, auth_time = self.refresh.pop(form["refresh_token"], (None, None, None))
+        if person is None or person in self.disabled:
+            raise app._Refused(400)
+        return self.issue(person, nonce, auth_time)
+
+
+class SignInCase(ServerCase):
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.overrides = {"HAVEN_AUTH_SIGNIN_DIR": self.directory}
+        super().setUp()
+        self.kanidm = app._Kanidm(DOMAIN, APEX + "/auth/oidc/callback", 86400)
+        self.server.RequestHandlerClass.kanidm = self.kanidm
+        self.fake = FakeKanidm()
+        patches = [mock.patch.object(app, "_call", self.fake.call)]
+        if not jwt:
+            patches.append(mock.patch.object(app, "_signed_claims", lambda keys, token, issuer: json.loads(token)))
+        self.errors = io.StringIO()
+        patches.append(contextlib.redirect_stderr(self.errors))
+        for patch in patches:
+            patch.__enter__()
+            self.addCleanup(patch.__exit__, None, None, None)
+        self.switch(True)
+
+    def switch(self, on, secret=CLIENT_SECRET):
+        for name, text in (("client", secret), ("ca.pem", "dummy-ca")):
+            path = Path(self.directory, name)
+            if on:
+                path.write_text(text + "\n")
+            else:
+                path.unlink(missing_ok=True)
+
+    def get(self, path, *cookies, host=DOMAIN):
+        headers = {"Host": host}
+        if cookies:
+            headers["Cookie"] = "; ".join(cookies)
+        return self.request("GET", path, headers=headers)
+
+    def begin(self, path="/auth/login", target=ROOT + "welcome", *cookies):
+        """Start a sign-in; returns Kanidm's address and the browser's cookie."""
+        status, headers, _ = self.get(path + "?next=" + urllib.parse.quote(target, safe=""), *cookies)
+        self.assertEqual(status, 302)
+        self.assertTrue(headers["Location"].startswith("https://id.%s/ui/oauth2?" % DOMAIN))
+        return headers["Location"], headers["Set-Cookie"].split(";")[0]
+
+    def finish(self, code, state, *cookies):
+        return self.get("/auth/oidc/callback?" + urllib.parse.urlencode({"code": code, "state": state}), *cookies)
+
+    def sign_in(self, person="ann", auth_time=None, path="/auth/login", cookies=()):
+        location, browser = self.begin(path, ROOT + "welcome", *cookies)
+        status, headers, body = self.finish(*self.fake.authorize(location, person, auth_time), browser, *cookies)
+        cookie = headers.get("Set-Cookie", "").split(";")[0]
+        return status, cookie if cookie.startswith("haven_auth=") else None, headers, body
+
+    def session(self, person="ann", auth_time=None):
+        status, cookie, _, _ = self.sign_in(person, auth_time)
+        self.assertEqual(status, 302)
+        return cookie
+
+    def check(self, cookie):
+        return self.get("/verify", cookie)[0]
+
+    def age(self, seconds):
+        """As if that much time had passed since Kanidm was last asked."""
+        for row in self.kanidm._rows.values():
+            row["checked"] -= seconds
+            row["tried"] -= seconds
+
+
+class SignInTests(SignInCase):
+    def test_admin_signs_in(self):
+        status, cookie, headers, body = self.sign_in()
+        self.assertEqual((status, headers["Location"]), (302, ROOT + "welcome"))
+        self.assertIn("Domain=%s; Path=/; Secure; HttpOnly; SameSite=Lax" % DOMAIN, headers["Set-Cookie"])
+        self.assertEqual(self.check(cookie), 200)
+
+    def test_request_to_kanidm(self):
+        location, browser = self.begin()
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(location).query))
+        self.assertEqual(query["code_challenge_method"], "S256")
+        self.assertEqual(query["redirect_uri"], APEX + "/auth/oidc/callback")
+        self.assertTrue(min(len(query[k]) for k in ("state", "nonce", "code_challenge")) >= 43)
+        self.assertNotIn("max_age", query)
+        self.assertTrue(browser.startswith("__Host-haven_oidc="))
+        self.assertEqual(self.begin("/auth/login", ROOT, browser)[1], browser)
+
+    def test_no_password_page(self):
+        status, headers, body = self.get("/auth/login")
+        self.assertEqual((status, body), (302, b""))
+        status, headers, _ = self.post(USER, PASSWORD)
+        self.assertEqual(status, 403)
+        self.assertNotIn("Set-Cookie", headers)
+        cookie = self.session()
+        status, headers, _ = self.request("POST", "/auth/reauth", body="password=" + PASSWORD,
+                                          headers={"Origin": APEX, "Cookie": cookie})
+        self.assertEqual(status, 403)
+
+    def test_admins_only(self):
+        for person in ("bob", "eve"):
+            with self.subTest(person=person):
+                status, cookie, headers, body = self.sign_in(person)
+                self.assertEqual((status, cookie), (403, None))
+                self.assertIn(b"Only Haven admins", body)
+        self.assertEqual(self.kanidm._rows, {})
+
+    def test_bad_claims(self):
+        for name, value in (("nonce", "other"), ("azp", "haven_webui"), ("groups", "haven_admins"), ("sub", 1)):
+            with self.subTest(claim=name):
+                self.fake.extra = {name: value}
+                self.assertEqual(self.sign_in()[:2], (403, None))
+
+    def test_replayed_or_altered_callback(self):
+        location, browser = self.begin()
+        code, state = self.fake.authorize(location, "ann")
+        for changed in ((code, state + "x", browser), (code, state), (code, state, "__Host-haven_oidc=" + "a" * 43)):
+            with self.subTest(changed=changed[1:]):
+                status, headers, _ = self.finish(*changed)
+                self.assertEqual(status, 403)
+                self.assertNotIn("Set-Cookie", headers)
+                location, browser = self.begin()
+                code, state = self.fake.authorize(location, "ann")
+        self.assertEqual(self.finish(code, state, browser)[0], 302)
+        self.assertEqual(self.finish(code, state, browser)[0], 403)
+        self.assertEqual(len(self.kanidm._rows), 1)
+
+    def test_swapped_code(self):
+        """A code issued for another sign-in fails PKCE."""
+        first, _ = self.begin()
+        code, _ = self.fake.authorize(first, "ann")
+        second, browser = self.begin()
+        _, state = self.fake.authorize(second, "ann")
+        self.assertEqual(self.finish(code, state, browser)[0], 403)
+
+    def test_old_sign_in_attempt(self):
+        location, browser = self.begin()
+        code, state = self.fake.authorize(location, "ann")
+        self.kanidm._pending[state]["started"] -= app.SIGNIN_SECONDS
+        self.assertEqual(self.finish(code, state, browser)[0], 403)
+
+    def test_disabled_account_and_lost_role(self):
+        self.assertLessEqual(app.RECHECK_SECONDS + app.KANIDM_TIMEOUT, 60)
+        for change in (lambda: self.fake.disabled.add("ann"),
+                       lambda: self.fake.people.update(ann=["haven_users"]),
+                       lambda: self.fake.people.update(ann=[])):
+            self.fake.disabled.clear()
+            self.fake.people["ann"] = ["haven_admins"]
+            cookie = self.session()
+            for _ in range(2):      # the rotated refresh token is kept
+                self.age(app.RECHECK_SECONDS)
+                self.assertEqual(self.check(cookie), 200)
+            change()
+            self.age(app.RECHECK_SECONDS)
+            self.assertEqual(self.check(cookie), 302)
+            self.assertEqual(self.kanidm._rows, {})
+
+    def test_kanidm_down(self):
+        cookie = self.session()
+        self.fake.down = True
+        self.age(app.OUTAGE_SECONDS - 5)
+        self.assertEqual(self.check(cookie), 200)
+        self.age(5)
+        self.assertEqual(self.check(cookie), 302)
+        self.assertEqual(self.sign_in()[:2], (503, None))
+        self.fake.down = False
+        self.assertEqual(self.check(cookie), 302)
+
+    def test_sign_out(self):
+        cookie = self.session()
+        status, _, _ = self.request("POST", "/auth/logout", headers={"Cookie": cookie, "Origin": "https://evil." + DOMAIN})
+        self.assertEqual((status, self.check(cookie)), (403, 200))
+        self.assertIn(b'action="/auth/logout"', self.get("/auth/logout", cookie)[2])
+        status, headers, _ = self.request("POST", "/auth/logout", headers={"Cookie": cookie, "Origin": APEX})
+        self.assertEqual(status, 302)
+        self.assertIn("Max-Age=0", headers["Set-Cookie"])
+        self.assertEqual(self.check(cookie), 302)
+
+    def test_two_cookies(self):
+        cookie = self.session()
+        for on in (True, False):
+            self.switch(on)
+            for path in ("/verify", "/verify-admin", "/auth/login", "/auth/admin-session"):
+                with self.subTest(path=path, kanidm=on):
+                    self.assertEqual(self.get(path, cookie, "haven_auth=planted", host=ADMIN)[0], 403)
+            status, _, _ = self.request("GET", "/verify", headers={"Cookie": cookie + "; " + cookie})
+            self.assertEqual(status, 403)
+
+    def test_console_needs_a_new_sign_in(self):
+        old = int(time.time()) - 3600
+        cookie = self.session(auth_time=old)
+        status, headers, _ = self.get("/auth/admin-session", cookie, host=ADMIN)
+        self.assertEqual(status, 302)
+        self.assertTrue(headers["Location"].startswith(ROOT + "auth/reauth?next="))
+        location, browser = self.begin("/auth/reauth", ROOT, cookie)
+        self.assertIn("max_age=0", location)
+        # Kanidm answering with the earlier sign-in is refused, prompt or no prompt.
+        for claims in ({}, {"auth_time": None}):
+            self.fake.extra = claims
+            status, again, _, _ = self.sign_in(auth_time=old, path="/auth/reauth", cookies=(cookie,))
+            self.assertEqual((status, again), (403, None))
+        self.fake.extra = {}
+        status, fresh, _, _ = self.sign_in(path="/auth/reauth", cookies=(cookie,))
+        self.assertEqual(status, 302)
+        self.assertEqual(self.check(cookie), 302)       # the earlier session is replaced
+        status, headers, _ = self.get("/auth/admin-session", fresh, host=ADMIN)
+        admin = headers["Set-Cookie"].split(";")[0]
+        self.assertTrue(admin.startswith("__Host-haven_admin="))
+        self.assertEqual(self.get("/verify-admin", fresh, admin, host=ADMIN)[0], 200)
+        self.fake.disabled.add("ann")
+        self.age(app.RECHECK_SECONDS)
+        self.assertEqual(self.get("/verify-admin", fresh, admin, host=ADMIN)[0], 302)
+
+    def test_console_limits_stay(self):
+        self.assertEqual((self.config.admin_idle, self.config.admin_max_age), (1800, 28800))
+
+    def test_switch(self):
+        cookie = self.session()
+        password = "haven_auth=" + app.sign_expiry(SECRET.encode(), int(time.time()) + 60)
+        self.assertEqual((self.check(cookie), self.check(password)), (200, 302))
+        self.fake.down = True
+        self.switch(False)
+        self.assertEqual((self.check(cookie), self.check(password)), (302, 200))
+        self.assertEqual(self.post(USER, PASSWORD)[0], 302)
+        self.assertEqual(self.finish("code", "state")[0], 404)
+        self.switch(True)
+        self.assertEqual(self.check(password), 302)
+        # On but unreadable: nobody, and still no password.
+        self.switch(True, secret="")
+        self.assertEqual((self.check(password), self.post(USER, PASSWORD)[0]), (302, 403))
+        status, _, body = self.get("/auth/login")
+        self.assertEqual(status, 503)
+        self.assertIn(b"sign-in off", body)
+
+    def test_switch_is_not_on_the_web(self):
+        before = sorted((p.name, p.read_bytes()) for p in Path(self.directory).iterdir())
+        for method in ("GET", "POST"):
+            for path in ("/auth/sign-in", "/auth/sign-in/off", "/auth/kanidm"):
+                self.assertEqual(self.request(method, path)[0], 404)
+        self.assertEqual(before, sorted((p.name, p.read_bytes()) for p in Path(self.directory).iterdir()))
+        template = Path(__file__).resolve().parents[1] / "docker-compose.yml.tmpl"
+        if template.exists():
+            self.assertIn("- /etc/haven/kanidm/signin:/signin:ro\n", template.read_text())
+
+    def test_no_token_leaves_the_service(self):
+        seen = []
+        location, browser = self.begin()
+        code, state = self.fake.authorize(location, "ann")
+        status, headers, body = self.finish(code, state, browser)
+        cookie = headers["Set-Cookie"].split(";")[0]
+        seen.append(str(headers) + body.decode())
+        self.age(app.RECHECK_SECONDS)
+        seen.append(str(self.get("/verify", cookie)[1:]))
+        self.fake.disabled.add("ann")
+        self.age(app.RECHECK_SECONDS)
+        seen.append(str(self.get("/verify", cookie)[1:]))
+        browser_saw = "".join(seen)
+        logged = self.errors.getvalue()
+        for secret in self.fake.issued + [CLIENT_SECRET]:
+            self.assertNotIn(secret, browser_saw + logged)
+        self.assertIn("GET /auth/oidc/callback", logged)
+        for secret in (code, state, cookie.partition("=")[2]):
+            self.assertNotIn(secret, logged)
+
+    def test_check_for_the_switch(self):
+        self.assertEqual(app._check_signin(self.config), 0)
+        self.switch(True, secret="wrong")
+        self.assertEqual(app._check_signin(self.config), 1)
+        self.switch(True)
+        self.fake.down = True
+        self.assertEqual(app._check_signin(self.config), 1)
+        self.switch(False)
+        self.assertEqual(app._check_signin(self.config), 1)
+
+
+@unittest.skipUnless(jwt, "PyJWT and cryptography are in the image")
+class SignatureTests(SignInCase):
+    def refused(self, token, nonce="n"):
+        with self.assertRaises(app._Refused):
+            self.kanidm._admin({"secret": CLIENT_SECRET}, token, nonce)
+
+    def test_signature_algorithm_issuer_audience_expiry(self):
+        now = int(time.time())
+        self.kanidm._admin({"secret": CLIENT_SECRET}, self.fake.token("ann", "n", now), "n")
+        good = self.fake.token("ann", "n", now)
+        head, payload, signature = good.split(".")
+        claims = jwt.decode(good, options={"verify_signature": False})
+        other = ec.generate_private_key(ec.SECP256R1())
+        forged = {
+            "another key": jwt.encode(claims, other, algorithm="ES256", headers={"kid": "one"}),
+            "unknown key": jwt.encode(claims, self.fake.key, algorithm="ES256", headers={"kid": "two"}),
+            "no signature": jwt.encode(claims, None, algorithm="none", headers={"kid": "one"}),
+            "shared secret": jwt.encode(claims, "k" * 32, algorithm="HS256", headers={"kid": "one"}),
+            "changed claims": "%s.%s.%s" % (head, base64.urlsafe_b64encode(
+                json.dumps(dict(claims, sub="uuid-eve")).encode()).decode().rstrip("="), signature),
+            "issuer": self.fake.token("ann", "n", now, iss=ISSUER + "x"),
+            "audience": self.fake.token("ann", "n", now, aud="haven_webui"),
+            "expired": self.fake.token("ann", "n", now, exp=now - 60),
+            "not a token": "garbage",
+        }
+        for name, token in forged.items():
+            with self.subTest(token=name):
+                self.refused(token)
+
+
+if __name__ == "__main__":
+    unittest.main()

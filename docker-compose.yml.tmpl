@@ -499,6 +499,9 @@ services:
       HAVEN_AUTH_ADMIN_MAX_AGE: ${HAVEN_AUTH_ADMIN_MAX_AGE:-28800}
       HAVEN_AUTH_ADMIN_IDLE: ${HAVEN_AUTH_ADMIN_IDLE:-1800}
       TLS_DOMAIN: ${TLS_DOMAIN:-}
+    # #683: scripts/kanidm.py `sign-in on|off` writes here. Empty: password login.
+    volumes:
+      - /etc/haven/kanidm/signin:/signin:ro
     # Inherit auth/Dockerfile's Python loopback probe and timing settings.
     # A Compose override previously targeted an unresolved display placeholder.
     logging:
