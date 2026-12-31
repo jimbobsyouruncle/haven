@@ -1377,7 +1377,6 @@ def shared_links(domain):
 # Inline SVG icons, defined once (#438). Each is the inner markup of a 24x24
 # stroke icon; ICONS values are trusted constants and never carry user input.
 ICONS = {
-    "brand": '<path d="M12 3 4 7v5c0 4.5 3.2 7.8 8 9 4.8-1.2 8-4.5 8-9V7z"/>',
     "dashboard": '<rect x="3" y="3" width="7" height="9"/><rect x="14" y="3" width="7" height="5"/>'
                  '<rect x="14" y="12" width="7" height="9"/><rect x="3" y="16" width="7" height="5"/>',
     "personas": '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6"/>'
@@ -1424,7 +1423,7 @@ def sidebar(personas, active, selected):
     subs = "".join(sub(name) for name in personas)
     return (
         '<nav id="nav" class="sidebar" aria-label="Console">'
-        f'<div class="side-head"><a class="brand" href="/">{icon("brand")}<span>Haven</span></a>'
+        f'<div class="side-head"><a class="brand" href="/"><span>Haven</span></a>'
         f'<a class="nav-close" href="#content" data-nav-close>{icon("close")}<span class="sr">Close menu</span></a></div>'
         '<ul class="nav-list">'
         + item("status", "/status", "Status", "dashboard")
@@ -1455,6 +1454,7 @@ def page(domain, title, body, refresh=False, heading=None, active="personas", pe
 <meta name="referrer" content="same-origin">
 {f'<meta http-equiv="refresh" content="{e(2 if refresh is True else refresh)}">' if refresh else ""}
 <title>{e(title)}</title>
+<link rel="icon" type="image/svg+xml" href="/static/logo.svg">
 <link rel="stylesheet" href="/static/console.css">
 <script src="/static/console.js" defer></script>
 </head>
@@ -3736,12 +3736,13 @@ def diagnostic_bundle(target):
     return "\n".join(mask(line) for line in text.splitlines()) + "\n"
 
 
-# The console's CSS and JS are static files (#438), served from a fixed
+# The console's CSS, JS and logo are static files (#438), served from a fixed
 # allowlist: a request path is only ever looked up here, never joined to a path.
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 STATIC = {
     "/static/console.css": ("console.css", "text/css; charset=utf-8"),
     "/static/console.js": ("console.js", "text/javascript; charset=utf-8"),
+    "/static/logo.svg": ("logo.svg", "image/svg+xml; charset=utf-8"),
 }
 
 
