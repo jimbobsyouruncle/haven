@@ -30,7 +30,8 @@ On 2026-12-30 the owner asked for multi-user login:
 Kanidm runs as one container at `https://id.<TLS_DOMAIN>`, on the home network and Tailscale only.
 
 - **Kanidm proves who someone is. Haven decides what they may open.** Haven's auth service signs people in through OpenID
-  Connect and keeps its own sessions. No app or persona talks to Kanidm, and the service can be replaced later.
+  Connect and keeps its own sessions. No app or persona talks to Kanidm (one
+  exception since 2026-12-31: [Open WebUI](#amendment-2026-12-31--open-webui-signs-in-through-kanidm-693)), and the service can be replaced later.
 - **The hostname is permanent.** Passkeys belong to `id.<TLS_DOMAIN>`. Changing it breaks all of them. Persona apps
   are on sibling hostnames, so a browser does not let them use these passkeys.
 - **Every person needs a passkey or security key, or a password plus a one-time code.** Kanidm enforces this for the whole
@@ -226,3 +227,26 @@ login. Each needs a new owner decision.
 
 Before #679, the switch on Jarvis brings back the password login and nothing else changes. After it, the same switch works, but
 standard users cannot sign in. Persona data is never changed by either epic. Owners stay in the declarations and are ignored.
+
+## Amendment 2026-12-31 — Open WebUI signs in through Kanidm (#693)
+
+On 2026-12-31 the owner asked for single sign-on in [Open WebUI](https://github.com/jimbobsyouruncle/haven/issues/693), "so there is
+not a separate local 'aaron' account", for admins only. Approved when the owner merges this text. Nothing here is implemented yet.
+
+It narrows "No app or persona talks to Kanidm": **Open WebUI is the one exception, for sign-in only.** Personas still never do. The
+rest of this ADR stands, and Open WebUI stays admin-only.
+
+- **A client of its own**, with PKCE and one exact redirect address. Only `haven_admins` get its scopes, so Kanidm refuses anyone else. Its
+  secret is in the root-only store of [ADR-0014](0014-secret-manager.md), and the Open WebUI container receives it.
+- **It reaches Kanidm at `https://id.<TLS_DOMAIN>`, through Caddy.** It does not join Kanidm's internal network and never holds the
+  service token.
+- **The Haven sign-in in front of it stays.** Open WebUI keeps its own session behind that, so ending a person's Haven session also closes
+  the way to Open WebUI.
+- **One account per person.** The owner's existing Open WebUI account is linked to their Kanidm user ID and keeps its chats. Matching by
+  email is used once, for that link, then turned off.
+- **Password sign-in to Open WebUI is turned off.** The switch on Jarvis that brings back Haven's password login brings this one back too.
+- **The browser gets no Kanidm token** from Open WebUI either: its option to put one in a cookie is turned off. Open WebUI keeps the tokens
+  from its own sign-ins in its database, and they are not valid for Haven.
+
+**Not tested:** Kanidm and Open WebUI together. The first step of #693 must show that a sign-in works with PKCE and Kanidm's default
+signatures. If it fails, the work stops and comes back to the owner.
