@@ -186,9 +186,8 @@ def _call(domain, signin, path, form=None):
     host = "id." + domain
     try:
         context = ssl.create_default_context(cadata=signin["ca"])
-        link = http.client.HTTPSConnection(host, KANIDM_ADDRESS[1], timeout=KANIDM_TIMEOUT)
-        raw = socket.create_connection(KANIDM_ADDRESS, KANIDM_TIMEOUT)
-        link.sock = context.wrap_socket(raw, server_hostname=host)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        link = _Direct(host, context)
         try:
             headers, body = {"Host": host}, None
             if form is not None:
@@ -223,6 +222,18 @@ def _signed_claims(keys, token, issuer):
         )
     except (jwt.PyJWTError, StopIteration, KeyError, TypeError, AttributeError, ValueError):
         raise _Refused() from None
+
+
+class _Direct(http.client.HTTPSConnection):
+    """HTTPS to Kanidm's fixed address, checking its certificate for id.<TLS_DOMAIN>."""
+
+    def __init__(self, host, context):
+        super().__init__(host, KANIDM_ADDRESS[1], timeout=KANIDM_TIMEOUT, context=context)
+        self._tls = context
+
+    def connect(self):
+        raw = socket.create_connection(KANIDM_ADDRESS, KANIDM_TIMEOUT)
+        self.sock = self._tls.wrap_socket(raw, server_hostname=self.host)
 
 
 class _Kanidm:
@@ -662,7 +673,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _redirect(self, location, extra_headers=None):
         self.send_response(302)
-        self.send_header("Location", location)
+        self.send_header("Location", location.replace("\r", "").replace("\n", ""))
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
         for name, value in extra_headers or ():
