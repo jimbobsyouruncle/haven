@@ -7,7 +7,6 @@ import io
 import json
 import os
 import shutil
-import stat
 import tempfile
 import time
 import unittest
@@ -184,14 +183,10 @@ class Assign(Base):
         self.ok('assign', 'alice')
         self.assertEqual(self.read(W + '/elsewhere'), kept)
         self.assertEqual(self.owner('check')[0], 1)
-        data = self.read(OW.STATE)
-        os.remove(OW.STATE)
-        os.umask(0o002)      # written anew, this time as a file the group could change
-        T.write(OW.STATE, data)
-        self.assertTrue(os.stat(OW.STATE).st_mode & stat.S_IWGRP)
-        self.assertEqual(self.owner('check')[0], 2)
-        self.assertEqual(self.error('add', 'writer', 'default', 'writer', '--restart'), 'record_unreadable')
-        self.assertEqual(self.owner('map')[0], 2)
+        with mock.patch.object(OW.os, 'fstat', T.writable_by_others):      # a record others could change
+            self.assertEqual(self.owner('check')[0], 2)
+            self.assertEqual(self.error('add', 'writer', 'default', 'writer', '--restart'), 'record_unreadable')
+            self.assertEqual(self.owner('map')[0], 2)
         self.assertFalse(os.path.exists(OW.MAP))      # no map rather than an old one
 
     def test_a_damaged_record_refuses(self):
