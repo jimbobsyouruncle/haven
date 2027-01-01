@@ -127,10 +127,10 @@ if [[ "$n_basic_auth" == "0" ]]; then
 else
   fail "auth-on render has ${n_basic_auth} basic_auth lines (expected 0)"
 fi
-# The snippet must be the THREE-LINE form: Caddy requires a block's `{` to be
+# It drops a browser's file browser statement first (#695). forward_auth: Caddy requires a block's `{` to be
 # the last token on its line, so `forward_auth auth:8080 { uri /verify }` does
 # not adapt. The body doubles as a proof that no credential placeholder remains.
-auth_snippet="$(printf '(auth) {\n\tforward_auth auth:8080 {\n\t\turi /verify\n\t\tcopy_headers X-Haven-Grant\n\t}\n}')"
+auth_snippet="$(printf '(auth) {\n\trequest_header -X-Haven-Files\n\tforward_auth auth:8080 {\n\t\turi /verify\n\t\tcopy_headers X-Haven-Grant X-Haven-Files\n\t}\n}')"
 if awk '/^\(auth\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$WORK/on" \
      | diff -q -- - <(printf '%s\n' "$auth_snippet") >/dev/null; then
   pass "the (auth) snippet is the expected forward_auth form"

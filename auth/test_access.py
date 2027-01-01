@@ -347,6 +347,187 @@ class Statements(AccessCase):
         self.assertIsNone(haven_statement.verify(good, "haven-console", self.keys + "/link"))
 
 
+class OpenSSLFilesKey:
+    """Signs and checks as the file browser's key does, for hosts without cryptography."""
+
+    def __init__(self, directory, name="files"):
+        self.directory = directory
+        self.private = os.path.join(directory, name + ".pem")
+        self.public = os.path.join(directory, name + ".pub")
+        subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+                        "-out", self.private], check=True, capture_output=True)
+        subprocess.run(["openssl", "pkey", "-in", self.private, "-pubout", "-out", self.public], check=True,
+                       capture_output=True)
+
+    def __call__(self, data):
+        return subprocess.run(["openssl", "dgst", "-sha256", "-sign", self.private], input=data, check=True,
+                              capture_output=True).stdout
+
+    def claims(self, statement):
+        """The claims of a statement that this key signed, or None."""
+        head, body, signature = statement.split(".")
+        raw = base64.urlsafe_b64decode(signature + "==")
+        parts = b""
+        for number in (raw[:32], raw[32:]):
+            number = number.lstrip(b"\0") or b"\0"
+            number = (b"\0" if number[0] & 0x80 else b"") + number
+            parts += bytes((2, len(number))) + number
+        path = os.path.join(self.directory, "signature")
+        with open(path, "wb") as out:
+            out.write(bytes((0x30, len(parts))) + parts)
+        checked = subprocess.run(["openssl", "dgst", "-sha256", "-verify", self.public, "-signature", path],
+                                 input=(head + "." + body).encode(), capture_output=True, check=False)
+        if checked.returncode or len(raw) != 64:
+            return None
+        assert json.loads(base64.urlsafe_b64decode(head + "==")) == {"alg": "ES256", "typ": "JWT"}
+        return json.loads(base64.urlsafe_b64decode(body + "=="))
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+class FileBrowserStatements(AccessCase):
+    def setUp(self):
+        super().setUp()
+        self.keys = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.keys)
+        self.key = OpenSSLFilesKey(self.keys)
+        self.server.RequestHandlerClass.files_signer = staticmethod(self.key)
+        self.host = "bob-files." + DOMAIN
+
+    def told(self, host, cookie=None):
+        status, headers, _ = self.ask(host, cookie)
+        return status, headers.get("X-Haven-Files")
+
+    def claims(self, cookie, host=None):
+        status, statement = self.told(host or self.host, cookie)
+        self.assertEqual(status, 200)
+        return self.key.claims(statement)
+
+    def test_who_is_told_what(self):
+        now = int(time.time())
+        claims = self.claims(self.person(BOB, "user"))
+        self.assertEqual(set(claims), {"sub", "groups", "iat", "exp"})
+        self.assertEqual((claims["sub"], claims["groups"]), (BOB, ["files-bob"]))
+        self.assertLessEqual(claims["exp"] - claims["iat"], 60)
+        self.assertGreater(claims["exp"], now)
+        self.assertEqual(self.claims(self.person(ALICE), "alice-files." + DOMAIN)["groups"], ["files-alice"])
+
+    def test_nobody_else_is_told_anything(self):
+        now = int(time.time())
+        for who, cookie in (("another user", self.person(CAROL, "user")), ("an admin", self.person(CAROL)),
+                            ("signed out", None), ("an unknown session", "haven_auth=nobody")):
+            with self.subTest(who=who):
+                status, statement = self.told(self.host, cookie)
+                self.assertNotEqual(status, 200)
+                self.assertIsNone(statement)
+        self.publish(grant={"bob": now - 1})
+        self.assertEqual(self.told(self.host, self.person(CAROL)), (404, None))
+
+    def test_only_on_a_file_browsers_own_hostname(self):
+        cookie = self.person(ALICE)
+        for host in ["alice-hermes." + DOMAIN, "alice-canvas." + DOMAIN, HUB_HOST, *SHARED]:
+            with self.subTest(host=host):
+                self.assertEqual(self.told(host, cookie), (200, None))
+
+    def test_an_admin_on_a_grant_is_named_and_recorded_first(self):
+        self.publish(grant={"bob": int(time.time()) + 600})
+        self.assertEqual(self.claims(self.person(CAROL))["sub"], CAROL)
+        self.assertTrue(os.listdir(self.config.events_dir))
+        app._OPENED.clear()
+        self.config.events_dir = "/nonexistent/events"
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.told(self.host, self.person(CAROL, "admin")), (503, None))
+
+    def test_the_password_login_is_not_admin_to_the_file_browser(self):
+        self.switch(False)
+        cookie = "haven_auth=" + app.sign_expiry(SECRET.encode(), int(time.time()) + 60)
+        claims = self.claims(cookie, "alice-files." + DOMAIN)
+        self.assertEqual((claims["sub"], claims["groups"]), ("haven-owner", ["files-alice"]))
+
+    def test_no_key_nothing_signed_and_never_logged(self):
+        statement = self.told(self.host, self.person(BOB))[1]
+        self.assertNotIn(statement.split(".")[1], self.errors.getvalue())
+        self.server.RequestHandlerClass.files_signer = None
+        self.assertEqual(self.told(self.host, self.person(BOB)), (200, None))
+
+    @unittest.skipUnless(haven_statement, "needs scripts/")
+    def test_the_console_and_the_agent_refuse_it(self):
+        statement = self.told(self.host, self.person(BOB))[1]
+        console = OpenSSLKey(self.keys, "console")
+        for public in (console.public, self.key.public):
+            self.assertIsNone(haven_statement.verify(statement, "haven-console", public))
+
+    def test_only_a_der_signature_is_converted(self):
+        short = bytes((0x30, 6, 2, 1, 1, 2, 1, 2))
+        self.assertEqual(app._es256(short), (1).to_bytes(32, "big") + (2).to_bytes(32, "big"))
+        for wrong in (b"", b"\x31\x00", bytes((0x30, 6, 3, 1, 1, 2, 1, 2))):
+            with self.subTest(wrong=wrong), self.assertRaises((ValueError, IndexError)):
+                app._es256(wrong)
+
+
+try:
+    from cryptography.hazmat.primitives import serialization
+except ImportError:         # the image pins it; CI's host tests run without it
+    serialization = None
+
+
+@unittest.skipUnless(serialization, "cryptography is in the image")
+class FilesKey(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.private, self.public = (os.path.join(self.directory, name) for name in ("files.key", "files.pub"))
+
+    def read(self, path):
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    def test_made_once_private_and_kept_over_restarts(self):
+        self.assertIsNotNone(app._files_signer(self.directory))
+        first = self.read(self.public)
+        self.assertEqual(os.stat(self.private).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.public).st_mode & 0o777, 0o644)
+        os.remove(self.public)
+        sign = app._files_signer(self.directory)
+        self.assertEqual(self.read(self.public), first)
+        elsewhere = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, elsewhere)
+        checker = OpenSSLFilesKey(elsewhere)
+        checker.public = self.public
+        for now in range(40):       # short and padded numbers both occur
+            self.assertIsNotNone(checker.claims(app._files_statement(sign, "bob", BOB, now)))
+        self.assertEqual(sorted(os.listdir(self.directory)), ["files.key", "files.pub"])
+
+    def test_a_key_that_cannot_be_trusted_signs_nothing(self):
+        app._files_signer(self.directory)
+        good = self.read(self.private)
+
+        def others_can_read():
+            os.chmod(self.private, 0o640)
+
+        def a_link():
+            os.rename(self.private, self.private + ".real")
+            os.symlink(self.private + ".real", self.private)
+
+        def garbage():
+            with open(self.private, "wb") as out:
+                out.write(b"not a key")
+
+        for damage in (others_can_read, a_link, garbage):
+            with self.subTest(damage=damage.__name__):
+                if os.path.lexists(self.private):
+                    os.remove(self.private)
+                with open(self.private, "wb") as out:
+                    os.fchmod(out.fileno(), 0o600)
+                    out.write(good)
+                self.assertIsNotNone(app._files_signer(self.directory))
+                damage()
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors):
+                    self.assertIsNone(app._files_signer(self.directory))
+                self.assertIn("none will open", errors.getvalue())
+                self.assertFalse(os.path.exists(self.public))
+
+
 class SigningKey(unittest.TestCase):
     def test_no_key_no_statement(self):
         errors = io.StringIO()
