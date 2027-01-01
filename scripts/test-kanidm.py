@@ -256,6 +256,15 @@ def offline_render():
         f'replace {key} REDACTED' in render('on dns auth kanidm') for key in ('token', 'code', 'state', 'next')))
     check('the pictures are Haven\'s own', '/srv/kanidm-branding' in block and block.index('@kanidm_brand')
           < block.index('reverse_proxy'))
+    style = open(APP + '/kanidm/branding/override.css').read()
+    drawn = dict(re.findall(r'\.oauth2-img#(\w+) \{ content: url\(/pkg/img/(tile-[a-z-]+\.svg)\) \}', style))
+    check('the style file has one picture for each tile', set(drawn) == set(TILES)
+          and len(set(drawn.values())) == len(TILES) and style.count('.oauth2-img') == len(TILES))
+    shapes = [open(f'{APP}/kanidm/branding/{name}').read() for name in drawn.values()]
+    check('the tile pictures hold no script, event handler or outside reference', all(
+        set(re.findall(r'<([^\s/>]+)', shape)) <= {'svg', 'mask', 'g', 'path', 'circle', 'rect'}
+        and not re.search(r'\son\w+\s*=|href|<!|&', shape)
+        and set(re.findall(r'url\(([^)]*)\)', shape)) == {'#m'} for shape in shapes))
     check('admin APIs are not reachable', 'path /v1 /v1/* /scim /scim/*' in block)
     check('the Haven cookie is stripped both ways',
           'header_up Cookie' in block and 'header_down Set-Cookie' in block)
@@ -1725,8 +1734,8 @@ def flows(directory, ca):
     made = api.call('GET', '/v1/person/bob/_credential/_update_intent/600', token)
     BOB.append(enrol('bob', made['token'], K.USERS))
 
-    def applinks(name):
-        """What this person's Applications page lists, after a password and one-time code sign-in."""
+    def sign_in(name):
+        """A session from a password and a one-time code."""
         headers = {}
         for step in ({'init2': {'username': name, 'issue': 'token', 'privileged': False}}, {'begin': 'passwordmfa'},
                      {'cred': {'totp': totp(passwords[name])}},
@@ -1735,7 +1744,11 @@ def flows(directory, ca):
             assert status == 200, status
             if session:
                 headers['X-KANIDM-AUTH-SESSION-ID'] = session
-        listed = api.call('GET', '/v1/self/_applinks', answer['state']['success'])
+        return answer['state']['success']
+
+    def applinks(name):
+        """What this person's Applications page lists."""
+        listed = api.call('GET', '/v1/self/_applinks', sign_in(name))
         return {link['Oauth2']['name']: (link['Oauth2']['display_name'], link['Oauth2']['redirect_url'])
                 for link in listed}
 
@@ -1756,8 +1769,8 @@ def flows(directory, ca):
 
     def branding(address, link):
         """Haven's name and pictures, never Kanidm's."""
-        def body(path):
-            return subprocess.run(['curl', '-skf', '--compressed', '--resolve', f'id.haven.test:443:{address}',
+        def body(path, *more):
+            return subprocess.run(['curl', '-skf', *more, '--compressed', '--resolve', f'id.haven.test:443:{address}',
                                    'https://id.haven.test' + path], capture_output=True, check=False).stdout
 
         ours = {}
@@ -1782,6 +1795,17 @@ def flows(directory, ca):
         setup = body('/ui/reset?token=' + link).decode()
         check('and on the setup page', re.search(r'<div class="text-center">\s*<h3>[^<]*</h3>\s*<p>.*?</p>\s*'
                                                  r'<p><strong>Kanidm domain:</strong>[^<]*</p>\s*</div>', setup, re.S))
+        # override.css gives each tile its picture by the client's name, which is the picture's id.
+        apps = body('/ui/apps', '-H', 'Authorization: Bearer ' + sign_in('ann')).decode()
+        bar = r'<a class="navbar-brand[^>]*>\s*<img[^>]*>\s*<div class="ps-2">Kanidm id\.haven\.test</div>\s*</a>'
+        check('and in the top bar after signing in', re.search(bar, apps))
+        style = body('/pkg/override.css').decode()
+        drawn = dict(re.findall(r'\.oauth2-img#(\w+) \{ content: url\((\S+?)\) \}', style))
+        check('every tile has its own picture', set(drawn) == set(TILES) and len(set(drawn.values())) == len(TILES)
+              and all(ours.get(body(path)) == path.rsplit('/', 1)[1] for path in drawn.values())
+              and all(re.search(rf'class="oauth2-img"[^>]*\sid="{name}"', apps) for name in TILES))
+        check('a client with no picture of its own keeps the plain icon',
+              ours.get(body('/pkg/img/icon-oauth2.svg')) == 'apps.svg')
 
     print('--- Caddy')
     rendered = render('on dns auth kanidm', ca=ca)
@@ -1817,6 +1841,20 @@ def flows(directory, ca):
     fresh = io.StringIO()
     kanidm.setup_link(token, 'ann', fresh)
     branding(address, re.search(r'token=(\S+)', fresh.getvalue())[1])
+    # #710: a tile is rewritten to its file name alone. Anything else gets an empty refusal, with or without asking
+    # for a page: no file, no redirect and no loop.
+    for path, status in (('/pkg/img/tile-none.svg', '404'), ('/pkg/img/TILE-HUB.SVG', '404'),
+                         ('/pkg/img/tile-%5c..%5clogo.svg', '404'), ('/pkg/img/tile-%3F%7Benv.TLS_DOMAIN%7D.svg', '404'),
+                         ('/pkg/img/tile-%00.svg', '400')):
+        replies = [curl(address, path, '--path-as-is', *more).lower()
+                   for more in ((), ('-H', 'Accept: text/html'))]
+        check(f'no tile, a plain {status}: {path}', all(
+            reply.split()[1:2] == [status] and '\ncontent-length: 0\n' in reply.replace('\r', '')
+            and '\nlocation:' not in reply for reply in replies))
+    # Encoded slashes that climb out of /pkg are not a tile request: Kanidm answers, as for any other unknown path.
+    check('a tile name cannot climb out of the folder', all(
+        ' 404' in curl(address, path, '--path-as-is') for path in (
+            '/pkg/img/tile-%2f..%2f..%2f..%2fetc%2fpasswd.svg', '/pkg/img/tile-..%2f..%2fCaddyfile.svg')))
     check('OpenID discovery is served',
           ' 200' in curl(address, '/oauth2/openid/haven/.well-known/openid-configuration'))
     for path in ('/v1/auth', '/v1/self', '/%76%31/self', '//v1/self', '/V1/self', '/scim/v1/Entry',

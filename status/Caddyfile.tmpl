@@ -733,7 +733,7 @@ https://id.{$TLS_DOMAIN} {
 		# Haven's logo and icons in place of Kanidm's pictures, and the style file
 		# Kanidm leaves for its owner. test-kanidm.py --real fails if an upgrade adds
 		# a Kanidm picture that this list misses.
-		@kanidm_brand path /manifest.webmanifest /pkg/override.css /pkg/img/logo*.svg /pkg/img/logo-*.png /pkg/img/favicon.png /pkg/img/apple-touch-icon.png /pkg/img/kani-waving.svg /pkg/img/icon-*.svg
+		@kanidm_brand path /manifest.webmanifest /pkg/override.css /pkg/img/logo*.svg /pkg/img/logo-*.png /pkg/img/favicon.png /pkg/img/apple-touch-icon.png /pkg/img/kani-waving.svg /pkg/img/icon-*.svg /pkg/img/tile-*.svg
 		handle @kanidm_brand {
 			root * /srv/kanidm-branding
 			rewrite /pkg/override.css /override.css
@@ -742,6 +742,7 @@ https://id.{$TLS_DOMAIN} {
 			rewrite /pkg/img/icon-groups.svg /groups.svg
 			rewrite /pkg/img/icon-oauth2.svg /apps.svg
 			rewrite /pkg/img/icon-*.svg /person.svg
+			rewrite /pkg/img/tile-*.svg /{file}
 			rewrite /pkg/img/*.svg /logo.svg
 			header Cache-Control "private, max-age=3600"
 			header /manifest.webmanifest Content-Type application/manifest+json
