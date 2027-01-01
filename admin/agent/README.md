@@ -81,7 +81,36 @@ is refused on the web.
 | `grant_access` | owner | `persona`, `hours` 1 to 24 | `persona-owner.py grant`: admins may open the persona until then. Nothing renews it |
 | `end_access` | owner | `persona` | `persona-owner.py end` |
 | `accept_move` | write (job) | `persona`, `confirm`, `restart` | `persona-owner.py accept-by`, for a move the root command line proposed |
-| `set_persona_limit` | owner | `user` (user ID), `max_personas` 0 to 20 | `persona-owner.py limit` |
+| `set_persona_limit` | owner | `user` (user ID), `max_personas` 0 to 20 | `persona-owner.py limit`. From the console, refused while `haven-users.py` says nothing can be changed |
+
+### People who can sign in (#687)
+
+Admins and root only. `scripts/haven-users.py` alone uses the Kanidm service
+token; the console never holds it. `user` is Kanidm's permanent ID. Nothing here
+lets a standard user sign in.
+
+| Operation | Kind | Fields | Runs |
+| --- | --- | --- | --- |
+| `users` | read | none | `haven-users.py list`, and `matrix-admin.py accounts` for the accounts that can be linked |
+| `user_invite` | secret | `person`, `role` (`admin` or `user`), `matrix` | `haven-users.py invite`, and with `matrix`, `matrix-admin.py account-add` and `persona-owner.py link` for an account named as the person |
+| `user_reset` | secret | `user` | `haven-users.py reset` |
+| `user_role`, `user_enable` | users | `user`, `role` | `haven-users.py role` or `enable` |
+| `user_disable` | users | `user` | `haven-users.py disable`, then a job that restarts the apps of their personas, which closes live connections |
+| `user_remove` | users | `user`, `typed` (their name) | `haven-users.py remove` |
+| `user_link_matrix` | users | `user`, `account` | `persona-owner.py link` |
+
+- A setup link lasts one hour. It and a new Matrix password are only in the
+  response: never in a job, the audit log, an argument or the environment.
+- Nothing changes while Haven asks for its old password or Kanidm does not answer.
+- The tool asks Kanidm again that the signed-in admin is still an enabled admin.
+- The last enabled admin who can sign in is never disabled, demoted or removed.
+  The owner of Haven is never disabled, demoted or removed, and only they reset
+  their own sign-in. Another admin's working sign-in is reset only with
+  `kanidm.py setup-link` on the host, until the notice at next sign-in exists.
+- A person who owns a persona or an archive is not removed. A removed person's
+  Matrix account stays recorded as theirs, so it is never linked to someone else.
+- Disabling ends their sessions when the auth service next asks Kanidm, within
+  a minute of their next request. A reset does not end open sessions yet.
 
 ## Operations
 

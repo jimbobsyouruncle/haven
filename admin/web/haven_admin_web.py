@@ -154,7 +154,24 @@ FORMS = {
     "/grant": ("grant_access", frozenset({"csrf", "persona", "hours"})),
     "/end-access": ("end_access", frozenset({"csrf", "persona"})),
     "/accept-move": ("accept_move", frozenset({"csrf", "persona", "typed", "restart"})),
+    # ADR-0016 "Managing users" (#687). Each is posted from GET /users/confirm. "user" is the permanent ID,
+    # "person" the name shown. "once" keeps a reload from making a second setup link.
+    "/user-invite": ("user_invite", frozenset({"csrf", "once", "person", "role", "matrix"})),
+    "/user-reset": ("user_reset", frozenset({"csrf", "once", "user", "person"})),
+    "/user-role": ("user_role", frozenset({"csrf", "user", "person", "role"})),
+    "/user-disable": ("user_disable", frozenset({"csrf", "user", "person"})),
+    "/user-enable": ("user_enable", frozenset({"csrf", "user", "person"})),
+    "/user-remove": ("user_remove", frozenset({"csrf", "user", "person", "typed"})),
+    "/user-link": ("user_link_matrix", frozenset({"csrf", "user", "person", "account"})),
+    "/user-limit": ("set_persona_limit", frozenset({"csrf", "user", "person", "max_personas"})),
 }
+USER_MANAGEMENT_PATHS = ("/user-invite", "/user-reset", "/user-role", "/user-disable", "/user-enable",
+                         "/user-remove", "/user-link", "/user-limit")
+PERSON_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+PERSON_RESERVED = re.compile(r"(admin|idm_.*|haven.*|anonymous)")
+USER_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+ROLES = {"admin": "Admin", "user": "Standard user", "none": "No access"}
+SETUP_LINK = re.compile(r"https://id\.[a-z0-9.-]{1,253}/ui/reset\?token=[A-Za-z0-9._~-]{1,200}")
 # The agent's name rules for Matrix (#632).
 MATRIX_PATHS = ("/matrix-connect", "/matrix-disconnect", "/matrix-remove", "/matrix-code")
 MATRIX_ADMIN_PATHS = ("/matrix-account-add", "/matrix-account-reset", "/matrix-account-update", "/matrix-device-remove",
@@ -459,11 +476,13 @@ def closed(entry):
 
 # Every page and form, for everyone or for admins only. A path in neither does not exist (404).
 ADMIN_PAGES = ("/", "/status", "/system", "/backup-run", "/deploy-log", "/encryption", "/secrets", "/rotate-all",
-               "/matrix/group", "/matrix/group-delete", "/matrix/account", "/matrix/account-remove") + ENCRYPTION_PATHS
+               "/matrix/group", "/matrix/group-delete", "/matrix/account", "/matrix/account-remove",
+               "/users", "/users/confirm") + ENCRYPTION_PATHS
 USER_PAGES = ("/healthz", "/job", "/archives", "/restore", "/delete", "/delete-archive", "/matrix",
               "/matrix/connect", "/matrix/disconnect", "/matrix/remove", "/matrix/code", "/credential-set", "/bulk",
               "/archives-bulk", "/persona", "/create", "/hub", "/personas") + CONFIRM
-ADMIN_POSTS = ("/diagnostic", "/doctor", "/backup-run") + ENCRYPTION_PATHS + SECRET_PATHS + MATRIX_ADMIN_PATHS
+ADMIN_POSTS = (("/diagnostic", "/doctor", "/backup-run") + ENCRYPTION_PATHS + SECRET_PATHS + MATRIX_ADMIN_PATHS
+               + USER_MANAGEMENT_PATHS)
 USER_POSTS = ("/create", "/apps", "/internet", "/enable", "/disable", "/app-enable", "/app-disable", "/archive",
               "/restore", "/delete", "/delete-archive", "/grant", "/end-access",
               "/accept-move") + CREDENTIAL_PATHS + MATRIX_PATHS + BULK_PATHS + ARCHIVE_BULK_PATHS
@@ -752,6 +771,217 @@ def build_matrix_admin(path, fields):
             raise FormError("The name you typed does not match. Type the account name exactly to remove it.")
         request["confirm"] = account
     return request
+
+
+def build_user_request(path, fields):
+    """The agent request for one Users form; or FormError."""
+    op, allowed = FORMS[path]
+    if set(fields) - allowed:
+        raise FormError("The form has an unexpected field.")
+    request = {"op": op}
+    if op == "user_invite":
+        request.update(person=one(fields, "person"), role=one(fields, "role"))
+        if not PERSON_NAME.fullmatch(request["person"]) or PERSON_RESERVED.fullmatch(request["person"]):
+            raise FormError("A name is lowercase letters, digits, - or _, starts with a letter, and is not "
+                            "a built-in one.")
+        if "matrix" in fields:
+            request["matrix"] = one(fields, "matrix") == "yes"
+    else:
+        request["user"] = one(fields, "user")
+        if not USER_ID.fullmatch(request["user"]):
+            raise FormError("The form could not be read.")
+    if "role" in allowed:
+        request["role"] = one(fields, "role")
+        if request["role"] not in ("admin", "user"):
+            raise FormError("Choose Admin or Standard user.")
+    if op == "user_remove":
+        if one(fields, "typed") != one(fields, "person"):
+            raise FormError("The name you typed does not match. Type it exactly to remove them.")
+        request["typed"] = one(fields, "typed")
+    if op == "user_link_matrix":
+        request["account"] = one(fields, "account")
+        if not MATRIX_ACCOUNT.fullmatch(request["account"]):
+            raise FormError("Choose a Matrix account.")
+    if op == "set_persona_limit":
+        value = one(fields, "max_personas")
+        if not re.fullmatch(r"1?[0-9]|20", value):
+            raise FormError("Use a number from 0 to 20.")
+        request["max_personas"] = int(value)
+    return request
+
+
+def users_view(result):
+    """The agent's answer to `users`, each field checked again; or None."""
+    if not isinstance(result, dict) or result.get("state") not in ("ok", "unavailable"):
+        return None
+    people = []
+    for row in result.get("people") or []:
+        if not isinstance(row, dict) or not USER_ID.fullmatch(str(row.get("user"))):
+            continue
+        account = row.get("matrix")
+        people.append({
+            "user": row["user"], "name": matrix_text(row.get("name")) or "unnamed",
+            "role": row.get("role") if row.get("role") in ROLES else "none",
+            "disabled": row.get("disabled") is not False, "ready": row.get("ready") is True,
+            "owner_of_haven": row.get("owner_of_haven") is True,
+            "owns": row["owns"] if type(row.get("owns")) is int else None,
+            "limit": row["limit"] if type(row.get("limit")) is int else None,
+            "matrix": account if isinstance(account, str) and MATRIX_ACCOUNT.fullmatch(account) else None})
+    matrix = result.get("matrix") if isinstance(result.get("matrix"), dict) else {}
+    accounts = [name for name in matrix.get("accounts") or []
+                if isinstance(name, str) and MATRIX_ACCOUNT.fullmatch(name)]
+    return {"state": result["state"], "message": matrix_text(result.get("message")), "people": people,
+            "truncated": result.get("truncated") is True, "assigned": result.get("assigned") is True,
+            "matrix": matrix.get("on") is True, "matrix_off": matrix.get("state") == "matrix_off",
+            "accounts": accounts}
+
+
+def _person_card(person, view):
+    name, user = person["name"], person["user"]
+
+    def action(do, label, extra="", **more):
+        return (f'<a class="button{extra}" href="{e(query_link("/users/confirm", do=do, user=user, **more))}">'
+                f'{label}</a>')
+
+    def small(do, body, button):
+        return ('<form method="get" action="/users/confirm">'
+                f'{hidden("do", do)}{hidden("user", user)}{body}<button type="submit">{button}</button></form>')
+
+    state = (badge("disabled", "bad") if person["disabled"] else
+             badge("enabled", "ok") if person["ready"] else badge("no sign-in set up yet", "warn"))
+    facts = [("Personas", "unknown" if person["owns"] is None else str(person["owns"]))]
+    if person["role"] == "user" and person["limit"] is not None:
+        facts.append(("Persona limit", str(person["limit"])))
+    facts.append(("Matrix account", e(person["matrix"]) if person["matrix"] else
+                  "marked under Matrix, Accounts" if person["owner_of_haven"] else "none linked"))
+    actions = [action("reset", "Reset sign-in")]
+    if not person["owner_of_haven"]:
+        if person["role"] != "admin":
+            actions.append(action("role", "Make admin", role="admin"))
+        if person["role"] != "user":
+            actions.append(action("role", "Make standard user", role="user"))
+        actions.append(action("enable", "Enable") if person["disabled"] else action("disable", "Disable"))
+        actions.append(action("remove", "Remove", " danger"))
+    forms = []
+    if view["matrix"] and view["accounts"] and not person["matrix"] and not person["owner_of_haven"]:
+        options = "".join(f'<option value="{e(account)}">{e(account)}</option>' for account in view["accounts"])
+        forms.append(small("link", f'<label for="link-{user}">Link their Matrix account</label>'
+                           f'<select id="link-{user}" name="account" required>{options}</select> ', "Link"))
+    if person["role"] == "user" and person["limit"] is not None:
+        forms.append(small("limit", f'<label for="limit-{user}">Personas they may have</label><input type="number" '
+                           f'id="limit-{user}" name="max_personas" min="0" max="20" required '
+                           f'value="{person["limit"]}"> ', "Set limit"))
+    return (f'<div class="card"><h3 class="wrap"><bdi>{e(name)}</bdi> '
+            f'{badge(ROLES[person["role"]], "muted")} {state}</h3>'
+            + ('<p class="hint">Owner of Haven. They cannot be disabled, demoted or removed.</p>'
+               if person["owner_of_haven"] else "")
+            + '<dl class="facts">' + "".join(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in facts)
+            + f'</dl><div class="actions-row">{"".join(actions)}</div>{"".join(forms)}</div>')
+
+
+def render_users(domain, view, error=None, nav=()):
+    """GET /users. Every change goes through a confirmation page."""
+    parts = [banner_html(error)]
+    if view is not None and view["state"] != "ok":
+        parts.append(f'<p class="banner" role="alert">{e(view["message"] or "Nothing can be changed now.")}</p>')
+    elif view is not None:
+        parts.append('<div class="callout"><p>Standard users cannot sign in to Haven yet. They can set up their '
+                     'passkey or code now, with their setup link.</p></div>')
+        offer = view["matrix"] and view["assigned"]
+        box = ('<label class="check"><input type="checkbox" name="matrix" value="yes" checked> Also make their Matrix '
+               'account</label>' if offer else
+               '<p class="hint">No Matrix account is offered: ' + (
+                   "personas have no owners yet." if not view["assigned"] else
+                   "Matrix is turned off." if view["matrix_off"] else "Matrix is not answering.") + '</p>')
+        parts.append(
+            '<form method="get" action="/users/confirm" class="card"><h2>Invite a person</h2>'
+            f'{hidden("do", "invite")}<label for="person">Name</label>'
+            '<input id="person" name="person" required maxlength="32" pattern="[a-z][a-z0-9_\\-]{0,31}" '
+            'autocomplete="off" autocapitalize="none" spellcheck="false">'
+            '<label for="role">Role</label><select id="role" name="role"><option value="user">Standard user</option>'
+            f'<option value="admin">Admin</option></select>{box}<p><button type="submit">Invite</button></p></form>')
+        parts.append('<section aria-labelledby="people"><h2 id="people">People</h2>'
+                     + "".join(_person_card(person, view) for person in view["people"]))
+        if view["truncated"]:
+            parts.append('<p class="hint">Not every person is listed.</p>')
+        parts.append("</section>")
+    return page(domain, "Haven admin: users", "".join(parts), heading="Users", active="users", personas=nav)
+
+
+def render_user_confirm(domain, do, person, fields, csrf, once, nav=()):
+    """One change, with the person's name. `person` is from the agent, except for an invite."""
+    name = person["name"]
+    send = hidden("csrf", csrf) + hidden("person", name) + (hidden("user", person["user"]) if do != "invite" else "")
+    role, extra, body, danger = fields.get("role"), "", "", ""
+    if do == "invite":
+        title, button = f"Invite {name}?", "Invite"
+        send += hidden("role", role) + hidden("once", once) + (hidden("matrix", "yes") if fields.get("matrix") else "")
+        body = (f"<p>Role: <strong>{ROLES[role]}</strong>. You get a setup link, shown once and valid for 1 hour. "
+                "Whoever has it becomes this person.</p>"
+                + ("<p>Their Matrix account is made and linked too, and its password is shown once.</p>"
+                   if fields.get("matrix") else "<p>No Matrix account is made.</p>"))
+        if role == "admin":
+            body += '<div class="callout warn"><p><strong>An admin</strong> manages every persona and person.</p></div>'
+    elif do == "reset":
+        title, button = f"Reset the sign-in of {name}?", "Make a new setup link"
+        send += hidden("once", once)
+        body = ("<p>You get a new setup link, shown once and valid for 1 hour. Their old passkey or code keeps "
+                "working until they remove it. Sessions that are open now are <strong>not</strong> ended.</p>")
+    elif do == "role":
+        title, button = f"Make {name} {'an admin' if role == 'admin' else 'a standard user'}?", "Change role"
+        send += hidden("role", role)
+        body = ("<p>An admin manages every persona and person.</p>" if role == "admin" else
+                "<p>Their admin session ends within a minute. Standard users cannot sign in to Haven yet.</p>")
+    elif do == "disable":
+        title, button, danger = f"Disable {name}?", "Disable", ' class="danger"'
+        body = ("<p>They can no longer sign in, and their open sessions end within a minute. The apps of their "
+                "personas restart, which closes live connections into them. Their data and Matrix account are "
+                "not changed.</p>")
+    elif do == "enable":
+        title, button = f"Enable {name}?", "Enable"
+        body = "<p>They can sign in again.</p>"
+    elif do == "remove":
+        title, button, danger = f"Remove {name}?", "Remove permanently", ' class="danger"'
+        body = ('<div class="callout warn"><p><strong>This is permanent.</strong> It removes their sign-in. Their '
+                "Matrix account stays on the server; manage it on the Matrix page.</p></div>")
+        extra = (f'<label for="typed">Type {e(name)} to confirm</label><input id="typed" name="typed" required '
+                 'maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false">')
+    elif do == "link":
+        title, button = "Link this Matrix account?", "Link"
+        send += hidden("account", fields["account"])
+        body = (f'<dl class="facts"><dt>Haven name</dt><dd><strong>{e(name)}</strong></dd><dt>Matrix account</dt>'
+                f'<dd><strong>{e(fields["account"])}</strong></dd></dl><p>Personas of {e(name)} will obey this Matrix '
+                "account. It cannot be changed here afterwards.</p>")
+    else:
+        title, button = f"Change the persona limit of {name}?", "Set limit"
+        send += hidden("max_personas", fields["max_personas"])
+        body = f"<p>They may have at most <strong>{e(fields['max_personas'])}</strong> personas that are not archived.</p>"
+    return page(domain, "Haven admin: confirm", (
+        f'<h2 class="wrap">{e(title)}</h2>{body}<form method="post" action="/user-{do}" class="card">{send}{extra}'
+        f'<p><button type="submit"{danger}>{button}</button></p></form><p><a href="/users">Cancel</a></p>'),
+        heading="Users", active="users", personas=nav)
+
+
+def render_user_link(domain, name, link, matrix=None, nav=()):
+    """The one page that holds a setup link and a new Matrix password: the answer to a POST, never cached."""
+    def once_shown(ident, label, value):
+        return (f'<h3>{label}</h3><p><code class="secret wrap" id="{ident}" data-secret>{e(value)}</code></p>'
+                f'<p><button type="button" data-copy="{ident}" hidden>Copy</button></p>')
+
+    parts = [f'<h2 class="wrap">Setup link for {e(name)}</h2>', once_shown("setup-link", "Setup link", link),
+             '<p class="hint">Valid for 1 hour and shown only now. Send it to them privately.</p>']
+    if matrix is not None:
+        if matrix.get("password"):
+            parts.append(once_shown("matrix-password", f"Password of the Matrix account {e(matrix['account'])}",
+                                    matrix["password"]))
+        words = ("Their Matrix account is made and linked." if matrix.get("made") and matrix.get("linked") else None)
+        note = matrix_text(matrix.get("message"))[:MAX_SHOWN] if matrix.get("message") else words
+        if note:
+            tone = "ok" if matrix.get("linked") else "warn"
+            parts.append(f'<div class="callout {tone}" role="status"><p>{e(note)}</p></div>')
+    return page(domain, "Haven admin: setup link", (
+        f'<div data-once="/users">{"".join(parts)}<p><a href="/users">Back to Users</a></p></div>'),
+        heading="Users", active="users", personas=nav)
 
 
 def build_request(path, fields, catalog, current=None):
@@ -1542,6 +1772,7 @@ def sidebar(personas, active, selected):
         + (item("encryption", "/encryption", "Encryption", "lock")
            + item("secrets", "/secrets", "Secrets", "key") if is_admin() else "")
         + item("matrix", "/matrix", "Matrix", "chat")
+        + (item("users", "/users", "Users", "persona") if is_admin() else "")
         + item("hub", "/hub", "Hub", "shared")
         + (item("system", "/system", "System health", "health") if is_admin() else "")
         + item("signout", "/auth/admin-signout", "Sign out", "lock")   # auth service (#683)
@@ -2248,6 +2479,8 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         back, label = "/archives", "Back to Archived personas"
     if encryption:
         back, label = "/encryption", "Back to Encryption"
+    if job.get("op") == "user_disable":
+        back, label = "/users", "Back to Users"
     if job.get("op") in SECRET_JOB_OPS:
         back, label = "/secrets", "Back to Secrets"
     parts.append(f'<p><a href="{e(back)}">{e(label)}</a></p>')
@@ -2257,6 +2490,9 @@ def render_job(domain, job, entry=None, error=None, nav=()):
     if job.get("op") in SECRET_JOB_OPS:
         return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
                     active="secrets", personas=nav)
+    if job.get("op") == "user_disable":
+        return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
+                    active="users", personas=nav)
     # A persona's job belongs to that persona's sidebar item while it is listed.
     listed = persona in nav
     return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
@@ -4577,6 +4813,89 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.matrix_page("The admin agent sent an invalid response." + MATRIX_MAY_HAVE, 502)
         return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
 
+    def users_page(self, error=None, status=200):
+        """GET /users: one read. It shows no secret."""
+        nav = self.nav_names()
+        view = None
+        try:
+            view = users_view(self.agent({"op": "users"}))
+            if view is None:
+                error, status = error or "The admin agent sent an invalid response.", 502
+        except AgentError as failure:
+            error, status = error or str(failure), failure.status
+        return self.respond(status, render_users(self.server.domain, view, error, nav), "text/html; charset=utf-8")
+
+    def user_confirm(self, query):
+        """GET: one change, spelled out. Changes nothing. The person's name comes from the agent."""
+        params = urllib.parse.parse_qs(query, max_num_fields=5)
+        fields = {key: values[0] for key, values in params.items() if len(values) == 1}
+        do = fields.get("do")
+        try:
+            if "/user-" + str(do) not in USER_MANAGEMENT_PATHS:
+                raise FormError("That is not a change Haven knows.")
+            view = users_view(self.agent({"op": "users"}))
+            if view is None or view["state"] != "ok":
+                return self.users_page(status=409)
+            if do == "invite":
+                person = {"name": build_user_request("/user-invite", {
+                    "person": [fields.get("person", "")], "role": [fields.get("role", "")]})["person"]}
+                if fields.get("matrix") and not (view["matrix"] and view["assigned"]):
+                    raise FormError("No Matrix account can be made now.")
+            else:
+                person = next((row for row in view["people"] if row["user"] == fields.get("user")), None)
+                if person is None:
+                    raise FormError("There is no such person. Reload the page.")
+            if do == "role" and fields.get("role") not in ("admin", "user"):
+                raise FormError("Choose Admin or Standard user.")
+            if do == "link" and fields.get("account") not in view["accounts"]:
+                raise FormError("That Matrix account can no longer be linked.")
+            if do == "limit" and not re.fullmatch(r"1?[0-9]|20", fields.get("max_personas", "")):
+                raise FormError("Use a number from 0 to 20.")
+        except FormError as error:
+            return self.users_page(str(error), 400)
+        except AgentError as failure:
+            return self.users_page(str(failure), failure.status)
+        nav, once = self.nav_names(), secrets.token_urlsafe(16)
+        return self.html(200, lambda token: render_user_confirm(
+            self.server.domain, do, person, fields, token, once, nav))
+
+    def user_post(self, path, fields):
+        try:
+            request = build_user_request(path, fields)
+            if "once" in FORMS[path][1]:
+                once = one(fields, "once")
+                if not MATRIX_ONCE.fullmatch(once) or not self.server.first_use(once):
+                    raise FormError("That form was already sent. A setup link is shown once. Reset the sign-in "
+                                    "for a new one.")
+            result = self.agent(request)
+        except FormError as error:
+            return self.users_page(str(error), 400)
+        except AgentError as failure:
+            # 409 and 403 are the agent's own refusals; anything else means its answer was lost.
+            lost = "" if failure.status in (403, 409) else " It may have happened: check the list before trying again."
+            return self.users_page(str(failure) + lost, failure.status)
+        result = result if isinstance(result, dict) else {}
+        if "once" in FORMS[path][1]:
+            link, matrix = result.get("link"), result.get("matrix")
+            if not isinstance(link, str) or not SETUP_LINK.fullmatch(link):
+                return self.users_page("The admin agent sent an invalid response. It may have happened: check the "
+                                       "list, then reset their sign-in for a new link.", 502)
+            if matrix is not None:
+                account, password = matrix.get("account"), matrix.get("password")
+                if password is not None and not (isinstance(password, str) and isinstance(account, str)
+                                                 and re.fullmatch(r"[A-Za-z0-9_-]{24}", password)
+                                                 and MATRIX_ACCOUNT.fullmatch(account)):
+                    matrix = dict(matrix, password=None,
+                                  message="Its password could not be shown. Reset it on the Matrix page.")
+            return self.respond(200, render_user_link(
+                self.server.domain, request.get("person") or one(fields, "person"), link, matrix,
+                self.nav_names()), "text/html; charset=utf-8")
+        if result.get("done") is not True:
+            return self.users_page("The admin agent sent an invalid response. Check the list before trying again.", 502)
+        job_id = result.get("job")
+        location = f"/job?id={job_id}" if isinstance(job_id, str) and JOB_ID.fullmatch(job_id) else "/users"
+        return self.respond(303, "Done.\n", extra=[("Location", location)])
+
     def matrix_profile(self, persona, profile):
         """(row or None, the other rows) for one persona's profile as the agent reports it now, or FormError.
 
@@ -4707,6 +5026,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.encryption_confirm(parsed.path, parsed.query)
         if parsed.path == "/matrix":
             return self.matrix_page()
+        if parsed.path == "/users":
+            return self.users_page()
+        if parsed.path == "/users/confirm":
+            return self.user_confirm(parsed.query)
         if parsed.path in ("/matrix/group", "/matrix/group-delete"):
             return self._group_page(self.single(parsed.query, "id"), parsed.path.endswith("-delete"))
         if parsed.path in ("/matrix/account", "/matrix/account-remove"):
@@ -4821,6 +5144,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.matrix_post(path, fields)
         if path in MATRIX_ADMIN_PATHS:
             return self.matrix_admin_post(path, fields)
+        if path in USER_MANAGEMENT_PATHS:
+            return self.user_post(path, fields)
         if path in BULK_PATHS:
             return self.bulk_post(path, fields)
         if path in ARCHIVE_BULK_PATHS:

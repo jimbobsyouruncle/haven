@@ -51,7 +51,8 @@ WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disab
           "matrix_profile_connect", "matrix_profile_disconnect", "matrix_profile_remove", "matrix_profile_code",
           "matrix_account_create", "matrix_password_reset", "matrix_account_update", "matrix_device_remove",
           "matrix_account_remove", "matrix_restart",
-          "matrix_group_create", "matrix_group_members", "matrix_group_delete"}
+          "matrix_group_create", "matrix_group_members", "matrix_group_delete", "set_persona_limit",
+          "user_invite", "user_reset", "user_role", "user_disable", "user_enable", "user_remove", "user_link_matrix"}
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
     "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
@@ -2310,7 +2311,7 @@ class ConsoleTests(unittest.TestCase):
                 self.assertNotIn("<button", body)
                 self.assertNotRegex(body, r"(?i)turn off|disable encryption|remove the marker</a>|href=\"/[a-z-]*(tune2fs|otp)")
                 for link in re.findall(r'href="(/[^"]*)"', body):
-                    self.assertRegex(link, r"^/($|static/|encryption|encrypt\?|remove-plaintext\?|persona\?|status|personas|create|archives|hub|system|secrets|matrix|auth/admin-signout$)")
+                    self.assertRegex(link, r"^/($|static/|encryption|encrypt\?|remove-plaintext\?|persona\?|status|personas|create|archives|hub|system|secrets|matrix|users|auth/admin-signout$)")
         self.assertEqual(self.writes(), [])
 
     def test_encryption_page_marker_states(self):
@@ -4799,6 +4800,188 @@ class RoleTests(ConsoleTests):
         self.assertIn('action="/credential-reveal"', body)
         self.assertIn("has given admins access until", body)
         self.assertNotIn('action="/grant"', body)
+
+
+UID = "%s-0000-4000-8000-000000000000" % ("b" * 8)
+LINK = "https://id.example.test/ui/reset?token=LINK-CANARY-123"
+MATRIX_PASSWORD = "M" * 24
+
+
+def account(name="bob", **more):
+    return dict({"user": UID, "name": name, "role": "user", "disabled": False, "ready": True,
+                 "owner_of_haven": False, "owns": 1, "limit": 3, "matrix": None}, **more)
+
+
+class UsersTests(ConsoleTests):
+    """#687: the Users page, its confirmation pages and what a change shows once."""
+
+    vars().update({n: None for n in dir(ConsoleTests) if n.startswith("test_")})
+
+    def setUp(self):
+        super().setUp()
+        self.users(account())
+
+    def users(self, *people, state="ok", matrix=True, assigned=True, message=""):
+        self.agent.replies["users"] = {"ok": True, "result": {
+            "state": state, "message": message, "people": list(people), "assigned": assigned, "truncated": False,
+            "matrix": {"on": matrix, "state": "ok" if matrix else "matrix_off",
+                       "accounts": ["sam"] if matrix else []}}}
+
+    def answer(self, op, **result):
+        self.agent.replies[op] = {"ok": True, "result": result}
+
+    def once(self):
+        return secrets.token_urlsafe(16)
+
+    def test_every_person_and_change_is_there_and_nothing_posts_from_the_list(self):
+        self.users(account(), account("ann", user=UID.replace("b", "a"), role="admin", owner_of_haven=True))
+        status, headers, body = self.get("/users")
+        self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
+        self.assertNotIn('method="post"', body)
+        for do in ("reset", "role", "disable", "remove", "link", "limit", "invite"):
+            self.assertRegex(body, f'(do={do}&|name="do" value="{do}")')
+        self.assertIn('name="matrix" value="yes" checked', body)
+        owner = body.split("<bdi>ann</bdi>")[1]
+        self.assertNotRegex(owner, "do=(disable|remove|role)")
+        self.assertIn('href="/users" aria-current="page"', body)
+        self.assertEqual(self.writes(), [])
+
+    def test_standard_users_get_no_page_and_no_menu_entry(self):
+        self.agent.role = "user"
+        self.personas(owned("mine"))
+        self.assertNotIn('href="/users"', self.get("/personas", headers=statement("user"))[2])
+        for path in ("/users", f"/users/confirm?do=disable&user={UID}"):
+            self.assertEqual(self.get(path, headers=statement("user"))[0], 403, path)
+        for path in web.USER_MANAGEMENT_PATHS:
+            self.assertEqual(self.post(path, [("user", UID)], extra=statement("user"))[0], 403, path)
+        self.assertNotIn("users", [r["op"] for r in self.agent.requests])
+        self.assertEqual(self.writes(), [])
+
+    def test_while_nothing_can_be_changed_the_page_says_so_and_offers_nothing(self):
+        self.users(state="unavailable", message="Haven asks for its old password at the moment.")
+        status, _, body = self.get("/users")
+        self.assertEqual(status, 200)
+        self.assertIn("old password", body)
+        self.assertNotRegex(body, "<form|do=")
+        self.assertNotIn("<form", self.get(f"/users/confirm?do=disable&user={UID}")[2])
+
+    def test_matrix_that_is_off_offers_no_account(self):
+        self.users(account(), matrix=False)
+        body = self.get("/users")[2]
+        self.assertNotIn('name="matrix"', body)
+        self.assertIn("Matrix is turned off", body)
+        status, _, body = self.get("/users/confirm?do=invite&person=eve&role=user&matrix=yes")
+        self.assertEqual(status, 400)
+        self.assertNotIn('action="/user-invite"', body)
+
+    def test_names_are_escaped(self):
+        self.users(account(HOSTILE))
+        for path in ("/users", f"/users/confirm?do=remove&user={UID}", f"/users/confirm?do=disable&user={UID}"):
+            body = self.get(path)[2]
+            self.assertNotIn(HOSTILE, body, path)
+            self.assertIn("&lt;script&gt;", body, path)
+
+    def test_each_change_is_confirmed_with_the_name_from_the_agent(self):
+        for query, action in (("do=reset", "reset"), ("do=role&role=admin", "role"), ("do=disable", "disable"),
+                              ("do=enable", "enable"), ("do=remove", "remove"), ("do=link&account=sam", "link"),
+                              ("do=limit&max_personas=5", "limit")):
+            with self.subTest(action=action):
+                status, _, body = self.get(f"/users/confirm?{query}&user={UID}&person=mallory")
+                self.assertEqual(status, 200)
+                self.assertIn(f'action="/user-{action}"', body)
+                self.assertIn('name="person" value="bob"', body)
+                self.assertNotIn("mallory", body)
+        link = self.get(f"/users/confirm?do=link&account=sam&user={UID}")[2]
+        self.assertRegex(link, "Haven name</dt><dd><strong>bob</strong>.*Matrix account</dt><dd><strong>sam")
+        self.assertEqual(self.writes(), [])
+
+    def test_a_confirmation_that_does_not_fit_is_refused(self):
+        for query in (f"do=nothing&user={UID}", "do=disable&user=" + UID.replace("b", "f"),
+                      f"do=link&account=other&user={UID}", f"do=role&role=root&user={UID}",
+                      f"do=limit&max_personas=99&user={UID}", "do=invite&person=admin&role=user",
+                      "do=invite&person=eve&role=root"):
+            status, _, body = self.get("/users/confirm?" + query)
+            self.assertEqual(status, 400, query)
+            self.assertNotIn('method="post" action="/user-', body, query)
+
+    def test_the_changes_send_exactly_their_fields(self):
+        named = [("user", UID), ("person", "bob")]
+        self.answer("user_role", done=True)
+        self.answer("user_disable", done=True, job=JOB)
+        self.answer("user_enable", done=True)
+        self.answer("user_remove", done=True)
+        self.answer("user_link_matrix", done=True)
+        self.answer("set_persona_limit", done=True)
+        for path, fields, request, location in (
+                ("/user-role", [("role", "admin")], {"op": "user_role", "role": "admin"}, "/users"),
+                ("/user-disable", [], {"op": "user_disable"}, f"/job?id={JOB}"),
+                ("/user-enable", [], {"op": "user_enable"}, "/users"),
+                ("/user-remove", [("typed", "bob")], {"op": "user_remove", "typed": "bob"}, "/users"),
+                ("/user-link", [("account", "sam")], {"op": "user_link_matrix", "account": "sam"}, "/users"),
+                ("/user-limit", [("max_personas", "5")], {"op": "set_persona_limit", "max_personas": 5}, "/users")):
+            with self.subTest(path=path):
+                status, headers, _ = self.post(path, named + fields)
+                self.assertEqual((status, headers.get("Location")), (303, location))
+                sent = {k: v for k, v in self.writes()[-1].items() if k != "client"}
+                self.assertEqual(sent, dict(request, user=UID))
+
+    def test_a_wrong_form_reaches_nothing(self):
+        named = [("user", UID), ("person", "bob")]
+        for path, fields in (("/user-remove", named + [("typed", "bobby")]), ("/user-role", named + [("role", "x")]),
+                             ("/user-disable", [("user", "bob"), ("person", "bob")]),
+                             ("/user-disable", named + [("extra", "1")]),
+                             ("/user-link", named + [("account", "@sam")]),
+                             ("/user-limit", named + [("max_personas", "21")]),
+                             ("/user-invite", [("person", "eve"), ("role", "user")])):
+            status, _, body = self.post(path, fields)
+            self.assertEqual(status, 400, (path, fields))
+        self.assertEqual(self.writes(), [])
+
+    def test_the_link_and_password_are_shown_once_and_never_logged(self):
+        self.answer("user_invite", name="eve", link=LINK, matrix={
+            "account": "eve", "made": True, "linked": True, "password": MATRIX_PASSWORD})
+        fields = [("once", self.once()), ("person", "eve"), ("role", "user"), ("matrix", "yes")]
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            status, headers, body = self.post("/user-invite", fields)
+        self.assertEqual((status, headers["Cache-Control"], "Location" in headers), (200, "no-store", False))
+        self.assertIn(LINK, body)
+        self.assertIn(MATRIX_PASSWORD, body)
+        self.assertIn('data-once="/users"', body)
+        for secret in ("LINK-CANARY", MATRIX_PASSWORD):
+            self.assertNotIn(secret, log.getvalue() + json.dumps(headers))
+        self.assertEqual({k: v for k, v in self.writes()[-1].items() if k != "client"},
+                         {"op": "user_invite", "person": "eve", "role": "user", "matrix": True})
+        status, _, body = self.post("/user-invite", fields)      # a reload
+        self.assertEqual(status, 400)
+        self.assertNotIn("LINK-CANARY", body)
+        self.assertEqual(len(self.writes()), 1)
+        for path in ("/users", "/personas"):
+            self.assertNotIn("LINK-CANARY", self.get(path)[2])
+
+    def test_a_partly_made_invite_says_what_is_left(self):
+        words = "The account was made but not linked: that account is another person's. Link it on their row."
+        self.answer("user_invite", name="eve", link=LINK, matrix={
+            "account": "eve", "made": True, "linked": False, "password": MATRIX_PASSWORD, "message": words})
+        status, _, body = self.post("/user-invite", [("once", self.once()), ("person", "eve"), ("role", "user")])
+        self.assertEqual(status, 200)
+        self.assertIn(html.escape(words), body)
+        self.assertIn('class="callout warn"', body)
+
+    def test_a_refusal_and_a_lost_answer_are_told_apart(self):
+        named = [("user", UID), ("person", "bob")]
+        self.agent.replies["user_enable"] = {"ok": False, "error": "conflict", "message": "They are the last."}
+        status, _, body = self.post("/user-enable", named)
+        self.assertEqual(status, 409)
+        self.assertNotIn("may have happened", body)
+        self.agent.replies["user_enable"] = b"garbage"
+        status, _, body = self.post("/user-enable", named)
+        self.assertEqual(status, 502)
+        self.assertIn("may have happened", body)
+        self.answer("user_reset", name="bob", link="https://elsewhere.test/x")
+        status, _, body = self.post("/user-reset", named + [("once", self.once())])
+        self.assertEqual(status, 502)
+        self.assertNotIn("elsewhere.test", body)
 
 
 class ConfigTests(unittest.TestCase):
