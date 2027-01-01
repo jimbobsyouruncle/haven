@@ -94,6 +94,16 @@ apex origin's storage, so nobody is handed another person's chats. `/verify` sen
 - The role is the session's, which Kanidm is asked about at least once a minute. Only admins get a session until #687.
 - The proxy cuts anything opened on a grant after 4 minutes (`persona_proxy` in `status/Caddyfile.tmpl`).
 
+### Record of a used grant (#686)
+
+Before a grant opens anything, one `grant_opened` line is written to the event log (`/events`, see
+`kanidm/log.py`): user ID, account, persona, address, time and the grant's end. One line for each session, persona
+and grant, not for each request. The owner sees these on the persona's page.
+
+- **If the line cannot be written, the grant opens nothing** and the answer is 503. The line is read back, because
+  a full disk can cut a write short. The owner's own access, an admin's other pages and sign-in are not affected.
+- The log keeps 30 to 90 days, as for sign-ins. One rotation during a grant loses nothing, because both files are read.
+
 ### Identity statement
 
 `/verify-admin` answers `X-Haven-Identity`: `<claims>.<signature>`, base64url, Ed25519. The claims are `purpose`

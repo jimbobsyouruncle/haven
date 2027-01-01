@@ -8,12 +8,14 @@ a temporary directory. No root, Docker, Caddy or network beyond loopback.
 """
 import http.client
 import http.server
+import base64
 import importlib.machinery
 import hashlib
 import contextlib
 import html
 import io
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -61,6 +63,12 @@ DOCTOR_RESULT = {
 }
 
 
+def statement(role):
+    """A header shaped like the auth service's statement. Only the agent checks a signature."""
+    claims = base64.urlsafe_b64encode(json.dumps({"role": role}).encode()).decode().rstrip("=")
+    return {"X-Haven-Identity": f"{claims}.{'s' * 86}"}
+
+
 def persona(name, apps=("hermes", "files"), routes=("files",), internet=False, **more):
     entry = {"persona": name, "apps": list(apps), "internet": internet, "enabled": bool(apps),
              "identity": "verified" if apps else "disabled",
@@ -75,6 +83,7 @@ class FakeAgent(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
     def __init__(self, path):
         self.requests = []
+        self.role = "admin"
         self.reply = {"ok": True, "result": {"personas": []}}
         # Replies for other operations; "list" (and anything unset) gets self.reply.
         # Encryption is on by default (#504): without the marker a persona cannot be created.
@@ -90,6 +99,10 @@ class FakeAgent(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                 request = json.loads(handler.rfile.readline())
                 self.requests.append(request)
                 reply = self.replies.get(request.get("op"), self.reply)
+                # The agent says who is looking (#686): an admin unless a test says otherwise.
+                if (self.role and isinstance(reply, dict) and request.get("op") in ("list", "catalog")
+                        and isinstance(reply.get("result"), dict)):
+                    reply = dict(reply, result={"viewer": {"role": self.role}, **reply["result"]})
                 reply = reply if isinstance(reply, bytes) else json.dumps(reply).encode()
                 handler.wfile.write(reply + b"\n")
 
@@ -521,7 +534,7 @@ class ConsoleTests(unittest.TestCase):
         self.agent.shutdown()
         self.agent.server_close()
         os.unlink(self.socket_path)
-        status, _, body = self.get("/system")
+        status, _, body = self.get("/system", headers=statement("admin"))
         self.assertEqual((status, body.count('class="nav-link sub')), (200, 0))
 
     def test_shell_assets_stay_within_the_rules(self):
@@ -1976,20 +1989,20 @@ class ConsoleTests(unittest.TestCase):
         self.personas(persona("assistant"))
         self.agent.replies["deploy_status"] = {"ok": False, "error": "x", "message": "deploy read failed"}
         self.agent.replies["backup_status"] = b"not json"
-        status, _, body = self.get("/status")
+        status, _, body = self.get("/status", headers=statement("admin"))
         self.assertEqual(status, 200)
         self.assertEqual(body.count('<span class="badge muted">unknown</span>'), 2)
         self.assertIn(">Services</h2>", body)
         self.agent.replies["list"] = {"ok": False, "error": "x", "message": "list failed"}
         self.agent.reply = {"ok": False, "error": "x", "message": "list failed"}
-        _, _, body = self.get("/status")
+        _, _, body = self.get("/status", headers=statement("admin"))
         self.assertEqual(body.count('<span class="badge muted">unknown</span>'), 4)
         self.assertIn(">Services</h2>", body)
         self.assertEqual(body.count('class="nav-link sub'), 0)
         self.agent.shutdown()
         self.agent.server_close()
         os.unlink(self.socket_path)
-        status, _, body = self.get("/status")
+        status, _, body = self.get("/status", headers=statement("admin"))
         self.assertEqual(status, 200)
         self.assertIn(">Services</h2>", body)
         self.assertEqual(body.count('<span class="badge muted">unknown</span>'), 4)
@@ -2092,7 +2105,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_hub_without_the_agent_still_shows_shared_services(self):
         self.agent.reply = {"ok": False, "error": "unsafe", "message": HOSTILE}
-        status, _, body = self.get("/hub")
+        status, _, body = self.get("/hub", headers=statement("admin"))
         self.assertEqual(status, 200)
         self.assertIn('role="alert">&lt;script&gt;', body)
         self.assertIn('href="https://example.test/"', body)
@@ -2120,7 +2133,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("haven DIAGNOSTIC BUNDLE", body)
         self.assertIn("ERROR request_failed", body)
         self.assertNotIn("hunter2hunter2", body)
-        self.assertEqual(self.agent.requests, [])
+        self.assertEqual([r["op"] for r in self.agent.requests], ["catalog"])      # only: who is asking?
 
     def test_diagnostic_post_needs_the_origin_and_the_csrf_token_before_any_call(self):
         for kwargs in ({"origin": None}, {"origin": "https://evil.example"}, {"origin": "null"},
@@ -4631,6 +4644,189 @@ class IdentityTests(ConsoleTests):
         self.get("/create", headers={"X-Haven-Identity": self.STATEMENT})
         self.assertEqual([r.get("identity") for r in self.agent.requests if r["op"] == "catalog"],
                          [self.STATEMENT, None])
+
+
+def owned(name, yours=True, **more):
+    extra = {k: more.pop(k) for k in ("grant_until", "move_to", "opened") if k in more}
+    return persona(name, access={"yours": yours, **extra}, **more)
+
+
+class RoleTests(ConsoleTests):
+    """#686: what each role is shown. The agent judges; the console only chooses the pages."""
+
+    vars().update({n: None for n in dir(ConsoleTests) if n.startswith("test_")})
+    ADMIN_LINKS = ('href="/status"', 'href="/secrets"', 'href="/encryption"', 'href="/system"')
+
+    def refused_by_the_agent(self):
+        refusal = {"ok": False, "error": "sign_in", "message": "Haven could not tell who is asking."}
+        self.agent.reply = refusal
+        self.agent.replies = {}
+
+    def test_every_page_and_form_has_a_rule(self):
+        posts = web.ADMIN_POSTS + web.USER_POSTS
+        self.assertEqual(sorted(posts), sorted([*web.FORMS, "/diagnostic"]))
+        self.assertFalse(set(web.ADMIN_PAGES) & set(web.USER_PAGES))
+        # A page that do_GET handles but neither table names would answer 404 to everyone: find it here.
+        source = inspect.getsource(web.Handler.do_GET)
+        named = set(re.findall(r'"(/[a-z/-]*)"', source)) - {"/static/"}
+        self.assertEqual(named - set(web.ADMIN_PAGES + web.USER_PAGES), set())
+        # The console's tables agree with the agent's: a form is an admin's exactly when its operation is.
+        loader = importlib.machinery.SourceFileLoader("agent_rules", str(HERE.parent / "agent" / "haven_admin_agent.py"))
+        agent = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(agent)
+        for path, (op, _) in web.FORMS.items():
+            self.assertEqual(path in web.ADMIN_POSTS, agent.RULES[op][2] is None, path)
+
+    def test_admin_pages_are_refused_to_a_user_and_to_nobody(self):
+        for role in ("user", "missing"):
+            if role == "user":
+                self.agent.role = "user"
+                self.personas(owned("mine"))
+            else:
+                self.refused_by_the_agent()
+            for path in web.ADMIN_PAGES:
+                self.agent.requests.clear()
+                # A forged claim of "admin" does not outlast the agent's answer.
+                status, headers, body = self.get(path, headers=statement("admin"))
+                if role == "user" and path == "/":
+                    self.assertEqual((status, headers["Location"]), (303, "/personas"))
+                    continue
+                self.assertEqual(status, 403, (role, path))
+                self.assertEqual({r["op"] for r in self.agent.requests}, {"list"}, path)
+                for link in self.ADMIN_LINKS:
+                    self.assertNotIn(link, body, (role, path))
+            self.assertEqual(self.status.requests, [])
+
+    def test_admin_forms_are_refused_to_a_user_and_to_nobody(self):
+        self.agent.role = "user"
+        for path in web.ADMIN_POSTS:
+            self.agent.requests.clear()
+            status, _, _ = self.post(path, [], extra=statement("user"))
+            self.assertEqual(status, 403, path)
+            self.assertEqual(self.writes(), [], path)
+        self.refused_by_the_agent()
+        status, _, _ = self.post("/diagnostic", [], extra=statement("admin"))
+        self.assertEqual(status, 403)
+        self.assertEqual(self.status.requests, [])
+
+    def test_the_menu_follows_the_agents_answer_not_the_browser(self):
+        self.personas(owned("mine"))
+        _, _, body = self.get("/personas")
+        for link in self.ADMIN_LINKS:
+            self.assertIn(link, body)
+        self.agent.role = "user"
+        for headers in (statement("admin"), {"Cookie": "role=admin"}, {"X-Haven-Identity": "garbage"}, {}):
+            _, _, body = self.get("/personas?role=admin" if not headers else "/personas", headers=headers)
+            for link in self.ADMIN_LINKS:
+                self.assertNotIn(link, body, headers)
+        # No answer about the role and no readable claim: the smaller menu.
+        self.agent.role = None
+        for headers, shown in ((statement("admin"), True), (statement("user"), False), (statement("root"), False),
+                               ({"X-Haven-Identity": "x.y"}, False), ({}, False)):
+            _, _, body = self.get("/personas", headers=headers)
+            self.assertEqual('href="/secrets"' in body, shown, headers)
+
+    def test_a_users_pages_hold_nothing_of_an_admins(self):
+        self.agent.role = "user"
+        self.personas(owned("mine", network="lan", internet="lan"))
+        _, _, body = self.get("/persona?name=mine")
+        self.assertIn('value="off"', body)
+        self.assertNotIn('value="tailscale"', body)
+        self.assertIn('An admin set "LAN only"', body)
+        _, _, body = self.get("/hub")
+        self.assertNotIn("Shared services", body)
+        self.agent.replies["status"] = {"ok": True, "result": owned("mine")}
+        _, _, body = self.get("/delete?persona=mine")
+        self.assertNotIn('name="remove_from_backups"', body)
+        self.agent.requests.clear()
+        status, _, body = self.get("/create")
+        self.assertIn('action="/create"', body)
+        self.assertNotIn("encryption_status", [r["op"] for r in self.agent.requests])
+        self.agent.requests.clear()
+        status, _, body = self.get("/matrix")
+        self.assertEqual(sorted(r["op"] for r in self.agent.requests), ["list", "matrix_profiles"])
+        self.assertNotIn("/matrix-account", body)
+
+    def test_the_owner_grants_ends_and_sees_who_opened(self):
+        self.personas(owned("mine"))
+        _, _, body = self.get("/persona?name=mine")
+        self.assertIn('action="/grant"', body)
+        self.assertNotIn('action="/end-access"', body)
+        self.assertNotIn("Opened by", body)
+        for opened, said in (([], "No admin has opened it yet."), (None, "could not be read"),
+                             ("x", "could not be read"), ([1], "could not be read")):
+            self.personas(owned("mine", grant_until=1798815600, opened=opened))
+            _, _, body = self.get("/persona?name=mine")
+            self.assertIn(said, body, opened)
+            self.assertEqual("No admin has opened it yet." in body, opened == [], opened)
+        self.personas(owned("mine", grant_until=1798815600, opened=[{"account": HOSTILE, "time": "then"}]))
+        _, _, body = self.get("/persona?name=mine")
+        self.assertIn("You gave admins access until <strong>2027-01-01 15:00 UTC</strong>", body)
+        self.assertIn('action="/end-access"', body)
+        self.assertIn("Opened by", body)
+        self.assertNotIn("<script>alert", body)
+        for path, fields, sent in (("/grant", [("hours", "24")], {"op": "grant_access", "hours": 24}),
+                                   ("/end-access", [], {"op": "end_access"})):
+            self.agent.requests.clear()
+            self.agent.replies[sent["op"]] = {"ok": True, "result": {"done": True}}
+            status, headers, _ = self.post(path, [("persona", "mine"), *fields])
+            self.assertEqual((status, headers["Location"]), (303, "/persona?name=mine"))
+            self.assertEqual(self.writes() or self.agent.requests,
+                             [{**sent, "persona": "mine", "client": "192.0.2.7"}])
+        for hours in ("0", "25", "-1", "1.5", "", "024"):
+            self.agent.requests.clear()
+            status, _, _ = self.post("/grant", [("persona", "mine"), ("hours", hours)])
+            self.assertEqual(status, 400, hours)
+            self.assertNotIn("grant_access", [r["op"] for r in self.agent.requests])
+
+    def test_the_owner_accepts_a_move_by_typing_the_name(self):
+        self.personas(owned("mine", move_to="bob"))
+        _, _, body = self.get("/persona?name=mine")
+        self.assertIn("This ends its Matrix pairing.", body)
+        self.assertIn('name="restart" value="yes" required', body)
+        self.agent.replies["accept_move"] = {"ok": True, "result": {"job": JOB}}
+        status, _, _ = self.post("/accept-move", [("persona", "mine"), ("typed", "other"), ("restart", "yes")])
+        self.assertEqual((status, [r for r in self.agent.requests if r["op"] == "accept_move"]), (400, []))
+        status, headers, _ = self.post("/accept-move", [("persona", "mine"), ("typed", "mine"), ("restart", "yes")])
+        self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+        self.assertEqual([r for r in self.agent.requests if r["op"] == "accept_move"],
+                         [{"op": "accept_move", "persona": "mine", "confirm": "mine", "restart": True,
+                           "client": "192.0.2.7"}])
+        self.agent.replies["job"] = {"ok": True, "result": {"op": "accept_move", "state": "succeeded",
+                                                            "persona": "mine", "steps": []}}
+        _, _, body = self.get(f"/job?id={JOB}")
+        self.assertIn("mine has its new owner", body)
+        self.assertNotIn('class="tiles"', body)
+
+    def test_an_admin_who_is_not_the_owner_is_told_what_they_cannot_do(self):
+        entry = owned("theirs", yours=False, apps=("hermes", "files"), routes=("files",))
+        self.personas(entry)
+        for path in ("/persona?name=theirs", "/hub"):
+            _, _, body = self.get(path)
+            self.assertIn("only its owner can open it", body)
+            self.assertNotIn('href="https://theirs-files.', body)
+        _, _, body = self.get("/persona?name=theirs")
+        self.assertIn("Only the owner can open this persona's apps", body)
+        for form in ('action="/grant"', 'action="/end-access"', 'action="/accept-move"', 'action="/credential-reveal"'):
+            self.assertNotIn(form, body)
+        self.assertIn('action="/apps"', body)      # still theirs to manage
+        row = {"profile": "default", "account": "a", "state": "connected", "chat": "syncing", "pinned": False,
+               "off": False, "no_key": False, "suggested": "a"}
+        self.agent.replies["matrix_profiles"] = {"ok": True, "result": {"truncated": False, "personas": [
+            {"persona": "theirs", "state": "ok", "truncated": False, "profiles": [row]}]}}
+        _, _, body = self.get("/matrix")
+        self.assertIn("/matrix/disconnect?", body)
+        self.assertNotIn("/matrix/code?", body)
+        _, _, body = self.get("/matrix/code?persona=theirs&profile=default")
+        self.assertIn("Only the owner of theirs can pair", body)
+        self.assertNotIn('action="/matrix-code"', body)
+        self.personas(owned("theirs", yours=False, apps=("hermes", "files"), routes=("files",),
+                            grant_until=1798815600))
+        _, _, body = self.get("/persona?name=theirs")
+        self.assertIn('href="https://theirs-files.', body)
+        self.assertIn('action="/credential-reveal"', body)
+        self.assertIn("has given admins access until", body)
+        self.assertNotIn('action="/grant"', body)
 
 
 class ConfigTests(unittest.TestCase):
