@@ -550,9 +550,10 @@ def restore_refusals():
     said = io.StringIO()
     with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
         U.restore(good)
-        check('a restore with sign-in off leaves it off', not asked and not os.path.exists(client))
+        stayed_off = not asked and not os.path.exists(client)
         put(client, 'SECRET-FROM-BEFORE')
         U.restore(good)
+    check('a restore with sign-in off leaves it off', stayed_off)
     check('a restore with sign-in on hands the auth service the restored client secret, and shows it nowhere',
           open(client).read() == 'RESTORED-SECRET\n' and os.stat(client).st_mode & 0o777 == 0o640
           and 'RESTORED-SECRET' not in said.getvalue())
