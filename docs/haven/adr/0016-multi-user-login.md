@@ -249,7 +249,7 @@ It replaces "No app or persona talks to Kanidm" with this order. An app uses the
 | Admin console | Uses the Haven sign-in | No change. #683 covers its fresh sign-in |
 | Persona file browser (FileBrowser) | Own `admin` password | 2, in [#695](https://github.com/jimbobsyouruncle/haven/issues/695) |
 | Open WebUI | Own accounts | 3, in [#693](https://github.com/jimbobsyouruncle/haven/issues/693). Admins only, as above |
-| Persona Agent Canvas | A key for its server, entered once per browser | 4. No single sign-on found in its documentation |
+| Persona Agent Canvas | A key for its server, entered once per browser | 1, since 2027-01-01. Canvas supplies the key itself ([ADR-0008](0008-persona-runtime-isolation.md#amendment-2027-01-01--canvas-opens-without-a-key-prompt)) |
 | Matrix | Own passwords | 4 for now. Element X needs an extra login service for it, which [ADR-0015](0015-matrix-chat.md) left out at first |
 
 A new app, or a move to 3, is added to this table in a PR that the owner merges.

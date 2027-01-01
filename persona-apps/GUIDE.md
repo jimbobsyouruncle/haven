@@ -367,23 +367,17 @@ the encrypted persona directory) and checkouts in the shared `projects` folder,
 which FileBrowser shows too. Other apps of the same persona, such as Hermes, can
 reach Canvas's ports on the persona network; another persona cannot.
 
-**Signing in.** Open `https://<persona>-canvas.<TLS_DOMAIN>` and sign in to Haven.
-Without the Haven login the page, API and WebSocket are all refused. Canvas then
-shows its own API-key screen **once**, because the pinned Canvas refuses to put its key into a page that
-is not bound to loopback (its start-up log says so). Haven does not store or supply
-this key; to change the provider key below, it uses it in place, inside the Canvas container. Canvas generates it on first start and writes it, without a trailing
-newline, to
-`$HAVEN_DATA_DIR/<persona>_data/canvas/.openhands/agent-canvas/api-key.txt`
-(owned by the persona's UID, mode `0600`; the start-up log names this file and
-never prints the key). Read it as root and paste it into Canvas when it asks. If
-the screen asks for a server address, Canvas's upstream documentation says each
-backend entry holds a name, an address and the key; use this page's own address.
+**Signing in.** Open `https://<persona>-canvas.<TLS_DOMAIN>` and sign in to Haven. That is the only sign-in: Canvas
+opens without asking for a key. Without the Haven login the page, API and WebSocket are all refused.
 
-```bash
-sudo cat "$HAVEN_DATA_DIR/developer_data/canvas/.openhands/agent-canvas/api-key.txt"; echo
-```
+Canvas still has an Agent Server key of its own. It generates the key on first start, keeps it in
+`$HAVEN_DATA_DIR/<persona>_data/canvas/.openhands/agent-canvas/api-key.txt` (owned by the persona's UID, mode `0600`) and
+puts it in the page it serves, so your browser uses it by itself. **Other apps of the same persona can load that page
+too**, so an agent in the persona's Hermes could read Canvas's conversations and run commands in Canvas. To keep the two
+apart, use separate personas. Haven does not store this key; to change the provider key below, it uses it in place,
+inside the Canvas container.
 
-**Setting your own key instead.** Write it into the same file and restart only
+**Changing that key.** You only need this if the key has leaked. Write a new one into the same file and restart only
 Canvas. Use 32 or more letters, digits, hyphens or underscores. Keep the file's
 owner and mode, which `tee` does when the file exists:
 
@@ -395,7 +389,7 @@ sudo sh -c './scripts/persona-hermes.sh restart canvas < /etc/haven/personas/dev
 ```
 
 The CI smoke test starts the pinned image under this contract and shows that Canvas
-generates the file, accepts that key and refuses a missing or wrong one, keeps the
+generates the file, serves it in the page without a prompt, accepts that key and refuses a missing or wrong one, keeps the
 key and a conversation across recreation, and uses a replaced key after a restart.
 
 **Provider key from Haven (#600).** With the OpenRouter management key stored, a persona created with Canvas and
