@@ -372,7 +372,22 @@ ADMIN = "https://admin." + DOMAIN
 FRESH = "X-Haven-Reauth-Until"
 
 
-class ReauthTests(ServerCase):
+class FrozenClock(ServerCase):
+    """The clock stands still and moves only by at(). The limits are whole seconds, so on the real
+    clock a second could pass between opening a session and reading it, and end it early."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = time.time()
+        frozen = mock.patch.object(app.time, "time", lambda: self.now)
+        frozen.start()
+        self.addCleanup(frozen.stop)
+
+    def at(self, offset):
+        return mock.patch.object(app.time, "time", lambda: self.now + offset)
+
+
+class ReauthTests(FrozenClock):
     """#411: POST /auth/reauth and the server-side freshness window.
 
     Since #492 the window is read only by GET /auth/admin-session (the password at console
@@ -446,10 +461,9 @@ class ReauthTests(ServerCase):
     def test_expired_window(self):
         value = self.cookie()
         self.assertEqual(self.reauth(value)[0], 302)
-        real = time.time
-        with mock.patch.object(app.time, "time", lambda: real() + 299):
+        with self.at(299):
             self.assertIsNotNone(self.fresh_until(value))
-        with mock.patch.object(app.time, "time", lambda: real() + 301):
+        with self.at(301):
             self.assertIsNone(self.fresh_until(value))
 
     def test_not_replayable_across_sessions(self):
@@ -572,7 +586,7 @@ class ReauthTests(ServerCase):
             self.assertNotIn("Set-Cookie", headers)
 
 
-class AdminSessionTests(ServerCase):
+class AdminSessionTests(FrozenClock):
     """#425: the host-only admin cookie and the /verify-admin gate."""
 
     HOST = "admin." + DOMAIN
@@ -619,10 +633,6 @@ class AdminSessionTests(ServerCase):
         status, headers, _ = self.issue(haven)
         self.assertEqual(status, 302)
         return haven, self.admin_cookie(headers)
-
-    def at(self, offset):
-        real = time.time
-        return mock.patch.object(app.time, "time", lambda: real() + offset)
 
     def test_haven_auth_alone_is_refused(self):
         haven = self.haven()

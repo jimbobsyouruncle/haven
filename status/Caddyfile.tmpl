@@ -29,9 +29,14 @@
 	}
 #@on
 	# Keep logs where the container's log collector already looks.
+	# #685: Caddy logs the headers of a request it could not proxy. The signed
+	# statement of who is asking is dropped from them.
 	log {
 		output stdout
-		format json
+		format filter {
+			wrap json
+			request>headers>X-Haven-Identity delete
+		}
 #@kanidm
 		exclude http.log.error http.handlers.reverse_proxy
 #@on
@@ -49,6 +54,7 @@
 				replace code REDACTED
 				replace state REDACTED
 			}
+			request>headers>X-Haven-Identity delete
 		}
 	}
 #@on

@@ -60,6 +60,14 @@ class Stub(http.server.BaseHTTPRequestHandler):
         if length:
             self.rfile.read(length)
         ticking = 'idle' not in self.path
+        if self.path.startswith('/drop'):     # a failing service: no answer, or half of one
+            self.close_connection = True
+            if self.path.startswith('/drop-midway'):
+                self.send_response(200)
+                self.send_header('Content-Length', '100')
+                self.end_headers()
+                self.wfile.write(b'half')
+            return
         if self.headers.get('Upgrade') and not self.path.startswith('/stream'):     # /stream* never switches
             self.send_response(101)
             self.send_header('Upgrade', 'websocket')
@@ -108,17 +116,17 @@ def free_port():
         return probe.getsockname()[1]
 
 
-def rendered(work):
+def rendered(work, variant):
     script = ('set -euo pipefail\n'
               'export HAVEN_APP_DIR="$1"\n'
               'source "$1/scripts/lib/tls.sh"\n'
               'LOCAL_DOMAIN=home.test TLS_ENABLED=yes TLS_DOMAIN="$2" ACME_EMAIL=a@example.test '
               'TLS_VALIDATION=dns ACME_DNS_PROVIDER=cloudflare ACME_CA="$TLS_CA_STAGING_URL" AUTH_ENABLED=on '
               'HAVEN_AUTH_USER=u HAVEN_AUTH_HASH=h\n'
-              'tls_prepare_render_values "on dns auth"\n'
-              'tls_render_to_file "$1/status/Caddyfile.tmpl" "on dns auth" "$3"\n')
+              'tls_prepare_render_values "$4"\n'
+              'tls_render_to_file "$1/status/Caddyfile.tmpl" "$4" "$3"\n')
     out = os.path.join(work, 'rendered')
-    subprocess.run(['bash', '-c', script, 'render', APP, DOMAIN, out], check=True, capture_output=True)
+    subprocess.run(['bash', '-c', script, 'render', APP, DOMAIN, out, variant], check=True, capture_output=True)
     with open(out) as handle:
         return handle.read()
 
@@ -127,10 +135,13 @@ def for_loopback(text, ports, work):
     """Only what a test cannot have: TLS, upstream addresses, ports and the 4 minutes."""
     hop = re.search(r'^\tservers 127\.0\.0\.1:8011 \{\n.*?^\t\}\n', text, re.M | re.S).group(0)
     assert hop.count('write 4m') == 1 and text.count('stream_timeout 4m') == 1
-    head = '{\n\tauto_https off\n\tadmin off\n\thttp_port %d\n%s}\n' % (ports['caddy'], hop)
+    options = text[:text.index('(trusted_only) {')]
+    logs = ''.join(found.group(0) for found in re.finditer(r'^\tlog(?: \w+)? \{\n.*?^\t\}\n', options, re.M | re.S))
+    head = '{\n\tauto_https off\n\tadmin off\n\thttp_port %d\n%s%s}\n' % (ports['caddy'], hop, logs)
     body = text[text.index('(trusted_only) {'):text.index('# --- HTTP -> HTTPS redirect')]
     body = re.sub(r'^\(tls_dns\) \{\n.*?^\}\n', '', body, flags=re.M | re.S)
     body = body.replace('\timport tls_dns\n', '')
+    body = re.sub(r'^https://id\.\{\$TLS_DOMAIN\} \{\n.*?^\}\n', '', body, flags=re.M | re.S)     # needs Kanidm's CA
     body = re.sub(r'^https://', 'http://', body, flags=re.M)
     text = head + body
     for name, port in (('auth:8080', 'auth'), ('haven-admin:8090', 'console'), ('open-webui:8080', 'webui'),
@@ -142,7 +153,10 @@ def for_loopback(text, ports, work):
     return text
 
 
-class Through(unittest.TestCase):
+class Running(unittest.TestCase):
+    """The rendered Caddyfile and the real auth service, with stand-ins behind them."""
+    VARIANT = 'on dns auth kanidm'
+
     @classmethod
     def setUpClass(cls):
         caddy = find_caddy()
@@ -171,6 +185,7 @@ class Through(unittest.TestCase):
             stub = serve(http.server.ThreadingHTTPServer(('127.0.0.1', 0), Stub))
             stub.role = role
             stub.handle_error = lambda *args: None      # cut streams are the point
+            setattr(cls, role + '_stub', stub)
             cls.addClassCleanup(stub.server_close)
             cls.addClassCleanup(stub.shutdown)
             ports[role] = stub.server_address[1]
@@ -183,7 +198,7 @@ class Through(unittest.TestCase):
             handle.write('import persona_app bob canvas 127.0.0.1 %d\n' % ports['dead'])
         config_file = cls.work + '/Caddyfile'
         with open(config_file, 'w') as handle:
-            handle.write(for_loopback(rendered(cls.work), ports, cls.work))
+            handle.write(for_loopback(rendered(cls.work, cls.VARIANT), ports, cls.work))
         environment = dict(os.environ, TLS_DOMAIN=DOMAIN, LOCAL_DOMAIN='home.test')
         run = ['run', '--config', config_file, '--adapter', 'caddyfile']
         log = open(cls.work + '/caddy.log', 'w')
@@ -263,6 +278,77 @@ class Through(unittest.TestCase):
         self.assertIn(expect or (b' 101 ' if headers else b' 200 '), got.split(b'\r\n')[0] + b' ')
         return time.monotonic() - started
 
+
+class FailedProxy(Running):
+    def logged(self):
+        with open(self.work + '/caddy.log') as handle:
+            return [json.loads(line) for line in handle if line.startswith('{')]
+
+    def failures(self, host, cookie, path):
+        """The request headers Caddy logged for one failed request."""
+        def requests(skip):
+            return [line['request']['headers'] for line in self.logged()[skip:] if 'request' in line]
+
+        before = len(self.logged())
+        link = self.connect(host, cookie, path=path)
+        try:
+            link.getresponse().read()
+        except (http.client.HTTPException, OSError):
+            pass
+        link.close()
+        for _ in range(20):      # Caddy writes a line after it has answered
+            if requests(before):
+                break
+            time.sleep(0.1)
+        return requests(before)
+
+    def test_a_failed_proxy_logs_no_statement_and_a_grant_nothing_more(self):
+        admin, owner = self.person(CAROL), self.person(BOB)
+        session = self.handler.admin.issue(admin.partition('=')[2], int(time.time()) + 60)
+        console = (('admin.' + DOMAIN, admin + '; __Host-haven_admin=' + session))
+        self.publish(grant={'bob': int(time.time()) + 600})
+        seen = []
+        # Caddy logs half an answer. It does not log a 502 that handle_errors answers (#690),
+        # so the other failures are only looked for in the whole log.
+        for path in ('/drop', '/drop-midway'):
+            with self.subTest(console=path):
+                Stub.seen.clear()
+                lines = self.failures(*console, path)
+                self.assertTrue(lines or path == '/drop', 'Caddy logged no failure')
+                seen.append(Stub.seen[-1][2]['X-Haven-Identity'])     # it was sent to the console
+        stub = type(self).console_stub
+        address = stub.server_address
+        stub.shutdown()
+        stub.server_close()
+        try:
+            with self.subTest(console='refused'):
+                self.failures(*console, '/refused')
+        finally:
+            again = serve(http.server.ThreadingHTTPServer(address, Stub))
+            again.role, again.handle_error = 'console', stub.handle_error
+            type(self).console_stub = again
+            self.addClassCleanup(again.server_close)
+            self.addClassCleanup(again.shutdown)
+        for path in ('/drop', '/drop-midway'):
+            with self.subTest(app=path):
+                theirs = self.failures('bob-hermes.' + DOMAIN, owner + '; kept=1', path)
+                granted = self.failures('bob-hermes.' + DOMAIN, admin + '; kept=1', path)
+                self.assertTrue(path == '/drop' or theirs and granted, 'Caddy logged no failure')
+                names = {name for headers in granted for name in headers}
+                self.assertLessEqual(names - {name for headers in theirs for name in headers},
+                                     {'X-Haven-Grant', 'X-Haven-Upstream'})
+        time.sleep(0.5)
+        with open(self.work + '/caddy.log') as handle:
+            text = handle.read()
+        for secret in ['X-Haven-Identity', admin.partition('=')[2], owner.partition('=')[2], session, 'kept=1', *seen]:
+            self.assertNotIn(secret, text)
+
+
+class WithoutKanidm(FailedProxy):
+    VARIANT = 'on dns auth'     # the other logger writes the failures here
+
+
+class Through(Running):
     def test_each_hostname_for_each_person(self):
         now = int(time.time())
         people = {'owner': self.person(ALICE), 'another user': self.person(CAROL, 'user'),

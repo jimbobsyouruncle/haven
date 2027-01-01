@@ -94,7 +94,8 @@ On while `signin/client` exists, which only `sudo scripts/kanidm.py sign-in on` 
 `/verify-admin` answers `X-Haven-Identity`: `<claims>.<signature>`, base64url, Ed25519. The claims are `purpose`
 (`haven-console`), `sub`, `role`, `iat` and `exp`, 60 seconds apart. Caddy copies it to the console only and removes
 any client's copy on every site. The key is made when the service starts and is never written; only the public key is,
-to `console.pub`. `scripts/haven_statement.py` checks a statement for the root agent (#686). A statement for another
+to `console.pub`. Caddy logs the headers of a request it could not proxy, so its loggers delete this one.
+`scripts/haven_statement.py` checks a statement for the root agent (#686). A statement for another
 purpose needs its own key (#695).
 
 ## Password re-entry (#411)
