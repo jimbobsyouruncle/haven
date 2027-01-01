@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Who may open what, through a real Caddy (#685): the rendered routes, the real
+auth service and stub apps on loopback. Grant limits of 4 minutes are cut to 3
+seconds; nothing else about the proxy is changed but scheme, ports and TLS.
+
+Caddy comes from CADDY_BIN, then `caddy` on PATH, then docker (the pinned stock
+image, host networking). Without one of them, or without bcrypt, the tests are
+skipped; without Caddy, REQUIRE_CADDY=1 fails instead. test-same-origin-guard.sh
+runs this file.
+"""
+import http.client
+import http.server
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path[:0] = [os.path.join(APP, 'auth'), os.path.join(APP, 'scripts')]
+try:
+    import app
+    import haven_statement
+    from test_auth import DOMAIN, OWNER as ALICE, base_env, write_map
+    from test_access import BOB, CAROL, OpenSSLKey, rows
+except ImportError as error:
+    if error.name != 'bcrypt':
+        raise
+    # CI installs bcrypt for every change to auth/ or the Caddyfile template.
+    print('[SKIP] no bcrypt: the access tests need the auth service')
+    sys.exit(0)
+
+IMAGE = 'caddy@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b'
+LIMIT = 3                                   # seconds, for the 4 minutes
+OPENING = {'Sec-Fetch-Dest': 'document', 'Sec-Fetch-Mode': 'navigate'}
+SOCKET = {'Connection': 'Upgrade', 'Upgrade': 'websocket', 'Sec-Fetch-Site': 'same-origin'}
+
+
+def find_caddy():
+    binary = os.environ.get('CADDY_BIN') or shutil.which('caddy')
+    if binary:
+        return [binary]
+    return ['docker'] if shutil.which('docker') else None
+
+
+class Stub(http.server.BaseHTTPRequestHandler):
+    """A persona app or a Haven service: tells what reached it. /stream* and upgrades stay open."""
+    protocol_version = 'HTTP/1.1'
+    seen = []
+
+    def handle_any(self):
+        type(self).seen.append((self.server.role, self.path, dict(self.headers)))
+        length = int(self.headers.get('Content-Length') or 0)
+        if length:
+            self.rfile.read(length)
+        ticking = 'idle' not in self.path
+        if self.headers.get('Upgrade'):
+            self.send_response(101)
+            self.send_header('Upgrade', 'websocket')
+            self.send_header('Connection', 'Upgrade')
+            self.end_headers()
+            return self.hold(ticking)
+        self.send_response(200)
+        if self.path.startswith('/stream'):
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(b'data: open\n\n')
+            return self.hold(ticking)
+        body = json.dumps({'role': self.server.role, 'headers': dict(self.headers)}).encode()
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+
+    def hold(self, ticking):
+        self.close_connection = True
+        try:
+            for _ in range(LIMIT * 40):
+                time.sleep(0.1)
+                if ticking:
+                    self.wfile.write(b'data: tick\n\n')
+                    self.wfile.flush()
+        except OSError:
+            pass
+
+    do_GET = do_POST = do_HEAD = handle_any
+
+    def log_message(self, *args):
+        pass
+
+
+def serve(server):
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
+
+
+def rendered(work):
+    script = ('set -euo pipefail\n'
+              'export HAVEN_APP_DIR="$1"\n'
+              'source "$1/scripts/lib/tls.sh"\n'
+              'LOCAL_DOMAIN=home.test TLS_ENABLED=yes TLS_DOMAIN="$2" ACME_EMAIL=a@example.test '
+              'TLS_VALIDATION=dns ACME_DNS_PROVIDER=cloudflare ACME_CA="$TLS_CA_STAGING_URL" AUTH_ENABLED=on '
+              'HAVEN_AUTH_USER=u HAVEN_AUTH_HASH=h\n'
+              'tls_prepare_render_values "on dns auth"\n'
+              'tls_render_to_file "$1/status/Caddyfile.tmpl" "on dns auth" "$3"\n')
+    out = os.path.join(work, 'rendered')
+    subprocess.run(['bash', '-c', script, 'render', APP, DOMAIN, out], check=True, capture_output=True)
+    with open(out) as handle:
+        return handle.read()
+
+
+def for_loopback(text, ports, work):
+    """Only what a test cannot have: TLS, upstream addresses, ports and the 4 minutes."""
+    hop = re.search(r'^\tservers 127\.0\.0\.1:8011 \{\n.*?^\t\}\n', text, re.M | re.S).group(0)
+    assert hop.count('write 4m') == 1 and text.count('stream_timeout 4m') == 1
+    head = '{\n\tauto_https off\n\tadmin off\n\thttp_port %d\n%s}\n' % (ports['caddy'], hop)
+    body = text[text.index('(trusted_only) {'):text.index('# --- HTTP -> HTTPS redirect')]
+    body = re.sub(r'^\(tls_dns\) \{\n.*?^\}\n', '', body, flags=re.M | re.S)
+    body = body.replace('\timport tls_dns\n', '')
+    body = re.sub(r'^https://', 'http://', body, flags=re.M)
+    text = head + body
+    for name, port in (('auth:8080', 'auth'), ('haven-admin:8090', 'console'), ('open-webui:8080', 'webui'),
+                       ('ollama:11434', 'webui'), ('status:8088', 'status')):
+        text = text.replace(name, '127.0.0.1:%d' % ports[port])
+    for old, new in (('8011', str(ports['hop'])), ('write 4m', 'write %ds' % LIMIT),
+                     ('stream_timeout 4m', 'stream_timeout %ds' % LIMIT), ('/data/persona-files/', work + '/routes/')):
+        text = text.replace(old, new)
+    return text
+
+
+class Through(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        caddy = find_caddy()
+        cls.work = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.work)
+        signin, cls.access = (os.path.join(cls.work, name) for name in ('signin', 'access'))
+        for directory in (signin, cls.access, cls.work + '/routes'):
+            os.mkdir(directory)
+        for name in ('client', 'ca.pem'):
+            with open(os.path.join(signin, name), 'w') as handle:
+                handle.write('stub\n')
+
+        config = app.Config(base_env(HAVEN_AUTH_ACCESS_DIR=cls.access, HAVEN_AUTH_SIGNIN_DIR=signin,
+                                     HOST='127.0.0.1'))
+        config.port = 0
+        cls.auth = serve(app.build_server(config))
+        cls.auth.handle_error = lambda *args: None      # Caddy drops connections it is done with
+        cls.addClassCleanup(cls.auth.server_close)
+        cls.addClassCleanup(cls.auth.shutdown)
+        cls.handler = cls.auth.RequestHandlerClass
+        cls.handler.log_message = lambda *args: None
+        cls.key = OpenSSLKey(cls.work)
+        cls.handler.signer = cls.key
+        ports = {'auth': cls.auth.server_address[1], 'caddy': free_port(), 'hop': free_port(), 'dead': free_port()}
+        for role in ('app', 'console', 'webui', 'status'):
+            stub = serve(http.server.ThreadingHTTPServer(('127.0.0.1', 0), Stub))
+            stub.role = role
+            stub.handle_error = lambda *args: None      # cut streams are the point
+            cls.addClassCleanup(stub.server_close)
+            cls.addClassCleanup(stub.shutdown)
+            ports[role] = stub.server_address[1]
+        cls.port = ports['caddy']
+
+        with open(cls.work + '/routes/personas.caddy', 'w') as handle:
+            for persona in ('alice', 'bob'):
+                handle.write('import persona_app %s hermes 127.0.0.1 %d\n' % (persona, ports['app']))
+                handle.write('import persona_app %s files 127.0.0.1 %d\n' % (persona, ports['app']))
+            handle.write('import persona_app bob canvas 127.0.0.1 %d\n' % ports['dead'])
+        config_file = cls.work + '/Caddyfile'
+        with open(config_file, 'w') as handle:
+            handle.write(for_loopback(rendered(cls.work), ports, cls.work))
+        environment = dict(os.environ, TLS_DOMAIN=DOMAIN, LOCAL_DOMAIN='home.test')
+        run = ['run', '--config', config_file, '--adapter', 'caddyfile']
+        log = open(cls.work + '/caddy.log', 'w')
+        cls.addClassCleanup(log.close)
+        if caddy == ['docker']:
+            name = 'haven-access-test-%d' % os.getpid()
+            command = ['docker', 'run', '--rm', '--name', name, '--network', 'host', '-e', 'TLS_DOMAIN',
+                       '-e', 'LOCAL_DOMAIN', '-v', cls.work + ':' + cls.work + ':ro,z', IMAGE, 'caddy', *run]
+        else:
+            command = [*caddy, *run]
+        process = subprocess.Popen(command, env=environment, stdout=log, stderr=log)
+
+        def stop():
+            if caddy == ['docker']:
+                subprocess.run(['docker', 'rm', '-f', name], capture_output=True, check=False)
+            process.terminate()
+            process.wait(timeout=30)
+        cls.addClassCleanup(stop)
+        for _ in range(240):
+            with socket.socket() as probe:
+                if not probe.connect_ex(('127.0.0.1', cls.port)):
+                    return
+            time.sleep(0.5)
+        with open(cls.work + '/caddy.log') as handle:
+            raise RuntimeError('Caddy did not start: ' + handle.read()[-3000:])
+
+    def setUp(self):
+        self.publish()
+        Stub.seen.clear()
+
+    def publish(self, owners=None, grant=None):
+        write_map(self.access, rows(owners or {'alice': ALICE, 'bob': BOB}, grant))
+
+    def person(self, user, role='admin'):
+        sid = 'session-%s-%s' % (user, role)
+        kanidm = self.handler.kanidm
+        kanidm._rows[kanidm._key(sid)] = {
+            'user': user, 'role': role, 'nonce': 'n', 'refresh': 'r', 'expires': int(time.time()) + 600,
+            'checked': time.monotonic() + 600, 'tried': time.monotonic(), 'lock': threading.Lock()}
+        return 'haven_auth=' + sid
+
+    def connect(self, host, cookie=None, method='GET', path='/x', headers=None):
+        sent = dict(headers or {}, Host=host)
+        if cookie:
+            sent['Cookie'] = cookie
+        link = http.client.HTTPConnection('127.0.0.1', self.port, timeout=LIMIT * 6)
+        link.request(method, path, headers=sent)
+        return link
+
+    def ask(self, host, cookie=None, method='GET', path='/x', headers=None):
+        link = self.connect(host, cookie, method, path, headers)
+        try:
+            reply = link.getresponse()
+            answer = {name.lower(): value for name, value in reply.getheaders() if name.lower() != 'date'}
+            return reply.status, answer, reply.read()
+        finally:
+            link.close()
+
+    def lasts(self, cookie, path, headers=None):
+        """Seconds until an open stream or socket on bob's app is closed, up to twice the limit."""
+        link = socket.create_connection(('127.0.0.1', self.port), timeout=LIMIT * 2)
+        self.addCleanup(link.close)
+        sent = dict(headers or {}, Host='bob-hermes.' + DOMAIN, Cookie=cookie)
+        link.sendall(('GET %s HTTP/1.1\r\n%s\r\n' % (
+            path, ''.join('%s: %s\r\n' % item for item in sent.items()))).encode())
+        started, got = time.monotonic(), b''
+        try:
+            while time.monotonic() - started < LIMIT * 2:
+                chunk = link.recv(4096)
+                if not chunk:
+                    break
+                got += chunk
+        except socket.timeout:
+            pass
+        except OSError:
+            pass
+        self.assertIn(b' 101 ' if headers else b' 200 ', got.split(b'\r\n')[0] + b' ')
+        return time.monotonic() - started
+
+    def test_each_hostname_for_each_person(self):
+        now = int(time.time())
+        people = {'owner': self.person(ALICE), 'another user': self.person(CAROL, 'user'),
+                  'bob, a standard user': self.person(BOB, 'user'), 'admin': self.person(CAROL)}
+        shared = {DOMAIN: 200, 'status.' + DOMAIN: 302, 'admin.' + DOMAIN: 302, 'hub.' + DOMAIN: 302}
+        want = {'owner': (True, True, False), 'another user': (False, False, False),
+                'bob, a standard user': (False, False, True), 'admin': (True, False, False)}
+        for grant, bobs_for_admin in ((None, False), ({'bob': now + 60}, True), ({'bob': now - 1}, False)):
+            self.publish(grant=grant)
+            for who, cookie in people.items():
+                open_shared, open_alice, open_bob = want[who]
+                if who == 'admin':
+                    open_alice, open_bob = False, bobs_for_admin
+                if who == 'owner':
+                    open_bob = bobs_for_admin               # alice is an admin too
+                for extra in ({}, SOCKET):
+                    for persona, opens in (('alice', open_alice), ('bob', open_bob)):
+                        for app_name in ('hermes', 'files'):
+                            with self.subTest(who=who, grant=grant, app=persona + app_name, socket=bool(extra)):
+                                link = self.connect('%s-%s.%s' % (persona, app_name, DOMAIN), cookie, headers=extra)
+                                status = link.getresponse().status
+                                link.close()
+                                self.assertEqual(status, (101 if extra else 200) if opens else 404)
+                for host, status in shared.items():
+                    with self.subTest(who=who, host=host):
+                        got = self.ask(host, cookie, path='/')[0]
+                        if not open_shared:
+                            self.assertEqual(got, 403)
+                        elif host != 'admin.' + DOMAIN:     # the console wants its own session too
+                            self.assertEqual(got, status)
+        for host in ['alice-hermes.' + DOMAIN, 'nobody-hermes.' + DOMAIN, *shared]:
+            for extra in ({}, OPENING, SOCKET):
+                status, answer, _ = self.ask(host, headers=extra)
+                self.assertEqual(status, 302)
+                self.assertTrue(answer['location'].startswith('https://%s/auth/login?next=' % DOMAIN))
+
+    def test_a_refused_persona_and_an_unknown_name_cannot_be_told_apart(self):
+        older = {'Accept': 'text/html'}
+        cases = [('GET', OPENING), ('GET', older), ('GET', {}), ('GET', SOCKET), ('HEAD', older),
+                 ('POST', dict(OPENING, **{'Sec-Fetch-Site': 'same-origin'})), ('GET', dict(SOCKET, Accept='text/html'))]
+        for cookie in (self.person(CAROL), self.person(CAROL, 'user')):
+            for method, headers in cases:
+                with self.subTest(method=method, headers=headers):
+                    answers = [self.ask(host + '.' + DOMAIN, cookie, method, headers=headers)
+                               for host in ('bob-hermes', 'bob-canvas', 'nobody-hermes', 'wiki')]
+                    self.assertEqual(answers, answers[:1] * 4)
+                    page = method == 'GET' and 'Upgrade' not in headers and headers
+                    self.assertEqual(answers[0][0], 302 if page else 404)
+                    if page:
+                        self.assertEqual(answers[0][1]['location'], 'https://hub.%s/' % DOMAIN)
+        self.assertEqual([hit for hit in Stub.seen if hit[0] == 'app'], [])
+
+    def test_what_a_client_claims_reaches_nothing(self):
+        cookie, bob = self.person(CAROL), self.person(BOB)
+        forged = {'X-Haven-Identity': 'forged', 'X-Haven-Grant': '1', 'X-Haven-Upstream': '127.0.0.1:1',
+                  'X-Forwarded-Host': 'alice-hermes.' + DOMAIN}
+        self.assertEqual(self.ask('bob-hermes.' + DOMAIN, cookie, headers=forged)[0], 404)
+        admin = self.handler.admin.issue(cookie.partition('=')[2], int(time.time()) + 60)
+        both = cookie + '; __Host-haven_admin=' + admin
+        for host, who, path in (('bob-hermes.' + DOMAIN, bob, '/x'), (DOMAIN, cookie, '/'), (DOMAIN, cookie, '/ollama/x'),
+                                (DOMAIN, cookie, '/health'), ('status.' + DOMAIN, cookie, '/status/api'),
+                                ('admin.' + DOMAIN, both, '/x')):
+            with self.subTest(host=host, path=path):
+                Stub.seen.clear()
+                status, _, body = self.ask(host, who, path=path, headers=forged)
+                self.assertEqual(status, 200)
+                got = {name.lower(): value for name, value in json.loads(body)['headers'].items()}
+                self.assertNotIn('x-haven-grant', got)
+                if host.startswith('admin.'):
+                    self.assertEqual(haven_statement.verify(got['x-haven-identity'], 'haven-console', self.key.public),
+                                     (CAROL, 'admin'))
+                else:
+                    self.assertNotIn('x-haven-identity', got)
+
+    def test_what_a_grant_opened_is_closed_within_its_limit_and_the_owners_is_not(self):
+        admin, owner = self.person(CAROL), self.person(BOB)
+        streams = [('/stream', None), ('/stream-idle', None), ('/socket', SOCKET), ('/socket-idle', SOCKET)]
+        self.publish(grant={'bob': int(time.time()) + 600})
+        for path, headers in streams:
+            with self.subTest(path=path, who='admin'):
+                self.assertLess(self.lasts(admin, path, headers), LIMIT + 1.5)
+            with self.subTest(path=path, who='owner'):
+                self.assertGreaterEqual(self.lasts(owner, path, headers), LIMIT * 2 - 0.5)
+        # Ended: the next request is refused, so nothing can be opened again.
+        self.publish()
+        self.assertEqual(self.ask('bob-hermes.' + DOMAIN, admin)[0], 404)
+
+    def test_the_hop_keeps_the_request_and_dead_apps(self):
+        admin, owner = self.person(CAROL), self.person(BOB)
+        self.publish(grant={'bob': int(time.time()) + 600})
+        host = 'bob-files.' + DOMAIN
+        for cookie in (admin, owner):
+            status, _, body = self.ask(host, cookie + '; kept=1', path='/a?b=c')
+            got = {name.lower(): value for name, value in json.loads(body)['headers'].items()}
+            self.assertEqual((status, got['host']), (200, host))
+            self.assertIn('kept=1', got['cookie'])
+            self.assertNotIn('haven_auth', got['cookie'])
+            self.assertNotIn('x-haven-upstream', got)
+            status, answer, _ = self.ask('bob-canvas.' + DOMAIN, cookie, headers=OPENING)
+            self.assertEqual((status, answer['location']), (302, 'https://hub.%s/' % DOMAIN))
+
+    def test_a_move_and_a_lost_map_apply_to_the_next_request(self):
+        cookie, host = self.person(BOB), 'bob-hermes.' + DOMAIN
+        self.assertEqual(self.ask(host, cookie)[0], 200)
+        self.publish(owners={'alice': ALICE, 'bob': ALICE})
+        self.assertEqual(self.ask(host, cookie)[0], 404)
+        self.publish()
+        os.remove(os.path.join(self.access, 'map.json'))
+        self.assertEqual(self.ask(host, cookie)[0], 404)
+
+
+if __name__ == '__main__':
+    if not find_caddy():
+        if os.environ.get('REQUIRE_CADDY') == '1':
+            sys.exit('no caddy or docker, but REQUIRE_CADDY=1')
+        print('[SKIP] no caddy or docker: the access tests need a real Caddy')
+        sys.exit(0)
+    unittest.main(verbosity=1)

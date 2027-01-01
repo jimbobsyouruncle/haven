@@ -161,7 +161,7 @@ class SignInCase(ServerCase):
                 path.unlink(missing_ok=True)
 
     def get(self, path, *cookies, host=DOMAIN):
-        headers = {"Host": host}
+        headers = {"Host": host, "X-Forwarded-Host": host}      # Caddy always says
         if cookies:
             headers["Cookie"] = "; ".join(cookies)
         return self.request("GET", path, headers=headers)
@@ -403,6 +403,25 @@ class SignInTests(SignInCase):
         self.assertEqual(app._check_signin(self.config), 1)
         self.switch(False)
         self.assertEqual(app._check_signin(self.config), 1)
+
+
+@unittest.skipUnless(signs, "PyJWT and cryptography are in the image")
+class StatementKeyTests(unittest.TestCase):
+    def test_the_identity_statement_is_signed_with_a_key_of_this_start(self):
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = app._new_signer(directory), app._new_signer(directory)
+            self.assertEqual(os.listdir(directory), ["console.pub"])
+            path = Path(directory, "console.pub")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+            public = path.read_bytes()
+        self.assertNotIn(b"PRIVATE", public)
+        text, _, signature = app._statement(second, "uuid-ann", "admin", int(time.time())).partition(".")
+        load_pem_public_key(public).verify(base64.urlsafe_b64decode(signature + "=="), text.encode())
+        with self.assertRaises(InvalidSignature):        # an earlier start's key is not trusted
+            load_pem_public_key(public).verify(first.sign(text.encode()), text.encode())
 
 
 @unittest.skipUnless(signs, "PyJWT and cryptography are in the image")

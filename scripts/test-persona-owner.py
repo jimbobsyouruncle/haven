@@ -123,6 +123,11 @@ class Base(P.Base):
     def hosts(self):
         return json.loads(self.read(OW.MAP))['hosts']
 
+    def map_owner(self):
+        made = json.loads(self.read(OW.MAP))
+        self.assertEqual((sorted(made), made['version']), (['hosts', 'owner', 'version'], 2))
+        return made['owner']
+
 
 class Assign(Base):
     def test_everything_goes_to_the_owner_of_haven_once(self):
@@ -298,6 +303,12 @@ class Move(Base):
         self.assertEqual((members['@bob-chat:example.test'], members.get(P.OWNER)), ('join', None))
         self.assertEqual(self.env()['MATRIX_ALLOWED_USERS'], '@bob-chat:example.test')
 
+    def test_an_interrupted_move_leaves_no_map_rather_than_the_old_one(self):
+        self.ok('move', 'research', 'bob')
+        with mock.patch.object(OW, '_set_owner', side_effect=KeyboardInterrupt):
+            self.assertEqual(self.owner('accept', 'research', 'alice', '--restart', typed='research')[0], 2)
+        self.assertFalse(os.path.exists(OW.MAP))
+
     def test_a_pairing_that_cannot_be_ended_keeps_the_owner_and_can_be_run_again(self):
         self.ok('move', 'research', 'bob')
         declaration = self.declaration()
@@ -311,6 +322,12 @@ class Move(Base):
 
 
 class Map(Base):
+    def test_the_owner_of_haven_is_named_for_the_password_login(self):
+        self.ok('map')
+        self.assertIsNone(self.map_owner())
+        self.ok('assign', 'alice')
+        self.assertEqual(self.map_owner(), ALICE)
+
     def test_hosts_owners_and_mode(self):
         self.ok('map')
         hosts = self.hosts()

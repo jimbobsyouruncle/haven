@@ -1083,3 +1083,22 @@ kanidm_deploy_gate() {  # APP_DIR
   fi
   event "kanidm_left_out"
 }
+
+# #685: the auth service opens a persona by the map root writes, and refuses every
+# persona without one. Write it before this deploy starts that service, and make
+# the two folders it mounts, so that Docker never creates them. A failure stops
+# the deploy while the running containers are still the old ones.
+persona_access_gate() {  # APP_DIR
+  tls_is_on && tls_auth_is_on && (( ! ${NO_START:-0} )) || return 0
+  if [[ $EUID != 0 ]]; then
+    warn "Not root: the persona access map was not written. The auth service may not start or open no persona."
+    return 0
+  fi
+  local auth_id=$(( ${USERNS_BASE_VALUE:-0} + 10002 ))
+  [[ -d /etc/haven ]] || install -d -m 0755 /etc/haven
+  install -d -o 0 -g "$auth_id" -m 0750 /etc/haven/access
+  # The auth service writes the public key of its identity statements here.
+  install -d -o "$auth_id" -g "$auth_id" -m 0755 /etc/haven/statement
+  python3 -IB "$1/scripts/persona-owner.py" map ||
+    die "The persona access map could not be written. Fix the cause and deploy again."
+}

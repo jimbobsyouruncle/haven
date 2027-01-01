@@ -59,7 +59,8 @@ While it is on:
 
 - No Haven page asks for the old password, and sessions made with it stop working. Open WebUI, Hermes and File Browser
   keep their own logins.
-- **Only members of `haven_admins` get in.** Everyone else is refused.
+- **Only members of `haven_admins` get in.** Everyone else is refused. A persona's apps also need you to be its
+  [owner](../../persona-apps/GUIDE.md#who-may-open-what).
 - A session lasts up to 24 hours. Kanidm is asked about it again at least once a minute while it is used, so a disabled
   account or a removed group ends it within a minute. An open live connection is not cut.
 - If Kanidm cannot be reached, open sessions work for at most 15 more minutes and nobody new can sign in. Use

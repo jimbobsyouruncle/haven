@@ -40,6 +40,9 @@ os.environ.update(HAVEN_KANIDM_TEST='1', HAVEN_KANIDM_STATE=W + '/state', HAVEN_
                   HAVEN_STACK_ENV_FILE=W + '/env', HAVEN_DATA_DIR=W + '/data', HAVEN_USERNS_BASE='0',
                   HAVEN_KANIDM_NO_COPY='1')      # offline tests copy no Python; --real does
 
+sys.path.insert(0, HERE)
+import haven_statement  # noqa: E402
+
 spec = importlib.util.spec_from_file_location('kanidm_tool', HERE + '/kanidm.py')
 K = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(K)
@@ -1143,6 +1146,8 @@ class Browser:
 
     def send(self, jar, link, method, path, host, form=None):
         headers = {'Host': host, 'Accept': 'text/html', 'Origin': 'https://' + host}
+        if jar is self.haven:
+            headers['X-Forwarded-Host'] = host       # Caddy always says (#685)
         if jar:
             headers['Cookie'] = '; '.join(f'{key}={value}' for key, value in jar.items())
         body = None
@@ -1240,13 +1245,17 @@ def signing_in(directory, secret):
     def auth_records():
         return [(r['result'], r.get('method'), r.get('account')) for r in K._log()._lines(events + '/events.jsonl')]
 
+    statement = W + '/statement'         # where the auth service writes its public key (#685)
+    os.makedirs(statement)
+    K._own(statement, K.AUTH_UID, K.AUTH_UID, 0o755)
+
     def deploy_auth():
         docker('rm', '-f', 'haven-auth', good=False)
         docker('run', '-d', '--name', 'haven-auth', '--network', 'haven-kanidm', '--ip', '172.28.252.4',
                '--read-only', '--cap-drop', 'ALL', '-e', 'TLS_DOMAIN=haven.test', '-e', 'HAVEN_AUTH_USER=owner',
                '-e', 'HAVEN_AUTH_HASH=' + hashed, '-e', 'HAVEN_AUTH_COOKIE_SECRET=dummy-cookie-secret',
                '-e', 'HAVEN_AUTH_RATE_LIMIT=50', '-v', signin + ':/signin:ro,z', '-v', events + ':/events:z',
-               '-v', APP + '/kanidm/log.py:/app/haven_log.py:ro,z', AUTH_IMAGE)
+               '-v', APP + '/kanidm/log.py:/app/haven_log.py:ro,z', '-v', statement + ':/statement:z', AUTH_IMAGE)
         for _ in range(30):
             with contextlib.suppress(OSError, http.client.HTTPException):
                 if ann.auth('/healthz')[0] == 200:
@@ -1295,6 +1304,12 @@ def signing_in(directory, secret):
           ann.visit('/auth/reauth?next=https://admin.haven.test/') == 302 and {'totp', 'pw'} <= set(ann.asked)
           and ann.auth('/auth/admin-session', 'admin.haven.test')[1] == 'https://admin.haven.test/'
           and ann.auth('/verify-admin', 'admin.haven.test')[0] == 200 and ann.haven['haven_auth'] != first)
+    link = http.client.HTTPConnection('172.28.252.4', 8080, timeout=30)
+    identity = ann.send(ann.haven, link, 'GET', '/verify-admin', 'admin.haven.test')[3].get('X-Haven-Identity')
+    # The ID that owns personas is the one Kanidm knows the person by.
+    ann_id = api.call('GET', '/v1/person/ann', store.records[K.RECORD]['value'])['attrs']['uuid'][0]
+    check('the console is told who is asking, in a statement the agent can check',
+          haven_statement.verify(identity or '', 'haven-console', statement + '/console.pub') == (ann_id, 'admin'))
 
     token = store.records[K.RECORD]['value']
     made = api.call('GET', '/v1/person/bob/_credential/_status', token)

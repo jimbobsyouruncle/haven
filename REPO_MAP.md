@@ -68,6 +68,7 @@
 - auth/app.py - Forward-auth login service for Caddy.
 - auth/requirements-test.txt
 - auth/requirements.txt
+- auth/test_access.py - Offline tests for who may open which hostname, and for the signed identity statement (#685).
 - auth/test_auth.py - Offline tests for the forward-auth login service.
 - auth/test_events.py - What the auth service records about sign-ins (#689). Offline.
 - auth/test_oidc.py - Offline tests for the sign-in through Kanidm (#683).
@@ -313,6 +314,7 @@
 - scripts/deploy-trigger.sh
 - scripts/generate-agent-context.py - Generate Haven's architectural maps with the pinned shared generator.
 - scripts/haven-secrets.py - Root-only secret store and OpenRouter key rotation for personas (ADR-0014, #570).
+- scripts/haven_statement.py - Checks the auth service's statement of who is asking (ADR-0016, #685), for the root agent (#686).
 - scripts/hermes-capabilities-probe.py - Runs inside a Hermes image built with both Finance capabilities (#602).
 - scripts/kanidm-upkeep.py - Upgrades, restore and health checks for the Kanidm login server (#682).
 - scripts/kanidm.py - The owner's root tool for the Kanidm login server (ADR-0016, #681).
@@ -393,6 +395,7 @@
 - scripts/test-matrix-cleanup.py - Offline tests for scripts/matrix-cleanup.py (#631), on the stub server of test-matrix-admin.py.
 - scripts/test-matrix-route.py - Probe the path rules of the persona route to Matrix (#631) on a live Caddy.
 - scripts/test-matrix-server.sh - Offline tests for the Matrix wiring (#629): the owner script, the render
+- scripts/test-persona-access.py - Who may open what, through a real Caddy (#685): the rendered routes, the real
 - scripts/test-persona-app-check.py - Offline checks for persona app declarations (scripts/persona-app-check.py).
 - scripts/test-persona-archive.sh - Offline fixture for persona-archive.sh (#402). Run as root in a disposable
 - scripts/test-persona-boot-units.sh - FILE: scripts/test-persona-boot-units.sh

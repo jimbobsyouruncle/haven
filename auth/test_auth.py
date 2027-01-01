@@ -9,11 +9,14 @@ import hashlib
 import hmac
 import http.client
 import io
+import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -60,13 +63,25 @@ def base_env(**overrides):
     return env
 
 
+OWNER = "11111111-1111-4111-8111-111111111111"     # the owner of Haven
+
+
+def write_map(directory, hosts=None, owner=OWNER, version=2):
+    """The map of persona hostnames that scripts/persona-owner.py writes."""
+    with open(os.path.join(directory, "map.json"), "w") as handle:
+        json.dump({"version": version, "owner": owner, "hosts": hosts or {}}, handle)
+
+
 class ServerCase(unittest.TestCase):
     """Boots the real handler on an ephemeral loopback port."""
 
     overrides = None
 
     def setUp(self):
-        self.config = app.Config(base_env(**(self.overrides or {})))
+        self.access = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.access)
+        write_map(self.access)
+        self.config = app.Config(base_env(HAVEN_AUTH_ACCESS_DIR=self.access, **(self.overrides or {})))
         self.assertTrue(self.config.ok, "test env must satisfy required variables")
         handler = type(
             "TestHandler",
@@ -113,7 +128,7 @@ class ServerCase(unittest.TestCase):
         )
 
     def verify(self, value=None, headers=None):
-        sent = dict(headers or {})
+        sent = dict({"X-Forwarded-Host": DOMAIN}, **(headers or {}))     # Caddy always says
         if value is not None:
             sent["Cookie"] = "haven_auth=%s" % value
         return self.request("GET", "/verify", headers=sent)

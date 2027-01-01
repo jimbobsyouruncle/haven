@@ -1107,6 +1107,9 @@
 - def run_command(argv, manager_factory, stdin, runpod_factory, github_factory)
 - def main(argv, manager_factory, stdin)
 
+## scripts/haven_statement.py
+- def verify(statement, purpose, key_path, now)
+
 ## scripts/hermes-capabilities-probe.py
 - def check(condition, text)
 - def call(name, args)
@@ -1257,6 +1260,7 @@
 - kanidm_refuse_release_skip()
 - kanidm_record_release()
 - kanidm_deploy_gate()
+- persona_access_gate()
 
 ## scripts/lib/userns-base.sh
 - haven_userns_base()

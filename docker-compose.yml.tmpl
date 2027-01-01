@@ -505,6 +505,20 @@ services:
       # #689: the record of sign-ins, and the writer the Kanidm filter also uses.
       - ${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/events/auth:/events
       - ./kanidm/log.py:/app/haven_log.py:ro
+      # #685: who owns each persona hostname, written by scripts/persona-owner.py. The
+      # folder, not the file: the map is replaced by rename, or removed.
+      - type: bind
+        source: /etc/haven/access
+        target: /access
+        read_only: true
+        bind:
+          create_host_path: false
+      # Only the public key of the identity statements is written here.
+      - type: bind
+        source: /etc/haven/statement
+        target: /statement
+        bind:
+          create_host_path: false
     # Inherit auth/Dockerfile's Python loopback probe and timing settings.
     # A Compose override previously targeted an unresolved display placeholder.
     logging:

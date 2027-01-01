@@ -17,6 +17,17 @@
 	admin localhost:2019
 	email {$ACME_EMAIL}
 	acme_ca {$ACME_CA}
+#@auth
+	# #685: the loopback hop for what an admin opens on a persona owner's grant. The
+	# write timeout resets each HTTP/2 stream, an idle one too, so nothing opened
+	# on a grant outlives it by more than 4 minutes.
+	servers 127.0.0.1:8011 {
+		protocols h1 h2c
+		timeouts {
+			write 4m
+		}
+	}
+#@on
 	# Keep logs where the container's log collector already looks.
 	log {
 		output stdout
@@ -67,9 +78,12 @@
 # enters the Caddyfile: the auth service reads them from its own environment.
 # Auth is ADDITIVE to `trusted_only`: the network allowlist is unchanged, and
 # the http:// sites import neither snippet.
+# #685: /verify also decides by hostname who may open it (auth/app.py). It answers
+# X-Haven-Grant when an admin is let in by a persona owner's grant.
 (auth) {
 	forward_auth auth:8080 {
 		uri /verify
+		copy_headers X-Haven-Grant
 	}
 }
 
@@ -127,16 +141,45 @@
 	}
 }
 
+# What every request to a persona app loses and keeps.
+(persona_headers) {
+	header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""
+	header_up -Authorization
+	header_up -X-Haven-Grant
+	header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""
+	header_down -Clear-Site-Data
+}
+
+# The proxy to one persona app, ADDRESS:PORT. #685: what was opened on a grant
+# must close within 5 minutes of the grant's end, and it was checked only when it
+# opened, so it lasts 4 minutes at most: a WebSocket by stream_timeout, anything
+# else through the :8011 hop below. The owner's own requests have no such limit.
+(persona_proxy) {
+	route {
+		@grant_socket `{http.request.header.X-Haven-Grant} == '1' && ({http.request.header.Upgrade} != '' || {http.request.method} == 'CONNECT')`
+		reverse_proxy @grant_socket {args[0]} {
+			import persona_headers
+			stream_timeout 4m
+		}
+		@grant header X-Haven-Grant 1
+		reverse_proxy @grant 127.0.0.1:8011 {
+			import persona_headers
+			header_up X-Haven-Upstream {args[0]}
+			transport http {
+				versions h2c
+			}
+		}
+		reverse_proxy {args[0]} {
+			import persona_headers
+		}
+	}
+}
+
 # Install a root-controlled import inside the authenticated wildcard route.
 (persona_files) {
 	@files_{args[0]} host {args[0]}-files.{$TLS_DOMAIN}
 	handle @files_{args[0]} {
-		reverse_proxy {args[1]}:8080 {
-			header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""
-			header_up -Authorization
-			header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""
-			header_down -Clear-Site-Data
-		}
+		import persona_proxy {args[1]}:8080
 	}
 }
 
@@ -151,12 +194,7 @@
 		route {
 			import same_origin_guard
 		}
-		reverse_proxy {args[2]}:{args[3]} {
-			header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""
-			header_up -Authorization
-			header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""
-			header_down -Clear-Site-Data
-		}
+		import persona_proxy {args[2]}:{args[3]}
 	}
 }
 #@end
@@ -266,6 +304,12 @@ http://status.{$LOCAL_DOMAIN} {
 #@off
 #@on
 
+# #685: headers only Haven sets. Whatever a client sends under these names goes.
+(drop_haven_headers) {
+	request_header -X-Haven-Identity
+	request_header -X-Haven-Grant
+}
+
 (hsts) {
 	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
 }
@@ -300,6 +344,7 @@ https://{$TLS_DOMAIN} {
 	# Caddy runs a matching handle before the site-level directives. This matches
 	# the non-TLS apex block. Adding TLS changes no route and no allowlist; it only
 	# changes the scheme and adds HSTS.
+	import drop_haven_headers
 	import secure_headers
 	import hsts
 	import tls_dns
@@ -423,7 +468,8 @@ https://status.{$TLS_DOMAIN} {
 		#@auth
 		import auth
 		#@on
-		import secure_headers
+		import drop_haven_headers
+	import secure_headers
 		@status_page path / /status /status/
 		redir @status_page https://admin.{$TLS_DOMAIN}/status 302
 		@status_open path /status/healthz /status/health-summary /status/api
@@ -436,6 +482,7 @@ https://status.{$TLS_DOMAIN} {
 }
 
 https://*.{$TLS_DOMAIN} {
+	import drop_haven_headers
 	import secure_headers
 	import tls_dns
 	#@auth
@@ -481,6 +528,8 @@ https://*.{$TLS_DOMAIN} {
 					request_header -X-Haven-Reauth-Until
 					forward_auth auth:8080 {
 						uri /verify-admin
+						# #685: who is asking, signed. Only the console is sent it.
+						copy_headers X-Haven-Identity
 					}
 					reverse_proxy haven-admin:8090 {
 						header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""
@@ -513,6 +562,21 @@ https://*.{$TLS_DOMAIN} {
 }
 
 #@auth
+# --- The hop for a persona opened on a grant (#685) ------------------------
+# Loopback inside this container only. The server's write timeout above ends
+# what passes here. Only persona_proxy sends anything, and it names the app.
+http://:8011 {
+	bind 127.0.0.1
+	import dead_app
+
+	route {
+		reverse_proxy {http.request.header.X-Haven-Upstream} {
+			trusted_proxies 127.0.0.1/32
+			header_up -X-Haven-Upstream
+		}
+	}
+}
+
 # --- Dead ends on port 80 (#690) ------------------------------------------
 # A name no other site lists, the bare address included. Without this Caddy
 # answers an empty 200, a white page. The target is the configured hub only.
@@ -539,6 +603,7 @@ http:// {
 # Haven hosts, so the Haven cookie is stripped in both directions. Caddy
 # replaces any X-Forwarded-For the client sent.
 https://matrix.{$TLS_DOMAIN} {
+	import drop_haven_headers
 	import secure_headers
 	import hsts
 	import tls_dns
@@ -612,6 +677,7 @@ http://:8009 {
 # browsers get a 404. Persona networks are private ranges that trusted_only
 # would pass, so they are refused first.
 https://id.{$TLS_DOMAIN} {
+	import drop_haven_headers
 	import secure_headers
 	import hsts
 	import tls_dns
