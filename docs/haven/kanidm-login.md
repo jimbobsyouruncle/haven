@@ -156,8 +156,8 @@ with a code before you rely on it.
 ## Name and logo
 
 The pages say **Haven Identity** and show the Haven logo. The files are in `kanidm/branding/`; Caddy serves them in
-place of Kanidm's pictures, and `override.css` replaces the name on the page. Kanidm itself still calls the site
-`Kanidm id.<TLS_DOMAIN>`, so a passkey prompt or an authenticator app may show that name.
+place of Kanidm's pictures, and `override.css` replaces the name on the page and gives each tile its icon. Kanidm
+itself still calls the site `Kanidm id.<TLS_DOMAIN>`, so a passkey prompt or an authenticator app may show that name.
 
 ## Recovery
 

@@ -281,3 +281,22 @@ A new app, or a move to 3, is added to this table in a PR that the owner merges.
 **Not tested:** Kanidm with Open WebUI, and FileBrowser with a signed identity. FileBrowser's support was read in the source of the pinned version.
 It could also use Kanidm directly, but that version does not send PKCE. Each issue starts by proving its sign-in. If that fails, the
 work stops and comes back to the owner.
+
+## Amendment 2027-01-01 — the file browser has no password
+
+The owner approved this design on 2027-01-01 for [#695](https://github.com/jimbobsyouruncle/haven/issues/695), after the proof with
+the pinned FileBrowser image. It is built in several PRs; until the last one the persona launcher, the console and the existing
+password records are as before. For the file browser it replaces "the switch on Jarvis brings these back too" above.
+
+- **No file browser password at all**, also under the switch back to Haven's password login. The auth service signs the same statement
+  for that login, so the files open with no other step. None is shown, set or stored.
+- **The statement** is a second signed identity (rules above), with its own key. It names the person, and the persona as a group,
+  and lives 60 seconds at most. The key is kept over restarts, root and the auth service can read it, and without it no file browser opens.
+- **Caddy gives the file browser the statement and nothing else that signs anybody in**: no cookie, no `Authorization`, no `jwt` or
+  `auth` in the address, and no cookie back. Its event stream ends after 4 minutes, like what an admin opens on a grant.
+- **The old database is kept.** Each person is an ordinary account in it, never its admin. Old share links, API tokens, preferences and
+  history are no longer available through Haven, and no new shares can be made.
+- **Old sessions and tokens stay valid inside the persona's own network** until they expire or are removed with the database. That
+  network's containers already mount the same files.
+- **The old password is replaced** by a random one that nobody holds, and the readable copies are removed, for every persona and
+  unencrypted archive. An encrypted archive is cleaned when it is restored. Backups made before keep their copies until they expire.

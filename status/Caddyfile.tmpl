@@ -36,6 +36,7 @@
 		format filter {
 			wrap json
 			request>headers>X-Haven-Identity delete
+			request>headers>X-Haven-Files delete
 		}
 #@kanidm
 		exclude http.log.error http.handlers.reverse_proxy
@@ -56,6 +57,7 @@
 				replace next REDACTED
 			}
 			request>headers>X-Haven-Identity delete
+			request>headers>X-Haven-Files delete
 		}
 	}
 #@on
@@ -87,10 +89,13 @@
 # the http:// sites import neither snippet.
 # #685: /verify also decides by hostname who may open it (auth/app.py). It answers
 # X-Haven-Grant when an admin is let in by a persona owner's grant.
+# #695: on a persona's file browser hostname it also answers X-Haven-Files, the
+# signed statement of who is asking. A browser's own copy is dropped first.
 (auth) {
+	request_header -X-Haven-Files
 	forward_auth auth:8080 {
 		uri /verify
-		copy_headers X-Haven-Grant
+		copy_headers X-Haven-Grant X-Haven-Files
 	}
 }
 
@@ -192,6 +197,7 @@
 (persona_files) {
 	@files_{args[0]} host {args[0]}-files.{$TLS_DOMAIN}
 	handle @files_{args[0]} {
+		request_header -X-Haven-Files
 		import persona_proxy {args[1]}:8080
 	}
 }
@@ -207,7 +213,37 @@
 		route {
 			import same_origin_guard
 		}
+		# #695: the file browser's statement goes to persona_files_signed only.
+		request_header -X-Haven-Files
 		import persona_proxy {args[2]}:{args[3]}
+	}
+}
+
+# #695: a persona's file browser that signs people in by Haven's statement:
+# import persona_files_signed PERSONA files ADDRESS PORT. The app gets the
+# statement and nothing else that could sign anybody in, so its own sessions,
+# tokens and share links are of no use through Haven.
+(persona_files_signed) {
+	@signed_{args[0]} host {args[0]}-{args[1]}.{$TLS_DOMAIN}
+	handle @signed_{args[0]} {
+		route {
+			import same_origin_guard
+			# Share links from before: their pages, and every share request by its hash.
+			@old_share `path('/public/share', '/public/share/*') || (path('/public/api/*') && {http.request.uri.query.hash} != '')`
+			respond @old_share "Forbidden" 403
+			uri query {
+				-jwt
+				-auth
+			}
+			request_header -Cookie
+			request_header -Authorization
+			header -Set-Cookie
+			# The event stream checks the statement only when it opens, so it gets the
+			# same 4 minute limit as what is opened on a grant.
+			@events path /api/events
+			request_header @events X-Haven-Grant 1
+			import persona_proxy {args[2]}:{args[3]}
+		}
 	}
 }
 #@end
@@ -319,6 +355,7 @@ http://status.{$LOCAL_DOMAIN} {
 
 # #685: headers only Haven sets. Whatever a client sends under these names goes.
 (drop_haven_headers) {
+	request_header -X-Haven-Files
 	request_header -X-Haven-Identity
 	request_header -X-Haven-Grant
 }
@@ -733,7 +770,7 @@ https://id.{$TLS_DOMAIN} {
 		# Haven's logo and icons in place of Kanidm's pictures, and the style file
 		# Kanidm leaves for its owner. test-kanidm.py --real fails if an upgrade adds
 		# a Kanidm picture that this list misses.
-		@kanidm_brand path /manifest.webmanifest /pkg/override.css /pkg/img/logo*.svg /pkg/img/logo-*.png /pkg/img/favicon.png /pkg/img/apple-touch-icon.png /pkg/img/kani-waving.svg /pkg/img/icon-*.svg
+		@kanidm_brand path /manifest.webmanifest /pkg/override.css /pkg/img/logo*.svg /pkg/img/logo-*.png /pkg/img/favicon.png /pkg/img/apple-touch-icon.png /pkg/img/kani-waving.svg /pkg/img/icon-*.svg /pkg/img/tile-*.svg
 		handle @kanidm_brand {
 			root * /srv/kanidm-branding
 			rewrite /pkg/override.css /override.css
@@ -742,6 +779,7 @@ https://id.{$TLS_DOMAIN} {
 			rewrite /pkg/img/icon-groups.svg /groups.svg
 			rewrite /pkg/img/icon-oauth2.svg /apps.svg
 			rewrite /pkg/img/icon-*.svg /person.svg
+			rewrite /pkg/img/tile-*.svg /{file}
 			rewrite /pkg/img/*.svg /logo.svg
 			header Cache-Control "private, max-age=3600"
 			header /manifest.webmanifest Content-Type application/manifest+json
