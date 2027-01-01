@@ -13,6 +13,10 @@ project="haven-persona-$persona"
 declaration="$scratch/persona.env"
 printf 'HAVEN_DATA_DIR=%s\n' "$scratch" > "$HAVEN_ENV_FILE"
 printf 'PERSONA_ID=%s\nPERSONA_APPS=hermes,files,sample-web\nPERSONA_INTERNET=false\n' "$persona" > "$declaration"
+# #695: a made-up key of the Haven sign-in. The runner has no auth service.
+openssl ecparam -name prime256v1 -genkey -noout -out "$scratch/files.key"
+openssl pkey -in "$scratch/files.key" -pubout -out "$scratch/files.pub"
+export HAVEN_FILES_KEY_FILE="$scratch/files.pub"
 
 cleanup() {
   "$script_dir/persona-hermes.sh" down < "$declaration" || true
@@ -58,10 +62,10 @@ sample="$(container_id sample-web)"
 [[ -n "$files" && -n "$sample" ]]
 # Every reviewed route, Hermes' WebUI included, gets the reserved address the
 # launcher prints.
-for route in "files files $files 8080" "sample sample-web $sample 8000" "hermes hermes $first 8501"; do
-  read -r host _ id port <<< "$route"
+for route in "persona_files_signed files $files 8080" "persona_app sample $sample 8000" "persona_app hermes $first 8501"; do
+  read -r snippet host id port <<< "$route"
   address="$(docker inspect -f "{{(index .NetworkSettings.Networks \"$project\").IPAddress}}" "$id")"
-  grep -qx "Caddy route: import persona_app $persona $host $address $port" "$scratch/up.out"
+  grep -qx "Caddy route: import $snippet $persona $host $address $port" "$scratch/up.out"
 done
 wait_for_webui "$first"
 # The first-run wizard is skipped without opening the WebUI's local-only gate.
@@ -72,6 +76,41 @@ docker inspect "$first" | jq -e '.[0].Config.Env | map(split("=")[0]) as $names 
   ($names | index("HERMES_WEBUI_ONBOARDING_OPEN") | not) and
   ($names | index("HERMES_WEBUI_TRUST_FORWARDED_FOR") | not)' >/dev/null
 wait_for_webui "$first" http://files:8080/health
+
+# #695: the real file browser, asked by another app of the same persona.
+statement() {  # GROUP SUBJECT SECONDS
+  python3 -IB - "$scratch/files.key" "$@" <<'PY'
+import base64, json, subprocess, sys, time
+key, group, subject, seconds = sys.argv[1:]
+def b64(raw): return base64.urlsafe_b64encode(raw).rstrip(b'=').decode()
+claims = {'sub': subject, 'groups': [group], 'exp': int(time.time()) + int(seconds)}
+head = b64(b'{"alg":"ES256","typ":"JWT"}') + '.' + b64(json.dumps(claims).encode())
+der = subprocess.run(['openssl', 'dgst', '-sha256', '-sign', key], input=head.encode(),
+                     capture_output=True, check=True).stdout
+at, raw = 2, b''
+for _ in range(2):
+    size = der[at + 1]
+    raw += der[at + 2:at + 2 + size].lstrip(b'\0').rjust(32, b'\0')
+    at += 2 + size
+print(head + '.' + b64(raw))
+PY
+}
+answer() {  # HEADER [PATH] [METHOD]
+  docker exec "$first" curl --silent --output /dev/null --write-out '%{http_code}' --max-time 10 \
+    --request "${3:-GET}" --header "$1" "http://files:8080${2:-/api/resources?source=folder&path=/}"
+}
+signed() { answer "X-Haven-Files: $(statement "$@")"; }
+[[ "$(answer 'X-Nothing: 1')" == 401 ]]
+[[ "$(signed "files-$persona" haven-owner 60)" == 200 ]]
+[[ "$(signed files-other haven-owner 60)" == 403 ]]
+[[ "$(signed "files-$persona" haven-owner -5)" =~ ^40[13]$ ]]
+[[ "$(signed "files-$persona" admin 60)" == 401 ]]
+for guess in admin '' password; do
+  [[ "$(answer "X-Password: $guess" '/api/auth/login?username=admin' POST)" =~ ^40[13]$ ]]
+done
+# No readable password in the persona's data, and none generated in the log.
+[[ ! -e "$scratch/${persona}_data/.secrets" ]]
+if docker logs "$files" 2>&1 | grep -q 'Generated initial'; then exit 1; fi
 wait_for_webui hermes-nonroot-smoke
 verify_mounts "$first"
 [[ "$(docker exec "$first" id -u)" == "$expected_uid" ]]
@@ -155,3 +194,35 @@ if matrix_imports 2>/dev/null; then
 fi
 [[ "$(docker exec "$(container_id hermes)" cat /root/.hermes/persona-smoke)" == retained ]]
 printf 'The Matrix image selection checks passed.\n'
+
+# #695 rollback: an earlier release starts this database with password sign-in on
+# and no password configured. The account made above keeps it from generating one.
+files_image="$(docker inspect -f '{{.Config.Image}}' "$(container_id files)")"
+"$script_dir/persona-hermes.sh" down < "$declaration"
+cat > "$scratch/earlier.yaml" <<'EOF'
+http:
+  port: 8080
+server:
+  cacheDir: /home/filebrowser/data/tmp
+  sources:
+    - path: /folder
+      config:
+        defaultEnabled: true
+EOF
+chmod 0644 "$scratch/earlier.yaml"
+state="$scratch/${persona}_data"
+earlier="$(docker run --detach --network none \
+  --user "$(stat -c %u "$state/files"):$(stat -c %g "$state/files")" \
+  --env FILEBROWSER_CONFIG=/etc/haven-filebrowser.yaml \
+  --volume "$state/projects:/folder" --volume "$state/files:/home/filebrowser/data" \
+  --volume "$scratch/earlier.yaml:/etc/haven-filebrowser.yaml:ro" "$files_image")"
+for _ in {1..30}; do
+  docker exec "$earlier" curl --fail --silent --max-time 2 http://127.0.0.1:8080/health >/dev/null && break
+  sleep 2
+done
+docker exec "$earlier" curl --fail --silent --max-time 2 http://127.0.0.1:8080/health >/dev/null
+generated=0
+! docker logs "$earlier" 2>&1 | grep -q 'Generated initial' || generated=1
+docker rm --force "$earlier" >/dev/null
+(( generated == 0 ))
+printf 'The file browser sign-in checks passed.\n'

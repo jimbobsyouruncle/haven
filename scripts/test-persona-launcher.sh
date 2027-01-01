@@ -42,6 +42,17 @@ net="$(sed -n '3s/^PERSONA_INTERNET=//p' <<< "$input")"
 printf 'persona=%s uid=995 gid=995 apps=%s%s data_dir=%s\n' "$id" "$apps" "${net:+ internet=$net}" "${STUB_DATA:-/srv/haven}"
 EOF
 
+# The account step (#695) is stubbed; test-persona-files-account.py covers it.
+cat > "$root/scripts/persona-files-account.py" <<'EOF'
+import pathlib, sys
+here = pathlib.Path(__file__).parent
+with open(here / "calls.log", "a") as log:
+    log.write("account " + " ".join(sys.argv[1:]) + "\n")
+sys.exit(1 if (here / "account-fails").exists() else 0)
+EOF
+printf -- '-----BEGIN PUBLIC KEY-----\nsynthetic\n-----END PUBLIC KEY-----\n' > "$scratch/files.pub"
+export HAVEN_FILES_KEY_FILE="$scratch/files.pub"
+
 cat > "$root/scripts/persona-firewall.py" <<'EOF'
 import pathlib, sys
 here = pathlib.Path(__file__).parent
@@ -72,6 +83,7 @@ if [[ "\$args" == *" ps "* ]]; then printf 'abc123\n'; exit; fi
 if [[ "\$args" == *" image inspect "* ]]; then printf 'docker %s\\n' "\$*" >> "\$log"; [[ -e "$scratch/matrix-image" ]]; exit; fi
 printf 'docker %s\n' "\$*" >> "\$log"
 if [[ "\$args" == *" up "* ]]; then printf 'capabilities=%s\n' "\${PERSONA_CAPABILITIES-unset}" >> "\$log"; fi
+if [[ "\$args" == *" up "* ]]; then printf 'files-of=%s key=%s\n' "\${PERSONA_NAME-unset}" "\$(head -n 1 <<< "\${PERSONA_FILES_KEY-unset}")" >> "\$log"; fi
 if [[ "\$args" == *" up "* && -e "$scratch/build-fails" ]]; then exit 1; fi
 EOF
 cat > "$scratch/bin/compose-config.py" <<'EOF'
@@ -96,8 +108,7 @@ for path in files:
         services[app] = dict(base, image="x@sha256:" + "b" * 64,
                              networks={"persona": {"ipv4_address": os.environ["PERSONA_FILES_IP"]}},
                              volumes=[bind(data + "/files", "/d"),
-                                      bind(os.environ.get("PERSONA_FILES_CONFIG", apps_dir + "/files/filebrowser.yaml"),
-                                           "/c", read_only=True)])
+                                      bind(apps_dir + "/files/filebrowser.yaml", "/c", read_only=True)])
     elif app == "canvas":
         services[app] = dict(base, image="x@sha256:" + "d" * 64,
                              networks={"persona": {"ipv4_address": os.environ["PERSONA_CANVAS_IP"]}},
@@ -120,6 +131,9 @@ print(json.dumps({"name": os.environ["PERSONA_NETWORK"], "services": services,
 EOF
 chmod +x "$root/scripts/"*.sh "$scratch/bin/docker"
 export PATH="$scratch/bin:$PATH"
+
+# #695: the account tool's own offline checks run with these.
+python3 -B "$scripts/test-persona-files-account.py"
 
 pass=0
 check() { # <label> <command...>
@@ -222,23 +236,39 @@ export STUB_DATA="$scratch/data"
 mkdir -p "$STUB_DATA/alpha_data/.secrets"
 chmod 700 "$STUB_DATA/alpha_data/.secrets"
 files='PERSONA_ID=alpha\nPERSONA_APPS=hermes,files\n'
-check "a persona without a rendered config keeps the reviewed file" launch reconcile "$files"
-printf 'synthetic: config\n' > "$STUB_DATA/alpha_data/.secrets/files-config.yaml"
-chmod 400 "$STUB_DATA/alpha_data/.secrets/files-config.yaml"
-if launch reconcile "$files"; then check "a config with the wrong owner is refused" false; fi
-check "a config with the wrong owner is refused" grep -q 'secret config has unsafe ownership or mode' "$scratch/out"
-# Arguments are passed to the child shell.
-check "the refusal prints no secret path or content" \
-  bash -c '! grep -Eq "synthetic|\.secrets" "$1"' _ "$scratch/out"
-check "a refused config starts nothing" test "$(calls ' up ')" = 0
-mv "$STUB_DATA/alpha_data/.secrets/files-config.yaml" "$scratch/real-config"
-ln -s "$scratch/real-config" "$STUB_DATA/alpha_data/.secrets/files-config.yaml"
-if launch reconcile "$files"; then check "a symlinked config is refused" false; fi
-check "a symlinked config is refused" grep -q 'not a regular file' "$scratch/out"
-check "a symlinked config touches no container" test "$(calls 'docker')" = 0
-rm "$STUB_DATA/alpha_data/.secrets/files-config.yaml"
+# #695: the files app gets this persona's name and the sign-in's public key, and
+# its account is made ready before it starts.
+check "the files app launches" launch reconcile "$files"
+check "the account step runs for this persona, before the start" \
+  test "$(first_line "^account start $STUB_DATA alpha$")" -lt "$(first_line ' up ')"
+check "the persona name and the public key reach Compose" \
+  grep -qx 'files-of=alpha key=-----BEGIN PUBLIC KEY-----' "$log"
+touch "$root/scripts/account-fails"
+for verb in reconcile up; do
+  if launch "$verb" "$files"; then check "a failed account step is reported ($verb)" false; fi
+  check "a failed account step starts the other apps only ($verb)" \
+    grep -q -- 'up --build --detach --remove-orphans hermes$' "$log"
+done
+if launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=files\n'; then check "a failed account step alone is reported" false; fi
+check "with only the files app held back, nothing is started" test "$(calls ' up ')" = 0
+if restart_app files "$files"; then check "a failed account step stops the restart" false; fi
+check "a failed account step restarts nothing" test "$(calls ' up ')" = 0
+check "restarting another app skips the account step" restart_app hermes "$files"
+check "no account step for another app" test "$(calls '^account')" = 0
+rm "$root/scripts/account-fails"
+for bad in missing not-a-key link; do
+  case "$bad" in
+    missing) HAVEN_FILES_KEY_FILE="$scratch/none" ;;
+    not-a-key) printf 'nothing\n' > "$scratch/bad.pub"; HAVEN_FILES_KEY_FILE="$scratch/bad.pub" ;;
+    link) ln -s "$scratch/files.pub" "$scratch/link.pub"; HAVEN_FILES_KEY_FILE="$scratch/link.pub" ;;
+  esac
+  if launch reconcile "$files"; then check "a $bad sign-in key is reported" false; fi
+  check "a $bad sign-in key leaves the files app alone" test "$(calls '^account')" = 0
+  check "a $bad sign-in key starts the other apps" grep -q -- 'up --build --detach --remove-orphans hermes$' "$log"
+done
+check "stopping a persona needs no sign-in key" launch down "$files"
+export HAVEN_FILES_KEY_FILE="$scratch/files.pub"
 unset STUB_DATA
-check "FileBrowser launches again once the rendered config is gone" launch reconcile "$files"
 # Agent Canvas (#564): the generic secret-file convention passes .secrets/<app>-env
 # as PERSONA_<APP>_ENV for any enabled app, with no Canvas-only launcher path.
 export STUB_DATA="$scratch/data"
@@ -279,16 +309,15 @@ chmod +x "$scratch/shim/python3"
 export STUB_DATA="$scratch/data"
 mkdir -p "$STUB_DATA/alpha_data/.secrets"
 both='PERSONA_ID=alpha\nPERSONA_APPS=canvas,files\n'
-printf 'synthetic: config\n' > "$STUB_DATA/alpha_data/.secrets/files-config.yaml"
 printf "OH_SECRET_KEY='synthetic-canvas-secret'\n" > "$STUB_DATA/alpha_data/.secrets/canvas-env"
-chmod 400 "$STUB_DATA/alpha_data/.secrets/files-config.yaml" "$STUB_DATA/alpha_data/.secrets/canvas-env"
+chmod 400 "$STUB_DATA/alpha_data/.secrets/canvas-env"
 offset_launch() { # <offset> <declaration>
   : > "$log"
   printf '%b' "$2" | env PATH="$scratch/shim:$PATH" HAVEN_USERNS_BASE="$1" \
     "$root/scripts/persona-hermes.sh" up > "$scratch/out" 2>&1
 }
 if offset_launch 196608 "$both"; then check "an unmapped owner is refused when remapped" false; fi
-check "the unmapped owner of files and canvas is refused when remapped" \
+check "the unmapped owner of the canvas file is refused when remapped" \
   grep -q 'secret config has unsafe ownership or mode' "$scratch/out"
 check "the checker receives the validated offset" grep -qx 'checker-base 196608' "$log"
 check "a refused owner under remap starts nothing" test "$(calls ' up ')" = 0
@@ -299,7 +328,7 @@ for bad in 65535 abc 4294901760 -1; do
   check "an invalid offset $bad never reaches the checker" test "$(calls '^checker-base')" = 0
   check "an invalid offset $bad names the offset" grep -q 'not a valid mapped-ID offset' "$scratch/out"
 done
-rm -f "$STUB_DATA/alpha_data/.secrets/files-config.yaml" "$STUB_DATA/alpha_data/.secrets/canvas-env"
+rm -f "$STUB_DATA/alpha_data/.secrets/canvas-env"
 unset STUB_DATA
 canvas_ip() { printf '10.231.%s.%s' "$(( 64 + (995 * 16 + 5) / 256 ))" "$(( (995 * 16 + 5) % 256 ))"; }
 check "other apps launch once the Canvas env file is gone" \
@@ -310,7 +339,7 @@ check "Canvas has slot 5 on the same /28 derivation as every app" \
 route_ip() { printf '10.231.%s.%s' "$(( 64 + (995 * 16 + $1) / 256 ))" "$(( (995 * 16 + $1) % 256 ))"; }
 files_ip="$(route_ip 2)" sample_ip="$(route_ip 3)" hermes_ip="$(route_ip 4)"
 check "the FileBrowser hostname is unchanged" \
-  grep -qx "Caddy route: import persona_app alpha files $files_ip 8080" "$scratch/out"
+  grep -qx "Caddy route: import persona_files_signed alpha files $files_ip 8080" "$scratch/out"
 check "a second reviewed route reconciles without core changes" \
   launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,sample-web,files\n'
 check "each declared route reaches the firewall in slot order" \

@@ -18,6 +18,10 @@ services:
         ipv4_address: ${PERSONA_FILES_IP:?Reserve the browser route first}
     environment:
       FILEBROWSER_CONFIG: /etc/haven-filebrowser.yaml
+      # #695: which persona's statements to accept, and the public key that checks
+      # them. An empty name would accept the group "files-", so both are required.
+      HAVEN_PERSONA: ${PERSONA_NAME:?Start this app with the persona launcher}
+      HAVEN_FILES_KEY: ${PERSONA_FILES_KEY:?Deploy the auth service first}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/health"]
     volumes:
@@ -32,9 +36,8 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        # The launcher substitutes the persona's root-provisioned config, which adds
-        # the admin password (a persona without one keeps the reviewed file).
-        source: ${PERSONA_FILES_CONFIG:-./files/filebrowser.yaml}
+        # The reviewed configuration. It holds no secret.
+        source: ./files/filebrowser.yaml
         target: /etc/haven-filebrowser.yaml
         read_only: true
         bind:

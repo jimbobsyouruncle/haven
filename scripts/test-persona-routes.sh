@@ -83,8 +83,8 @@ check() {
 calls() { grep -c -- "$1" "$log" || true; }
 legacy='import persona_files alpha 10.231.28.34'
 # 10.231.64.0/18 + UID*16 + slot: UID 900 -> 10.231.120.64/28, 901 -> .80/28.
-alpha=$'import persona_app alpha files 10.231.120.66 8080\nimport persona_app alpha hermes 10.231.120.68 8501'
-beta=$'import persona_app beta files 10.231.120.82 8080\nimport persona_app beta sample 10.231.120.83 8000'
+alpha=$'import persona_files_signed alpha files 10.231.120.66 8080\nimport persona_app alpha hermes 10.231.120.68 8501'
+beta=$'import persona_files_signed beta files 10.231.120.82 8080\nimport persona_app beta sample 10.231.120.83 8000'
 
 # Dry run on a legacy file: shows the diff and commands, changes nothing.
 mkdir -m 0755 "$routes"

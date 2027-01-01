@@ -79,9 +79,10 @@ else
 fi
 
 identity_pattern='^persona=([a-z][a-z0-9-]*) uid=([1-9][0-9][0-9]) gid=[1-9][0-9][0-9] apps=([a-z][a-z0-9,-]*)( internet=(true|false|lan|tailscale))? data_dir=/.+$'
-# Print one `import persona_app` line per reviewed route of an enabled app.
+# Print one import line per reviewed route of an enabled app. The files app has
+# its own: Caddy passes it the Haven statement and no credential (#695).
 derive() {
-  local file="$1" name="$2" identity apps uid app host address port
+  local file="$1" name="$2" identity apps uid app host address port snippet
   identity="$("$script_dir/provision-persona.sh" --declaration --check < "$file")" || return 1
   [[ "$identity" == "persona=$name disabled" ]] && return 0
   [[ "$identity" =~ $identity_pattern && "${BASH_REMATCH[1]}" == "$name" ]] || return 1
@@ -90,7 +91,9 @@ derive() {
     return 1
   while read -r app host _ address port; do
     [[ -n "${app:-}" && -n "${port:-}" ]] || return 1
-    printf 'import persona_app %s %s %s %s\n' "$name" "$host" "$address" "$port"
+    snippet=persona_app
+    [[ "$app" != files ]] || snippet=persona_files_signed
+    printf 'import %s %s %s %s %s\n' "$snippet" "$name" "$host" "$address" "$port"
   done < "$work/$name.list"
 }
 

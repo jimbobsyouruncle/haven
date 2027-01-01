@@ -242,7 +242,7 @@ if exists "$state"; then
       require_unmounted "$entry"
       for secret in "$entry"/*; do
         case "${secret##*/}" in
-          # The root-only record, and the config FileBrowser reads as the persona.
+          # Left by releases before #695 until persona-files-account.py removes them.
           files-admin-password) want=0:0:600:1 ;;
           files-config.yaml) want="$child_owner:400:1" ;;
           # Canvas (#564): the root-only settings-encryption key and the derived
@@ -338,58 +338,9 @@ else
     if [[ "$entry" != "$state" ]]; then chown -- "$child_owner" "$stage/directory"; fi
     mv -T -- "$stage/directory" "$entry"
   done
-  # FileBrowser admin password (#428). Only a files app that has never run
-  # (empty directory) and has no password record gets a new one, so an existing
-  # persona's database and password are never replaced. Once a record exists,
-  # only the derived config is refreshed; the password itself is never regenerated.
+  # The files app has no password record or rendered configuration (#695): people
+  # open it with their Haven sign-in. persona-files-account.py removes old ones.
   secrets_dir="$state/.secrets"
-  files_password="$secrets_dir/files-admin-password"
-  if [[ " ${app_dirs[*]} " == *' files '* ]]; then
-    generate=''
-    if ! exists "$files_password" && [[ -d "$state/files" && ! -L "$state/files" &&
-         -z "$(find "$state/files" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
-      generate=1
-    fi
-    if [[ -n "$generate" ]] || exists "$files_password"; then
-      template="$script_dir/../persona-apps/files/filebrowser.yaml"
-      if [[ ! -f "$template" || -L "$template" ]] || grep -q '^auth:' -- "$template"; then
-        die "The reviewed FileBrowser configuration is unusable."
-      fi
-      if ! exists "$secrets_dir"; then mkdir -m 0700 -- "$secrets_dir"; fi
-      [[ -d "$secrets_dir" && ! -L "$secrets_dir" && "$(metadata "$secrets_dir")" == 0:0:700 ]] ||
-        die "Unsafe persona secrets directory."
-      if [[ -n "$generate" ]]; then
-        secret_tmp="$(mktemp -- "$secrets_dir/.new.XXXXXXXX")"
-        # 24 CSPRNG bytes as 32 URL-safe characters. Never printed or logged.
-        python3 -IB -c 'import secrets; print(secrets.token_urlsafe(24))' > "$secret_tmp"
-        chmod -- 0600 "$secret_tmp"
-        mv -T -- "$secret_tmp" "$files_password"
-        secret_tmp=""
-      fi
-      [[ -f "$files_password" && ! -L "$files_password" &&
-         "$(stat -c '%u:%g:%a:%h' -- "$files_password")" == 0:0:600:1 ]] ||
-        die "Unsafe FileBrowser password record."
-      IFS= read -r files_secret < "$files_password" || true
-      [[ "$files_secret" =~ ^[A-Za-z0-9_-]{24,}$ ]] || die "Invalid FileBrowser password record."
-      # Render the config FileBrowser reads. It must belong to the persona, because
-      # the container drops every capability, but only its owner may read it.
-      secret_tmp="$(mktemp -- "$secrets_dir/.new.XXXXXXXX")"
-      {
-        cat -- "$template"
-        printf 'auth:\n  methods:\n    password:\n      adminPassword: "%s"\n' "$files_secret"
-      } > "$secret_tmp"
-      unset files_secret
-      chown -- "$child_owner" "$secret_tmp"
-      chmod -- 0400 "$secret_tmp"
-      if cmp -s -- "$secret_tmp" "$secrets_dir/files-config.yaml" 2>/dev/null &&
-         [[ "$(stat -c '%u:%g:%a:%h' -- "$secrets_dir/files-config.yaml")" == "$child_owner:400:1" ]]; then
-        rm -f -- "$secret_tmp"
-      else
-        mv -T -- "$secret_tmp" "$secrets_dir/files-config.yaml"
-      fi
-      secret_tmp=""
-    fi
-  fi
   # Canvas settings-encryption key (#564). Only a canvas app that has never run
   # (empty directory) and has no record gets a new key, so existing state is
   # never paired with a different key; losing the key makes stored provider

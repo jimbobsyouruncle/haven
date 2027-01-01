@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Offline checks of scripts/persona-files-account.py. Docker is a stand-in; the data is made up."""
+import importlib.util
+import os
+import subprocess
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SPEC = importlib.util.spec_from_file_location('account', os.path.join(HERE, 'persona-files-account.py'))
+account = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(account)
+
+OLD = 'synthetic-old-password-000000000'
+
+
+class FakeDocker:
+    def __init__(self):
+        self.calls, self.inputs, self.up, self.code, self.hang = [], [], {}, 0, False
+
+    def __call__(self, args, **kwargs):
+        self.calls.append(args)
+        if args[0] == 'ps':
+            persona = args[3].rsplit('haven-persona-', 1)[1]
+            return subprocess.CompletedProcess(args, 0, self.up.get(persona, '').encode())
+        if args[0] == 'stop':
+            self.up = {p: c for p, c in self.up.items() if c != args[1]}
+        if args[0] == 'run':
+            if self.hang:
+                raise subprocess.TimeoutExpired(args, 1)
+            self.inputs.append(kwargs['input'])
+            return subprocess.CompletedProcess(args, self.code)
+        return subprocess.CompletedProcess(args, 0)
+
+    def runs(self):
+        return [call for call in self.calls if call[0] == 'run']
+
+
+class AccountTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.data = scratch.name
+        self.docker = FakeDocker()
+        self.addCleanup(setattr, account, 'docker', account.docker)
+        self.addCleanup(setattr, account, 'locked', account.locked)
+        account.docker = self.docker
+        account.locked = lambda persona, state: False
+        with open(os.path.join(self.data, '.persona-identities'), 'w') as handle:
+            handle.write('alpha:995:996\nbeta:997:997\n')
+
+    def state(self, persona='alpha', where=None, record=True, files=True):
+        state = os.path.join(where or self.data, f'{persona}_data')
+        for name in ('projects', '.secrets') + (('files',) if files else ()):
+            os.makedirs(os.path.join(state, name), exist_ok=True)
+        if record:
+            for name in ('files-admin-password', 'files-config.yaml', '.new.crash', 'canvas-env'):
+                with open(os.path.join(state, '.secrets', name), 'w') as handle:
+                    handle.write(OLD)
+        return state
+
+    def secrets_of(self, state):
+        return sorted(os.listdir(os.path.join(state, '.secrets')))
+
+    def test_password_is_replaced_and_only_then_the_copies_go(self):
+        state = self.state()
+        self.assertTrue(account.handle(self.data, 'alpha', state, True))
+        self.assertEqual(self.secrets_of(state), ['canvas-env'])
+        run = self.docker.runs()[0]
+        self.assertEqual(run[-5:], ['user', 'set', 'admin', '--admin', '--password'])
+        for flag, value in (('--network', 'none'), ('--log-driver', 'none'), ('--user', '995:996'),
+                            ('--cap-drop', 'ALL'), ('--security-opt', 'no-new-privileges')):
+            self.assertEqual(run[run.index(flag) + 1], value)
+        self.assertIn('@sha256:', run[-6])
+        self.assertIn(f'type=bind,source={state}/projects,target=/folder,readonly', run)
+
+    def test_new_password_is_random_and_only_on_standard_input(self):
+        state = self.state()
+        account.handle(self.data, 'alpha', state, True, always=True)
+        account.handle(self.data, 'alpha', state, True, always=True)
+        first, second = (value.decode().strip() for value in self.docker.inputs)
+        self.assertNotEqual(first, second)
+        self.assertNotIn(first, (OLD, 'admin', ''))
+        self.assertGreaterEqual(len(first), 32)
+        for call in self.docker.calls:
+            self.assertNotIn(first, ' '.join(call))
+        for root, _, names in os.walk(self.data):
+            for name in names:
+                with open(os.path.join(root, name), 'rb') as handle:
+                    self.assertNotIn(first.encode(), handle.read())
+
+    def test_a_failure_keeps_every_copy_and_can_be_run_again(self):
+        state = self.state()
+        for broken in ('code', 'hang'):
+            self.docker.code, self.docker.hang = (1, False) if broken == 'code' else (0, True)
+            with self.assertRaises(account.Failed):
+                account.handle(self.data, 'alpha', state, True)
+            self.assertIn('files-admin-password', self.secrets_of(state))
+        self.assertEqual(self.docker.calls[-1][:2], ['rm', '--force'])
+        self.docker.code, self.docker.hang = 0, False
+        account.handle(self.data, 'alpha', state, True)
+        self.assertEqual(self.secrets_of(state), ['canvas-env'])
+
+    def test_a_running_file_browser_is_stopped_first(self):
+        self.docker.up = {'alpha': 'c0ffee'}
+        account.handle(self.data, 'alpha', self.state(), True)
+        order = [call[0] for call in self.docker.calls]
+        self.assertLess(order.index('stop'), order.index('run'))
+
+    def test_start_without_a_copy_acts_only_when_nothing_runs(self):
+        self.state(record=False)
+        self.docker.up = {'alpha': 'c0ffee'}
+        account.handle(self.data, 'alpha', os.path.join(self.data, 'alpha_data'), True,
+                       always=not account.running('alpha'))
+        self.assertEqual(self.docker.runs(), [])
+        self.docker.up = {}
+        account.handle(self.data, 'alpha', os.path.join(self.data, 'alpha_data'), True,
+                       always=not account.running('alpha'))
+        self.assertEqual(len(self.docker.runs()), 1)
+
+    def test_a_new_persona_without_storage_is_refused(self):
+        state = self.state(record=False, files=False)
+        with self.assertRaises(account.Failed):
+            account.handle(self.data, 'alpha', state, True, always=True)
+        self.assertEqual(self.docker.runs(), [])
+
+    def test_no_reserved_identity_keeps_the_copies(self):
+        state = self.state('gamma')
+        with self.assertRaises(account.Failed):
+            account.handle(self.data, 'gamma', state, True)
+        self.assertIn('files-admin-password', self.secrets_of(state))
+
+    def test_links_are_not_followed(self):
+        state = self.state(record=False)
+        outside = os.path.join(self.data, 'outside')
+        os.makedirs(outside)
+        open(os.path.join(outside, 'files-admin-password'), 'w').close()
+        os.rmdir(os.path.join(state, '.secrets'))
+        os.symlink(outside, os.path.join(state, '.secrets'))
+        with self.assertRaises(account.Failed):
+            account.handle(self.data, 'alpha', state, True)
+        self.assertTrue(os.path.exists(os.path.join(outside, 'files-admin-password')))
+
+    def test_sweep_cleans_live_archived_and_leftover_copies(self):
+        live = self.state('alpha')
+        aside = self.state('alpha', where=os.path.join(self.data, 'tmp'), files=False)
+        os.rename(aside, os.path.join(self.data, 'alpha_data.plaintext'))
+        archives = os.path.join(self.data, 'persona-archive')
+        made = {}
+        for stamp, key in (('20260101T000000Z', 'none'), ('20260102T000000Z', 'archived')):
+            folder = os.path.join(archives, f'beta-{stamp}')
+            made[key] = self.state('beta', where=folder)
+            with open(os.path.join(folder, 'ARCHIVE'), 'w') as handle:
+                handle.write(f'persona=beta\nkey={key}\n')
+        lines = []
+        self.assertTrue(account.sweep(self.data, lines.append))
+        for state in (live, made['none'], os.path.join(self.data, 'alpha_data.plaintext')):
+            self.assertEqual(self.secrets_of(state), ['canvas-env'], state)
+        self.assertIn('files-admin-password', self.secrets_of(made['archived']))
+        self.assertTrue(any('restored' in line for line in lines))
+        self.assertNotIn(OLD, ' '.join(lines))
+        runs = len(self.docker.runs())
+        self.assertTrue(account.sweep(self.data, lines.append))
+        self.assertEqual(len(self.docker.runs()), runs, 'a second sweep has nothing to do')
+
+    def test_sweep_reports_what_it_could_not_clean(self):
+        self.state('alpha')
+        self.state('beta')
+        account.locked = lambda persona, state: persona == 'alpha'
+        self.docker.code = 1
+        lines = []
+        self.assertFalse(account.sweep(self.data, lines.append))
+        self.assertTrue(any(line.startswith('alpha: locked') for line in lines))
+        self.assertTrue(any(line.startswith('beta: NOT cleaned') for line in lines))
+
+
+if __name__ == '__main__':
+    unittest.main()
