@@ -318,6 +318,18 @@ class Map(Base):
         self.assertEqual({host.split('-')[0] for host in hosts}, {'research', 'writer'})
         self.assertIn('writer-files.example.test', hosts)
         self.assertEqual(os.stat(OW.MAP).st_mode & 0o777, 0o640)
+        folder = os.path.dirname(OW.MAP)
+        for before in (0o700, 0o777):                 # a new or an existing folder ends up the same
+            shutil.rmtree(folder)
+            os.umask(0)
+            os.makedirs(folder, mode=before)
+            os.umask(0o022)
+            self.ok('map')
+            made = os.stat(folder)
+            self.assertEqual(made.st_mode & 0o777, 0o750)
+            if os.geteuid() == 0:
+                self.assertEqual((made.st_uid, made.st_gid), (0, OW.AUTH_GID))
+                self.assertEqual(os.stat(OW.MAP).st_gid, OW.AUTH_GID)
         self.domain = ''
         self.ok('map')
         self.assertEqual(self.hosts(), {})

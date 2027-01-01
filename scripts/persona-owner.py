@@ -24,6 +24,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -240,12 +241,15 @@ def _write_map():
     """Write the map anew. If that fails there is no map, which refuses everything, never an old one."""
     folder = os.path.dirname(MAP)
     os.makedirs(folder, exist_ok=True)
-    os.chmod(folder, 0o755)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
     lock = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             config = _settings()
+            group = int(config['base']) + AUTH_GID
+            # Only root and the login service's group enter. `install -d` repairs an existing folder too.
+            owned = ['-o', '0', '-g', str(group)] if os.geteuid() == 0 else []
+            subprocess.run(['install', '-d', *owned, '-m', '0750', folder], check=True, capture_output=True)
             domain, hosts = config['domain'], {}
             data, now, labels = _state(), int(time.time()), _routes()
             for persona, path in _live().items() if domain else ():
@@ -256,7 +260,7 @@ def _write_map():
                     row['grant'] = grant
                 hosts.update({f'{persona}-{label}.{domain}': row for label in labels})
             text = json.dumps({'version': 1, 'hosts': hosts}, sort_keys=True) + '\n'
-            _write(MAP, text.encode(), 0o640, 0, int(config['base']) + AUTH_GID)
+            _write(MAP, text.encode(), 0o640, 0, group)
         except BaseException:
             with contextlib.suppress(FileNotFoundError):
                 os.remove(MAP)
