@@ -385,7 +385,6 @@ def internet_note(apps, hidden=False):
             f'{html.escape(internet_text(apps))}</p>')
 
 
-
 class AgentError(Exception):
     """The agent could not be reached or refused the request."""
 
