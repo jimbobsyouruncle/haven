@@ -406,7 +406,6 @@ class SignInTests(SignInCase):
         self.assertEqual(app._check_signin(self.config), 1)
 
 
-@unittest.skipUnless(signs, "PyJWT and cryptography are in the image")
 class OpenWebuiTests(SignInCase):
     """#693: Open WebUI keeps its own token in the browser, and opens without a form."""
 
@@ -485,6 +484,7 @@ class OpenWebuiTests(SignInCase):
                 self.assertEqual(got, 200)
 
 
+@unittest.skipUnless(signs, "PyJWT and cryptography are in the image")
 class StatementKeyTests(unittest.TestCase):
     def test_the_identity_statement_is_signed_with_a_key_of_this_start(self):
         from cryptography.exceptions import InvalidSignature
