@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 
 APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [os.path.join(APP, 'auth'), os.path.join(APP, 'scripts')]
@@ -32,6 +33,8 @@ try:
 except ImportError as error:
     if error.name != 'bcrypt':
         raise
+    if os.environ.get('REQUIRE_CADDY') == '1':
+        sys.exit('no bcrypt, but REQUIRE_CADDY=1')
     # CI installs bcrypt for every change to auth/ or the Caddyfile template.
     print('[SKIP] no bcrypt: the access tests need the auth service')
     sys.exit(0)
@@ -160,6 +163,11 @@ class Running(unittest.TestCase):
     VARIANT = 'on dns auth kanidm'
 
     @classmethod
+    def files_port(cls, ports):
+        """Where the file browser's route leads: the stand-in, except for the real one."""
+        return ports['app']
+
+    @classmethod
     def setUpClass(cls):
         caddy = find_caddy()
         cls.work = tempfile.mkdtemp()
@@ -195,10 +203,11 @@ class Running(unittest.TestCase):
             ports[role] = stub.server_address[1]
         cls.port = ports['caddy']
 
+        files = cls.files_port(ports)
         with open(cls.work + '/routes/personas.caddy', 'w') as handle:
             for persona in ('alice', 'bob'):
                 handle.write('import persona_app %s hermes 127.0.0.1 %d\n' % (persona, ports['app']))
-                handle.write('import persona_files_signed %s files 127.0.0.1 %d\n' % (persona, ports['app']))
+                handle.write('import persona_files_signed %s files 127.0.0.1 %d\n' % (persona, files))
             handle.write('import persona_app bob canvas 127.0.0.1 %d\n' % ports['dead'])
         config_file = cls.work + '/Caddyfile'
         with open(config_file, 'w') as handle:
@@ -558,6 +567,56 @@ class Through(Running):
         self.publish()
         os.remove(os.path.join(self.access, 'map.json'))
         self.assertEqual(self.ask(host, cookie)[0], 404)
+
+
+@unittest.skipUnless(shutil.which('docker') or os.environ.get('REQUIRE_CADDY') == '1', 'needs docker')
+class RealFileBrowser(Running):
+    """#695: bob's file browser is the pinned image with the reviewed configuration."""
+
+    @classmethod
+    def files_port(cls, ports):
+        with open(APP + '/persona-apps/files/compose.yml') as handle:
+            image = re.search(r'image: (\S+@sha256:[0-9a-f]{64})', handle.read()).group(1)
+        port, name = free_port(), 'haven-files-test-%d' % os.getpid()
+        with open(cls.files_key.public) as handle:
+            public = handle.read()
+        cls.addClassCleanup(subprocess.run, ['docker', 'rm', '-f', name], capture_output=True, check=False)
+        # Made-up files and an empty database, both in memory.
+        subprocess.run(['docker', 'run', '-d', '--name', name, '--user', '1000:1000', '--cap-drop', 'ALL',
+                        '-p', '127.0.0.1:%d:8080' % port, '--tmpfs', '/folder:mode=1777',
+                        '--tmpfs', '/home/filebrowser/data:mode=1777',
+                        '-e', 'FILEBROWSER_CONFIG=/etc/haven-filebrowser.yaml', '-e', 'HAVEN_PERSONA=bob',
+                        '-e', 'HAVEN_FILES_KEY=' + public, '-v',
+                        APP + '/persona-apps/files/filebrowser.yaml:/etc/haven-filebrowser.yaml:ro,z', image],
+                       check=True, capture_output=True, timeout=600)
+        cls.direct = port
+        return port
+
+    def direct_status(self, headers):
+        link = http.client.HTTPConnection('127.0.0.1', self.direct, timeout=LIMIT * 6)
+        self.addCleanup(link.close)
+        link.request('GET', '/api/users?username=self', headers=headers)
+        return link.getresponse().status
+
+    def test_the_haven_sign_in_opens_the_files_and_nothing_else_does(self):
+        host, owner = 'bob-files.' + DOMAIN, self.person(BOB, 'user')
+        for _ in range(120):
+            if self.ask(host, owner, path='/health')[0] == 200:
+                break
+            time.sleep(0.5)
+        status, _, body = self.ask(host, owner, path='/api/users?username=self')
+        self.assertEqual(status, 200)
+        user = json.loads(body)
+        self.assertEqual(user['username'], BOB)
+        self.assertFalse(user['permissions']['admin'] or user['permissions']['share'] or user['permissions']['api'])
+        files = '/api/resources?source=%s&path=' % urllib.parse.quote(user['scopes'][0]['name'])
+        same = {'Sec-Fetch-Site': 'same-origin', 'Content-Length': '0'}
+        self.assertEqual(self.ask(host, owner, 'POST', files + '/made-up.txt', same)[0], 200)
+        self.assertIn(b'made-up.txt', self.ask(host, owner, path=files + '/')[2])
+        self.assertEqual(self.ask(host, owner, 'DELETE', files + '/made-up.txt', same)[0], 200)
+        self.assertEqual(self.ask(host, self.person(CAROL, 'user'), path='/api/users?username=self')[0], 404)
+        self.assertEqual(self.direct_status({}), 401)
+        self.assertEqual(self.direct_status({'X-Password': 'admin'}), 401)
 
 
 if __name__ == '__main__':
