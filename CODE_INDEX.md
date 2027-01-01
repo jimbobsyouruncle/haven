@@ -381,6 +381,9 @@
 - FROM python
 
 ## auth/app.py
+- class _Refused(Exception)
+- class _Unreachable(Exception)
+- class _Kanidm()
 - class Config()
 - class RateLimiter()
   - def allow(source)

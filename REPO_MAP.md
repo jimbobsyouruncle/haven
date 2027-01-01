@@ -67,7 +67,9 @@
 - auth/README.md - Forward-auth login service
 - auth/app.py - Forward-auth login service for Caddy.
 - auth/requirements-test.txt
+- auth/requirements.txt
 - auth/test_auth.py - Offline tests for the forward-auth login service.
+- auth/test_oidc.py - Offline tests for the sign-in through Kanidm (#683).
 ## backup
 
 - backup/README.md - backup/ — Encrypted Offsite Backups
@@ -384,7 +386,7 @@
 - scripts/test-install-auth-env-leak.sh - FILE: scripts/test-install-auth-env-leak.sh
 - scripts/test-install-health.sh - FILE: scripts/test-install-health.sh
 - scripts/test-install-tailscale-migration.sh - FILE: scripts/test-install-tailscale-migration.sh
-- scripts/test-kanidm.py - Tests for the Kanidm login server (ADR-0016, #681) and its upgrades, restore and checks (#682).
+- scripts/test-kanidm.py - Tests for the Kanidm login server (ADR-0016, #681), its upgrades, restore and checks (#682), and
 - scripts/test-matrix-admin.py - Offline tests for scripts/matrix-admin.py (#645): a stub server behind the real client code. No root
 - scripts/test-matrix-cleanup.py - Offline tests for scripts/matrix-cleanup.py (#631), on the stub server of test-matrix-admin.py.
 - scripts/test-matrix-route.py - Probe the path rules of the persona route to Matrix (#631) on a live Caddy.
