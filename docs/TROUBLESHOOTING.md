@@ -8,7 +8,7 @@ Start with [Manual triage](#manual-triage) to find which layer is failing, then 
 
 **In a browser:** `https://admin.<TLS_DOMAIN>/status` (the admin console; `/status` on the apex and status host redirect there). TLS off: `curl http://<your-pi>/status/api` for the small summary
 
-Service health, **last run status for every scheduled job**, recent errors, log tails, and a one-click diagnostic download. Usually the fastest way to see what is wrong. `https://admin.<TLS_DOMAIN>/hub` lists every service.
+Service health, **last run status for every scheduled job**, recent errors, log tails, and a one-click diagnostic download. Usually the fastest way to see what is wrong. `https://hub.<TLS_DOMAIN>/` links to everything you can open.
 
 > **TLS on:** port 80 is redirect-only. Every request to `http://<your-pi>/…`,
 > `http://hermes.<your-pi>/…` and `http://status.<your-pi>/…` answers `308` and

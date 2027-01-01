@@ -809,27 +809,27 @@ else
 fi
 EXTRA_ENV="" write_env_tls yes
 
-# --- (viii) #479: /hub redirects to the console; /status/full is never served
+# --- (viii) #479, #691: /hub redirects to the hub; /status/full is never served
 run_doctor hub-console "$APPD/doctor.sh" "${HEALTHY_HTTPS[@]}" \
-  FIX_HTTPS_APEX_HUB=302 FIX_HTTPS_LOC="https://admin.${TLS_DOMAIN_FIX}/hub"
-if grep -q 'Proxy: /hub -> hub page over HTTPS (HTTP 302 to the admin console)' "$OUT" &&
+  FIX_HTTPS_APEX_HUB=302 FIX_HTTPS_LOC="https://hub.${TLS_DOMAIN_FIX}/"
+if grep -q 'Proxy: /hub -> hub page over HTTPS (HTTP 302 to the hub)' "$OUT" &&
    ! grep -qE '✗ Proxy: /hub' "$OUT"; then
-  pass "#479: a 302 from /hub to exactly the console hub page passes"
+  pass "#479: a 302 from /hub to exactly the hub passes"
 else
-  fail "#479: a 302 from /hub to the console hub page did not pass"
+  fail "#479: a 302 from /hub to the hub did not pass"
 fi
 run_doctor hub-offsite "$APPD/doctor.sh" "${HEALTHY_HTTPS[@]}" \
   FIX_HTTPS_APEX_HUB=302 FIX_HTTPS_LOC="https://evil.example.test/hub"
 if grep -q 'Proxy: /hub over HTTPS returned a redirect (HTTP 302)' "$OUT" &&
-   ! grep -q 'HTTP 302 to the admin console' "$OUT"; then
+   ! grep -q 'HTTP 302 to the hub' "$OUT"; then
   pass "#479: a /hub redirect to any other host fails"
 else
   fail "#479: a /hub redirect to another host was accepted"
 fi
 run_doctor hub-wrongpage "$APPD/doctor.sh" "${HEALTHY_HTTPS[@]}" \
   FIX_HTTPS_APEX_HUB=302 FIX_HTTPS_LOC="https://admin.${TLS_DOMAIN_FIX}/status"
-if ! grep -q 'HTTP 302 to the admin console' "$OUT"; then
-  pass "#479: a /hub redirect to a different console page fails"
+if ! grep -q 'HTTP 302 to the hub' "$OUT"; then
+  pass "#479: a /hub redirect to a console page fails"
 else
   fail "#479: a /hub redirect to /status was accepted"
 fi

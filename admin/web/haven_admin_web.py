@@ -385,13 +385,6 @@ def internet_note(apps, hidden=False):
             f'{html.escape(internet_text(apps))}</p>')
 
 
-# Shared Haven services, each on its existing route.
-SHARED = (
-    ("Open WebUI", "", "/", "Chat with the local and RunPod models."),
-)
-# The console's own Status page, shown on the Hub beside the shared services (#477).
-STATUS_TILE = ("Status", "/status", "Health and diagnostics.")
-
 
 class AgentError(Exception):
     """The agent could not be reached or refused the request."""
@@ -1488,17 +1481,6 @@ def create_form(personas, catalog, csrf, preselect=None):
             '<button type="submit">Create persona</button></form>')
 
 
-def shared_links(domain):
-    items = "".join(
-        f'<li class="tile"><a href="{e(url(domain, sub, path))}" target="_blank" rel="noopener noreferrer">'
-        f'<strong>{e(name)}</strong><span class="host">{e(sub)}{e(domain)}{e(path if path != "/" else "")}</span></a>'
-        f'<span class="meta">{e(note)}</span></li>' for name, sub, path, note in SHARED)
-    name, path, note = STATUS_TILE
-    items += (f'<li class="tile"><a href="{e(path)}"><strong>{e(name)}</strong>'
-              f'<span class="host">this console</span></a><span class="meta">{e(note)}</span></li>')
-    return f'<ul class="tiles">{items}</ul>'
-
-
 # Inline SVG icons, defined once (#438). Each is the inner markup of a 24x24
 # stroke icon; ICONS values are trusted constants and never carry user input.
 ICONS = {
@@ -1570,7 +1552,7 @@ def page(domain, title, body, refresh=False, heading=None, active="personas", pe
     # page only, so the browser sends the real Origin on the console's own
     # POSTs (no-referrer makes it "null"). Cross-origin links still send none.
     # `active` is the sidebar item shown as the current page: status, personas, system
-    # persona (the persona named by `selected`), create, archives, encryption, hub or system.
+    # persona (the persona named by `selected`), create, archives, encryption or system.
     heading = heading or "Personas"
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -2032,37 +2014,6 @@ def render_create(domain, personas, error=None, catalog=None, csrf=None, presele
     return page(domain, "Haven admin: create persona",
                 f"{banner_html(error)}{body}",
                 heading="Create persona", active="create", personas=persona_names(personas))
-
-
-def hub_persona(entry, domain):
-    name = entry["persona"]
-    link = f'<a href="{e(persona_href(name))}">{e(name)}</a>'
-    if not entry.get("apps"):
-        return (f'<section aria-labelledby="hub-{e(name)}"><h3 id="hub-{e(name)}">{link}</h3>'
-                f'<p class="empty">disabled, no apps running. <a href="{e(persona_href(name))}">Open {e(name)}</a></p></section>')
-    tiles, _ = app_tiles(entry, domain)
-    body = (f'<ul class="tiles">{"".join(tiles)}</ul>' if tiles else
-            '<p class="empty">No browser routes for this persona.</p>')
-    return f'<section aria-labelledby="hub-{e(name)}"><h3 id="hub-{e(name)}">{link}</h3>{body}</section>'
-
-
-def shared_section(domain):
-    if not is_admin():
-        return ""
-    return ('<section aria-labelledby="hub-shared"><h2 id="hub-shared">Shared services</h2>\n'
-            f'{shared_links(domain)}\n</section>\n')
-
-
-def render_hub(domain, personas, error=None):
-    """GET /hub: the shared services and each persona's apps. Names come only from the agent's validated list."""
-    names = persona_names(personas)
-    good = [p for p in personas if p.get("persona") in names and not p.get("error")]
-    mine = ("".join(hub_persona(p, domain) for p in good) if good else
-            '<p class="empty">No personas yet. <a href="/create">Create persona</a>.</p>')
-    return page(domain, "Haven admin: hub", f"""{banner_html(error)}
-{shared_section(domain)}<section aria-labelledby="hub-personas"><h2 id="hub-personas">Personas</h2>
-{mine}
-</section>""", heading="Hub", active="hub", personas=names)
 
 
 def key_name(name):
@@ -4084,10 +4035,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return False
         return view is not None and view["marker"] == "present"
 
-    def hub_page(self, error=None, status=200):
-        personas, error = self.read_list(error)
-        return self.html(status, lambda token: render_hub(self.server.domain, personas, error))
-
     def single(self, query, name):
         """The one value of query parameter `name`, or None when absent or repeated."""
         values = urllib.parse.parse_qs(query, max_num_fields=8).get(name) or []
@@ -4762,7 +4709,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with_app = self.single(parsed.query, "with")
             return self.create_page(preselect=with_app if with_app and APP_NAME.fullmatch(with_app) else None)
         if parsed.path == "/hub":
-            return self.hub_page()
+            # #691: the hub is its own page and Caddy sends /hub there. This answers only while Caddy is
+            # still the older one, whose hub address leads here: a redirect to the hub would then loop.
+            return self.respond(303, "Moved.\n", extra=[("Location", "/personas")])
         if parsed.path in ("/", "/personas"):
             # Old bookmarks: /?persona=<name>, /?with=hermes and the same on /personas (#477).
             return self.legacy_redirect(parsed.query) if parsed.query else self.personas_page()

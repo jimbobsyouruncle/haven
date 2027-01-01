@@ -124,7 +124,7 @@ persona, Archived personas, Encryption, Secrets, Matrix, Hub, System health), a 
 the `admin.<TLS_DOMAIN>` host, and a content area with a page header. The
 sidebar item for the current page has `aria-current="page"`: Status on `/` and
 `/status`, Personas on `/personas`, Create persona on `/create`, Archived personas on
-`/archives`, Hub on `/hub`, System health on `/system` and doctor jobs. The persona page
+`/archives`, System health on `/system` and doctor jobs. The persona page
 (`/persona?name=...`), and pages about one persona (its job, confirmation pages), mark that
 persona's sub-item `aria-current="true"`.
 Persona names in the sidebar come only from the agent's `list` (validated
@@ -138,7 +138,7 @@ icons are inline SVG defined once in `ICONS`. No new CSP source, script or
 style attribute is used.
 
 A 404 means there is no such page. When a person opens one, Caddy sends the browser to
-`https://hub.<TLS_DOMAIN>/` instead (#690); `/hub` and `/deploy-log` keep their own, and
+`https://hub.<TLS_DOMAIN>/` instead (#690); `/hub`, `/personas` and `/deploy-log` keep their own, and
 requests that are not page loads get the console's 404 unchanged. So a failure to reach the
 agent must never be a 404.
 
@@ -200,12 +200,10 @@ agent must never be a 404.
   result, after a first, empty column kept for the checkboxes #478 adds. The last apply result
   is the agent's newest in-memory job, so it is empty after an agent restart. One agent `list`
   call a page.
-- **Hub (#477).** `GET /hub` lists every service the owner can open: a **Shared services**
-  section (Open WebUI, and a Status tile that opens the console's own Status
-  page) and one section per persona from the agent's `list`: each routed app as a link tile
-  with its container state. A disabled persona shows "disabled, no apps running" and a link to
-  its page. Entries with an error or an invalid name are skipped, not echoed. With no personas
-  it links to Create persona. One `list` call a page.
+- **Hub (#691).** The hub is no longer a console page. It is `https://hub.<TLS_DOMAIN>/`
+  ([auth service](../../auth/README.md#the-hub-691)); the **Hub** menu entry keeps the address `/hub`,
+  which Caddy sends there. The console answers `/hub` itself only while Caddy is still older, with 303
+  to `/personas`.
 - **Create a persona.** `GET /create` shows only the create form: name, apps from the
   reviewed catalog and one network setting (Internet, LAN only, Tailscale only or Off). The browser checks the name as you type (format,
   reserved and existing names). The server checks it again. A failed create shows this page

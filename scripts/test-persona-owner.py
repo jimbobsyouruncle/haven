@@ -123,6 +123,11 @@ class Base(P.Base):
     def hosts(self):
         return json.loads(self.read(OW.MAP))['hosts']
 
+    def apps(self):
+        made = json.loads(self.read(os.path.join(os.path.dirname(OW.MAP), 'apps.json')))
+        self.assertEqual((sorted(made), made['version']), (['apps', 'version'], 1))
+        return made['apps']
+
     def map_owner(self):
         made = json.loads(self.read(OW.MAP))
         self.assertEqual((sorted(made), made['version']), (['hosts', 'owner', 'version'], 2))
@@ -322,6 +327,20 @@ class Move(Base):
 
 
 class Map(Base):
+    def test_the_apps_of_each_persona_are_listed_beside_the_map(self):
+        """#691: for the hub's list. The map itself keeps its form, so an older release still reads it."""
+        self.ok('assign', 'alice')
+        self.assertEqual(self.apps(), {'research': ['hermes'], 'writer': ['hermes']})
+        self.declare('research', ALICE, apps='hermes,files,sample-web')
+        self.declare('writer', ALICE, apps='')
+        self.ok('map')
+        self.assertEqual(self.apps(), {'research': ['hermes', 'files', 'sample'], 'writer': []})
+        path = os.path.join(os.path.dirname(OW.MAP), 'apps.json')
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o640)
+        with mock.patch.object(OW, '_routes', side_effect=OSError):
+            self.assertEqual(self.owner('map')[0], 2)
+        self.assertEqual((os.path.exists(path), os.path.exists(OW.MAP)), (False, False))
+
     def test_the_owner_of_haven_is_named_for_the_password_login(self):
         self.ok('map')
         self.assertIsNone(self.map_owner())
