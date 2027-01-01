@@ -4756,6 +4756,7 @@ class RoleTests(ConsoleTests):
     def test_the_owner_accepts_a_move_by_typing_the_name(self):
         self.personas(owned("mine", move_to="bob"))
         _, _, body = self.get("/persona?name=mine")
+        self.assertIn("read your past conversations with it, and what it remembers about you", body)
         self.assertIn("This ends its Matrix pairing.", body)
         self.assertIn('name="restart" value="yes" required', body)
         self.agent.replies["accept_move"] = {"ok": True, "result": {"job": JOB}}

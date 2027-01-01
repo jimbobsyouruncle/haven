@@ -29,6 +29,13 @@ the role is read again from Kanidm at least once a minute while it is used.
 Kanidm's tokens never leave this process. Removing the secret
 (kanidm.py sign-in off) brings the password login back.
 
+Changes to people (#687): root also publishes sessions.json beside the map. A Kanidm session whose
+sign-in is not newer than the person's end time there is refused, which ends it at once after a
+reset, disable, removal or change of role; the next sign-in asks Kanidm for the person again
+(max_age=0), so a browser still signed in at Kanidm does not pass. A file that cannot be read
+refuses every Kanidm session. It also says who reset whose sign-in or Matrix password: the person
+sees that at sign-in and on the hub until they dismiss it at /auth/notice.
+
 Every sign-in that succeeds, fails or is refused is recorded (#689) with the
 account and the client address, never a password, code, token or the typed text
 of an unknown name. The writer is kanidm/log.py, mounted as haven_log.py.
@@ -50,13 +57,6 @@ the map. Listing records no grant opening.
 /verify-admin also answers with X-Haven-Identity, a statement of who is asking,
 signed with a key made at start-up that never leaves this process; the public key
 is written for the root agent (scripts/haven_statement.py checks it).
-
-Changes to people (#687): root also publishes sessions.json beside the map. A Kanidm session whose
-sign-in is not newer than the person's end time there is refused, which ends it at once after a
-reset, disable, removal or change of role; the next sign-in asks Kanidm for the person again
-(max_age=0), so a browser still signed in at Kanidm does not pass. A file that cannot be read
-refuses every Kanidm session. It also says who reset whose sign-in or Matrix password: the person
-sees that at sign-in and on the hub until they dismiss it at /auth/notice.
 
 Always unauthenticated: GET /healthz.
 """

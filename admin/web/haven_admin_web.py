@@ -1385,7 +1385,8 @@ def access_card(entry, csrf):
         restart = restart_box(name) if "hermes" in (entry.get("apps") or []) else ""
         move = (f'<div class="callout warn"><p><strong>An admin proposed moving {e(name)} to '
                 f'{e(access["move_to"])}.</strong> Nothing changes unless you accept. If you accept, it belongs to '
-                "them, with its chats and files. <strong>This ends its Matrix pairing.</strong></p></div>"
+                "them, with its chats and files. <strong>They will be able to read your past conversations with it, and "
+                "what it remembers about you.</strong> <strong>This ends its Matrix pairing.</strong></p></div>"
                 f'<form method="post" action="/accept-move" class="panel">{fields}'
                 f'<label for="typed-move">Type {e(name)} to accept the move</label>'
                 '<input id="typed-move" name="typed" required maxlength="26" autocomplete="off" autocapitalize="none" '
