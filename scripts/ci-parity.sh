@@ -44,7 +44,7 @@
 #     Semgrep by hand as openhands/AGENTS.md describes.
 #   The scripts/test-*.sh fixture suites in validate.yml and agent-context.yml;
 #     run an affected suite directly, e.g. `bash scripts/test-backup.sh`.
-#   Pipe behavioural tests and Auth service tests (pip installs httpx/bcrypt).
+#   Pipe behavioural tests and Auth service tests (pip installs httpx and the auth pins).
 #   Canvas retirement firewall case (sudo unshare --net).
 #   Validate rendered Caddyfiles with real Caddy, Compose schema check and
 #     Validate status/Caddyfile parses (docker).

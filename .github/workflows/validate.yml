@@ -108,17 +108,27 @@ jobs:
         # detection are security properties, not conveniences.
         run: python3 openwebui/test_refactor.py
 
-      - name: Install auth test dependency (bcrypt)
+      - name: Install auth test dependencies
         if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.auth == 'true')
-        # The auth service checks bcrypt hashes, so its tests need the same
-        # exact pin the image ships. See auth/requirements-test.txt.
-        run: python3 -m pip install "bcrypt==4.2.1"
+        # The versions the auth image ships, read from its own list. Its hashes
+        # are for the image's musl wheels and cannot match this runner's.
+        run: |
+          mapfile -t pins < <(grep -oE '^[A-Za-z0-9_-]+==[0-9.]+' auth/requirements.txt)
+          python3 -m pip install --only-binary :all: --no-deps "${pins[@]}"
 
       - name: Auth service tests
         if: matrix.group == 'services' && (steps.components.outputs.full == 'true' || steps.components.outputs.auth == 'true')
         # Offline. Covers open-redirect rejection, the single generic login
-        # error, per-IP rate limiting and fail-closed start-up.
-        run: python3 -m unittest discover -s auth -p 'test_*.py' -v
+        # error, per-IP rate limiting and fail-closed start-up. A skipped test
+        # fails the step: the signature and key tests must run here (#695).
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/auth-tests.log"
+          python3 -m unittest discover -s auth -p 'test_*.py' -v 2>&1 | tee "$log"
+          if grep -E '\.\.\. skipped |\(.*skipped=' "$log"; then
+            echo "::error::an auth test was skipped"
+            exit 1
+          fi
 
       - name: Backup script fixture tests
         if: matrix.group == 'host' && (steps.components.outputs.full == 'true' || steps.components.outputs.backup == 'true')
