@@ -3819,11 +3819,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def agent(self, request):
-        """Call the agent with the browser address Caddy forwarded, for its audit log."""
+        """Call the agent with the browser address Caddy forwarded, for its audit log, and with the auth
+        service's statement of who is signed in (#686). The statement is this request's alone: it is read
+        here, handed to the agent and kept nowhere. The agent checks it; the console does not.
+        """
         client = client_address(self.headers.get("X-Forwarded-For"))
         if client:
             request = dict(request, client=client)
-        return call_agent(self.server.agent_socket, request)
+        statements = self.headers.get_all("X-Haven-Identity") or []
+        if len(statements) != 1:
+            return call_agent(self.server.agent_socket, request)
+        try:
+            return call_agent(self.server.agent_socket, dict(request, identity=statements[0]))
+        except AgentError as failure:
+            if str(failure) != "Unexpected field.":
+                raise
+            # An agent from before #686, still running during a deploy, does not know the field.
+            return call_agent(self.server.agent_socket, request)
 
     def csrf(self):
         """Return (token, Set-Cookie value or None): reuse a valid cookie, else mint one."""
@@ -4303,6 +4315,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """GET /matrix: four reads. The two that take the Matrix lock follow each other, the other two run
         beside them. Each failure is said on the page and blanks only its own part."""
         found, failed = {}, []
+        nav = self.nav_names()      # first: slow Matrix reads can outlast the 60 second statement
 
         def read(op):
             try:
@@ -4332,7 +4345,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                          if row.get("kind") == "owner" and row.get("state") == "active"), None)
             phone = {"state": "ok" if user else "owner_not_set", "user_id": user,
                      "server": (user or "").partition(":")[2]}
-        nav = self.nav_names()
         once = secrets.token_urlsafe(16)
         return self.html(status, lambda token: render_matrix(
             self.server.domain, view, phone_view(phone), error, nav,
@@ -4704,7 +4716,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             result = self.agent({"op": "secrets_list"})
             result = result if isinstance(result, dict) else None
         except AgentError as failure:
-            result, error, status = None, error or str(failure), failure.status
+            # After a save, keep its 200: a save that took over 60 seconds outlasts the statement for this list.
+            result, error, status = None, error or str(failure), status if notice else failure.status
         found = None
         if check and result is not None:
             try:

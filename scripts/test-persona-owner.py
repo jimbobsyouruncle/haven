@@ -368,6 +368,54 @@ class Map(Base):
             self.assertNotIn('grant', self.hosts()['writer-hermes.example.test'])
 
 
+class Access(Base):
+    """What the admin agent runs for the console (#686)."""
+
+    def setUp(self):
+        super().setUp()
+        self.ok('assign', 'alice')
+
+    def grant(self):
+        return self.hosts()['research-hermes.example.test'].get('grant')
+
+    def test_grant_and_end(self):
+        for hours in ('0', '25', '-1', '1.5', '024'):
+            self.refused('1 to 24 hours', 'grant', 'research', ALICE, hours)
+        self.refused('only the owner', 'grant', 'research', BOB, '1')
+        self.refused('no declared persona', 'grant', 'old', ALICE, '1')
+        self.ok('grant', 'research', ALICE, '24')
+        row = self.state()['grants']['research']
+        self.assertEqual((row['by'], row['until'] - row['from'], self.grant()), (ALICE, 86400, {'until': row['until']}))
+        self.ok('map')      # writing the map again does not extend it
+        self.assertEqual(self.grant(), {'until': row['until']})
+        self.ok('end', 'research')
+        self.assertEqual((self.state()['grants'], self.grant()), ({}, None))
+
+    def test_limits_live_beside_the_record_so_that_an_older_release_reads_it(self):
+        before = self.read(OW.STATE)
+        self.assertEqual(OW._limit(BOB), 3)
+        for bad in (('alice', '4'), (BOB, '21'), (BOB, '-1'), (BOB, 'many')):
+            self.refused('0 to 20', 'limit', *bad)
+        self.ok('limit', BOB, '20')
+        self.assertEqual((OW._limit(BOB), OW._limit(CAROL), self.read(OW.STATE)), (20, 3, before))
+        self.assertEqual(os.stat(os.path.dirname(OW.STATE) + '/limits.json').st_mode & 0o777, 0o600)
+
+    def test_the_owner_accepts_by_id_without_a_terminal(self):
+        self.add()
+        self.ok('move', 'research', 'bob')
+        self.refused('does not own', 'accept-by', 'research', BOB, '--restart')
+        os.remove(OW.TTY)
+        self.ok('accept-by', 'research', ALICE, '--restart')
+        self.assertIn('PERSONA_OWNER=' + BOB, self.declaration())
+
+    def test_a_standard_user_takes_no_more_than_their_limit(self):
+        self.ok('move', 'research', 'bob')
+        self.ok('limit', BOB, '0')
+        self.refused('as many personas', 'accept-by', 'research', ALICE, '--restart')
+        self.ok('limit', BOB, '1')
+        self.ok('accept-by', 'research', ALICE, '--restart')
+
+
 class Lookup(unittest.TestCase):
     """The real Kanidm lookup, over a stand-in for its API."""
 
@@ -399,4 +447,4 @@ REAL_PERSON = OW._person
 
 
 if __name__ == '__main__':
-    unittest.main(defaultTest=['Assign', 'Matrix', 'Move', 'Map', 'Lookup'])
+    unittest.main(defaultTest=['Assign', 'Matrix', 'Move', 'Map', 'Access', 'Lookup'])
