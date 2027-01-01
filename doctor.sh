@@ -1853,6 +1853,18 @@ if (( ${#PERSONA_FILES[@]} )); then
     persona_coverage "$PN" "$PF"
   done
 
+  # #684: a persona without a readable owner can be opened by nobody (ADR-0016).
+  if { (( EUID == 0 )) || [[ "${HAVEN_OWNER_TEST:-}" == 1 ]]; } && [[ -f "$SCRIPT_DIR/scripts/persona-owner.py" ]]; then
+    PO_RC=0
+    PO_OUT="$(python3 -IB "$SCRIPT_DIR/scripts/persona-owner.py" check 2>/dev/null)" || PO_RC=$?
+    case "$PO_RC" in
+      0) pass "Every persona and archive has an owner" ;;
+      3) info "Persona owners are not assigned yet: sudo ${SCRIPT_DIR}/scripts/persona-owner.py assign NAME" ;;
+      1) warn "No readable owner: ${PO_OUT}" "Review: sudo ${SCRIPT_DIR}/scripts/persona-owner.py status" ;;
+      *) warn "Persona owners could not be read" "Run: sudo ${SCRIPT_DIR}/scripts/persona-owner.py status" ;;
+    esac
+  fi
+
   # ADR-0011: encryption state per declared persona. Only fixed state words are
   # printed, never key material. The root key tool does the reading; without
   # root the state is not checked. Without the host marker every persona is

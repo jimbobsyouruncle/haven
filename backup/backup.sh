@@ -119,8 +119,9 @@
 #   - files/kanidm/ Kanidm's own backups of the login database, while Kanidm has
 #                  been turned on (restored with scripts/kanidm-upkeep.py).
 #   - env/         Your .env configuration; stack.env (API keys, 0600) when it is
-#                  a separate file; personas/<name>.env declarations. Nothing
-#                  else under /etc/haven is read -- never persona-keys/ (ADR-0011).
+#                  a separate file; personas/<name>.env declarations and the
+#                  persona owner record. Nothing else under /etc/haven is read
+#                  -- never persona-keys/ (ADR-0011).
 #
 # WHAT DOES NOT:
 #   - ollama_data/ -- model weights, tens of GB, freely re-downloadable.
@@ -1451,6 +1452,16 @@ if [[ -e "$identity_record" || -L "$identity_record" ]]; then
     rm -f -- "$identity_copy"
     mark_incomplete "persona_identities_incomplete"
   fi
+fi
+
+# #684: who the owner of Haven is and other people's Matrix accounts. The owner of
+# each persona is in its declaration, staged below.
+local owner_record=/etc/haven/owners/state.json
+[[ "${HAVEN_OWNER_TEST:-}" != 1 || -z "${HAVEN_OWNER_STATE:-}" ]] || owner_record="$HAVEN_OWNER_STATE"
+if [[ -e "$owner_record" || -L "$owner_record" ]] &&
+   ! { [[ -f "$owner_record" && ! -L "$owner_record" ]] &&
+       install -m 0600 -- "$owner_record" "$STAGING_DIR/env/persona-owners.json"; }; then
+  mark_incomplete "persona_owners_incomplete"
 fi
 
 # Persona declarations (/etc/haven/personas/*.env) are staged under env/personas

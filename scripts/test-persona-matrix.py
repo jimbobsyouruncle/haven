@@ -27,6 +27,9 @@ C = load('matrix_cleanup_tests', 'test-matrix-cleanup.py')      # first: it sets
 T, W = C.T, C.W
 LOCK = W + '.apply.lock'
 os.environ['HAVEN_PERSONA_APPLY_LOCK'] = LOCK
+# The owner record of #684: none here, and declarations trusted as this user's.
+os.environ.setdefault('HAVEN_OWNER_TEST', '1')
+os.environ.setdefault('HAVEN_OWNER_STATE', W + '/owners.json')
 pm = load('persona_matrix', 'persona-matrix.py')
 
 OWNER = '@alice:example.test'
@@ -136,6 +139,7 @@ class Base(T.Base):
         T.write(W + '/state/owner', 'alice\n')
         for persona in ('research', 'writer'):
             T.write(W + '/personas/%s.env' % persona, '')
+            os.chmod(W + '/personas', 0o755)
             for profile in ('default', 'work'):
                 os.makedirs(self.home(profile, persona), exist_ok=True)
 

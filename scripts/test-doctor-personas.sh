@@ -677,6 +677,21 @@ rm -f "$WORK/hs/dumps"/*; HS_DIR="$WORK/hs/dumps" hs_run empty-dir; hs_has empty
 run_doctor hs-none "$WORK/absent"
 hs_lacks no-persona "Persona plaintext outside encrypted storage"
 
+# #684: a missing or malformed owner is reported, and never read as a fine one.
+# doctor.sh runs from the scratch app, so it gets the real owner tool's answer
+# through a stand-in that keeps its exit codes.
+mkdir -p "$APPD/scripts"
+printf 'import os, sys\nprint(os.environ["OWNER_OUT"])\nsys.exit(int(os.environ["OWNER_RC"]))\n' \
+  > "$APPD/scripts/persona-owner.py"
+export HAVEN_OWNER_TEST=1 OWNER_OUT='' OWNER_RC=0
+declare_alpha '' '4 hours ago'
+run_doctor owner-ok "$DECL"; hs_has owner-ok "Every persona and archive has an owner"
+OWNER_RC=3 run_doctor owner-none "$DECL"; hs_has owner-none "Persona owners are not assigned yet"
+hs_warn owner-none 0
+OWNER_RC=1 OWNER_OUT='persona alpha' run_doctor owner-bad "$DECL"; hs_has owner-bad "No readable owner: persona alpha"
+OWNER_RC=2 run_doctor owner-unread "$DECL"; hs_has owner-unread "Persona owners could not be read"
+unset HAVEN_OWNER_TEST OWNER_OUT OWNER_RC
+
 echo "---"
 if (( FAILURES != 0 )); then
   echo "FAILURES: ${FAILURES}" >&2

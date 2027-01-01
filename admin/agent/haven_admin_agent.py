@@ -161,6 +161,8 @@ MATRIX_ERRORS = {
     "rate_limited": "The Matrix server is limiting requests. Wait a few minutes.",
     "server_error": "The Matrix server refused a request.",
     "owner_not_set": "No Matrix account is marked as the owner's. Mark yours under Accounts first.",
+    "no_owner": "That persona has no readable owner. See persona-owner.py status on the host.",
+    "no_linked_account": "Its owner has no linked Matrix account. Link one with persona-owner.py on the host.",
     "service_account": "Haven's own service account cannot be changed.",
     "persona_account": "That account belongs to a persona. Manage it under Agents.",
     "removed_account": "That account was removed for good.",
@@ -252,7 +254,8 @@ DECLARATION = re.compile(
     r"PERSONA_ID=([a-z][a-z0-9-]*)\n"
     r"PERSONA_APPS=((?:[a-z][a-z0-9-]*(?:,[a-z][a-z0-9-]*)*)?)"
     r"(?:\nPERSONA_INTERNET=(true|false|lan|tailscale))?"
-    r"(?:\nPERSONA_CAPABILITIES=([a-z][a-z0-9-]*(?:,[a-z][a-z0-9-]*)*))?\n?"
+    r"(?:\nPERSONA_CAPABILITIES=([a-z][a-z0-9-]*(?:,[a-z][a-z0-9-]*)*))?"
+    r"(?:\nPERSONA_OWNER=([!-~]*))?\n?"
 )
 IDENTITY = re.compile(
     r"persona=([a-z][a-z0-9-]*) uid=([1-9][0-9][0-9]) gid=[1-9][0-9][0-9]"
@@ -945,11 +948,12 @@ def read_declaration(cfg, persona):
                                             "capabilities": [c for c in (match.group(4) or "").split(",") if c]}
 
 
-def stage_declaration(cfg, persona, apps, internet, mode, capabilities=()):
+def stage_declaration(cfg, persona, apps, internet, mode, capabilities=(), owner=None):
     """Write a staged declaration beside the live file. Its name never ends in .env."""
     content = (f"PERSONA_ID={persona}\nPERSONA_APPS={','.join(apps)}\n"
                f"PERSONA_INTERNET={internet if internet in ('lan', 'tailscale') else 'true' if internet else 'false'}\n"
-               + (f"PERSONA_CAPABILITIES={','.join(capabilities)}\n" if capabilities else "")).encode()
+               + (f"PERSONA_CAPABILITIES={','.join(capabilities)}\n" if capabilities else "")
+               + (f"PERSONA_OWNER={owner}\n" if owner is not None else "")).encode()
     fd, path = tempfile.mkstemp(prefix=f".{persona}.", suffix=".stage", dir=cfg.declarations)
     try:
         if os.geteuid() == 0:
@@ -2868,7 +2872,16 @@ class Agent:
                 raise Refused("invalid_field", "Capabilities need the hermes app.")
         elif apps and "hermes" not in apps:
             capabilities = []
-        stage = stage_declaration(cfg, persona, apps, internet, mode, capabilities)
+        # #684: a persona keeps its owner. Until #686 names the creator, a new one is the owner of Haven's.
+        tool, owner = cfg.scripts / "persona-owner.py", None
+        if current is not None:
+            owner = DECLARATION.fullmatch(current[0].decode("ascii")).group(5)
+        elif tool.is_file():
+            rc, out = run(cfg, ["python3", "-IB", str(tool), "first"], timeout=READ_TIMEOUT)
+            if rc != 0:
+                raise Refused("failed", "The persona owner record could not be read.")
+            owner = out.decode("ascii", errors="replace").strip() or None
+        stage = stage_declaration(cfg, persona, apps, internet, mode, capabilities, owner)
         steps = [
             ("provision", [str(cfg.scripts / "provision-persona.sh"), "--declaration"], True),
             ("reconcile", [str(cfg.scripts / "persona-hermes.sh"), "reconcile"], True),

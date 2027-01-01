@@ -199,6 +199,8 @@ for verb in internet-on:true internet-off:false lan-only:lan tailscale-only:tail
   check "${verb%:*} keeps the selection" test "$(cat "$scratch/out")" = \
     "$(printf 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,notes\nPERSONA_INTERNET=%s\nPERSONA_CAPABILITIES=finance-calc,owl-retirement' "${verb#*:}")"
 done
+check "a network command keeps the owner" launch lan-only "${selected}PERSONA_OWNER=11111111-0000-4000-8000-000000000000\n"
+check "the owner line stays last" test "$(tail -n 1 "$scratch/out")" = PERSONA_OWNER=11111111-0000-4000-8000-000000000000
 check "removing the selection reconciles" launch reconcile 'PERSONA_ID=alpha\nPERSONA_APPS=hermes,notes\n'
 check "removing it builds without capabilities" grep -qx 'capabilities=' "$log"
 check "a declaration without the line stays three lines" launch lan-only 'PERSONA_ID=alpha\nPERSONA_APPS=hermes\n'

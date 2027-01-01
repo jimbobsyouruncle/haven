@@ -209,6 +209,10 @@ else
   printf 'No route file changes; Caddy not reloaded.\n'
 fi
 
+# #684: the map of who owns each persona hostname.
+[[ ! -f "$script_dir/persona-owner.py" ]] || python3 -IB "$script_dir/persona-owner.py" map ||
+  printf 'WARNING: the persona owner map could not be written; it was removed.\n' >&2
+
 # Signed out, each route must answer with Haven's login redirect. Query the
 # local proxy directly so DNS and outbound proxies play no part.
 checks="$(hosts "${declared[@]}")"

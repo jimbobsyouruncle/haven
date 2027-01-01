@@ -199,6 +199,19 @@ grep -qF 'need the hermes app' "$scratch/error"
 capability hermes 'PERSONA_CAPABILITIES=retired-long-ago\n' --check > "$scratch/error" 2>&1 || true
 grep -qF 'retired-long-ago' "$scratch/error"
 
+# #684: the owner line is last. Any printable word is accepted here, so that a
+# persona with a malformed owner can still be managed; persona-owner.py reads it.
+owner_id=11111111-0000-4000-8000-000000000000
+capability hermes "PERSONA_OWNER=$owner_id\n" --check >/dev/null
+capability hermes "PERSONA_INTERNET=false\nPERSONA_CAPABILITIES=finance-calc\nPERSONA_OWNER=$owner_id\n" --check >/dev/null
+capability hermes 'PERSONA_OWNER=not-an-id\n' --check >/dev/null
+for bad in 'PERSONA_OWNER=two words' "PERSONA_OWNER=$owner_id\nPERSONA_INTERNET=true" \
+    "PERSONA_OWNER=$owner_id\nPERSONA_CAPABILITIES=finance-calc" "PERSONA_OWNER=$owner_id\nPERSONA_OWNER=$owner_id"; do
+  if capability hermes "$bad\n" --check > "$scratch/error" 2>&1; then
+    echo "Unexpected success for an owner line: $bad" >&2; exit 1
+  fi
+done
+
 [[ "$(declare_persona dormant '')" == 'persona=dormant disabled' ]]
 [[ ! -e "$data/dormant_data" ]]
 grep -q '^dormant:' "$data/.persona-identities" && exit 1

@@ -25,10 +25,11 @@ if [[ "$persona" == --declaration ]]; then
     NR == 1 && /^PERSONA_ID=[a-z][a-z0-9-]*$/ { id = $2; next }
     NR == 2 && /^PERSONA_APPS=([a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*)?$/ { apps = $2; next }
     NR == 3 && /^PERSONA_INTERNET=(true|false|lan|tailscale)$/ { internet = $2; next }
-    (NR == 3 || NR == 4) && !last && /^PERSONA_CAPABILITIES=[a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*$/ { capabilities = $2; last = NR; next }
+    NR >= 3 && !owner && /^PERSONA_OWNER=[!-~]*$/ { owner = NR; next }
+    (NR == 3 || NR == 4) && !owner && !last && /^PERSONA_CAPABILITIES=[a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*$/ { capabilities = $2; last = NR; next }
     { exit 1 }
     END {
-      if (NR < 2 || id == "" || (last && NR != last)) exit 1
+      if (NR < 2 || id == "" || (owner && NR != owner) || (last && NR - (owner ? 1 : 0) != last)) exit 1
       printf "%s:%s:%s:%s\n", id, apps, internet, capabilities
     }
   ')" || die "Expected PERSONA_ID and PERSONA_APPS, with optional PERSONA_INTERNET=true, false, lan or tailscale, and optional PERSONA_CAPABILITIES."

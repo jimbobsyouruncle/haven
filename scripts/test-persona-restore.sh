@@ -176,6 +176,8 @@ put_key() {
 
 # alpha: two apps, FileBrowser secrets, an encrypted-persona key file.
 declare_persona alpha hermes,files
+# #684: the owner stays with the persona through archive and restore.
+echo 'PERSONA_OWNER=11111111-0000-4000-8000-000000000000' >> "$scratch/personas/alpha.env"
 provision --declaration < "$scratch/personas/alpha.env" >/dev/null
 printf 'keep this\n' > "$data/alpha_data/projects/notes.md"
 chown -R --reference="$data/alpha_data/projects" "$data/alpha_data/projects/notes.md"
@@ -185,6 +187,7 @@ secret_sum="$(sha256sum < "$data/alpha_data/.secrets/files-admin-password")"
 secret_text="$(cat "$data/alpha_data/.secrets/files-admin-password")"
 declaration_alpha="$(cat "$scratch/personas/alpha.env")"
 declare_persona alpha ''
+echo 'PERSONA_OWNER=11111111-0000-4000-8000-000000000000' >> "$scratch/personas/alpha.env"
 put_key alpha
 cp -- "$keys/alpha.key" "$scratch/alpha.key.expected"
 alpha_before="$(listing "$data/alpha_data")"
@@ -354,7 +357,9 @@ cmp -- "$scratch/alpha.key.expected" "$keys/alpha.key"
 grep -qx 'keys unlock' "$log"
 grep -q "^haven-alpha:x:$alpha_uid:$alpha_gid:" "$FIXTURE/passwd"
 grep -qx "alpha:$alpha_uid:$alpha_gid" "$data/.persona-identities"
+grep -qx 'PERSONA_OWNER=11111111-0000-4000-8000-000000000000' "$scratch/personas/alpha.env"
 declare_persona alpha hermes,files
+echo 'PERSONA_OWNER=11111111-0000-4000-8000-000000000000' >> "$scratch/personas/alpha.env"
 [[ "$(provision --declaration --check < "$scratch/personas/alpha.env")" == \
    "persona=alpha uid=$alpha_uid gid=$alpha_gid apps=hermes,files data_dir=$data" ]]
 [[ "$(cat "$scratch/personas/alpha.env")" == "$declaration_alpha" ]]

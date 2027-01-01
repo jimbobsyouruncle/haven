@@ -51,6 +51,7 @@ MA, HS, Refused = MC.MA, MC.MA.HS, MC.MA.Refused
 PH = load('haven_persona_matrix_hermes', 'persona-matrix-hermes.py')
 FIREWALL = load('haven_persona_firewall', 'persona-firewall.py')
 GUARD = load('haven_guard', '../hermes/matrix/haven_guard.py')      # for the code's form; standard library only
+OWNERS = load('haven_persona_owner', 'persona-owner.py')      # whose account a persona obeys (#684)
 
 HOMESERVER = 'http://%s:%s' % (FIREWALL.PROXY_IP, FIREWALL.MATRIX_PORT)
 MAX_ACCOUNTS, MAX_PROFILES, MAX_ENTRIES = 4, HS.MAX_PROFILES, 1000
@@ -76,7 +77,7 @@ OWN_PROVIDER = frozenset(("""
 MODEL_DECIDES = ('provider', 'default', 'model', 'base_url', 'api_key', 'api')
 
 
-def scalar(text):
+def _scalar(text):
     """A one-line YAML value as text ('' for none), or None for anything this reader does not follow."""
     text = text.strip()
     if text[:1] in ('"', "'"):
@@ -104,7 +105,7 @@ def model_block(config):
             if match:
                 top, indent, child = match[2], 0, None
                 if top == 'model':
-                    value = scalar(match[3] or '')
+                    value = _scalar(match[3] or '')
                     if seen or value is None:
                         return None
                     seen = True
@@ -118,14 +119,14 @@ def model_block(config):
             indent = indent or depth
             if depth > indent and child and child not in MODEL_DECIDES:
                 continue
-            value = scalar(match[3] or '') if match and depth == indent else None
+            value = _scalar(match[3] or '') if match and depth == indent else None
             if value is None or match[2] in found:
                 return None
             child, found[match[2]] = None if value else match[2], value
     return found
 
 
-def elsewhere(url):
+def _elsewhere(url):
     return bool(url) and urlsplit(url).hostname != 'openrouter.ai'
 
 
@@ -144,7 +145,7 @@ def model_setup(persona, profile):
     env = {name: '' if value.startswith('#') else value for name, value in HS.env_values(texts[0])}
     key = env.get('OPENROUTER_API_KEY') or None
     HS.SCRUB.add(key)
-    own = (any(env.get(name) for name in OWN_PROVIDER) or elsewhere(env.get('OPENROUTER_BASE_URL'))
+    own = (any(env.get(name) for name in OWN_PROVIDER) or _elsewhere(env.get('OPENROUTER_BASE_URL'))
            or env.get('HERMES_INFERENCE_PROVIDER', '').lower() not in ('', 'auto', 'openrouter'))
     # A login: env: and gh_cli pool rows only mirror variables, which were read above.
     auth = json.loads(texts[2] or b'{}')
@@ -156,7 +157,7 @@ def model_setup(persona, profile):
     if block is None:
         return key, own or None
     return key, bool(own or block.get('provider', '').lower() not in ('', 'auto', 'openrouter')
-                     or elsewhere(block.get('base_url')) or block.get('api_key') or block.get('api'))
+                     or _elsewhere(block.get('base_url')) or block.get('api_key') or block.get('api'))
 
 
 def model_word(persona, profile):
@@ -373,7 +374,7 @@ class Host(HS.Host):
         return code
 
 
-def restarting(action):
+def _restarting(action):
     """persona-matrix-hermes.py stops the process on a failure; here that is an error code."""
     try:
         return action()
@@ -484,7 +485,7 @@ class Connect:
             hermes = self.host.hermes(name, profile)
             with self.server.lock():
                 admin = MA.Groups(self.server)
-                owner = admin.owner()
+                owner = OWNERS._pin(name, admin.owner(), Refused)
                 if owner is None:
                     raise Refused('owner_not_set')
                 mine, row = self.entry(name, profile)
@@ -494,7 +495,7 @@ class Connect:
                     raise Refused('cleanup_pending')
                 if account == MA.ADMIN or (account != name and account in admin.persona_names()):
                     raise Refused('reserved_name')
-                if account == owner or (mine is None and account in admin.profiles):
+                if account in (owner, admin.owner(), *OWNERS._linked()) or (mine is None and account in admin.profiles):
                     raise Refused('name_taken')
                 if row and row.get('state', 'connected') == 'connected':
                     raise Refused('already_connected')
@@ -522,7 +523,7 @@ class Connect:
                 same = found is not None and not found.get('deactivated')
                 room = self.room(admin, account, owner)
             model = self.share_key(persona, profile)      # before Hermes reads the profile
-            restarting(lambda: hermes.launch('reconcile'))
+            _restarting(lambda: hermes.launch('reconcile'))
             for _ in range(30):      # a named profile is served without another restart once the gateway is up
                 if profile == 'default' or hermes.probe() not in ('down', 'stopped'):
                     break
@@ -534,7 +535,7 @@ class Connect:
                 'MATRIX_E2EE_MODE': 'required', 'MATRIX_HOME_ROOM': room,
                 # A placeholder, different for each account; the guard takes the token from the store.
                 'MATRIX_ACCESS_TOKEN': 'haven-store-' + user})
-            chat = restarting(hermes.apply)
+            chat = _restarting(hermes.apply)
             with self.server.lock():
                 self.record(account, state='connected')
         return {'name': account, 'user_id': user, 'chat': chat, 'model': model}
@@ -655,8 +656,55 @@ class Connect:
                 self.sign_out(account)
                 self.record(account, state='disconnected')
             local = self.local(persona, profile, 'clear')
-            restarting(hermes.drop)
+            _restarting(hermes.drop)
         return {'name': account, 'local': local}
+
+    def _release(self, name, restart):
+        """End every pairing of a persona that moves to another person (#684), under the apply lock. The old
+        owner loses the room, and connecting again makes a new one and needs a new code. Every step can be
+        repeated."""
+        live = {account: row for account, row in self.entries(name).items() if not MC.load(account)}
+        if not live:
+            return
+        persona = Persona(self.host, name)
+        if self.host.encryption(persona) == 'locked':
+            raise Refused('persona_locked')
+        running = [row['profile'] for row in live.values()
+                   if self.host.hermes(name, row['profile']).probe() not in ('stopped', 'parked', 'missing')]
+        if running and not restart:
+            raise Refused('restart_needed')
+        if not self.healthy():
+            raise Refused('not_healthy')
+        for account, row in live.items():
+            with self.server.lock():      # the server first: removing files alone leaves it connected
+                self.sign_out(account)
+                admin = MA.Groups(self.server)
+                admin.prepare()
+                room = row.get('room') or self.unrecorded_room(admin, account)
+                if room:
+                    self._close(admin, room)
+                accounts = MA.profile_accounts()
+                accounts[account].pop('room', None)
+                accounts[account]['state'] = 'disconnected'
+                MA.save(os.path.join(MA.STATE, 'profiles.json'), json.dumps({'version': 1, 'accounts': accounts}) + '\n')
+            if self.local(persona, row['profile'], 'clear') == 'left':
+                raise Refused('unsafe_files')
+            _restarting(self.host.hermes(name, row['profile']).drop)
+
+    def _close(self, admin, room):
+        """Take everyone out of a persona's room and block it. Nothing is purged: phones and server keep the chat."""
+        if admin.room(room) is None:
+            return
+        task = admin.ask('DELETE', '/_synapse/admin/v2/rooms/' + MA.segment(room),
+                         {'purge': False, 'block': True})['delete_id']
+        for _ in range(60):
+            state = admin.ask('GET', '/_synapse/admin/v2/rooms/delete_status/' + MA.segment(task)).get('status')
+            if state in ('complete', 'failed'):
+                break
+            self.server.sleep(2)
+        info = admin.room(room)
+        if state != 'complete' or (info and any(how in ('join', 'invite') for how in info['members'].values())):
+            raise Refused('room_left')
 
     def local(self, persona, profile, action):
         """What became of the profile's own files. Never stops the server side."""
@@ -696,10 +744,10 @@ class Connect:
             network = 'pending' if not done else 'on_next_start'
             # Without its last account a persona is rebuilt, which restarts it anyway.
             if running and not (done and not self.entries(name)):
-                restarting(hermes.drop)
+                _restarting(hermes.drop)
             if done and running:
                 try:
-                    restarting(lambda: hermes.launch('reconcile'))
+                    _restarting(lambda: hermes.launch('reconcile'))
                     network = 'reapplied'
                 except Refused:
                     network = 'failed'      # the account is gone; persona-reconcile.sh reapplies

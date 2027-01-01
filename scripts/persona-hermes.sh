@@ -78,6 +78,7 @@ if [[ -n "$setting" ]]; then
   # Rewrite only the network setting; keep the capability selection.
   printf 'PERSONA_ID=%s\nPERSONA_APPS=%s\nPERSONA_INTERNET=%s\n' "$persona" "$apps" "$setting"
   if [[ -n "$capabilities" ]]; then printf 'PERSONA_CAPABILITIES=%s\n' "$capabilities"; fi
+  sed -n '/^PERSONA_OWNER=/p' <<< "$declaration"      # #684: the owner stays
   exit
 fi
 

@@ -271,4 +271,7 @@ fi
 rm -- "$archive/ARCHIVE" "$archive/.restoring"
 rmdir -- "$archive"
 sync -f -- "$archives"
+# #684: the map of who owns each persona hostname.
+[[ ! -f "$script_dir/persona-owner.py" ]] || python3 -IB "$script_dir/persona-owner.py" map ||
+  printf 'WARNING: the persona owner map could not be written; it was removed.\n' >&2
 step "restored. It is disabled: turn it on in the admin console (Re-enable persona, choose its apps), which starts its apps and writes its routes"

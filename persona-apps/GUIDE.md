@@ -782,6 +782,54 @@ the persona (its own UID, modes `0700` and `0600`) and is never staged outside
 its encrypted directory. The import does not delete anything: deleting the old
 profile and the shared Hermes is a separate owner step after the digest check.
 
+## Persona owners
+
+Every persona has one owner: a `PERSONA_OWNER` line in its root-owned declaration, holding Kanidm's permanent user
+ID ([ADR-0016](../docs/haven/adr/0016-multi-user-login.md)). Create, change, disable, archive, restore and backup keep
+it. A missing or malformed owner means nobody: `doctor.sh` and `persona-owner.py status` name it.
+
+Give today's personas and archives to the owner of Haven, once. It needs Kanidm to be on, looks up your Kanidm account,
+shows what it will change and asks you to type the name. It restarts nothing and changes no Matrix pairing. Running it
+again changes nothing, unless a persona was since added by hand without an owner. From then on a new persona made in the
+console belongs to the owner of Haven, until the console knows who is asking (#686).
+
+```bash
+sudo ./scripts/persona-owner.py assign YOUR_KANIDM_NAME
+sudo ./scripts/persona-owner.py status
+```
+
+**A persona's Matrix profiles obey its owner's Matrix account.** For the owner of Haven that is the account marked as
+theirs under **Accounts**. Link another person's account once; changing a link is not possible yet.
+
+```bash
+sudo ./scripts/persona-owner.py link THEIR_KANIDM_NAME THEIR_MATRIX_ACCOUNT
+```
+
+**Moving a persona** gives the new owner its chats, files and stored keys. An admin proposes it; nothing changes until
+the current owner agrees, and `accept` is run only when they do:
+
+```bash
+sudo ./scripts/persona-owner.py move PERSONA NEW_OWNER
+sudo ./scripts/persona-owner.py accept PERSONA CURRENT_OWNER --restart
+sudo ./scripts/persona-owner.py cancel PERSONA      # instead, to drop the proposal
+```
+
+Accepting signs the persona's Matrix accounts out, removes everyone from their rooms (nothing is purged, and phones
+keep what they stored) and changes the owner. The new owner connects again under **Agents**, which makes a new room and
+needs a new code. The persona's app passwords are not changed, so reset the FileBrowser password.
+
+Haven writes `/etc/haven/access/map.json` (persona hostname, owner and any running grant) for the login service.
+Nothing reads it yet (#685).
+
+**Rolling back to a Haven without owners:** older code refuses a declaration with this line. Remove the lines first,
+then deploy the older version:
+
+```bash
+sudo sh -c 'sed -i "/^PERSONA_OWNER=/d" /etc/haven/personas/*.env'
+sudo sh -c 'sed -i "/^PERSONA_OWNER=/d" HAVEN_DATA_DIR/persona-archive/*/*.env'   # your data directory
+sudo rm -rf /etc/haven/owners /etc/haven/access
+```
+
 ## Backups and recovery
 
 The nightly system-mode backup copies every directory under each persona's

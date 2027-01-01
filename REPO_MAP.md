@@ -328,6 +328,7 @@
 - scripts/persona-keys.py - Manage per-persona fscrypt keys as root (ADR-0011).
 - scripts/persona-matrix-hermes.py - Start a persona's Hermes with Matrix (ADR-0015, #631). Run as root, under the persona apply lock.
 - scripts/persona-matrix.py - Connect a persona's Hermes profiles to Matrix, as root on the host (ADR-0015, #631).
+- scripts/persona-owner.py - Every persona's owner, as root on the host (ADR-0016, #684).
 - scripts/persona-reconcile.sh - Reconcile every operator-reviewed persona declaration during normal deployment.
 - scripts/persona-reown.py - Ledger-based re-ownership and restore mapping for Docker userns-remap
 - scripts/persona-restore.sh - Restore an archived persona as root (ADR-0009 archive_persona, issue #444).
@@ -405,6 +406,7 @@
 - scripts/test-persona-matrix-hermes.py - Offline fixtures for persona-matrix-hermes.py (#631): the restart rules, hostile names and the probe
 - scripts/test-persona-matrix.py - Offline tests for scripts/persona-matrix.py (#631): the stub server of test-matrix-cleanup.py, a fak
 - scripts/test-persona-network.sh - Run only on a disposable CI Docker host. The firewall remains until teardown
+- scripts/test-persona-owner.py - Offline tests for scripts/persona-owner.py (#684): real declarations and record files, the stub Matr
 - scripts/test-persona-reown.py - Offline tests for scripts/persona-reown.py (ADR-0013 stage 3, #533).
 - scripts/test-persona-restore.sh - Offline fixture for persona-restore.sh (#444). Run as root in a disposable
 - scripts/test-persona-routes.sh - Offline checks for scripts/persona-routes.sh. Docker, curl and the
