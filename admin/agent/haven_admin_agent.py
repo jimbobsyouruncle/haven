@@ -2133,9 +2133,9 @@ class Jobs:
     def __init__(self):
         self._lock = threading.Lock()
         self._jobs = collections.OrderedDict()
-        self._who = {}      # job id: (who started it, {persona: its owner then}). Never sent to a caller.
+        self._who = {}      # job id: (who started it, [(persona, its owner then)]). Never sent to a caller.
 
-    def create(self, op, args, steps, personas=None, archives=None, by=None, owners=None):
+    def create(self, op, args, steps, personas=None, archives=None, by=None, owners=()):
         job = {"id": secrets.token_hex(16), "op": op, "persona": args.get("persona"),
                "state": "running", "created": time.strftime(UTCNOW, time.gmtime()), "finished": None, "message": None,
                "steps": [{"name": name, "state": "pending", "output": []} for name in steps]}
@@ -2149,7 +2149,7 @@ class Jobs:
             job["results"] = [{"archive": name, "state": "pending"} for name in archives]
         with self._lock:
             self._jobs[job["id"]] = job
-            self._who[job["id"]] = (by, dict(owners or {}))
+            self._who[job["id"]] = (by, list(owners))
             while len(self._jobs) > MAX_JOBS:
                 oldest = next((k for k, v in self._jobs.items() if v["state"] != "running"), None)
                 if oldest is None:
@@ -2500,7 +2500,7 @@ class Agent:
         return by == caller.user or bool(owners) and all(
             owner == caller.user and (not os.path.lexists(self.cfg.declarations / f"{persona}.env")
                                       or declared_owner(self.cfg, persona) == caller.user)
-            for persona, owner in owners.items())
+            for persona, owner in owners)
 
     def authorize(self, caller, op, args):
         """Refuse, or return whether an admin is let through by the owner's grant."""
@@ -2889,7 +2889,7 @@ class Agent:
             os.close(lock)
 
     def matrix_code(self, persona, profile, pair_again, lock):
-        """A new one-time code, returned in this response only. The tool takes the apply lock itself.
+        """A new one-time code, returned in this response only.
 
         A new code ends the current pairing, so a paired profile needs pair_again. "pinned" is the persona's
         own report, read just before the code: it guards against a mistaken press and is not security.
@@ -2926,12 +2926,13 @@ class Agent:
             self.authorize(caller, op, args)
             self.admit(caller, op, args)
             archives = args.get("archives") or ([args["archive"]] if "archive" in args else [])
-            owners = {ARCHIVE_NAME.fullmatch(a).group(1): archive_owner(self.cfg, a) for a in archives}
-            if not archives:
-                for name in args.get("personas") or ([args["persona"]] if "persona" in args else []):
-                    owners[name] = declared_owner(self.cfg, name)
-                if op == "create_persona":
-                    owners = {args["persona"]: caller.user}
+            # Pairs, not a map: a batch may name two archives of one persona with different owners.
+            owners = [(ARCHIVE_NAME.fullmatch(a).group(1), archive_owner(self.cfg, a)) for a in archives]
+            if op == "create_persona":
+                owners = [(args["persona"], caller.user)]
+            elif not archives:
+                names = args.get("personas") or ([args["persona"]] if "persona" in args else [])
+                owners = [(name, declared_owner(self.cfg, name)) for name in names]
             plan = self.plan(op, args, caller)
             bulk = plan.get("bulk")
             by_archive, by_key = "archives" in args, op == "rotate_all_keys"

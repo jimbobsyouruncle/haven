@@ -4379,7 +4379,7 @@ class RoleTests(AgentTests):
         self.assertEqual(set(agent.OPERATIONS), set(agent.RULES))
         self.assertEqual(set(agent.OPERATIONS), set(table))
         self.write_record(people={BOB: "bob-chat", CAROL: "carol-chat"})
-        job = self.server.agent.jobs.create("set_apps", {"persona": BOBS}, [], by=ADMIN, owners={BOBS: BOB})
+        job = self.server.agent.jobs.create("set_apps", {"persona": BOBS}, [], by=ADMIN, owners=[(BOBS, BOB)])
         callers = (agent.Caller("cli", None), agent.Caller("admin", ADMIN), agent.Caller("admin", BOB),
                    agent.Caller("user", BOB), agent.Caller("user", CAROL))
         for op, (args, expected) in table.items():
@@ -4453,6 +4453,13 @@ class RoleTests(AgentTests):
         self.assertEqual(self.as_user(BOB, op="job", id=job)["error"], "not_found")
         self.assertIsNone(self.as_user(CAROL, op="status", persona=BOBS)["result"]["last_apply"])
         self.assertEqual(self.as_user(CAROL, op="job", id=job)["error"], "not_found")
+        # A batch over one name's archives of two people is nobody's alone.
+        self.archive("oldbob-20270102T000000Z", CAROL)
+        names = ["oldbob-20270102T000000Z", OLD_BOB]
+        batch = self.call(op="delete_persona", archives=names, confirm_archives=names)["result"]["job"]
+        self.wait_job(batch)
+        for who in (BOB, CAROL):
+            self.assertEqual(self.as_user(who, op="job", id=batch)["error"], "not_found")
 
     def test_a_standard_users_limits(self):
         def create(name, user=BOB, **more):
