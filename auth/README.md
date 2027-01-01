@@ -71,6 +71,11 @@ On while `signin/client` exists, which only `sudo scripts/kanidm.py sign-in on` 
 
 `GET`/`POST /auth/logout` ends a session. A request with two `haven_auth` cookies is refused in either mode.
 
+While `signin/webui` exists ([Open WebUI through Kanidm](../docs/haven/kanidm-login.md#sign-in-to-open-webui-through-kanidm),
+#693), a sign-out, and a sign-in that is not the same person again, also expire Open WebUI's cookies and clear the
+apex origin's storage, so nobody is handed another person's chats. `/verify` sends a page load of
+`https://<TLS_DOMAIN>/` without an Open WebUI `token` cookie to its `/oauth/oidc/login`.
+
 ## Who may open what (#685)
 
 `/verify` answers for the one hostname in `X-Forwarded-Host`, which Caddy sets itself.

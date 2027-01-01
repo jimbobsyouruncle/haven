@@ -8,6 +8,9 @@
     sudo ./scripts/kanidm.py setup-link NAME     recovery: a new setup link
     sudo ./scripts/kanidm.py sign-in on          Haven signs you in through Kanidm (#683)
     sudo ./scripts/kanidm.py sign-in off         back to the old password; works with Kanidm down
+    sudo ./scripts/kanidm.py set-email NAME      asks for the address Open WebUI knows them by
+    sudo ./scripts/kanidm.py open-webui on NAME  Open WebUI signs in through Kanidm (#693)
+    sudo ./scripts/kanidm.py open-webui off      back to Open WebUI's own password
     sudo ./scripts/kanidm.py disable             turn it off, keep the data
     sudo ./scripts/kanidm.py events [COUNT]      recent sign-ins and account changes (#689)
 
@@ -17,10 +20,14 @@ hop from Caddy when it has less than a year left, copies in the log filter
 certificate (public). With the Haven sign-in on it also runs `prepare-events`.
 
 Secrets (the recovered idm_admin password, the API token, setup links, the
-sign-in client secret) are never printed, logged, or put in arguments or the
-environment. The one exception is a setup link, written once to the terminal.
-The client secret is in signin/client, readable by root and the auth service
-only; while that file exists, Haven signs people in through Kanidm.
+sign-in client secrets) are never printed, logged, or put in arguments or, on
+this host, the environment. The one exception is a setup link, written once to
+the terminal. The client secret is in signin/client, readable by root and the
+auth service only; while that file exists, Haven signs people in through Kanidm.
+Open WebUI's secret is in the root-only store (ADR-0014) and, while it signs in
+through Kanidm, in webui/env, which only root and its container read and which
+it loads as its environment. Email addresses are typed on the terminal and are
+never printed or recorded here.
 Every step can be run again.
 """
 import base64
@@ -62,21 +69,108 @@ SIGNIN = os.path.join(STATE, 'signin')  # mounted read-only into the auth servic
 SERVICE, ADMINS, USERS, CLIENT = 'haven_service', 'haven_admins', 'haven_users', 'haven'
 RECORD = ('service', 'kanidm-admin')    # ADR-0014 root-only store
 NO_CALLBACK = 'https://link-only.invalid/'  # a redirect address nothing can serve
+WEBUI, WEBUI_CLIENT = 'open-webui', 'haven_webui'
+WEBUI_DIR = os.path.join(STATE, 'webui')        # mounted read-only into Open WebUI
+WEBUI_LINKED = os.path.join(STATE, 'webui.linked')  # the owner turned it on; sign-in off keeps it
+WEBUI_RECORD = ('service', 'open-webui-oidc')   # ADR-0014 root-only store
 LINK_SECONDS = 3600                     # ADR-0016 allows 24 hours at most
 CERT_DAYS, RENEW_SECONDS = 825, 365 * 86400
 NAME = re.compile(r'[a-z][a-z0-9_-]{0,31}')
 RESERVED = re.compile(r'(admin|idm_.*|haven.*|anonymous)')
 LABEL = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
 DOMAIN = re.compile(rf'(?:{LABEL}\.)+[a-z]{{2,63}}')
+EMAIL = re.compile(rf'[a-z0-9._%+-]{{1,64}}@(?:{LABEL}\.)+[a-z]{{2,63}}')
+SECRET = re.compile(r'[A-Za-z0-9._~-]{16,256}')     # also safe to source in a shell
+
+# Runs inside the Open WebUI container through its own models, so its database is
+# never opened by hand. The request, with any email, arrives on stdin; the answer
+# never holds an email.
+WEBUI_PROGRAM = """# haven-kanidm: open-webui
+import asyncio, json, os, sys, time, urllib.error, urllib.request
+
+request = json.load(sys.stdin)
+server = 'http://localhost:8080'
+
+
+class Stay(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None
+
+
+def fetch(path, body=None):
+    headers = {'Content-Type': 'application/json'}
+    data = None if body is None else json.dumps(body).encode()
+    try:
+        with urllib.request.build_opener(Stay).open(
+                urllib.request.Request(server + path, data, headers), timeout=10) as reply:
+            return reply.status, reply.headers, reply.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.headers, b''
+
+
+async def stored():
+    from open_webui.models.config import Config
+    from open_webui.models.users import Users
+    result = await Users.get_users()
+    users = result['users']
+    email = request.get('email', '')
+    return {
+        'webui_auth': os.environ.get('WEBUI_AUTH', 'true').lower() == 'true',
+        'matches': [{'id': u.id, 'role': u.role} for u in users if email and u.email.lower() == email],
+        'holders': [u.id for u in users
+                    if ((u.oauth or {}).get('oidc') or {}).get('sub') == request.get('sub', '-')],
+        'linked': sum(1 for u in users if u.role == 'admin' and ((u.oauth or {}).get('oidc') or {}).get('sub')),
+        'default_role': await Config.get('ui.default_user_role'),
+        'signup': await Config.get('ui.enable_signup'),
+        'url': await Config.get('webui.url'),
+    }
+
+
+async def link():
+    from open_webui.models.users import Users
+    await Users.update_user_oauth_by_id(request['id'], 'oidc', request['sub'])
+    user = await Users.get_user_by_oauth_sub('oidc', request['sub'])
+    return {'linked': bool(user) and user.id == request['id']}
+
+
+def reach():
+    import httpx        # what Open WebUI itself calls Kanidm with, certificate checked
+    url = request['discovery']
+    return {'reached': httpx.get(url, timeout=10).status_code == 200}
+
+
+def effective():
+    for _ in range(150):
+        try:
+            if fetch('/health')[0] == 200:
+                break
+        except OSError:
+            pass
+        time.sleep(2)
+    config = json.loads(fetch('/api/config')[2])
+    start = fetch('/oauth/oidc/login')
+    return {
+        'providers': sorted(config['oauth']['providers']),
+        'signup': config['features']['enable_signup'],
+        'password': fetch('/api/v1/auths/signin', {'email': 'probe@invalid.invalid', 'password': 'probe'})[0],
+        'login': start[1].get('Location', '') if start[0] in (302, 303) else '',
+    }
+
+
+action = request['action']
+answer = reach() if action == 'reach' else effective() if action == 'effective' else asyncio.run(
+    stored() if action == 'look' else link())
+print('HAVEN ' + json.dumps(answer))
+"""
 
 
 class Refused(Exception):
     """A fixed message that holds nothing secret."""
 
 
-def _run(argv, **options):
+def _run(argv, timeout=120, **options):
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=120, check=False, **options)
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, **options)
     except (OSError, subprocess.SubprocessError, UnicodeError):
         raise Refused(f'could not run {os.path.basename(argv[0])}') from None
 
@@ -252,6 +346,79 @@ def _signed_in_through_kanidm():
     return os.path.isfile(os.path.join(SIGNIN, 'client'))
 
 
+def _linked():
+    return os.path.isfile(WEBUI_LINKED)
+
+
+def _webui_env(domain, secret):
+    """Open WebUI's settings (names read in v0.13.4). Settings under oauth.* in its database are ignored."""
+    home = f'https://{domain}'
+    settings = {
+        'ENABLE_OAUTH_PERSISTENT_CONFIG': 'false', 'ENABLE_OAUTH': 'true',
+        'OPENID_PROVIDER_URL': _discovery(domain), 'OPENID_REDIRECT_URI': home + '/oauth/oidc/callback',
+        'OAUTH_CLIENT_ID': WEBUI_CLIENT, 'OAUTH_CLIENT_SECRET': secret, 'OAUTH_CODE_CHALLENGE_METHOD': 'S256',
+        'OAUTH_SCOPES': '"openid email profile"', 'OAUTH_PROVIDER_NAME': 'Haven', 'OAUTH_AUTO_REDIRECT': 'true',
+        # Never by email: kanidm.py links the one account to Kanidm's permanent ID.
+        'OAUTH_MERGE_ACCOUNTS_BY_EMAIL': 'false', 'ENABLE_OAUTH_EMAIL_FALLBACK': 'false',
+        'OAUTH_UPDATE_EMAIL_ON_LOGIN': 'false', 'ENABLE_OAUTH_SIGNUP': 'true', 'DEFAULT_USER_ROLE': 'pending',
+        'ENABLE_OAUTH_ROLE_MANAGEMENT': 'true', 'OAUTH_ROLES_CLAIM': 'haven_role',
+        'OAUTH_ALLOWED_ROLES': 'admin', 'OAUTH_ADMIN_ROLES': 'admin', 'ENABLE_OAUTH_GROUP_MANAGEMENT': 'false',
+        'ENABLE_OAUTH_TOKEN_EXCHANGE': 'false', 'ENABLE_OAUTH_ID_TOKEN_COOKIE': 'false',
+        'ENABLE_PASSWORD_AUTH': 'false', 'ENABLE_SIGNUP': 'false', 'ENABLE_LOGIN_FORM': 'false',
+        'WEBUI_AUTH_SIGNOUT_REDIRECT_URL': home + '/auth/logout',
+        # The access log would hold the code and state of every sign-in.
+        'UVICORN_ACCESS_LOG': 'false', 'AUDIT_UVICORN_LOGGER_NAMES': '""',
+    }
+    return ''.join(f'{key}={value}\n' for key, value in settings.items())
+
+
+def _discovery(domain):
+    return f'https://id.{domain}/oauth2/openid/{WEBUI_CLIENT}/.well-known/openid-configuration'
+
+
+def _store():
+    spec = importlib.util.spec_from_file_location('haven_secrets', os.path.join(HERE, 'haven-secrets.py'))
+    secrets = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(secrets)
+    return secrets.Store()
+
+
+def _write_webui(base, domain, secret):
+    if not SECRET.fullmatch(secret):
+        raise Refused('the Open WebUI client secret is not in the expected form')
+    group = int(base)
+    if os.path.islink(WEBUI_DIR):
+        raise Refused(f'{WEBUI_DIR} is a symlink')
+    os.makedirs(WEBUI_DIR, exist_ok=True)
+    _own(WEBUI_DIR, 0, group, 0o750)
+    _put(os.path.join(WEBUI_DIR, 'env'), _webui_env(domain, secret), group, 0o640)
+    _put(os.path.join(SIGNIN, 'webui'), '', 0, 0o644)       # for the auth service
+
+
+def _remove_webui():
+    """True if Open WebUI had its Kanidm settings."""
+    found = False
+    for path in (os.path.join(WEBUI_DIR, 'env'), os.path.join(SIGNIN, 'webui')):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+            found = True
+    return found
+
+
+def _restart_webui():
+    try:
+        return _run(['docker', 'restart', WEBUI]).returncode == 0
+    except Refused:
+        return False
+
+
+def _webui_password_back():
+    """Needs only this disk to take effect at the next start; Docker to take effect now."""
+    if _remove_webui() and not _restart_webui():
+        print('kanidm: Open WebUI was not restarted. It asks for its password after: sudo docker restart open-webui',
+              file=sys.stderr)
+
+
 def _publish(directory, base):
     """What the auth service reads: Kanidm's CA, and the client secret while sign-in is on."""
     if os.path.islink(SIGNIN):
@@ -296,12 +463,25 @@ def prepare():
         _issue_certificate(directory, host, uid)
     _put(os.path.join(directory, 'config', 'server.toml'), _server_toml(host), uid, 0o640)
     _publish(directory, config['base'])
+    _prepare_webui(config['base'], domain)
     _events_directory(config, 'kanidm')
     filtered = _runtime(directory, config['base'])
     ca = _read(os.path.join(directory, 'ca.pem'))
     digest = hashlib.sha256((_server_toml(host) + _read(os.path.join(directory, 'config', 'chain.pem'))
                              + filtered).encode())
     return digest.hexdigest(), base64.b64encode(ssl.PEM_cert_to_DER_cert(ca)).decode()
+
+
+def _prepare_webui(base, domain):
+    """A deploy keeps what the owner switched on, and turns nothing on."""
+    if not (_linked() and _signed_in_through_kanidm()):
+        _remove_webui()
+        return
+    try:
+        secret = (_store().get(*WEBUI_RECORD) or {}).get('value', '')
+        _write_webui(base, domain, secret)
+    except Exception as error:      # the type only; a file already there is kept
+        print(f'kanidm: warning: the Open WebUI settings were not rewritten: {type(error).__name__}', file=sys.stderr)
 
 
 class Api:
@@ -416,16 +596,16 @@ class Kanidm:
         return token
 
     def _register_client(self, call):
-        """Haven as an OpenID Connect client (#683 uses it), shown as the Hub tile, and two link tiles (#690).
+        """Haven (#683, the Hub tile) and Open WebUI (#693) as OpenID Connect clients, and a link tile (#690).
 
-        A Kanidm tile is a client, so the links are clients nothing signs in with: their secrets are never read.
+        A Kanidm tile is a client, so the link is a client nothing signs in with: its secret is never read.
         PKCE stays on. Only admins get scopes, so Kanidm refuses and shows nothing to anyone else until #679.
         """
         home = f'https://{self.domain}/'
         for name, title, landing, callback, scopes in (
                 (CLIENT, 'Hub', f'https://hub.{self.domain}/', home + 'auth/oidc/callback',
                  ['openid', 'profile', 'groups_name']),
-                ('haven_webui', 'Open WebUI', home, NO_CALLBACK, ['openid']),
+                (WEBUI_CLIENT, 'Open WebUI', home, home + 'oauth/oidc/callback', ['openid', 'email', 'profile']),
                 ('haven_console', 'Administration', f'https://admin.{self.domain}/', NO_CALLBACK, ['openid'])):
             path = f'/v1/oauth2/{name}'
             shown = {'displayname': [title], 'oauth2_rs_origin_landing': [landing]}
@@ -437,15 +617,22 @@ class Kanidm:
             if 'oauth2_allow_insecure_client_disable_pkce' in call('GET', path).get('attrs', {}):
                 call('DELETE', f'{path}/_attr/oauth2_allow_insecure_client_disable_pkce')
             call('POST', f'{path}/_attr/oauth2_rs_origin', [callback])
+            if name == WEBUI_CLIENT and NO_CALLBACK in call('GET', path)['attrs'].get('oauth2_rs_origin', []):
+                call('DELETE', f'{path}/_attr/oauth2_rs_origin', [NO_CALLBACK])     # it was a link tile (#690)
             call('POST', f'{path}/_scopemap/{ADMINS}', scopes)
         for group, role in ((ADMINS, 'admin'), (USERS, 'user')):
             call('POST', f'/v1/oauth2/{CLIENT}/_claimmap/haven_role/{group}', [role])
+        call('POST', f'/v1/oauth2/{WEBUI_CLIENT}/_claimmap/haven_role/{ADMINS}', ['admin'])
+
+    def _client_secret(self, client):
+        secret = self.api.call('GET', f'/v1/oauth2/{client}/_basic_secret', self._admin_token())
+        if not isinstance(secret, str) or not secret:
+            raise Refused('Kanidm did not give the client secret')
+        return secret
 
     def _write_client(self, base):
         """Hand the auth service its client secret. From then on it asks for no password."""
-        secret = self.api.call('GET', f'/v1/oauth2/{CLIENT}/_basic_secret', self._admin_token())
-        if not isinstance(secret, str) or not secret:
-            raise Refused('Kanidm did not give the client secret')
+        secret = self._client_secret(CLIENT)
         _put(os.path.join(SIGNIN, 'client'), secret + '\n', int(base) + AUTH_UID, 0o640)
 
     def _an_admin_can_sign_in(self):
@@ -483,6 +670,88 @@ class Kanidm:
             return self.api.call('GET', f'/v1/person/{name}', token)['attrs']['uuid'][0]
         return None
 
+    def _admin_person(self, token, name):
+        """(permanent ID, email or None) of a Haven admin."""
+        person = self.api.call('GET', f'/v1/person/{name}', token)
+        attrs = (person or {}).get('attrs', {})
+        if ADMINS not in {group.split('@')[0] for group in attrs.get('memberof', [])}:
+            raise Refused(f'{name} is not a Haven admin')
+        return attrs['uuid'][0], (attrs.get('mail') or [None])[0]
+
+    def set_email(self, token, name, email):
+        user, _ = self._admin_person(token, name)
+        with _recorded('email_set', account=name, user_id=user):
+            self.api.call('PATCH', f'/v1/person/{name}', token, {'attrs': {'mail': [email]}})
+
+    def _webui(self, request):
+        """One step inside the Open WebUI container. Its output is never shown: it may hold private text."""
+        result = self.command(['docker', 'exec', '-i', WEBUI, 'python3', '-c', WEBUI_PROGRAM],
+                              input=json.dumps(request), timeout=420)      # a Pi takes minutes to start it
+        for line in reversed(result.stdout.splitlines()):
+            if line.startswith('HAVEN '):
+                with contextlib.suppress(ValueError):
+                    if not result.returncode:
+                        return json.loads(line[6:])
+        raise Refused(f'Open WebUI could not be asked ({request["action"]}). Is it running?')
+
+    def _webui_ready(self, **wanted):
+        """What must hold before Open WebUI is switched, from what it has stored itself."""
+        mounts = self.command(['docker', 'inspect', '-f', '{{range .Mounts}}{{.Destination}} {{end}}', WEBUI])
+        if mounts.returncode or '/haven-sso' not in mounts.stdout.split():
+            raise Refused('Open WebUI cannot be switched yet. Deploy this version first: ./install.sh')
+        found = self._webui({'action': 'look', **wanted})
+        if not found['webui_auth']:
+            raise Refused('Open WebUI runs with WEBUI_AUTH=false: it has no accounts to sign in to')
+        if found['default_role'] not in (None, 'pending'):
+            raise Refused('Open WebUI gives new accounts access. Set Admin Panel > Settings > General > '
+                          'Default User Role to pending')
+        if found['signup']:
+            raise Refused('Open WebUI allows sign-up. Turn off Admin Panel > Settings > General > Enable New Sign Ups')
+        if (found['url'] or '').rstrip('/') not in ('', f'https://{self.domain}'):
+            raise Refused(f'Open WebUI has another WebUI URL. Set it to https://{self.domain} or empty it in its '
+                          'Admin Panel')
+        if not self._webui({'action': 'reach', 'discovery': _discovery(self.domain)})['reached']:
+            raise Refused(f'Open WebUI cannot reach https://id.{self.domain}. Deploy this version first: ./install.sh')
+        return found
+
+    def webui_account(self, token, name):
+        """(Open WebUI account ID, Kanidm ID) of the one admin account with this person's email."""
+        user, email = self._admin_person(token, name)
+        if not email:
+            raise Refused(f'{name} has no email. Run: sudo ./scripts/kanidm.py set-email {name}')
+        admin = self._admin_token()
+        group = self.api.call('GET', '/v1/group/idm_people_self_mail_write', admin) or {}
+        if group.get('attrs', {}).get('member'):
+            raise Refused('people can change their own email in Kanidm. Empty the group idm_people_self_mail_write')
+        found = self._webui_ready(email=email.lower(), sub=user)
+        if len(found['matches']) != 1:
+            raise Refused(f'{len(found["matches"])} Open WebUI accounts have the email of {name}; exactly one must. '
+                          'Nothing was changed and the password stays on')
+        account = found['matches'][0]
+        if account['role'] != 'admin':
+            raise Refused(f'the Open WebUI account with the email of {name} is not an admin')
+        if set(found['holders']) - {account['id']}:
+            raise Refused(f'another Open WebUI account is already the sign-in of {name}')
+        return account['id'], user
+
+    def webui_switch_on(self, base):
+        """Hand Open WebUI its settings and restart it. Any failure leaves its password in use."""
+        secret = self._client_secret(WEBUI_CLIENT)
+        self.store.put(*WEBUI_RECORD, {'value': secret, 'stored': int(time.time())})
+        try:
+            _write_webui(base, self.domain, secret)
+            if not _restart_webui():
+                raise Refused('Open WebUI did not restart')
+            now = self._webui({'action': 'effective'})
+            if not ('oidc' in now['providers'] and not now['signup'] and now['password'] == 403
+                    and now['login'].startswith(f'https://id.{self.domain}/ui/oauth2?')
+                    and 'code_challenge_method=S256' in now['login']
+                    and f'client_id={WEBUI_CLIENT}' in now['login']):
+                raise Refused('Open WebUI did not take the Kanidm settings')
+        except BaseException:
+            _webui_password_back()
+            raise
+
     def setup_link(self, token, name, terminal):
         """Only for members of a Haven group, so the two-factor policy always applies."""
         # A name Kanidm does not know is recorded as unknown: it may be a password typed by mistake.
@@ -517,10 +786,7 @@ def _connect():
     if not _enabled() or not domain:
         raise Refused('Kanidm is off. Run: sudo ./scripts/kanidm.py enable')
     api = Api('id.' + domain, os.path.join(config['data'], 'kanidm', 'ca.pem'))
-    spec = importlib.util.spec_from_file_location('haven_secrets', os.path.join(HERE, 'haven-secrets.py'))
-    secrets = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(secrets)
-    return Kanidm(domain, secrets.Store(), api)
+    return Kanidm(domain, _store(), api)
 
 
 def _deploy():
@@ -564,6 +830,7 @@ def _enable():
 def _disable():
     with _lock(LOCKS, 'a deploy is running. Wait for it to finish'):
         _sign_in_off()
+        _remove_webui()     # the deploy below recreates Open WebUI
         with contextlib.suppress(FileNotFoundError):
             os.remove(os.path.join(STATE, 'enabled'))
         _run(['docker', 'rm', '-f', CONTAINER])
@@ -578,15 +845,20 @@ def _status():
     print(f'address: {"https://id." + domain if domain else "not set"}')
     print(f'container: {state.stdout.strip() if state.returncode == 0 else "none"}')
     print(f'Haven sign-in: {"Kanidm" if _signed_in_through_kanidm() else "password"}')
+    webui = 'Kanidm' if os.path.isfile(os.path.join(SIGNIN, 'webui')) else 'its own password'
+    print(f'Open WebUI sign-in: {webui}')
     chain = os.path.join(config['data'], 'kanidm', 'config', 'chain.pem')
     ends = _run(['openssl', 'x509', '-in', chain, '-noout', '-enddate']).stdout.strip().partition('=')[2]
     print(f'internal certificate ends: {ends or "none"}')
 
 
 def _refresh_client(kanidm):
-    """A restore or a re-made registration can change the secret."""
+    """A restore or a re-made registration can change a secret."""
     if _signed_in_through_kanidm():
         kanidm._write_client(_settings()['base'])
+    if os.path.isfile(os.path.join(WEBUI_DIR, 'env')):
+        if kanidm._client_secret(WEBUI_CLIENT) != (kanidm.store.get(*WEBUI_RECORD) or {}).get('value'):
+            kanidm.webui_switch_on(_settings()['base'])
 
 
 def _sign_in_on():
@@ -609,7 +881,63 @@ def _sign_in_on():
             if not was_on:
                 _sign_in_off()
             raise Refused('the auth service cannot reach Kanidm. Deploy this version first: ./install.sh')
-    print('Haven now signs you in through Kanidm. If that fails: sudo ./scripts/kanidm.py sign-in off')
+        print('Haven now signs you in through Kanidm. If that fails: sudo ./scripts/kanidm.py sign-in off')
+        if not _linked():
+            print('Open WebUI keeps its own password until: sudo ./scripts/kanidm.py open-webui on NAME')
+            return
+        try:
+            if not kanidm._webui_ready()['linked']:     # an Open WebUI database restored from before the link
+                raise Refused('no Open WebUI admin account is linked. Run: sudo ./scripts/kanidm.py open-webui on NAME')
+            kanidm.webui_switch_on(config['base'])
+        except Refused as error:
+            _webui_password_back()
+            raise Refused(f'Haven signs you in through Kanidm, but Open WebUI still asks for its password: {error}') \
+                from None
+        print('Open WebUI signs in through Kanidm again.')
+
+
+def _webui_on(name):
+    if not NAME.fullmatch(name) or RESERVED.fullmatch(name):
+        raise Refused('a name is lowercase letters, digits, - or _, and not a built-in one')
+    with _lock(LOCKS, 'a deploy is running. Wait for it to finish'), \
+            _lock([TOOL_LOCK], 'another kanidm command is running'):
+        if not _signed_in_through_kanidm():
+            raise Refused('turn on Haven\'s Kanidm sign-in first: sudo ./scripts/kanidm.py sign-in on')
+        kanidm = _connect()
+        kanidm.api.wait(10)
+        token = kanidm.setup()
+        account, user = kanidm.webui_account(token, name)
+        with _recorded('open_webui_linked', account=name, user_id=user):
+            if not kanidm._webui({'action': 'link', 'id': account, 'sub': user})['linked']:
+                raise Refused('the account could not be linked')
+            kanidm.webui_switch_on(_settings()['base'])
+            _put(WEBUI_LINKED, '', 0, 0o644)
+    print(f'The Open WebUI account of {name} now signs in through Kanidm, and its password is refused.\n'
+          'Open it in a new private window. To go back: sudo ./scripts/kanidm.py open-webui off')
+
+
+def _webui_off():
+    with _lock(LOCKS, 'a deploy is running. Wait for it to finish'), \
+            _lock([TOOL_LOCK], 'another kanidm command is running'):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(WEBUI_LINKED)
+        _webui_password_back()
+    print('Open WebUI asks for its own password again. Its accounts and chats are unchanged.')
+
+
+def _set_email(name):
+    if not NAME.fullmatch(name) or RESERVED.fullmatch(name):
+        raise Refused('a name is lowercase letters, digits, - or _, and not a built-in one')
+    with _lock([TOOL_LOCK], 'another kanidm command is running'):
+        print(f'Email of {name}, as Open WebUI knows it: ', end='', file=sys.stderr, flush=True)
+        with open(TTY) as terminal:
+            email = terminal.readline().strip().lower()
+        if not EMAIL.fullmatch(email):
+            raise Refused('that is not an email address. Nothing was changed')
+        kanidm = _connect()
+        kanidm.api.wait(10)
+        kanidm.set_email(kanidm.setup(), name, email)
+    print(f'The email of {name} is set. Only this command can change it.')
 
 
 def _person(action, name):
@@ -670,13 +998,22 @@ def main(argv):
         elif argv == ['sign-in', 'off']:
             with _recorded('sign_in_switched', method='password'):
                 _sign_in_off()
-            print('Haven asks for its old password again.')
+                print('Haven asks for its old password again.')
+                _webui_password_back()
+        elif len(argv) == 3 and argv[:2] == ['open-webui', 'on']:
+            _webui_on(argv[2])
+        elif argv == ['open-webui', 'off']:
+            with _recorded('open_webui_switched', method='password'):
+                _webui_off()
+        elif len(argv) == 2 and argv[0] == 'set-email':
+            _set_email(argv[1])
         elif argv == ['prepare']:
             print(*prepare())
         elif len(argv) == 2 and argv[0] in ('create-admin', 'setup-link'):
             _person(*argv)
         else:
-            raise Refused('usage: kanidm.py enable|disable|status|setup|sign-in on|off|create-admin NAME|setup-link NAME|events')
+            raise Refused('usage: kanidm.py enable|disable|status|setup|sign-in on|off|open-webui on NAME|'
+                          'open-webui off|set-email NAME|create-admin NAME|setup-link NAME|events')
     except Refused as error:
         print(f'kanidm: {error}', file=sys.stderr)
         return 1

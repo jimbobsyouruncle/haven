@@ -144,6 +144,14 @@ services:
         condition: service_healthy
     # Embedding documents is Open WebUI's most memory-hungry operation by far;
     # this cap keeps a large upload from destabilising the whole machine.
+#@region webui_sign_in
+#@auth
+    # #693: read at every start, so the switch needs only a restart and any
+    # `compose up` of this service keeps it. A changed file recreates on deploy.
+    labels:
+      dev.haven.webui-sign-in: ${HAVEN_WEBUI_SSO_HASH:-off}
+    command: ["bash", "-c", "if [ -e /haven-sso/env ]; then set -a; . /haven-sso/env || exit 1; set +a; fi; exec bash start.sh"]
+#@end
     mem_limit: ${WEBUI_MEM_LIMIT:-3g}
     mem_reservation: 256m
     cpus: ${WEBUI_CPUS:-2.0}
@@ -169,6 +177,17 @@ services:
         read_only: true
         bind:
           create_host_path: false
+#@region webui_sign_in_mount
+#@auth
+      # #693: holds the Kanidm settings while `kanidm.py open-webui on` is in
+      # effect, and is empty otherwise.
+      - type: bind
+        source: /etc/haven/kanidm/webui
+        target: /haven-sso
+        read_only: true
+        bind:
+          create_host_path: false
+#@end
     environment:
       # --- Where to find the local model engine ----------------------------
       # "ollama" resolves to the other container by name on the Docker network.
