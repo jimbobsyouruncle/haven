@@ -12,6 +12,7 @@ import contextlib
 import functools
 import hashlib
 import hmac
+import http.client
 import io
 import json
 import os
@@ -403,6 +404,84 @@ class SignInTests(SignInCase):
         self.assertEqual(app._check_signin(self.config), 1)
         self.switch(False)
         self.assertEqual(app._check_signin(self.config), 1)
+
+
+class OpenWebuiTests(SignInCase):
+    """#693: Open WebUI keeps its own token in the browser, and opens without a form."""
+
+    def setUp(self):
+        super().setUp()
+        self.marker = Path(self.directory, "webui")
+        self.marker.touch()
+
+    def answer(self, method, path, cookies=(), headers=None):
+        """Status and every header, repeated ones included."""
+        link = http.client.HTTPConnection("localhost", self.port, timeout=5)
+        send = {"Host": DOMAIN, "X-Forwarded-Host": DOMAIN, **(headers or {})}
+        if cookies:
+            send["Cookie"] = "; ".join(cookies)
+        try:
+            link.request(method, path, headers=send)
+            reply = link.getresponse()
+            reply.read()
+            return reply.status, reply.headers
+        finally:
+            link.close()
+
+    def callback(self, person, cookies=()):
+        location, browser = self.begin("/auth/login", ROOT, *cookies)
+        code, state = self.fake.authorize(location, person)
+        return self.answer("GET", "/auth/oidc/callback?" + urllib.parse.urlencode({"code": code, "state": state}),
+                           (browser, *cookies))
+
+    def forgets(self, headers):
+        cleared = {value.split("=")[0] for value in headers.get_all("Set-Cookie") or () if "Max-Age=0" in value}
+        return headers.get("Clear-Site-Data") == '"storage"' and {"token", "oauth_session_id"} <= cleared
+
+    def test_a_new_sign_in_drops_open_webui_state(self):
+        self.fake.people["cat"] = ["haven_admins"]
+        status, headers = self.callback("ann")
+        self.assertEqual(status, 302)
+        self.assertTrue(self.forgets(headers))
+        cookie = headers.get_all("Set-Cookie")[0].split(";")[0]
+        self.assertTrue(cookie.startswith("haven_auth="))
+        status, headers = self.callback("ann", (cookie,))       # the same person again, as for the console
+        self.assertEqual(status, 302)
+        self.assertFalse(self.forgets(headers))
+        cookie = headers.get_all("Set-Cookie")[0].split(";")[0]
+        status, headers = self.callback("cat", (cookie,))       # someone else in the same browser
+        self.assertTrue(self.forgets(headers))
+
+    def test_sign_out_drops_it(self):
+        cookie = self.callback("ann")[1].get_all("Set-Cookie")[0].split(";")[0]
+        status, headers = self.answer("POST", "/auth/logout", (cookie,), {"Origin": APEX, "Content-Length": "0"})
+        self.assertEqual(status, 302)
+        self.assertTrue(self.forgets(headers))
+
+    def test_nothing_changes_while_open_webui_has_its_own_password(self):
+        self.marker.unlink()
+        status, headers = self.callback("ann")
+        cookie = headers.get_all("Set-Cookie")[0].split(";")[0]
+        self.assertFalse(self.forgets(headers))
+        self.assertEqual(self.answer("GET", "/verify", (cookie,), self.page("/"))[0], 200)
+        self.assertFalse(self.forgets(self.answer("POST", "/auth/logout", (cookie,), {"Origin": APEX})[1]))
+
+    @staticmethod
+    def page(uri, **changes):
+        return {"X-Forwarded-Method": "GET", "X-Forwarded-Uri": uri, "Sec-Fetch-Dest": "document", **changes}
+
+    def test_the_first_page_goes_to_kanidm(self):
+        cookie = self.callback("ann")[1].get_all("Set-Cookie")[0].split(";")[0]
+        status, headers = self.answer("GET", "/verify", (cookie,), self.page("/"))
+        self.assertEqual((status, headers.get("Location")), (302, ROOT + "oauth/oidc/login"))
+        # Never the sign-in's own pages, a signed-in browser, another site or an app's own request.
+        for uri, cookies, changes in (
+                ("/auth", (), {}), ("/auth?error=refused", (), {}), ("/oauth/oidc/callback?code=x", (), {}),
+                ("/", ("token=abc",), {}), ("/", (), {"Sec-Fetch-Dest": "empty"}),
+                ("/", (), {"X-Forwarded-Method": "POST"}), ("/", (), {"X-Forwarded-Host": ADMIN})):
+            with self.subTest(uri=uri, cookies=cookies, changes=changes):
+                got = self.answer("GET", "/verify", (cookie, *cookies), self.page(uri, **changes))[0]
+                self.assertEqual(got, 200)
 
 
 @unittest.skipUnless(signs, "PyJWT and cryptography are in the image")

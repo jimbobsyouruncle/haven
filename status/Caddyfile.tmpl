@@ -53,6 +53,7 @@
 				replace token REDACTED
 				replace code REDACTED
 				replace state REDACTED
+				replace next REDACTED
 			}
 			request>headers>X-Haven-Identity delete
 		}
@@ -445,7 +446,17 @@ https://{$TLS_DOMAIN} {
 			redir * {uri} 302
 		}
 	}
-	#@auth
+#@kanidm
+	# #693: Open WebUI's own sign-in page, where its OpenID Connect callback ends.
+	# Only this exact path: /auth/... is Haven's.
+	handle /auth {
+		import trusted_only
+		import auth
+		import secure_headers
+		reverse_proxy open-webui:8080
+	}
+#@on
+#@auth
 	# The login endpoint must stay reachable WITHOUT a session: it is what
 	# issues the cookie in the first place. So this handle imports
 	# trusted_only (LAN + tailnet only, like every sibling) and secure_headers,
