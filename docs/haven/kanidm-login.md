@@ -124,10 +124,46 @@ sudo /opt/haven/scripts/kanidm.py status
 sudo /opt/haven/scripts/kanidm.py disable     # keeps the database, and switches back to the old password
 ```
 
+## Who signed in, and who changed an account
+
+```bash
+sudo /opt/haven/scripts/kanidm.py events        # the last 50
+sudo /opt/haven/scripts/kanidm.py events 500
+```
+
+One JSON line per event, oldest first, with the time in UTC. It works while Kanidm is off or down.
+
+| `event` | Recorded when | `source` |
+| --- | --- | --- |
+| `sign_in` | A sign-in at Kanidm succeeded or failed. A name Kanidm does not know is `unknown account`: the typed text is not kept, because it may be a password | `kanidm` |
+| `haven_sign_in` | A sign-in to Haven succeeded or failed (`auth`), with either login, or Kanidm refused it to someone who is not an admin (`kanidm`) | `auth`, `kanidm` |
+| `sign_in_settings_opened` | Someone opened an account's passkeys, password and code settings, by setup link or signed in | `kanidm` |
+| `account_created`, `role_changed`, `setup_link_made` | `kanidm.py` did it, or tried and failed | `admin` |
+| `kanidm_enabled`, `kanidm_disabled`, `sign_in_switched`, `login_database_restored` | The root commands | `admin` |
+
+Each line carries what is known: `account`, `user_id` (Kanidm's permanent ID), `actor` and the client `address`.
+`actor` on a root command is `root`, with the account that used `sudo`. `idm_admin` signing in is `kanidm.py` itself.
+No line holds a password, code, token, cookie, setup link, request address or body.
+
+**Not recorded:**
+- **Saving a changed passkey, password or one-time code.** Kanidm 1.12 does not say in its log whose change it saved,
+  only that the settings were opened.
+- A callback for a sign-in that is old or was not started in that browser, and attempts stopped by the rate limit.
+- Changes made to Kanidm without Haven's tool. Disabling and removing accounts is not in the tool yet (#687).
+
+**Limits.** The files are under `$HAVEN_DATA_DIR/events/`, readable by root and the one service that writes each.
+Personas and the web do not reach them, and the nightly backup does not take them. Each writer keeps two files of at
+most 2 MB, and nothing older than 90 days is shown. Anyone who can reach the sign-in page can fill a file with failed
+sign-ins and push older ones out. The Kanidm lines are read from its text log, so treat them as a record of what
+Kanidm said, not as proof against someone who can control what Kanidm logs.
+
 ## If it does not start
 
 Kanidm writes the address of every request to its log, and a setup link's address holds its token, so **Docker keeps
-no Kanidm log** and `docker logs haven-kanidm` shows nothing. To see why it does not start, run it once in the
+no Kanidm log** and `docker logs haven-kanidm` shows nothing. Haven's filter (`kanidm/log.py`) is the container's
+first process: it reads Kanidm's output in memory, keeps the events above and drops the rest. If the filter stops,
+Kanidm keeps running and the filter is started again; what was logged meanwhile is lost. It runs with a Python
+copied from the image of the auth service into `$HAVEN_DATA_DIR/kanidm/runtime`, since Kanidm's image has none. To see why it does not start, run it once in the
 foreground, then stop it with Ctrl-C:
 
 ```bash

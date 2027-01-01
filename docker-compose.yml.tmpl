@@ -502,6 +502,9 @@ services:
     # #683: scripts/kanidm.py `sign-in on|off` writes here. Empty: password login.
     volumes:
       - /etc/haven/kanidm/signin:/signin:ro
+      # #689: the record of sign-ins, and the writer the Kanidm filter also uses.
+      - ${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/events/auth:/events
+      - ./kanidm/log.py:/app/haven_log.py:ro
     # Inherit auth/Dockerfile's Python loopback probe and timing settings.
     # A Compose override previously targeted an unresolved display placeholder.
     logging:

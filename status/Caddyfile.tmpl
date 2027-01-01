@@ -575,7 +575,9 @@ https://id.{$TLS_DOMAIN} {
 		import trusted_only
 		@from_persona remote_ip 10.231.0.0/16
 		abort @from_persona
-		@kanidm_admin_api path /v1 /v1/* /scim /scim/*
+		# Kanidm's admin pages are refused too: Haven does not use them, and they put
+		# a typed name into the log as it is, which could forge a sign-in record (#689).
+		@kanidm_admin_api path /v1 /v1/* /scim /scim/* /ui/admin /ui/admin/* /ui/api/admin /ui/api/admin/*
 		respond @kanidm_admin_api 404
 		# Haven's logo and icons in place of Kanidm's pictures, and the style file
 		# Kanidm leaves for its owner. test-kanidm.py --real fails if an upgrade adds

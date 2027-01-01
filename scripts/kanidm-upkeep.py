@@ -240,6 +240,11 @@ def _replace(source, target, uid):
 
 def restore(path):
     """Replace the login database with a backup. The database it replaces is kept beside it."""
+    with K._recorded('login_database_restored'):
+        _restore(path)
+
+
+def _restore(path):
     with K._lock(K.LOCKS, 'a deploy is running. Wait for it to finish'), \
             K._lock([K.TOOL_LOCK], 'another kanidm command is running'):
         domain = K._recorded_domain()

@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import ssl
 import struct
@@ -36,7 +37,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.dirname(HERE)
 W = os.path.realpath(tempfile.mkdtemp())
 os.environ.update(HAVEN_KANIDM_TEST='1', HAVEN_KANIDM_STATE=W + '/state', HAVEN_ENV_FILE=W + '/env',
-                  HAVEN_STACK_ENV_FILE=W + '/env', HAVEN_DATA_DIR=W + '/data', HAVEN_USERNS_BASE='0')
+                  HAVEN_STACK_ENV_FILE=W + '/env', HAVEN_DATA_DIR=W + '/data', HAVEN_USERNS_BASE='0',
+                  HAVEN_KANIDM_NO_COPY='1')      # offline tests copy no Python; --real does
 
 spec = importlib.util.spec_from_file_location('kanidm_tool', HERE + '/kanidm.py')
 K = importlib.util.module_from_spec(spec)
@@ -87,6 +89,10 @@ def new_store():
                                  put=lambda kind, name, data: records.update({(kind, name): data}))
 
 
+def uid(name):
+    return '00000000-0000-4000-8000-%s' % hashlib.sha256(name.encode()).hexdigest()[:12]
+
+
 def fake_api():
     """Just enough of Kanidm's API for the tool; every request is kept."""
     fake = types.SimpleNamespace(entries={}, log=[], tokens={})
@@ -116,6 +122,8 @@ def fake_api():
             new = body['attrs']['name'][0]
             assert (kind, new) not in fake.entries, 'created twice'
             fake.entries[(kind, new)] = dict(body['attrs'])
+            if kind == 'person':
+                fake.entries[(kind, new)]['uuid'] = [uid(new)]
         elif method == 'GET':
             attrs = fake.entries.get((kind, name))
             return None if attrs is None else {'attrs': attrs}
@@ -260,7 +268,7 @@ def offline_render():
     check('a certificate near its end is replaced', K.prepare()[1] != first[1])
     check('the CA key is not kept', sorted(os.listdir(W + '/data/kanidm/config')) ==
           ['chain.pem', 'key.pem', 'server.toml'] and sorted(os.listdir(W + '/data/kanidm')) ==
-          ['ca.pem', 'config', 'data'])
+          ['ca.pem', 'config', 'data', 'runtime'])
 
 
 def owner():
@@ -354,6 +362,277 @@ def owner():
           and not os.path.exists(W + '/state/enabled') and os.path.isdir(W + '/data/kanidm/data')
           and ['docker', 'rm', '-f', 'haven-kanidm'] in docker_calls)
     check('an unknown command is refused', command('nonsense')[0] == 1)
+
+
+def account_records():
+    """Every account change the root tool can make is recorded (#689), and a failed one."""
+    L = K._log()
+    directory = W + '/data/events/admin'
+    shutil.rmtree(W + '/data/events', ignore_errors=True)
+    shutil.rmtree(W + '/state', ignore_errors=True)
+    os.makedirs(W + '/state')
+    fake, said = fake_api(), io.StringIO()
+    fake.wait = lambda *_: None
+    K._connect = lambda: K.Kanidm('haven.test', new_store(), fake,
+                                  lambda argv: subprocess.CompletedProcess(argv, 0, '{"output": "RECOVERED-PW"}', ''))
+    K.TTY = W + '/tty'
+
+    def command(*argv):
+        before = len(L._lines(directory + '/events.jsonl'))
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            code = K.main(list(argv))
+        made = L._lines(directory + '/events.jsonl')[before:]
+        return code, [(r['event'], r['result'], r.get('account')) for r in made], made
+
+    code, made, records = command('create-admin', 'ann')
+    check('a new admin is recorded: created, made admin, setup link', code == 0 and made ==
+          [('account_created', 'success', 'ann'), ('role_changed', 'success', 'ann'),
+           ('setup_link_made', 'success', 'ann')])
+    check('with the permanent ID, the role and who did it',
+          {r['user_id'] for r in records} == {uid('ann')} and records[1]['role'] == 'haven_admins'
+          and all(r['actor'].startswith('root') for r in records))
+    check('a new setup link is recorded', command('setup-link', 'ann')[:2] ==
+          (0, [('setup_link_made', 'success', 'ann')]))
+    check('a link for a name that does not exist is a failure without the typed text',
+          command('setup-link', 'hunter2')[:2] == (1, [('setup_link_made', 'failure', 'unknown account')]))
+    check('so is a name that is not a name', command('create-admin', 'Secret Pass!')[:2] ==
+          (1, [('account_created', 'failure', 'unknown account')]))
+    fake.entries[('person', 'bob')] = {'name': ['bob'], 'uuid': [uid('bob')], 'memberof': [K.USERS + '@x']}
+    check('a refused role change is recorded', command('create-admin', 'bob')[:2] ==
+          (1, [('role_changed', 'failure', 'bob')]))
+    plain = fake.call
+
+    def broken(method, path, token, body=None):
+        if method == 'POST' and path == '/v1/person' or '_update_intent' in path:
+            raise K.Refused('Kanidm refused')
+        return plain(method, path, token, body)
+
+    fake.call = broken
+    check('a failed account creation and a failed link are recorded',
+          command('create-admin', 'carol')[:2] == (1, [('account_created', 'failure', 'carol')])
+          and command('setup-link', 'ann')[:2] == (1, [('setup_link_made', 'failure', 'ann')]))
+    fake.call = plain
+    connect, K._connect = K._connect, lambda: (_ for _ in ()).throw(K.Refused('Kanidm is off'))
+    check('a change that cannot start is recorded', command('setup-link', 'ann')[:2] ==
+          (1, [('setup_link_made', 'failure', 'unknown account')]))
+    check('switching sign-in is recorded, both ways and when refused',
+          command('sign-in', 'on')[1] == [('sign_in_switched', 'failure', None)]
+          and command('sign-in', 'off')[1] == [('sign_in_switched', 'success', None)])
+    K._connect = connect
+    kept = open(directory + '/events.jsonl').read()
+    check('no link or token is in the record', 'LINK-TOKEN' not in kept and 'SERVICE-TOKEN' not in kept
+          and 'hunter2' not in kept and 'Secret' not in kept)
+    code, _, _ = command('events', '3')
+    shown = said.getvalue().strip().splitlines()[-3:]
+    check('events shows the last ones, one JSON line each', code == 0
+          and [json.loads(line)['source'] for line in shown] == ['admin'] * 3 and command('events', 'x')[0] == 1)
+    check('the directories are closed to others',
+          os.stat(W + '/data/events').st_mode & 0o777 == 0o711 and os.stat(directory).st_mode & 0o777 == 0o700
+          and os.stat(directory + '/events.jsonl').st_mode & 0o777 == 0o600)
+
+
+# Lines as Kanidm 1.12.4 writes them, with a setup link's request line among them.
+ANN, REQUEST = 'b058f714-4712-4631-b3c7-f899fb6eb2d2', '270d6874-13bb-499a-9a88-140d2f25ce3b'
+TAG = ' | event_tag_id: 10'
+
+
+def kanidm_line(message, level='INFO', icon='ｉ', tag='info', request=REQUEST):
+    return f'{request} {level:<8}    ┝━ {icon} [{tag}]: {message}'
+
+
+def request_line(uri, request=REQUEST):
+    return (f'{request} INFO     request [ 17.0ms | 0.42% / 100.00% ] method: POST | uri: {uri} | version: HTTP/1.1 | '
+            'connection_address: "172.28.252.3:58854" | client_address: "192.168.1.20" | status_code: 200 | '
+            f'latency: 17 | kopid: "{request}"')
+
+
+NIL = ('00000000-0000-0000-0000-000000000000 WARN     🚧 [warn]:  | audit_event: {"AuthenticationDenied":'
+       '{"source":{"Https":"192.168.1.20"},"uuid":"%s","spn":"%s","time":1798809132}}' % (ANN, '%s'))
+
+
+def log_lines():
+    """The filter keeps only the listed events and fields (#689)."""
+    L, got = K._log(), []
+    sieve = L._Filter('id.haven.test', lambda event, result, **fields: got.append(
+        (event, result, {key: value for key, value in fields.items() if value})))
+
+    def feed(*lines):
+        del got[:]
+        for line in lines:
+            with contextlib.suppress(Exception):    # as the filter's loop does
+                sieve._feed(line)
+        return list(got)
+
+    issued = f'Issuing Token session (privilege_capable) {REQUEST} for ann@id.haven.test {ANN}{TAG}'
+    check('a successful sign-in', feed(request_line('/v1/auth'), kanidm_line(issued)) ==
+          [('sign_in', 'success', {'account': 'ann', 'user_id': ANN, 'actor': 'ann', 'address': '192.168.1.20'})])
+    check('a failed one', feed(NIL % 'ann@id.haven.test') ==
+          [('sign_in', 'failure', {'account': 'ann', 'user_id': ANN, 'address': '192.168.1.20', 'when': 1798809132})])
+    unknown = kanidm_line('Auth result: NoMatchingEntries | event_tag_id: 12', 'ERROR', '🚨', 'error')
+    check('a name Kanidm does not know',
+          feed(unknown) == [('sign_in', 'failure', {'account': 'unknown account', 'address': '192.168.1.20'})])
+    denied = kanidm_line('Auth result: Denied: account expired' + TAG)
+    initial = kanidm_line(f'Initiating Authentication Session | username: ann | issue: Token | privileged: false | '
+                          f'uuid: {ANN}')
+    check('an account refused before any factor', feed(initial, denied) ==
+          [('sign_in', 'failure', {'account': 'ann', 'user_id': ANN, 'address': '192.168.1.20'})])
+    check('a denial after a factor is left to the audit event, so it is one record',
+          feed(kanidm_line('Auth result: Denied: incorrect password' + TAG, request=ANN)) == [])
+    check('sign-in settings being opened', feed(kanidm_line(
+        f'Initiating Credential Update Session{TAG} | entry: {ANN} | account.uuid: {ANN}'))[0][0::2] ==
+          ('sign_in_settings_opened', {'user_id': ANN, 'address': '192.168.1.20'}))
+    refusal = kanidm_line(f'Identity does not have access to the requested scopes{TAG} | ident: User( '
+                          f'bob@id.haven.test, {ANN} ) ({REQUEST}, read only) | requested_scopes: {{"openid"}}',
+                          'WARN', '🚧', 'warn')
+    check('someone who may not open Haven', feed(refusal)[0][:2] == ('haven_sign_in', 'refused')
+          and got[0][2]['account'] == 'bob')
+    check('anything else is dropped', feed(
+        request_line('/ui/reset?token=SECRET-LINK-TOKEN'), 'Logging filter initialized: x',
+        kanidm_line('Persisting auth session | session_id: ' + ANN), kanidm_line('Auth result: Continue (TOTP)' + TAG),
+        kanidm_line(issued.replace('Issuing', 'Granting')), 'x' + kanidm_line(issued),
+        kanidm_line(issued.replace('id.haven.test', 'evil.test')), kanidm_line(issued + ' and more'),
+        kanidm_line('Attempting to create user \'' + issued), 'SECRET-LINK-TOKEN') == [])
+    check('a request address never comes with a record',
+          'SECRET-LINK-TOKEN' not in json.dumps(feed(request_line('/ui/reset?token=SECRET-LINK-TOKEN'),
+                                                     kanidm_line(issued))))
+
+
+def log_files():
+    """Writing, rotation and age, and what the reader takes from a directory a container can write (#689)."""
+    L, base = K._log(), tempfile.mkdtemp(dir=W)
+    directory = base + '/kanidm'
+    os.mkdir(directory)
+    path = directory + '/events.jsonl'
+    L._write(directory, 'sign_in', 'success', account='ann\n{"event":"forged"}\x1b[2J', reason=None)
+    text = open(path, 'rb').read()
+    check('a value cannot add a line or drive a terminal, and an empty one is left out',
+          text.count(b'\n') == 1 and b'\x1b' not in text and b'reason' not in text)
+    size, L._MAX_BYTES = L._MAX_BYTES, 400
+    for _ in range(40):
+        L._write(directory, 'sign_in', 'failure', account='ann')
+    check('the files stay within their size', sorted(os.listdir(directory)) == ['events.jsonl', 'events.jsonl.1']
+          and all(os.path.getsize(directory + '/' + name) < 600 for name in os.listdir(directory)))
+    L._MAX_BYTES = size
+    later = time.time() + L._ROTATE_AGE + 1
+    L._prune(directory, later)
+    check('a month-old file is rotated', os.listdir(directory) == ['events.jsonl.1'])
+    check('nothing past its age is shown', L._events(base, time.time() + L._SHOW_AGE + 1) == []
+          and L._events(base))
+    L._prune(directory, time.time() + L._OLD_AGE + 1)
+    check('and the rotated file is removed', os.listdir(directory) == [])
+    with open(base + '/secret', 'w') as out:
+        out.write('{"time": "%s", "event": "not-yours"}\n' % L._stamp())
+    os.symlink(base + '/secret', path)
+    os.mkfifo(path + '.1')
+    check('a link or a pipe in place of a file is not read', L._events(base) == [])
+    check('and is not written through', refused_io(lambda: L._write(directory, 'sign_in', 'success')))
+    with open(base + '/secret') as file:
+        check('the file behind the link is unchanged', file.read().count('\n') == 1)
+
+
+def runtime():
+    """The Python for the filter: copied once for each pinned image, and kept if a later copy fails (#689)."""
+    directory, real_run, calls, works = tempfile.mkdtemp(dir=W), K._run, [], [False]
+
+    def run(argv, **options):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0 if works[0] else 1, '', '')
+
+    del os.environ['HAVEN_KANIDM_NO_COPY']
+    K._run = run
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            check('with no Python for the filter, prepare fails', refused(lambda: K._runtime(directory, '0')))
+            works[0] = True
+            first = K._runtime(directory, '0')
+            check('it comes from the auth service\'s pinned image, offline and without capabilities',
+                  calls[-1][:7] == ['docker', 'run', '--rm', '--network', 'none', '--cap-drop', 'ALL']
+                  and any(re.fullmatch(r'python:\S+@sha256:[0-9a-f]{64}', part) for part in calls[-1]))
+            made = len(calls)
+            check('and is not copied again', K._runtime(directory, '0') == first and len(calls) == made)
+            with open(directory + '/runtime/.image', 'w') as out:
+                out.write('python:older\n')
+            works[0] = False
+            check('a failed copy keeps the earlier one, and the deploy goes on',
+                  K._runtime(directory, '0').startswith('python:older\n') and sorted(os.listdir(directory)) ==
+                  ['runtime'] and os.path.isfile(directory + '/runtime/log.py'))
+    finally:
+        K._run, os.environ['HAVEN_KANIDM_NO_COPY'] = real_run, '1'
+
+
+def refused_io(action):
+    with contextlib.suppress(OSError):
+        action()
+        return False
+    return True
+
+
+def relay():
+    """PID 1 in the Kanidm container, with a stand-in server: it never stops for its filter (#689)."""
+    base = tempfile.mkdtemp(dir=W)
+    events, toml, server = base + '/events', base + '/server.toml', base + '/server.py'
+    os.mkdir(events)
+    with open(toml, 'w') as out:
+        out.write('domain = "id.haven.test"\n')
+    # Writes what it is told to, and far more than the pipes hold, then says it got through.
+    with open(server, 'w') as out:
+        out.write('import os, sys, signal\n'
+                  'signal.signal(signal.SIGTERM, lambda *_: os._exit(7))\n'
+                  'for order in sys.stdin:\n'
+                  '    word = order.strip()\n'
+                  '    if word == "flood":\n'
+                  '        for _ in range(4000):\n'
+                  '            print("noise SECRET-LINK-TOKEN " * 100, flush=True)\n'
+                  f'    else:\n        print({NIL!r} % word, flush=True)\n'
+                  '    print("SECRET-LINK-TOKEN", file=sys.stderr, flush=True)\n'
+                  '    open(os.environ["DONE"], "a").write(word + "\\n")\n')
+    process = subprocess.Popen(
+        [sys.executable, '-I', '-B', APP + '/kanidm/log.py', 'relay', events, toml, sys.executable, '-u', server],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={'DONE': base + '/done'})
+
+    def wait(good):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            with contextlib.suppress(OSError):
+                if good():
+                    return True
+            time.sleep(0.1)
+        return False
+
+    def order(word):
+        process.stdin.write((word + '\n').encode())
+        process.stdin.flush()
+        return wait(lambda: word in open(base + '/done').read().split())
+
+    def accounts():
+        return [record['account'] for record in K._log()._lines(events + '/events.jsonl')]
+
+    def filters():
+        with open(f'/proc/{process.pid}/task/{process.pid}/children') as file:
+            children = [int(pid) for pid in file.read().split()]
+        return [pid for pid in children if server.encode() not in open(f'/proc/{pid}/cmdline', 'rb').read()
+                or b'log.py' in open(f'/proc/{pid}/cmdline', 'rb').read()]
+
+    try:
+        order('ann@id.haven.test')
+        check('the relay records what the server logs', wait(lambda: accounts() == ['ann']))
+        first = filters()
+        os.kill(first[0], signal.SIGSTOP)
+        check('a stuck filter does not hold the server up', order('flood'))
+        os.kill(first[0], signal.SIGKILL)
+        time.sleep(1.2)
+        check('nor does a killed one', order('dan@id.haven.test'))
+        check('and it is started again', wait(lambda: order('eve@id.haven.test') and 'eve' in accounts())
+              and filters() != first)
+        process.send_signal(signal.SIGTERM)
+        process.wait(timeout=30)        # before stdin closes, which would end the stand-in by itself
+        out, err = process.communicate(timeout=30)
+        check('a stop reaches the server, and its exit status is the container\'s', process.returncode == 7)
+        check('none of the server\'s output comes out of the relay', out == b'' and b'SECRET' not in err)
+        check('only events were written', os.listdir(events) == ['events.jsonl']
+              and 'SECRET' not in open(events + '/events.jsonl').read())
+    finally:
+        process.kill()
 
 
 def refused_by(module, action):
@@ -738,11 +1017,13 @@ def curl(address, path, *more):
 
 
 def start(directory, image):
+    command = json.loads(re.search(r'command: (\[.*?\])\n', open(OVERLAY).read(), re.S)[1])   # as Compose runs it
     docker('run', '-d', '--name', 'haven-kanidm', '--network', 'haven-kanidm', '--ip', '172.28.252.2',
            '--user', '10001:10001', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
            '--no-healthcheck',      # the image's own looks for /data/server.toml; Compose sets ours
            '--memory', '512m', '--log-driver', 'none', '-v', directory + '/data:/data:Z',
-           '-v', directory + '/config:/config:ro,Z', image, '/sbin/kanidmd', 'server', '-c', '/config/server.toml')
+           '-v', directory + '/config:/config:ro,Z', '-v', directory + '/runtime:/haven:ro,Z',
+           '-v', os.path.dirname(directory) + '/events/kanidm:/events:Z', image, *command)
     K.Api('id.haven.test', directory + '/ca.pem').wait()
 
 
@@ -815,6 +1096,7 @@ def sign_in_after_wait(api, name, secret):
 
 
 def real():
+    del os.environ['HAVEN_KANIDM_NO_COPY']
     mine = {'network': ['haven-kanidm', 'haven-kanidm-persona'],
             'container': ['haven-kanidm', 'haven-kanidm-caddy', 'haven-auth']}
     for kind, names in mine.items():
@@ -953,12 +1235,18 @@ def signing_in(directory, secret):
     signin = W + '/state/signin'
     ann = Browser(directory, 'ann', secret)
 
+    events = K._events_directory({'data': W + '/data', 'base': '0'}, 'auth')
+
+    def auth_records():
+        return [(r['result'], r.get('method'), r.get('account')) for r in K._log()._lines(events + '/events.jsonl')]
+
     def deploy_auth():
         docker('rm', '-f', 'haven-auth', good=False)
         docker('run', '-d', '--name', 'haven-auth', '--network', 'haven-kanidm', '--ip', '172.28.252.4',
                '--read-only', '--cap-drop', 'ALL', '-e', 'TLS_DOMAIN=haven.test', '-e', 'HAVEN_AUTH_USER=owner',
                '-e', 'HAVEN_AUTH_HASH=' + hashed, '-e', 'HAVEN_AUTH_COOKIE_SECRET=dummy-cookie-secret',
-               '-e', 'HAVEN_AUTH_RATE_LIMIT=50', '-v', signin + ':/signin:ro,z', AUTH_IMAGE)
+               '-e', 'HAVEN_AUTH_RATE_LIMIT=50', '-v', signin + ':/signin:ro,z', '-v', events + ':/events:z',
+               '-v', APP + '/kanidm/log.py:/app/haven_log.py:ro,z', AUTH_IMAGE)
         for _ in range(30):
             with contextlib.suppress(OSError, http.client.HTTPException):
                 if ann.auth('/healthz')[0] == 200:
@@ -975,6 +1263,8 @@ def signing_in(directory, secret):
         return status, jar
 
     check('before the switch, the password login works', password_login()[0] == 302 and ann.auth('/auth/login')[0] == 200)
+    check('the password sign-in is recorded by the auth container', auth_records()[-1:] ==
+          [('success', 'password', 'owner')])
     store = new_store()
     K._connect = lambda: K.Kanidm('haven.test', store, K.Api('id.haven.test', directory + '/ca.pem'))
     said = io.StringIO()
@@ -994,6 +1284,7 @@ def signing_in(directory, secret):
           ann.visit('/auth/login?next=https://hub.haven.test/') == 302 and 'haven_auth' in ann.haven
           and ann.auth('/verify')[0] == 200)
     check('the same callback cannot be used twice', ann.auth(ann.callback[len('https://haven.test'):])[0] == 403)
+    check('and the Kanidm sign-in to Haven, with its account', auth_records()[-1] == ('success', 'kanidm', 'ann'))
     first = ann.haven['haven_auth']
     time.sleep(3)       # past the clock slack, so the earlier sign-in is old
     check('a plain sign-in reuses Kanidm\'s session', ann.visit('/auth/login?next=https://haven.test/') == 302
@@ -1010,6 +1301,8 @@ def signing_in(directory, secret):
     bob = Browser(directory, 'bob', BOB[0])
     check('bob has a passkey or code, as a standard user', bool(made['creds']) and bob.visit('/auth/login') is None
           and 'haven_auth' not in bob.haven)
+    check('and Kanidm\'s refusal of someone who is not an admin is recorded',
+          ('haven_sign_in', 'refused', 'bob') in [record[:3] for record in kanidm_records()])
     api.call('POST', f'/v1/group/{K.ADMINS}/_attr/member', token, ['bob'])
     bob = Browser(directory, 'bob', BOB[0])
     time.sleep(31)      # a one-time code cannot be used twice
@@ -1045,6 +1338,8 @@ def signing_in(directory, secret):
     deploy_auth()
     check('on stays on when the container is made again',
           password_login() == (403, {}) and ann.visit('/auth/login') == 302)
+    check('after all that, no event holds a code, token or password',
+          no_secret_kept(PASSWORD, old, store.records[K.RECORD]['value'], 'eyJ'))
     docker('rm', '-f', 'haven-auth')
 
 
@@ -1070,6 +1365,76 @@ def merged():
     check('Caddy reads the branding folder, and keeps its own mounts', {'/etc/caddy/Caddyfile', '/data'} <= set(mounts)
           and mounts['/srv/kanidm-branding'].get('read_only') and os.path.isdir(mounts['/srv/kanidm-branding']['source']))
     check('the proxy keeps its other networks', {'default', 'persona-proxy'} <= set(services['proxy']['networks']))
+
+
+def kanidm_records(settle=2):
+    """What the filter wrote from the real server's output."""
+    time.sleep(settle)
+    return [(r['event'], r['result'], r.get('account'), r.get('user_id'))
+            for r in K._log()._events(W + '/data/events') if r['source'] == 'kanidm']
+
+
+def attempt(api, name, *steps):
+    headers = {}
+    for step in ({'init2': {'username': name, 'issue': 'token', 'privileged': False}}, *steps):
+        status, _, session = api._request('POST', '/v1/auth', {'step': step}, headers)
+        if status != 200:
+            return
+        if session:
+            headers['X-KANIDM-AUTH-SESSION-ID'] = session
+
+
+def recorded_sign_ins(api, token, secret):
+    """#689's acceptance, against the pinned image. It fails if an upgrade changes Kanidm's wording."""
+    print('--- sign-in records')
+    ann = api.call('GET', '/v1/person/ann', token)['attrs']['uuid'][0]
+    time.sleep(31)          # a one-time code cannot be used twice
+    before = kanidm_records()
+    sign_in(api, 'ann', secret)
+    check('one successful sign-in makes one record',
+          kanidm_records()[len(before):] == [('sign_in', 'success', 'ann', ann)])
+    before = kanidm_records()
+    attempt(api, 'ann', {'begin': 'passwordmfa'}, {'cred': {'totp': (totp(secret) + 1) % 10 ** 6}})
+    check('one failed sign-in makes one record',
+          kanidm_records()[len(before):] == [('sign_in', 'failure', 'ann', ann)])
+    before = kanidm_records()
+    attempt(api, 'typed-by-mistake-passw0rd')
+    check('an unknown name is "unknown account"',
+          kanidm_records()[len(before):] == [('sign_in', 'failure', 'unknown account', None)])
+    api.call('PUT', '/v1/person/ann/_attr/account_expire', token, ['1970-01-01T00:00:00+00:00'])
+    before = kanidm_records()
+    attempt(api, 'ann')
+    check('a disabled account trying is one record',
+          kanidm_records()[len(before):] == [('sign_in', 'failure', 'ann', ann)])
+    api.call('DELETE', '/v1/person/ann/_attr/account_expire', token)
+    check('opening a setup link is recorded for its account',
+          ('sign_in_settings_opened', 'success', None, ann) in kanidm_records(0))
+
+    # The filter is a child of PID 1: kill it and Kanidm keeps answering, and it comes back.
+    kill = ('import os, signal\n'
+            'for p in os.listdir("/proc"):\n'
+            '    if p.isdigit() and p not in ("1", str(os.getpid())):\n'
+            '        if b"/haven/log.py" in open("/proc/%s/cmdline" % p, "rb").read():\n'
+            '            os.kill(int(p), signal.SIGKILL)\n')
+    docker('exec', 'haven-kanidm', '/haven/lib/ld-musl.so.1', '--library-path', '/haven/lib', '/haven/bin/python3',
+           '-I', '-c', kill)
+    api.wait(10)
+    before = kanidm_records()
+    for _ in range(2):
+        time.sleep(2)
+        attempt(api, 'nobody-there')
+    check('with the filter killed Kanidm still answers, and the filter is started again',
+          ('sign_in', 'failure', 'unknown account', None) in kanidm_records()[len(before):])
+
+
+def no_secret_kept(*secrets_):
+    """No event file or Docker log holds a setup link, a token, a password or an address."""
+    kept = str(docker('logs', 'haven-kanidm', good=False))
+    for root, _, files in os.walk(W + '/data/events'):
+        for name in files:
+            with open(os.path.join(root, name)) as file:
+                kept += file.read()
+    return not any(secret in kept for secret in secrets_) and 'token=' not in kept and '/ui/' not in kept
 
 
 def flows(directory, ca):
@@ -1129,6 +1494,7 @@ def flows(directory, ca):
 
     check('an admin sees exactly the three tiles', applinks('ann') == TILES)
     check('a person outside haven_admins sees none', applinks('bob') == {})
+    recorded_sign_ins(api, token, ann)
     # Back to what #681 registered, as on a host that already runs Kanidm; then setup twice.
     admin = kanidm._admin_token()
     api.call('PATCH', '/v1/oauth2/haven', admin,
@@ -1205,7 +1571,8 @@ def flows(directory, ca):
     branding(address, re.search(r'token=(\S+)', fresh.getvalue())[1])
     check('OpenID discovery is served',
           ' 200' in curl(address, '/oauth2/openid/haven/.well-known/openid-configuration'))
-    for path in ('/v1/auth', '/v1/self', '/%76%31/self', '//v1/self', '/V1/self', '/scim/v1/Entry'):
+    for path in ('/v1/auth', '/v1/self', '/%76%31/self', '//v1/self', '/V1/self', '/scim/v1/Entry',
+                 '/ui/admin/persons', '/ui/api/admin/groups', '/ui/%61pi/admin/persons'):
         check(f'{path} is a 404 at Caddy', ' 404' in curl(address, path, '--path-as-is'))
     check('a persona network gets nothing', 'HTTP/' not in curl(persona, '/ui/login'))
     curl(address, '/ui/reset?token=' + link)
@@ -1216,6 +1583,11 @@ def flows(directory, ca):
     check('Caddy logged the failure with the link redacted', 'token=REDACTED' in logs)
     check('no token or setup link is in any container log', link not in logs and token not in logs
           and link not in str(docker('logs', 'haven-kanidm', good=False)))
+    docker('start', 'haven-kanidm')
+    api.wait()
+    check('the Kanidm events hold no setup link, token or password',
+          kanidm_records() and no_secret_kept(link, token, PASSWORD, 'LEAKCHECK', 'typed-by-mistake'))
+    docker('stop', 'haven-kanidm')
     return ann
 
 
@@ -1227,6 +1599,11 @@ if __name__ == '__main__':
             offline_render()
             offline()
             owner()
+            account_records()
+            log_lines()
+            log_files()
+            relay()
+            runtime()
             releases()
             restore_refusals()
             planted_links()

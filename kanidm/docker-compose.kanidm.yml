@@ -6,7 +6,10 @@ services:
     image: docker.io/kanidm/server:1.12.4@sha256:d806c9b1ed39ee066b4128afc09d9b5ede5dd815e6b9ee272aef44f21976677f
     container_name: haven-kanidm
     restart: unless-stopped
-    command: ["/sbin/kanidmd", "server", "-c", "/config/server.toml"]
+    # kanidm/log.py is PID 1 (#689). It runs Kanidm, keeps sign-in events and drops the rest of its output.
+    command: ["/haven/lib/ld-musl.so.1", "--library-path", "/haven/lib", "/haven/bin/python3", "-I", "-B",
+              "/haven/log.py", "relay", "/events", "/config/server.toml",
+              "/sbin/kanidmd", "server", "-c", "/config/server.toml"]
     # A changed config or certificate recreates the container.
     labels:
       dev.haven.kanidm-config: ${HAVEN_KANIDM_CONFIG_HASH:-unset}
@@ -30,6 +33,18 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      # The filter and the Python that runs it, and the only place it writes.
+      - type: bind
+        source: ${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/kanidm/runtime
+        target: /haven
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HAVEN_DATA_DIR:?HAVEN_DATA_DIR must be set - run ./install.sh}/events/kanidm
+        target: /events
+        bind:
+          create_host_path: false
     networks:
       kanidm-net:
         ipv4_address: 172.28.252.2
@@ -40,7 +55,8 @@ services:
       retries: 3
       start_period: 60s
     # Kanidm logs every request URL, which for a setup link holds its token, and
-    # it has no setting to stop that. So nothing it writes is kept.
+    # it has no setting to stop that. So Docker keeps nothing of this container's
+    # output: the events that are kept are in $HAVEN_DATA_DIR/events/kanidm.
     logging:
       driver: "none"
 

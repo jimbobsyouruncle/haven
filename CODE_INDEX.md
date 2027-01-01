@@ -670,6 +670,9 @@
 - proxy
 - auth
 
+## kanidm/log.py
+- class _Filter()
+
 ## matrix/docker-compose.matrix.yml
 - synapse
 - proxy
