@@ -14,8 +14,8 @@ The persona scripts use `map`, doctor uses `check` and the agent uses `first`.
 The owner is a PERSONA_OWNER line with Kanidm's permanent user ID in the
 persona's root-owned declaration. A missing or malformed one means nobody.
 <state> holds the owner of Haven, other people's Matrix accounts and proposed
-moves (root, 0600). <map> says for each persona hostname who owns it; the auth
-service may only read it (#685).
+moves (root, 0600). <map> says for each persona hostname who owns it, and who
+the owner of Haven is; the auth service may only read it and decides by it (#685).
 """
 import contextlib
 import fcntl
@@ -259,7 +259,8 @@ def _write_map():
                 if grant:
                     row['grant'] = grant
                 hosts.update({f'{persona}-{label}.{domain}': row for label in labels})
-            text = json.dumps({'version': 1, 'hosts': hosts}, sort_keys=True) + '\n'
+            first = data['first'] if data else None      # the password login is theirs
+            text = json.dumps({'version': 2, 'owner': first, 'hosts': hosts}, sort_keys=True) + '\n'
             _write(MAP, text.encode(), 0o640, 0, group)
         except BaseException:
             with contextlib.suppress(FileNotFoundError):
@@ -467,6 +468,9 @@ def _accept(persona, current, restart):
         if now != move:
             raise _Refused('the proposed move changed. Run the command again')
         _release_matrix(persona, restart)
+        # No map while the owner changes: an interrupted move refuses everyone, never lets the old owner in.
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(MAP)
         _set_owner(path, move['to'])
         del data['moves'][persona]
         data['grants'].pop(persona, None)

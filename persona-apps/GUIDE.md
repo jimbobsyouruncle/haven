@@ -812,8 +812,32 @@ Accepting signs the persona's Matrix accounts out, removes everyone from their r
 keep what they stored) and changes the owner. The new owner connects again under **Agents**, which makes a new room and
 needs a new code. The persona's app passwords are not changed, so reset the FileBrowser password.
 
-Haven writes `/etc/haven/access/map.json` (persona hostname, owner and any running grant) for the login service.
-Nothing reads it yet (#685).
+Haven writes `/etc/haven/access/map.json` (persona hostname, owner, any running grant and who the owner of Haven is)
+for the login service, which decides by it who may open what.
+
+### Who may open what
+
+The login service checks every request by its hostname
+([ADR-0016](../docs/haven/adr/0016-multi-user-login.md#where-access-is-checked)):
+
+- **Open WebUI, Ollama, the status pages, the console and the hub** are for admins.
+- **A persona's apps** are for its owner, or for an admin while the owner's grant lasts (the console cannot make a
+  grant yet, #686). A persona without an owner opens for nobody.
+- **The old password login** (`kanidm.py sign-in off`) is the owner of Haven: their own personas, never anyone else's.
+  Until `persona-owner.py assign` has recorded that owner, which needs Kanidm, no persona opens with it or otherwise.
+- A persona you may not open behaves like a name that does not exist: a page goes to the hub, anything else gets
+  "not found". Access opened on a grant, a live connection included, is cut after 4 minutes at most.
+
+**If your own persona sends you to the hub**, check that you signed in with the Kanidm account that owns it, then
+write the map again. A missing or damaged map opens no persona, while the console and the other Haven pages still work:
+
+```bash
+sudo /opt/haven/scripts/persona-owner.py status
+sudo /opt/haven/scripts/persona-owner.py map
+sudo docker logs haven-auth 2>&1 | grep "access map"
+```
+
+A deploy writes the map before it starts the login service, and stops if it cannot.
 
 **Rolling back to a Haven without owners:** older code refuses a declaration with this line. Remove the lines first,
 then deploy the older version:
@@ -821,7 +845,7 @@ then deploy the older version:
 ```bash
 sudo sh -c 'sed -i "/^PERSONA_OWNER=/d" /etc/haven/personas/*.env'
 sudo sh -c 'sed -i "/^PERSONA_OWNER=/d" HAVEN_DATA_DIR/persona-archive/*/*.env'   # your data directory
-sudo rm -rf /etc/haven/owners /etc/haven/access
+sudo rm -rf /etc/haven/owners /etc/haven/access /etc/haven/statement
 ```
 
 ## Backups and recovery
@@ -859,4 +883,4 @@ once the first steps it can check are done.
   privileged images, published ports and host mounts are rejected.
 - All apps in one persona share its identity and `projects` folder. Use a
   separate persona for anything that must be kept apart.
-- Haven has one owner login. There is no per-persona or multi-user sign-in.
+- Only admins can sign in to Haven, until the last part of multi-user sign-in (#687).

@@ -130,12 +130,12 @@ fi
 # The snippet must be the THREE-LINE form: Caddy requires a block's `{` to be
 # the last token on its line, so `forward_auth auth:8080 { uri /verify }` does
 # not adapt. The body doubles as a proof that no credential placeholder remains.
-auth_snippet="$(printf '(auth) {\n\tforward_auth auth:8080 {\n\t\turi /verify\n\t}\n}')"
+auth_snippet="$(printf '(auth) {\n\tforward_auth auth:8080 {\n\t\turi /verify\n\t\tcopy_headers X-Haven-Grant\n\t}\n}')"
 if awk '/^\(auth\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$WORK/on" \
      | diff -q -- - <(printf '%s\n' "$auth_snippet") >/dev/null; then
-  pass "the (auth) snippet is the three-line forward_auth form"
+  pass "the (auth) snippet is the expected forward_auth form"
 else
-  fail "the (auth) snippet is not the expected three-line forward_auth form"
+  fail "the (auth) snippet is not the expected forward_auth form"
   awk '/^\(auth\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$WORK/on" >&2
 fi
 if grep -q 'HAVEN_AUTH_USER\|HAVEN_AUTH_HASH' "$WORK/on"; then
@@ -225,6 +225,7 @@ admin_route_expected="$(printf '%s\n' \
   '					request_header -X-Haven-Reauth-Until' \
   '					forward_auth auth:8080 {' \
   '						uri /verify-admin' \
+  '						copy_headers X-Haven-Identity' \
   '					}' \
   '					reverse_proxy haven-admin:8090 {' \
   '						header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""' \
@@ -239,7 +240,7 @@ admin_route_expected="$(printf '%s\n' \
   '		}')"
 n_admin_on="$(grep -c 'reverse_proxy haven-admin:8090' "$WORK/on" || true)"
 if [[ "$n_admin_on" == "1" ]] &&
-   [[ "$(wildcard_block "$WORK/on" | grep -v '^[[:space:]]*#' | grep -A24 '@haven_admin host')" == "$admin_route_expected" ]]; then
+   [[ "$(wildcard_block "$WORK/on" | grep -v '^[[:space:]]*#' | grep -A25 '@haven_admin host')" == "$admin_route_expected" ]]; then
   pass "auth-on render routes admin.{\$TLS_DOMAIN} to haven-admin:8090 once, in the wildcard site, with haven_auth/Authorization stripped"
 else
   fail "auth-on render does not carry exactly the expected admin route in the wildcard site"
