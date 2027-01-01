@@ -184,7 +184,11 @@ class Assign(Base):
         self.ok('assign', 'alice')
         self.assertEqual(self.read(W + '/elsewhere'), kept)
         self.assertEqual(self.owner('check')[0], 1)
-        os.chmod(OW.STATE, os.stat(OW.STATE).st_mode | stat.S_IWGRP)      # others could change it
+        data = self.read(OW.STATE)
+        os.remove(OW.STATE)
+        os.umask(0o002)      # written anew, this time as a file the group could change
+        T.write(OW.STATE, data)
+        self.assertTrue(os.stat(OW.STATE).st_mode & stat.S_IWGRP)
         self.assertEqual(self.owner('check')[0], 2)
         self.assertEqual(self.error('add', 'writer', 'default', 'writer', '--restart'), 'record_unreadable')
         self.assertEqual(self.owner('map')[0], 2)
