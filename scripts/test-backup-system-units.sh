@@ -230,9 +230,8 @@ for list_file in "${REPO}/install.sh" "${REPO}/scripts/uninstall.sh"; do
     bad "$(basename -- "$list_file") does not list:${missing_units}"
   fi
 done
-# shellcheck disable=SC2016 # The patterns are literal install.sh source text.
-if grep -qE 'install -m 0644 "\$source_file"' "${REPO}/install.sh" &&
-   grep -qF 'source_file="${APP_DIR}/backup/system/${unit}"' "${REPO}/install.sh"; then
+if grep -qE "install -m 0644 \"\\\$source_file\"" "${REPO}/install.sh" &&
+   grep -qF "source_file=\"\${APP_DIR}/backup/system/\${unit}\"" "${REPO}/install.sh"; then
   ok "install.sh installs each listed unit from backup/system/"
 else
   bad "install.sh must install each listed unit from backup/system/"

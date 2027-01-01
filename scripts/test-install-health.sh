@@ -109,8 +109,11 @@ chmod 644 "$LAYOUT"
 # --- stubs -------------------------------------------------------------------
 for d in docker git jq openssl sqlite3 rsync tailscale hostname nproc \
          loginctl setfacl apt-get restic; do
-  # shellcheck disable=SC2016  # $0 must expand inside the generated stub
-  printf '#!/usr/bin/env bash\nprintf "%%s stub\\n" "$0"\nexit 0\n' > "$BIN/$d"
+  cat > "$BIN/$d" <<'EOF'
+#!/usr/bin/env bash
+printf "%s stub\n" "$0"
+exit 0
+EOF
 done
 cat > "$BIN/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -126,8 +129,12 @@ printf '%s\n' "$*" >> "${SUDO_ARGV_LOG:-/dev/null}"
 exit 0
 EOF
 # `id` answers without a real account; chown is a no-op.
-# shellcheck disable=SC2016  # $@ must expand inside the generated stub
-printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "-u" ]]; then printf "1000\\n"; exit 0; fi\nif [[ "${1:-}" == "-g" ]]; then printf "1000\\n"; exit 0; fi\nexec /usr/bin/id "$@"\n' > "$BIN/id"
+cat > "$BIN/id" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-u" ]]; then printf "1000\n"; exit 0; fi
+if [[ "${1:-}" == "-g" ]]; then printf "1000\n"; exit 0; fi
+exec /usr/bin/id "$@"
+EOF
 # chown records its argv; the cache-reconcile cases also let it clear the
 # foreign-owner marker the find stub reports, so a second run sees a repaired
 # cache (see the cache-reconcile section at the end).
@@ -258,8 +265,12 @@ EOF
 chmod +x "$BIN"/*
 
 # Root variant: only `id` differs, so it must win on PATH ahead of $BIN.
-# shellcheck disable=SC2016  # $@ must expand inside the generated stub
-printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "-u" ]]; then printf "0\\n"; exit 0; fi\nif [[ "${1:-}" == "-g" ]]; then printf "1000\\n"; exit 0; fi\nexec /usr/bin/id "$@"\n' > "$BIN_ROOT/id"
+cat > "$BIN_ROOT/id" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-u" ]]; then printf "0\n"; exit 0; fi
+if [[ "${1:-}" == "-g" ]]; then printf "1000\n"; exit 0; fi
+exec /usr/bin/id "$@"
+EOF
 chmod +x "$BIN_ROOT/id"
 
 # A PATH with no systemctl anywhere: symlink farm over the real bin dirs, with
@@ -783,15 +794,13 @@ fi
 RB="$WORK/run-backup"; mkdir -p "$RB/app/backup" "$RB/cache/sub" "$RB/outside"
 : > "$RB/outside/keep"; ln -s "$RB/outside" "$RB/cache/link"; : > "$RB/cache/sub/blob"
 printf '#!/usr/bin/env bash\nexit 3\n' > "$RB/app/backup/backup.sh"; chmod +x "$RB/app/backup/backup.sh"
+mkdir -p "$RB/bin"; printf '#!/usr/bin/env bash\n' > "$RB/bin/warn"; chmod +x "$RB/bin/warn"
 rc=0
 (
   set -e
-  # shellcheck disable=SC2034 # Read by run_backup, which eval defines.
-  BACKUP_MODE=system BACKUP_ROOT_CACHE_DIR="$RB/cache" BACKUP_CRED_DIR="$RB" APP_DIR="$RB/app"
-  # shellcheck disable=SC2329 # Called by run_backup.
-  warn() { :; }
   eval "$(sed -n '/^  run_backup() {$/,/^  }$/p' "$REPO/install.sh")"
-  run_backup --init
+  PATH="$RB/bin:$PATH" BACKUP_MODE=system BACKUP_ROOT_CACHE_DIR="$RB/cache" \
+    BACKUP_CRED_DIR="$RB" APP_DIR="$RB/app" run_backup --init
 ) || rc=$?
 if [[ "$rc" == 3 && -d "$RB/cache" && -z "$(ls -A "$RB/cache")" && -e "$RB/outside/keep" ]]; then
   ok "run_backup empties the root cache, keeps the exit code and follows no symlink"
