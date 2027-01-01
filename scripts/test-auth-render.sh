@@ -232,7 +232,7 @@ admin_route_expected="$(printf '%s\n' \
   '						header_up -Authorization' \
   '						header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""' \
   '						header_down -Clear-Site-Data' \
-  '						import hub_on_404 /hub /deploy-log' \
+  '						import hub_on_404 /hub /deploy-log /personas' \
   '					}' \
   '				}' \
   '			}' \

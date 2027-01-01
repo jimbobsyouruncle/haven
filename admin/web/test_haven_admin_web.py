@@ -235,13 +235,6 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("No personas are declared yet", body)
         self.assertIn('<a href="/create">Create persona</a>', body)
         self.assertNotIn("haven_admin_persona", "".join(headers["cookies"]))
-        _, _, hub = self.get("/hub")
-        self.assertIn("No personas yet", hub)
-        self.assertIn('<a href="/create">Create persona</a>', hub)
-        self.assertIn('href="https://example.test/"', hub)
-        self.assertIn('<a href="/status">', hub)  # the console's own Status page, not status.<domain>
-        self.assertNotIn("status.example.test", hub)
-        self.assertNotIn("example.test/hub", hub)
 
     def test_personas_table_links_each_name_to_its_page(self):
         self.personas(persona("assistant"), persona("research", apps=("hermes",), routes=("hermes",), internet=True,
@@ -444,7 +437,7 @@ class ConsoleTests(unittest.TestCase):
                                                            "persona": None, "result": DOCTOR_RESULT}}
         self.agent.replies["status"] = {"ok": True, "result": persona("research")}
         pages = ["/", "/status", "/personas", "/persona?name=lab", "/persona?name=research", "/persona?name=nobody",
-                 "/persona", "/create", "/create?with=hermes", "/hub", "/system", f"/job?id={JOB}", "/disable?persona=research",
+                 "/persona", "/create", "/create?with=hermes", "/system", f"/job?id={JOB}", "/disable?persona=research",
                  "/app-disable?persona=research&app=files", "/archive?persona=lab"]
         for path in pages:
             _, _, body = self.get(path)
@@ -469,7 +462,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_every_page_renders_in_the_shell_with_one_current_item(self):
         expected = {"/": "/status", "/status": "/status", "/personas": "/personas", "/persona?name=lab": "/persona?name=lab",
-                    "/create": "/create", "/hub": "/hub", "/archives": "/archives", "/system": "/system",
+                    "/create": "/create", "/archives": "/archives", "/system": "/system",
                     f"/job?id={JOB}": "/persona?name=research", "/disable?persona=research": "/persona?name=research",
                     "/archive?persona=lab": "/persona?name=lab"}
         self.shell_pages()
@@ -2085,40 +2078,18 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.current_items(body), ["/create"])
         self.assertEqual(self.agent.requests, [{"op": "list_names"}, {"op": "catalog"}, {"op": "encryption_status"}])
 
-    def test_hub_lists_shared_services_and_each_personas_apps(self):
-        self.personas(persona("assistant"), persona("paused", apps=(), routes=()),
-                      {"persona": "broken", "error": HOSTILE}, {"persona": HOSTILE, "apps": ["files"]},
-                      persona("research", apps=("hermes",), routes=("hermes",)))
-        status, headers, body = self.get("/hub")
-        self.assertEqual(status, 200)
-        self.assertEqual(headers["Cache-Control"], "no-store")
-        self.assertEqual(self.agent.requests, [{"op": "list"}])  # one list call
-        self.assertIn("<h2 id=\"hub-shared\">Shared services</h2>", body)
-        self.assertIn('href="https://example.test/"', body)
-        self.assertNotIn('href="https://canvas.example.test/"', body)  # retired (#566)
-        self.assertIn('href="https://assistant-files.example.test/"', body)
-        self.assertIn('href="https://research-hermes.example.test/"', body)
-        self.assertIn("container <span", body)
-        self.assertIn("disabled, no apps running", body)
-        self.assertIn('<a href="/persona?name=paused">Open paused</a>', body)
-        self.assertEqual(self.current_items(body), ["/hub"])
-        # Invalid or errored entries are skipped, not echoed.
-        for absent in ("broken", "<script>", "&lt;script", "alert"):
-            self.assertNotIn(absent, body)
-
-    def test_hub_without_the_agent_still_shows_shared_services(self):
-        self.agent.reply = {"ok": False, "error": "unsafe", "message": HOSTILE}
-        status, _, body = self.get("/hub", headers=statement("admin"))
-        self.assertEqual(status, 200)
-        self.assertIn('role="alert">&lt;script&gt;', body)
-        self.assertIn('href="https://example.test/"', body)
-        self.assertNotIn("<script>alert", body)
+    def test_the_old_hub_address_leads_to_the_personas_and_never_back_to_the_hub(self):
+        """#691: Caddy sends /hub to the hub. This answers only while Caddy is still the older one."""
+        for headers in (None, statement("admin")):
+            status, answer, _ = self.get("/hub", headers=headers)
+            self.assertEqual((status, answer["Location"]), (303, "/personas"))
+        self.assertEqual(self.agent.requests, [])
 
     def test_new_pages_are_get_only_and_not_post_routes(self):
         for path in ("/persona", "/hub", "/personas", "/create/"):
             self.assertEqual(self.post(path, [("persona", "research")])[0], 404, path)
         self.assertEqual(self.get("/persona", "PUT")[0], 405)
-        self.assertEqual(self.get("/hub", "HEAD")[0], 200)
+        self.assertEqual(self.get("/hub", "HEAD")[0], 303)
         self.assertEqual(self.writes(), [])
 
     # diagnostic download (#440) ------------------------------------------------
@@ -4736,8 +4707,6 @@ class RoleTests(ConsoleTests):
         self.assertIn('value="off"', body)
         self.assertNotIn('value="tailscale"', body)
         self.assertIn('An admin set "LAN only"', body)
-        _, _, body = self.get("/hub")
-        self.assertNotIn("Shared services", body)
         self.agent.replies["status"] = {"ok": True, "result": owned("mine")}
         _, _, body = self.get("/delete?persona=mine")
         self.assertNotIn('name="remove_from_backups"', body)
@@ -4804,7 +4773,7 @@ class RoleTests(ConsoleTests):
     def test_an_admin_who_is_not_the_owner_is_told_what_they_cannot_do(self):
         entry = owned("theirs", yours=False, apps=("hermes", "files"), routes=("files",))
         self.personas(entry)
-        for path in ("/persona?name=theirs", "/hub"):
+        for path in ("/persona?name=theirs",):
             _, _, body = self.get(path)
             self.assertIn("only its owner can open it", body)
             self.assertNotIn('href="https://theirs-files.', body)

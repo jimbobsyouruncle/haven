@@ -42,6 +42,11 @@ Owners and grants come from the map that root writes
 (scripts/persona-owner.py), read on every request. Any other hostname, or a map
 that cannot be used, opens nothing. The password login is the owner of Haven.
 
+The hub (#691): hub.<TLS_DOMAIN> opens for everyone signed in, and its page
+(GET /hub-page, which only Caddy's hub site asks for) lists what that same
+decision lets them open. Which apps a persona has comes from apps.json, beside
+the map. Listing records no grant opening.
+
 /verify-admin also answers with X-Haven-Identity, a statement of who is asking,
 signed with a key made at start-up that never leaves this process; the public key
 is written for the root agent (scripts/haven_statement.py checks it).
@@ -92,7 +97,14 @@ DEFAULT_ACCESS_DIR = "/access"           # root's map of persona hostnames, read
 DEFAULT_STATEMENT_DIR = "/statement"     # where the public key of the statements goes
 MAX_MAP_BYTES = 1 << 20
 GRANT_SECONDS = 24 * 3600                # ADR-0016: no grant lasts longer
-SHARED_SITES = ("", "admin.", "hub.", "status.")      # before TLS_DOMAIN: for admins
+SHARED_SITES = ("", "admin.", "hub.", "status.")      # before TLS_DOMAIN: Haven's own; never sent to the hub
+# The hub page's tiles for Haven's own sites: name, prefix of TLS_DOMAIN, path, note.
+HUB_SHARED = (
+    ("Open WebUI", "", "/", "Chat with the local and RunPod models."),
+    ("Administration", "admin.", "/personas", "Manage Haven. May ask you to sign in again."),
+    ("Status", "status.", "/", "Health and diagnostics."),
+)
+_APP_LABEL = re.compile(r"[a-z][a-z0-9]{0,15}")
 STATEMENT_PURPOSE = "haven-console"
 STATEMENT_SECONDS = 60
 _ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -178,6 +190,38 @@ _NOTICE_PAGE = """<!DOCTYPE html>
 _SIGNOUT_FORM = """<form method="post" action="/auth/logout">
 <button type="submit">Sign out</button>
 </form>"""
+
+# #691: the hub page. No script and nothing from elsewhere: the policy allows this one style only.
+_HUB_STYLE = """
+:root{color-scheme:light dark;--fg:#1d1d1f;--bg:#f6f6f4;--card:#fff;--line:#d9d9d4;--muted:#5f5f5a;--link:#2f5bd3}
+@media (prefers-color-scheme:dark){:root{--fg:#ececea;--bg:#151515;--card:#1f1f1f;--line:#353533;--muted:#a3a39d;
+--link:#8fb0ff}}
+*{box-sizing:border-box}body{margin:0;font:16px/1.45 system-ui,sans-serif;color:var(--fg);background:var(--bg)}
+header,main{max-width:64rem;margin:0 auto;padding:0 1rem}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0 1rem}
+main{padding-bottom:2rem}h1{font-size:1.4rem}h2{font-size:1.05rem;margin:1.5rem 0 .75rem}
+h3{font-size:1rem;margin:1rem 0 .5rem;overflow-wrap:anywhere}
+a{color:var(--link)}nav{display:flex;flex-wrap:wrap;gap:0 1rem}nav a{display:inline-block;padding:.65rem 0}
+a:focus-visible{outline:3px solid var(--link);outline-offset:2px}
+.tiles{list-style:none;padding:0;margin:0;display:grid;gap:.75rem;grid-template-columns:repeat(auto-fill,minmax(14rem,1fr))}
+.tiles a{display:block;height:100%;min-height:2.75rem;padding:.75rem;background:var(--card);border:1px solid var(--line);
+border-radius:.6rem;text-decoration:none;overflow-wrap:anywhere}
+.tiles span{display:block;color:var(--muted);font-size:.85rem}.note{color:var(--muted)}
+"""
+_HUB_CSP = ("default-src 'none'; style-src 'sha256-%s'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            % base64.b64encode(hashlib.sha256(_HUB_STYLE.encode()).digest()).decode())
+_HUB_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Haven Hub</title><style>{style}</style></head>
+<body>
+<header><h1>Haven Hub</h1><nav aria-label="Your account">{account}</nav></header>
+<main>
+{main}
+</main>
+</body>
+</html>
+"""
 
 _BROKEN = ("Sign-in through Kanidm is on, but its settings cannot be read. "
            "On Jarvis: sudo /opt/haven/scripts/kanidm.py sign-in off")
@@ -500,10 +544,78 @@ def _load_access(directory, domain):
         return None
 
 
+def _load_apps(directory):
+    """{persona: its apps' hostname labels} from the file root writes beside the map, or None."""
+    try:
+        descriptor = os.open(os.path.join(directory, "apps.json"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ValueError()
+            text = handle.read(MAX_MAP_BYTES + 1)
+        if len(text) > MAX_MAP_BYTES:
+            raise ValueError()
+        data = json.loads(text)
+        if set(data) != {"version", "apps"} or data["version"] != 1:
+            raise ValueError()
+        for labels in data["apps"].values():
+            if not (isinstance(labels, list) and all(_APP_LABEL.fullmatch(label) for label in labels)):
+                raise ValueError()
+        return dict(data["apps"].items())
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None
+
+
+def _hub_tile(host, path, name, note):
+    address = "https://%s%s" % (host, path)
+    return ('<li><a href="%s" target="_blank" rel="noopener noreferrer"><strong>%s</strong><span>%s</span>%s</a></li>'
+            % (html.escape(address), html.escape(name), html.escape(host),
+               "<span>%s</span>" % html.escape(note) if note else ""))
+
+
+def _hub_main(access, apps, domain, role, user, now):
+    """What the hub lists: only what _decide, asked for each hostname, opens at this moment."""
+    parts = []
+    shared = [_hub_tile(prefix + domain, path, name, note) for name, prefix, path, note in HUB_SHARED
+              if _decide(access, domain, role, user, prefix + domain, now)]
+    if shared:
+        parts.append('<section aria-labelledby="shared"><h2 id="shared">Shared services</h2>'
+                     '<ul class="tiles">%s</ul></section>' % "".join(shared))
+    personas = []
+    if access is None or apps is None:
+        personas.append('<p role="alert">Haven cannot read who may open which persona, so none are listed. '
+                        'An admin can run a deploy again to repair this.</p>')
+    else:
+        for persona in sorted({row["persona"] for row in access[1].values()}):
+            tiles, until = [], None
+            for label in apps.get(persona, ()):
+                host = "%s-%s.%s" % (persona, label, domain)
+                answer = _decide(access, domain, role, user, host, now)
+                if not answer:
+                    continue
+                if answer == "grant":
+                    until = access[1][host]["grant"]["until"]
+                tiles.append(_hub_tile(host, "/", label, ""))
+            if not tiles:
+                continue
+            note = ""
+            if until:
+                note = ('<p class="note">Open to you with its owner\'s permission until %s.</p>'
+                        % time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(until)))
+            personas.append('<h3>%s</h3>%s<ul class="tiles">%s</ul>'
+                            % (html.escape(persona), note, "".join(tiles)))
+        if not personas:
+            personas.append('<p class="note">You have no persona apps to open.</p>')
+    parts.append('<section aria-labelledby="personas"><h2 id="personas">Personas</h2>%s</section>'
+                 % "".join(personas))
+    return "\n".join(parts)
+
+
 def _decide(access, domain, role, user, host, now):
     """"open", "grant" (an admin, on the owner's permission) or None for one hostname."""
     if role not in ("admin", "user"):
         return None
+    if host == "hub." + domain:
+        return "open"      # #691: the hub lists only what this same function opens
     if host in [prefix + domain for prefix in SHARED_SITES]:
         return "open" if role == "admin" else None
     row = access[1].get(host) if access else None
@@ -848,7 +960,8 @@ class Handler(BaseHTTPRequestHandler):
         for name, value in headers or ():
             self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(payload)
+        if self.command != "HEAD":
+            self.wfile.write(payload)
 
     def _redirect(self, location, extra_headers=None):
         self.send_response(302)
@@ -1121,6 +1234,25 @@ class Handler(BaseHTTPRequestHandler):
             % (self.config.admin_host, urllib.parse.quote(back, safe=""))
         )
 
+    def _hub_page(self):
+        """GET /hub-page: the hub (#691). It redirects nowhere, whatever is wrong, so it cannot loop."""
+        value, exp = self._session()
+        if not exp:
+            self._notice(403, "Sign in", "You are not signed in.",
+                         '<p><a href="%s">Sign in</a></p>' % html.escape(self.targets.default, quote=True))
+            return
+        access, domain, now = self._access(), self.config.tls_domain, time.time()
+        user, role = self._identity(value, access)
+        if not _decide(access, domain, role, user, "hub." + domain, now):
+            self._send(403, "forbidden\n")
+            return
+        account = ['<a href="%sauth/logout">Sign out</a>' % html.escape(self.targets.default)]
+        if _signin(self.config.signin_dir) is not None:     # the old password has no Kanidm profile
+            account.insert(0, '<a href="https://id.%s/ui/profile">Your profile</a>' % html.escape(domain))
+        main = _hub_main(access, _load_apps(self.config.access_dir), domain, role, user, now)
+        self._send(200, _HUB_PAGE.format(style=_HUB_STYLE, account="".join(account), main=main),
+                   [("Content-Security-Policy", _HUB_CSP)])
+
     def _admin_logout(self):
         """POST /auth/admin-logout on the admin host: revoke and clear the cookie."""
         origin = (self.headers.get("Origin") or "").strip().lower()
@@ -1193,8 +1325,16 @@ class Handler(BaseHTTPRequestHandler):
             self._verify_admin()
         elif parsed.path == "/verify":
             self._verify()
+        elif parsed.path == "/hub-page":
+            self._hub_page()
         else:
             self._send(404, "not found\n")
+
+    def do_HEAD(self):
+        if urllib.parse.urlsplit(self.path).path != "/hub-page":
+            self._send(404, "not found\n")
+        elif not self._two_cookies():
+            self._hub_page()
 
     def _verify(self):
         value, exp = self._session()

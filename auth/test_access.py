@@ -32,7 +32,8 @@ except ImportError:         # inside the image there is no scripts folder
 BOB = "22222222-2222-4222-8222-222222222222"
 CAROL = "33333333-3333-4333-8333-333333333333"
 ALICE = OWNER                                   # the owner of Haven
-SHARED = [DOMAIN, "admin." + DOMAIN, "hub." + DOMAIN, "status." + DOMAIN]
+SHARED = [DOMAIN, "admin." + DOMAIN, "status." + DOMAIN]       # Haven's own sites for admins
+HUB_HOST = "hub." + DOMAIN                                       # for everyone signed in (#691)
 MINE = ["alice-hermes." + DOMAIN, "alice-files." + DOMAIN, "alice-canvas." + DOMAIN, "alice-sample." + DOMAIN]
 THEIRS = ["bob-hermes." + DOMAIN, "bob-files." + DOMAIN]
 UNKNOWN = ["nobody-hermes." + DOMAIN, "alice-unknown." + DOMAIN, "wiki." + DOMAIN, DOMAIN + ".", "evil.example"]
@@ -125,7 +126,7 @@ class Hostnames(AccessCase):
         self.assertFalse(self.opens(THEIRS[0], admin))
 
     def test_signed_out(self):
-        for host in SHARED + MINE + THEIRS + UNKNOWN[:3]:
+        for host in SHARED + [HUB_HOST] + MINE + THEIRS + UNKNOWN[:3]:
             for headers in ({}, OPENING, WEBSOCKET):
                 status, answer, _ = self.ask(host, **headers)
                 self.assertEqual(status, 302)
@@ -232,12 +233,21 @@ class Refusals(AccessCase):
                         self.assertEqual((status, body), (404, b"not found\n"))
                         self.assertNotIn("Location", answer)
 
-    def test_the_hub_never_sends_anyone_to_the_hub(self):
+    def test_havens_own_sites_never_send_anyone_to_the_hub(self):
         user = self.person(CAROL, "user")
         for host in SHARED:
             status, answer, body = self.ask(host, user, **OPENING)
             self.assertEqual((status, body), (403, b"forbidden\n"))
             self.assertNotIn("Location", answer)
+
+    def test_the_hub_opens_for_everyone_signed_in(self):
+        """#691: the only change to who can open what."""
+        for who in (self.person(ALICE), self.person(CAROL), self.person(CAROL, "user"), self.person(BOB, "user")):
+            for headers in ({}, OPENING, WEBSOCKET):
+                status, answer, body = self.ask(HUB_HOST, who, **headers)
+                self.assertEqual((status, body), (200, b"ok\n"))
+                self.assertNotIn("X-Haven-Grant", answer)
+        self.assertIsNone(app._decide(None, DOMAIN, None, CAROL, HUB_HOST, 0))      # still no role, no entry
 
     def test_only_admins_can_sign_in(self):
         self.assertEqual(self.sign_in("bob")[:2], (403, None))

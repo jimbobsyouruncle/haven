@@ -376,11 +376,12 @@ https://{$TLS_DOMAIN} {
 	}
 
 #@on
-	# #479: the pages live in the admin console. Only the health paths reach
-	# the status service; /status and /hub redirect to the console, built from
-	# the configured TLS domain only (never from the Host header); everything
-	# else under them, /status/full and /status/diagnostic included, is a 404.
-	# route keeps the written order: respond would otherwise run first.
+	# #479: the status page lives in the admin console and the hub on its own
+	# host (#691). Only the health paths reach the status service; /status and
+	# /hub redirect there, built from the configured TLS domain only (never
+	# from the Host header); everything else under them, /status/full and
+	# /status/diagnostic included, is a 404. route keeps the written order:
+	# respond would otherwise run first.
 	handle /status* {
 		route {
 			import trusted_only
@@ -406,7 +407,7 @@ https://{$TLS_DOMAIN} {
 			#@on
 			import secure_headers
 			@hub_page path /hub /hub/
-			redir @hub_page https://admin.{$TLS_DOMAIN}/hub 302
+			redir @hub_page https://hub.{$TLS_DOMAIN}/ 302
 			#@auth
 			import dead_end
 			#@on
@@ -532,6 +533,12 @@ https://*.{$TLS_DOMAIN} {
 		# login above. Persona hosts always contain a hyphen, so they cannot
 		# match. The console needs no Haven session, so the cookie and
 		# Authorization are stripped as on persona routes.
+		# #691: the console's old hub page. No console sign-in to be sent on.
+		@hub_moved {
+			host admin.{$TLS_DOMAIN}
+			path /hub /hub/
+		}
+		redir @hub_moved https://hub.{$TLS_DOMAIN}/ 302
 		@haven_admin host admin.{$TLS_DOMAIN}
 		handle @haven_admin {
 			# #425: haven_auth alone is not enough here. The console also needs
@@ -560,20 +567,30 @@ https://*.{$TLS_DOMAIN} {
 						header_up -Authorization
 						header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""
 						header_down -Clear-Site-Data
-						# #690: /hub is where the hub leads. The deploy log page
-						# answers 404 to say that there is no deployment yet.
-						import hub_on_404 /hub /deploy-log
+						# The deploy log page answers 404 to say that there is no
+						# deployment yet. /personas is where the hub leads while
+						# the auth service is older than this file (#691).
+						import hub_on_404 /hub /deploy-log /personas
 					}
 				}
 			}
 		}
 		import /data/persona-files/*.caddy
-		# #690: the hub address opens the console's hub page, after the login above.
+		# #691: the hub, a page of the auth service, after the login above. Every
+		# path shows it, so nothing on this host redirects to the hub.
 		@haven_hub host hub.{$TLS_DOMAIN}
 		handle @haven_hub {
 			route {
 				@hub_get method GET HEAD
-				redir @hub_get https://admin.{$TLS_DOMAIN}/hub 302
+				rewrite @hub_get /hub-page
+				reverse_proxy @hub_get auth:8080 {
+					# An auth service older than this file has no such page
+					# yet, only during a deploy: the console lists the apps.
+					@older status 404
+					handle_response @older {
+						redir https://admin.{$TLS_DOMAIN}/personas 302
+					}
+				}
 				respond 404
 			}
 		}

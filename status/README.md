@@ -17,7 +17,7 @@ The `http://{$LOCAL_DOMAIN}` block:
 | `/status/health-summary` | `ok` / `warn` / `fail`, HTTP 200 or 503 | LAN + tailnet |
 | `/status/api` | Small JSON summary: `generated`, `overall`, and each service, check and job with its `name` and `state`. No detail, hint, log or error text | LAN + tailnet |
 | `/status`, `/status/` | TLS on: 302 to `https://admin.<TLS_DOMAIN>/status`. TLS off: a short plain-text note | LAN + tailnet |
-| `/hub`, `/hub/` | TLS on: 302 to `https://admin.<TLS_DOMAIN>/hub`. TLS off: a short plain-text note | LAN + tailnet |
+| `/hub`, `/hub/` | TLS on: 302 to `https://hub.<TLS_DOMAIN>/`. TLS off: a short plain-text note | LAN + tailnet |
 | everything else under `/status*` and `/hub*` (including `/status/full` and `/status/diagnostic`) | 404 from Caddy | n/a |
 | `/health` | One word: `ok` / `warn` / `fail` (rewritten to `/status/health-summary`) | open |
 | `/ollama/*` | Ollama REST API (prefix stripped) | LAN + tailnet |
@@ -39,7 +39,7 @@ The Ollama API is a plain REST API with no asset loading, so it *is* served prop
 
 ## What it is
 
-A small health API (#479). The Status and Hub **pages** live in the admin console (`https://admin.<TLS_DOMAIN>/status` and `/hub`; #440, #477), and `/status` and `/hub` here only redirect to them. With **TLS off there is no admin console**, so `/`, `/status` and `/hub` answer a short plain-text note pointing to `/health` and `/status/api`.
+A small health API (#479). The Status **page** lives in the admin console (`https://admin.<TLS_DOMAIN>/status`; #440) and the hub is its own page (`https://hub.<TLS_DOMAIN>/`; #691), and `/status` and `/hub` here only redirect to them. With **TLS off there is no admin console**, so `/`, `/status` and `/hub` answer a short plain-text note pointing to `/health` and `/status/api`.
 
 Redirect targets are built from the configured `TLS_DOMAIN` only, never from the `Host` or any forwarding header, so they cannot be steered to another site.
 

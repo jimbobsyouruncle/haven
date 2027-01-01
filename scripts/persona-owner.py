@@ -21,6 +21,7 @@ persona's root-owned declaration. A missing or malformed one means nobody.
 <state> holds the owner of Haven, other people's Matrix accounts and proposed
 moves (root, 0600). <map> says for each persona hostname who owns it, and who
 the owner of Haven is; the auth service may only read it and decides by it (#685).
+apps.json beside it lists each persona's apps for the hub (#691).
 """
 import contextlib
 import fcntl
@@ -49,6 +50,7 @@ PERSONA = re.compile(r'[a-z][a-z0-9-]{0,25}')
 ACCOUNT = re.compile(r'[a-z][a-z0-9._-]{0,31}')
 ARCHIVE = re.compile(r'([a-z][a-z0-9-]{0,25})-[0-9]{8}T[0-9]{6}Z')
 OWNER_LINE = re.compile(rb'(?m)^PERSONA_OWNER=(.*)$')
+APPS_LINE = re.compile(rb'(?m)^PERSONA_APPS=([a-z0-9,-]*)$')
 
 
 _Refused = type('_Refused', (Exception,), {})      # a fixed message, never a value
@@ -239,10 +241,19 @@ def _confirm(question, word):
 
 
 def _routes():
-    """The hostname labels of every reviewed persona app, whether or not a persona runs it."""
+    """{app: hostname label} of every reviewed persona app, whether or not a persona runs it."""
     check = _load_module('haven_persona_app_check', 'persona-app-check.py')
     apps = [path.name for path in check.APPS_DIR.iterdir() if (path / 'route').exists()]
-    return sorted(route[0] for route in check.routes(apps, '100').values())
+    return {app: route[0] for app, route in check.routes(apps, '100').items()}
+
+
+def _apps(path, labels):
+    """The hostname labels of the apps one declaration enables; none if it cannot be read."""
+    try:
+        found = APPS_LINE.search(_read(path, 4096) or b'')
+    except (OSError, ValueError):
+        return []
+    return [labels[app] for app in found[1].decode().split(',') if app in labels] if found else []
 
 
 def _grant(data, persona, owner, now):
@@ -256,8 +267,12 @@ def _grant(data, persona, owner, now):
 
 
 def _write_map():
-    """Write the map anew. If that fails there is no map, which refuses everything, never an old one."""
+    """Write the map anew. If that fails there is no map, which refuses everything, never an old one.
+
+    Beside it, apps.json says which apps each persona has, for the hub's list (#691). It opens
+    nothing. A file of its own, because an older release refuses a map with anything new in it."""
     folder = os.path.dirname(MAP)
+    apps_file = os.path.join(folder, 'apps.json')
     os.makedirs(folder, exist_ok=True)
     lock = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -268,7 +283,7 @@ def _write_map():
             # Only root and the login service's group enter. `install -d` repairs an existing folder too.
             owned = ['-o', '0', '-g', str(group)] if os.geteuid() == 0 else []
             subprocess.run(['install', '-d', *owned, '-m', '0750', folder], check=True, capture_output=True)
-            domain, hosts = config['domain'], {}
+            domain, hosts, apps = config['domain'], {}, {}
             data, now, labels = _state(), int(time.time()), _routes()
             for persona, path in _live().items() if domain else ():
                 owner = _owner(path) or None
@@ -276,13 +291,17 @@ def _write_map():
                 grant = _grant(data, persona, owner, now)
                 if grant:
                     row['grant'] = grant
-                hosts.update({f'{persona}-{label}.{domain}': row for label in labels})
+                hosts.update({f'{persona}-{label}.{domain}': row for label in sorted(labels.values())})
+                apps[persona] = _apps(path, labels)
             first = data['first'] if data else None      # the password login is theirs
             text = json.dumps({'version': 2, 'owner': first, 'hosts': hosts}, sort_keys=True) + '\n'
+            listed = json.dumps({'version': 1, 'apps': apps}, sort_keys=True) + '\n'
+            _write(apps_file, listed.encode(), 0o640, 0, group)
             _write(MAP, text.encode(), 0o640, 0, group)
         except BaseException:
-            with contextlib.suppress(FileNotFoundError):
-                os.remove(MAP)
+            for path in (MAP, apps_file):
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)
             raise
     finally:
         os.close(lock)

@@ -2986,10 +2986,10 @@ else
   url_scheme="http"
   url_domain="${LOCAL_DOMAIN}"
 fi
-# #479: with TLS on, the hub and status pages are in the admin console; the
-# status host is only a small health API. With TLS off there is no console.
+# #479: with TLS on, the status page is in the admin console and the hub has its
+# own host (#691); the status host is only a small health API. With TLS off there is no console.
 if tls_is_on; then
-  printf '\n    Service Hub  : https://admin.%s/hub  (admin console)\n' "${url_domain}"
+  printf '\n    Service Hub  : https://hub.%s/\n' "${url_domain}"
   printf '    Status Page  : https://admin.%s/status  (admin console)\n' "${url_domain}"
 else
   printf '\n    Health       : %s://%s/health  (plain-text notes at /status and /hub)\n' "${url_scheme}" "${url_domain}"

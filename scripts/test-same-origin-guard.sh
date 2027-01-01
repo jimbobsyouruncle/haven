@@ -178,7 +178,7 @@ class H(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             return
         # A server's own "not found": Kanidm, the console and the auth service.
-        if self.headers.get("X-Stub-Missing") and (role != "auth" or self.path.startswith("/auth/")):
+        if self.headers.get("X-Stub-Missing") and (role != "auth" or self.path.startswith(("/auth/", "/hub-page"))):
             body = b"upstream-not-found"
             self.send_response(404)
             self.send_header("X-Upstream", "kept")
@@ -415,15 +415,15 @@ REQ_PATH=/ ends "${console}/status" "status host /" "status.${TLS_DOMAIN}" GET
 REQ_PATH=/status ends "${console}/status" "status host /status" "status.${TLS_DOMAIN}" GET
 REQ_PATH=/status/ ends "${console}/status" "status host /status/" "status.${TLS_DOMAIN}" GET
 REQ_PATH=/status ends "${console}/status" "apex /status" "${TLS_DOMAIN}" GET
-REQ_PATH=/hub ends "${console}/hub" "apex /hub" "${TLS_DOMAIN}" GET
-REQ_PATH=/hub/ ends "${console}/hub" "apex /hub/" "${TLS_DOMAIN}" GET
+REQ_PATH=/hub ends "$HUB" "apex /hub" "${TLS_DOMAIN}" GET
+REQ_PATH=/hub/ ends "$HUB" "apex /hub/" "${TLS_DOMAIN}" GET
 # The target comes from the configured domain only, never from request headers.
 REQ_PATH=/status ends "${console}/status" "forged X-Forwarded-Host is ignored" "status.${TLS_DOMAIN}" GET -H 'X-Forwarded-Host: evil.example'
-REQ_PATH=/hub ends "${console}/hub" "forged Forwarded header is ignored" "${TLS_DOMAIN}" GET -H 'Forwarded: host=evil.example'
-REQ_PATH='/hub?next=https://evil.example' ends "${console}/hub" "query string is not copied into the target" "${TLS_DOMAIN}" GET
+REQ_PATH=/hub ends "$HUB" "forged Forwarded header is ignored" "${TLS_DOMAIN}" GET -H 'Forwarded: host=evil.example'
+REQ_PATH='/hub?next=https://evil.example' ends "$HUB" "query string is not copied into the target" "${TLS_DOMAIN}" GET
 REQ_TARGET="http://evil.example/hub" send "${TLS_DOMAIN}" GET
 ok_if "absolute-form request target to another host never redirects off-site" \
-  bash -c '[[ -z "$1" || "$1" == "$2"/* ]]' _ "$LOCATION" "$console"
+  bash -c '[[ -z "$1" || "$1" == "$2"* ]]' _ "$LOCATION" "$HUB"
 unset REQ_PATH REQ_TARGET
 
 # --- #690: dead ends go to the hub -------------------------------------------
@@ -459,8 +459,20 @@ ends hub "a forged Host picks nothing but the configured hub" evil.example GET "
 
 hub="hub.${TLS_DOMAIN}"
 send "$hub" GET "${OPEN[@]}"
-ok_if "the hub address opens the console's hub page, after the sign-in" \
-  test "$CODE $LOCATION $AUTH_HITS" = "302 https://admin.${TLS_DOMAIN}/hub 1"
+ok_if "the hub address opens the hub page of the auth service, after the sign-in" \
+  test "$CODE $LOCATION $AUTH_HITS" = "200  2"
+REQ_PATH=/nothing send "$hub" GET "${OPEN[@]}"
+ok_if "an unknown page on the hub is the hub, with no redirect" test "$CODE $LOCATION $AUTH_HITS" = "200  2"
+REQ_PATH=/nothing send "$hub" GET "${OPEN[@]}" -H 'X-Signed-Out: 1'
+ok_if "signed out, an unknown page on the hub asks for the sign-in" test "$CODE $LOCATION" = "302 http://login.invalid/"
+send "$hub" GET "${OPEN[@]}" -H 'X-Stub-Missing: 1'
+ok_if "an older auth service: the hub leads to the console's personas" \
+  test "$CODE $LOCATION" = "302 https://admin.${TLS_DOMAIN}/personas"
+REQ_PATH=/personas send "admin.${TLS_DOMAIN}" GET "${OPEN[@]}" -H 'X-Stub-Missing: 1'
+ok_if "and that page never leads back to the hub" test "$CODE $LOCATION" = "404 "
+for old in /hub /hub/; do
+  REQ_PATH="$old" ends "$HUB" "console ${old}" "admin.${TLS_DOMAIN}" GET "${OPEN[@]}"
+done
 send "$hub" GET "${OPEN[@]}" -H 'X-Signed-Out: 1'
 ok_if "the hub address asks for the sign-in" test "$CODE $LOCATION" = "302 http://login.invalid/"
 ends 404 "POST to the hub" "$hub" POST -H 'Sec-Fetch-Site: same-origin'
@@ -525,7 +537,7 @@ REQ_PATH=/nothing send "admin.${TLS_DOMAIN}" GET "${OPEN[@]}" "${MISSING[@]}" -H
 ok_if "signed out, an unknown console page goes to the sign-in" test "$CODE $LOCATION" = "302 http://login.invalid/"
 # Paths that keep their own 404: what the hub and the sign-in lead through, so
 # there is no loop, and Kanidm's setup links, OpenID Connect and files.
-for spot in "admin.${TLS_DOMAIN} /hub" "admin.${TLS_DOMAIN} /deploy-log" "${TLS_DOMAIN} /auth/login" \
+for spot in "admin.${TLS_DOMAIN} /personas" "admin.${TLS_DOMAIN} /deploy-log" "${TLS_DOMAIN} /auth/login" \
   "id.${TLS_DOMAIN} /ui/oauth2?client_id=x" "id.${TLS_DOMAIN} /ui/oauth2/consent" "id.${TLS_DOMAIN} /ui/login" \
   "id.${TLS_DOMAIN} /ui/login/begin" "id.${TLS_DOMAIN} /ui/reset?token=x" "id.${TLS_DOMAIN} /oauth2/openid/x" \
   "id.${TLS_DOMAIN} /.well-known/x" "id.${TLS_DOMAIN} /pkg/x.css" "id.${TLS_DOMAIN} /status"; do
@@ -545,9 +557,9 @@ kill "$WEBUI_PID"; wait "$WEBUI_PID" 2>/dev/null || true
 ends hub "stopped Open WebUI" "${TLS_DOMAIN}" GET "${OPEN[@]}"
 ends 502 "stopped Open WebUI, API POST" "${TLS_DOMAIN}" POST
 kill "$ADMIN_PID"; wait "$ADMIN_PID" 2>/dev/null || true
-REQ_PATH=/hub ends 502 "console down: its hub page is a plain error" "admin.${TLS_DOMAIN}" GET "${OPEN[@]}"
+REQ_PATH=/personas ends 502 "console down: its pages are a plain error" "admin.${TLS_DOMAIN}" GET "${OPEN[@]}"
 send "$hub" GET "${OPEN[@]}"
-ok_if "console down: the hub still points at the console, once" test "$CODE $LOCATION" = "302 https://admin.${TLS_DOMAIN}/hub"
+ok_if "console down: the hub still opens" test "$CODE $LOCATION" = "200 "
 kill "$AUTH_PID"; wait "$AUTH_PID" 2>/dev/null || true
 for host in "$hub" "admin.${TLS_DOMAIN}" "${TLS_DOMAIN}" "alpha-hermes.${TLS_DOMAIN}" "gamma-web.${TLS_DOMAIN}" "$unknown"; do
   ends 502 "auth down: ${host}" "$host" GET "${OPEN[@]}"

@@ -353,7 +353,7 @@ class Through(Running):
         now = int(time.time())
         people = {'owner': self.person(ALICE), 'another user': self.person(CAROL, 'user'),
                   'bob, a standard user': self.person(BOB, 'user'), 'admin': self.person(CAROL)}
-        shared = {DOMAIN: 200, 'status.' + DOMAIN: 302, 'admin.' + DOMAIN: 302, 'hub.' + DOMAIN: 302}
+        shared = {DOMAIN: 200, 'status.' + DOMAIN: 302, 'admin.' + DOMAIN: 302}
         want = {'owner': (True, True, False), 'another user': (False, False, False),
                 'bob, a standard user': (False, False, True), 'admin': (True, False, False)}
         for grant, bobs_for_admin in ((None, False), ({'bob': now + 60}, True), ({'bob': now - 1}, False)):
@@ -379,11 +379,38 @@ class Through(Running):
                             self.assertEqual(got, 403)
                         elif host != 'admin.' + DOMAIN:     # the console wants its own session too
                             self.assertEqual(got, status)
-        for host in ['alice-hermes.' + DOMAIN, 'nobody-hermes.' + DOMAIN, *shared]:
+                with self.subTest(who=who, host='hub'):       # #691: for everyone signed in
+                    self.assertEqual(self.ask('hub.' + DOMAIN, cookie, path='/')[0], 200)
+        for host in ['alice-hermes.' + DOMAIN, 'nobody-hermes.' + DOMAIN, 'hub.' + DOMAIN, *shared]:
             for extra in ({}, OPENING, SOCKET):
                 status, answer, _ = self.ask(host, headers=extra)
                 self.assertEqual(status, 302)
                 self.assertTrue(answer['location'].startswith('https://%s/auth/login?next=' % DOMAIN))
+
+    def test_the_hub_is_a_page_that_redirects_nowhere(self):
+        host, owner = 'hub.' + DOMAIN, self.person(BOB, 'user')
+        with open(os.path.join(self.access, 'apps.json'), 'w') as handle:
+            json.dump({'version': 1, 'apps': {'alice': ['hermes'], 'bob': ['files']}}, handle)
+        self.addCleanup(os.remove, os.path.join(self.access, 'apps.json'))
+        for path in ('/', '/nothing', '/hub', '/auth/logout'):
+            with self.subTest(path=path):
+                status, answer, body = self.ask(host, owner, path=path, headers=OPENING)
+                self.assertEqual(status, 200)
+                self.assertNotIn('location', answer)
+                self.assertIn(b'https://bob-files.' + DOMAIN.encode(), body)
+                self.assertNotIn(b'alice', body)
+                self.assertIn("default-src 'none'", answer['content-security-policy'])
+                self.assertEqual(answer['cache-control'], 'no-store')
+                status, answer, _ = self.ask(host, path=path, headers=OPENING)
+                self.assertEqual(status, 302)
+                self.assertTrue(answer['location'].startswith('https://%s/auth/login?next=' % DOMAIN))
+        status, _, body = self.ask(host, owner, 'HEAD')
+        self.assertEqual((status, body), (200, b''))
+        os.remove(os.path.join(self.access, 'map.json'))
+        status, answer, body = self.ask(host, owner, headers=OPENING)
+        self.assertEqual((status, b'cannot read who may open' in body), (200, True))
+        self.assertNotIn('location', answer)
+        self.publish()
 
     def test_a_refused_persona_and_an_unknown_name_cannot_be_told_apart(self):
         older = {'Accept': 'text/html'}

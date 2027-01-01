@@ -60,8 +60,8 @@ records this trust model and the accepted risk.
    state, backup coverage and **Last apply** result. Select the last apply
    result to open that job. Jobs are forgotten when the host admin agent
    restarts.
-5. **Shared Haven services** links Open WebUI, Status and the
-   hub.
+5. To open apps without the console, use the hub, `https://hub.<TLS_DOMAIN>/`: it links
+   everything you may open.
 
 ### Create a persona
 
@@ -820,7 +820,8 @@ for the login service, which decides by it who may open what.
 The login service checks every request by its hostname
 ([ADR-0016](../docs/haven/adr/0016-multi-user-login.md#where-access-is-checked)):
 
-- **Open WebUI, Ollama, the status pages, the console and the hub** are for admins.
+- **Open WebUI, Ollama, the status pages and the console** are for admins.
+- **The hub**, `https://hub.<TLS_DOMAIN>/`, opens for everyone signed in and links only what you may open (#691).
 - **A persona's apps** are for its owner, or for an admin while the owner's grant lasts (the console cannot make a
   grant yet, #686). A persona without an owner opens for nobody.
 - **The old password login** (`kanidm.py sign-in off`) is the owner of Haven: their own personas, never anyone else's.

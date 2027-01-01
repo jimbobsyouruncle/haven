@@ -71,6 +71,7 @@
 - auth/test_access.py - Offline tests for who may open which hostname, and for the signed identity statement (#685).
 - auth/test_auth.py - Offline tests for the forward-auth login service.
 - auth/test_events.py - What the auth service records about sign-ins (#689). Offline.
+- auth/test_hub.py - Offline tests for the hub page (#691): what it lists is what /verify opens, and nothing else.
 - auth/test_oidc.py - Offline tests for the sign-in through Kanidm (#683).
 ## backup
 

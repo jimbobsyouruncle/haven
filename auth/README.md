@@ -82,17 +82,32 @@ apex origin's storage, so nobody is handed another person's chats. `/verify` sen
 
 | Hostname | Opens for |
 | --- | --- |
-| `<TLS_DOMAIN>`, `admin.`, `hub.`, `status.` | Admins |
+| `<TLS_DOMAIN>`, `admin.`, `status.` | Admins |
+| `hub.` | Everyone signed in (#691) |
 | `<persona>-<app>.` in the map | Its owner; an admin while its grant has not ended (answered with `X-Haven-Grant: 1`) |
 | Anything else, or any persona while the map cannot be used | Nobody |
 
 - The map is `/access/map.json`, written by `scripts/persona-owner.py` and read on every request, so a move or an
   ended grant applies to the next one. A missing, unreadable, malformed, older or other-domain map is not used at all.
 - A persona that may not be opened and a name that does not exist get the same answer: 302 to `https://hub.` for a
-  page, otherwise 404. The four Haven sites answer 403 and never redirect, so the hub cannot loop.
+  page, otherwise 404. Haven's own sites answer 403 and never redirect, so the hub cannot loop.
 - The password login has no user ID of its own. It is the owner of Haven, named in the map.
 - The role is the session's, which Kanidm is asked about at least once a minute. Only admins get a session until #687.
 - The proxy cuts anything opened on a grant after 4 minutes (`persona_proxy` in `status/Caddyfile.tmpl`).
+
+### The hub (#691)
+
+Caddy shows `GET /hub-page` for every path on `hub.<TLS_DOMAIN>`, after `/verify`. It is a launcher: links only, no
+script, no form and nothing from elsewhere, with a Content-Security-Policy that allows its one style sheet.
+
+- It asks the same decision function as `/verify` about each hostname and links what opens at that moment: Open WebUI,
+  Administration, Status, and each persona's apps. A persona with nothing to open is not named.
+- Which apps a persona has is in `/access/apps.json`, written by `scripts/persona-owner.py` with the map. It opens
+  nothing. It is a second file because an older release refuses a map with anything new in it.
+- If the map or that file cannot be read, the page says so and names no persona.
+- Listing writes no grant record. **Your profile** (Kanidm, left out on the old password) and **Sign out** (the
+  confirmation page) are links.
+- It never redirects. While an older auth service has no such page, Caddy sends the hub to the console's `/personas`.
 
 ### Record of a used grant (#686)
 

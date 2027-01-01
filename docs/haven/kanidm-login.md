@@ -26,7 +26,7 @@ Kanidm's Applications page shows three tiles to members of `haven_admins`, and n
 
 | Tile | Opens |
 | --- | --- |
-| **Hub** | `https://hub.<TLS_DOMAIN>/`, the console's hub page |
+| **Hub** | `https://hub.<TLS_DOMAIN>/`, Haven's launcher page |
 | **Open WebUI** | `https://<TLS_DOMAIN>/` |
 | **Administration** | `https://admin.<TLS_DOMAIN>/` |
 
@@ -133,7 +133,7 @@ With the Haven sign-in on, opening a page ends at `https://hub.<TLS_DOMAIN>/`, a
 - the app cannot be reached.
 
 Everything else gets a plain error: POSTs, WebSockets, scripts, images and `curl`, an error the app sent itself, and an
-outage of the sign-in service or the console. An `https://` name outside `<TLS_DOMAIN>` still shows a certificate
+outage of the sign-in service or the console. The hub itself never sends you on. An `https://` name outside `<TLS_DOMAIN>` still shows a certificate
 warning. `hub.<TLS_DOMAIN>` must resolve to Jarvis, like the other Haven names.
 
 ## Enrol two passkeys or security keys

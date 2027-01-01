@@ -939,12 +939,17 @@ if (( PROXY_TLS_ON )); then
         loc="$(proxy_https_location "https://${host}${path}" "$host")"
       fi
       proxy_https_login_gate "$code" "$loc" "$PROXY_TLS_DOMAIN" && accepted=1
-      # #479: /hub and /status are pages in the admin console, so the apex
-      # answers a 302 to exactly https://admin.<TLS_DOMAIN><path>. Any other
+      # #479, #691: /status is a page in the admin console and /hub has its own
+      # host, so the apex answers a 302 to exactly that address. Any other
       # location still FAILS below.
-      if [[ "$code" == "302" && "$loc" == "https://admin.${PROXY_TLS_DOMAIN}${path}" ]]; then
+      local moved="" to=""
+      case "$path" in
+        /hub)    moved="https://hub.${PROXY_TLS_DOMAIN}/"; to="the hub" ;;
+        /status) moved="https://admin.${PROXY_TLS_DOMAIN}/status"; to="the admin console" ;;
+      esac
+      if [[ "$code" == "302" && -n "$moved" && "$loc" == "$moved" ]]; then
         PROXY_HTTPS_RUN=$(( PROXY_HTTPS_RUN + 1 ))
-        pass "Proxy: ${path} -> ${label} over HTTPS (HTTP 302 to the admin console)"
+        pass "Proxy: ${path} -> ${label} over HTTPS (HTTP 302 to ${to})"
         return 0
       fi
       PROXY_HTTPS_RUN=$(( PROXY_HTTPS_RUN + 1 ))
