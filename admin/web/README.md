@@ -341,6 +341,11 @@ agent must never be a 404.
 - **Matrix on other pages (#632).** The delete, archive and rehydrate confirmations say what happens to Matrix accounts, without
   any read. Their jobs show what the scripts report, and a part the server has not confirmed reads **NOT finished**. Status shows
   **Matrix still open** (`matrix_cleanups`) only when something is, or the record cannot be read.
+- **Users (#687, ADR-0016 "Managing users").** `GET /users` is for admins: invite, reset sign-in, change role, disable,
+  enable, remove, link a Matrix account and set a persona limit. Every change is confirmed on `GET /users/confirm`, which
+  takes the person's name from the agent; removal also needs it typed. A setup link, and a new Matrix password, are shown
+  once, in the answer to a `POST` with a one-use form token. While the agent says nothing can be changed, the page has no
+  form. Standard users have no page or menu entry. The console never holds the login server's token.
 
 ## Tests
 

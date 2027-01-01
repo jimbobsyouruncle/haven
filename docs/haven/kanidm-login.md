@@ -136,6 +136,11 @@ Everything else gets a plain error: POSTs, WebSockets, scripts, images and `curl
 outage of the sign-in service or the console. The hub itself never sends you on. An `https://` name outside `<TLS_DOMAIN>` still shows a certificate
 warning. `hub.<TLS_DOMAIN>` must resolve to Jarvis, like the other Haven names.
 
+## Managing people
+
+Admins use the **Users** page of the admin console to invite, change and remove people. Standard users cannot sign in to
+Haven yet. The page does not reset another admin's working sign-in; on the host, use `sudo ./scripts/kanidm.py setup-link NAME`.
+
 ## Enrol two passkeys or security keys
 
 1. Open the setup link on your computer, choose **Add Passkey**, then **Save**.
