@@ -247,6 +247,7 @@ USER_ERRORS = {
     "owner_record": "The record of persona owners could not be read. Nothing more was changed.",
     "reset_last_admin": "Nothing was removed: until they used the new link, no admin could sign in. Invite a "
                         "second admin first, or on the host: sudo ./scripts/kanidm.py setup-link NAME",
+    "owner_unknown": "It could not be told whose account that is.",
     "not_removed": "Their old sign-in was not confirmed removed, and no link was made. Reset it again.",
     "not_ended": "The change was made, but their open sessions were not ended. Run a deploy, or try again.",
     "no_owners": "Personas have no owners yet, so nothing was done. On the host: "
@@ -882,7 +883,7 @@ OPERATIONS = {
     "user_link_matrix": ("users", frozenset({"user", "account"}), frozenset({"user", "account"})),
     # A changed Matrix link waits for the person themself (ADR-0016): read it, and answer it.
     "matrix_link": ("read", frozenset(), frozenset()),
-    "matrix_link_answer": ("write", frozenset({"accept"}), frozenset({"accept"})),
+    "matrix_link_answer": ("write", frozenset({"accept", "account"}), frozenset({"accept", "account"})),
 }
 # Who may run each operation (ADR-0016): (root on the command line, admin, standard user). None is never.
 # YES: no condition. OWN: a standard user only on their own personas and archives, and sees only those.
@@ -2854,7 +2855,11 @@ class Agent:
     def note_matrix_reset(self, caller, account):
         """Another person whose Matrix password is about to be reset is told at their next sign-in.
         Refused where that cannot be recorded: a reset is never unnoticed."""
-        record = self.record_of_owners()
+        try:
+            record = self.owners._state()
+        except Exception:
+            raise Refused("conflict", "The password was not reset. The record of people could not be read, so it "
+                                      "cannot be told whose account that is.") from None
         if caller.role == "cli" or not record or record["people"].get(caller.user) == account:
             return
         try:
@@ -2863,6 +2868,16 @@ class Agent:
             # On the old password, or without the login server, nobody else can sign in to Haven.
             if refused.args[1] not in (USER_ERRORS["kanidm_off"], USER_ERRORS["password_login"]):
                 raise Refused(refused.args[0], f"The password was not reset. {refused.args[1]}") from None
+
+    def not_locked_for_a_person(self, account):
+        """A lock Haven put on a disabled person's account is lifted by enabling the person."""
+        try:
+            locked = self.owners._locks()
+        except Exception:
+            raise Refused("conflict", "The record of locked accounts could not be read. Nothing was changed.") from None
+        if account in locked.values():
+            raise Refused("conflict", "Haven locked this account because its person is disabled. Enable them on the "
+                                      "Users page.")
 
     def closing(self, user, was_admin, own):
         """(persona, app) steps that close the live connections of a person whose sessions just ended:
@@ -3556,7 +3571,7 @@ class Agent:
         cfg = self.cfg
         if op == "matrix_link_answer":
             argv = ["python3", "-IB", str(cfg.scripts / "persona-owner.py"), "answer-link", caller.user,
-                    "yes" if args["accept"] else "no", "--restart"]
+                    "yes" if args["accept"] else "no", args["account"], "--restart"]
             return {"steps": [("link", argv, False)], "stage": None, "live": None, "inherit_lock": True,
                     "timeout": MATRIX_JOB_TIMEOUT}
         if op == "accept_move":
@@ -3827,6 +3842,8 @@ class Agent:
             else:
                 disable = args.get("enabled") is False
                 matrix_changeable(cfg, account, keep_owner=disable or op == "matrix_account_remove")
+                if args.get("enabled") is True:
+                    self.not_locked_for_a_person(account)
                 if op == "matrix_account_remove":
                     argv = ["account-remove", account, "--confirm", args["confirm"]]
                 elif op == "matrix_device_remove":

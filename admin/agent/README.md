@@ -99,7 +99,7 @@ lets a standard user sign in.
 | `user_remove` | users | `user`, `typed` (their name) | `haven-users.py remove`, then the closing job |
 | `user_link_matrix` | users | `user`, `account` | `persona-owner.py link`. A change for someone who has an account only proposes it |
 | `matrix_link` | read | none | The signed-in person's own proposed account. Not for the command line |
-| `matrix_link_answer` | write | `accept` | A job: `persona-owner.py answer-link` with their own user ID |
+| `matrix_link_answer` | write | `accept`, `account` (the one their page showed) | A job: `persona-owner.py answer-link` with their own user ID |
 
 - A setup link lasts one hour. It and a new Matrix password are only in the
   response: never in a job, the audit log, an argument or the environment.

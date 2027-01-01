@@ -165,7 +165,7 @@ FORMS = {
     "/user-link": ("user_link_matrix", frozenset({"csrf", "user", "person", "account"})),
     "/user-limit": ("set_persona_limit", frozenset({"csrf", "user", "person", "max_personas"})),
     # The signed-in person's own answer to a changed Matrix link (ADR-0016).
-    "/matrix-link-answer": ("matrix_link_answer", frozenset({"csrf", "accept"})),
+    "/matrix-link-answer": ("matrix_link_answer", frozenset({"csrf", "accept", "account"})),
 }
 USER_MANAGEMENT_PATHS = ("/user-invite", "/user-reset", "/user-role", "/user-disable", "/user-enable",
                          "/user-remove", "/user-link", "/user-limit", "/matrix-link-answer")
@@ -785,7 +785,9 @@ def build_user_request(path, fields):
     if op == "matrix_link_answer":
         if one(fields, "accept") not in ("yes", "no"):
             raise FormError("Choose Accept or Decline.")
-        request["accept"] = one(fields, "accept") == "yes"
+        request.update(accept=one(fields, "accept") == "yes", account=one(fields, "account"))
+        if not MATRIX_ACCOUNT.fullmatch(request["account"]):
+            raise FormError("That is not a Matrix account.")
     elif op == "user_invite":
         request.update(person=one(fields, "person"), role=one(fields, "role"))
         if not PERSON_NAME.fullmatch(request["person"]) or PERSON_RESERVED.fullmatch(request["person"]):
@@ -997,7 +999,8 @@ def render_matrix_link(domain, waiting, current, csrf, error=None, nav=()):
                 f'{e(current or "none")}</dd><dt>Proposed</dt><dd><strong>{e(waiting)}</strong></dd></dl>'
                 "<p>If you accept, your personas obey the new account. Their Matrix pairing ends, so connect them "
                 "again with a new code.</p>"
-                f'<form method="post" action="/matrix-link-answer" class="card">{hidden("csrf", csrf)}<p>'
+                f'<form method="post" action="/matrix-link-answer" class="card">{hidden("csrf", csrf)}'
+                f'{hidden("account", waiting)}<p>'
                 '<button type="submit" name="accept" value="yes">Accept</button> '
                 '<button type="submit" name="accept" value="no">Decline</button></p></form>')
     else:

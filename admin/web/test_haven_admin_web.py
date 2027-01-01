@@ -5006,14 +5006,16 @@ class UsersTests(ConsoleTests):
         status, _, body = self.get("/matrix-link")
         self.assertEqual(status, 200)
         self.assertIn('value="no">Decline', body)
+        self.assertIn('name="account" value="new"', body)
         self.assertEqual(self.writes(), [])
         self.answer("matrix_link_answer", job=JOB)
         for choice in ("yes", "no"):
-            status, headers, _ = self.post("/matrix-link-answer", [("accept", choice)])
+            status, headers, _ = self.post("/matrix-link-answer", [("accept", choice), ("account", "new")])
             self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
             self.assertEqual({k: v for k, v in self.writes()[-1].items() if k != "client"},
-                             {"op": "matrix_link_answer", "accept": choice == "yes"})
-        self.assertEqual(self.post("/matrix-link-answer", [("accept", "perhaps")])[0], 400)
+                             {"op": "matrix_link_answer", "accept": choice == "yes", "account": "new"})
+        self.assertEqual(self.post("/matrix-link-answer", [("accept", "perhaps"), ("account", "new")])[0], 400)
+        self.assertEqual(self.post("/matrix-link-answer", [("accept", "yes")])[0], 400)
         self.answer("matrix_link", account=None, current=None)
         self.assertNotIn("<form", self.get("/matrix-link")[2].split("<main")[1])
 

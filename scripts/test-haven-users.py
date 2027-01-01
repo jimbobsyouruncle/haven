@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 W = os.path.realpath(tempfile.mkdtemp())
@@ -389,6 +390,20 @@ class Changes(Base):
         self.ok('note-matrix', 'cat-chat', by=ANN)
         self.assertEqual(self.published()['notices'][CAT][0]['what'], 'Matrix password')
         self.assertNotIn(CAT, self.published()['ended'])
+
+
+    def test_a_matrix_reset_is_refused_when_it_cannot_be_told_whose_account_it_is(self):
+        self.record(people={CAT: 'cat-chat'})
+        real = H.O._load_module
+
+        def load(name, file):
+            if file == 'matrix-admin.py':
+                raise OSError('no Matrix tool')
+            return real(name, file)
+
+        with mock.patch.object(H.O, '_load_module', load):
+            self.assertEqual(self.tool('note-matrix', 'cat-chat', by=ANN), {'ok': False, 'error': 'owner_unknown'})
+        self.assertFalse(os.path.exists(W + '/owners/resets.json'))
 
 
 class Passkeys(Base):

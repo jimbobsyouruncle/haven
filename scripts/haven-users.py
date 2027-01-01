@@ -185,9 +185,13 @@ class Users:
         data = O._state()
         people = dict(data['people']) if data else {}
         if data:        # the owner of Haven's is the one marked under Matrix, Accounts
-            with contextlib.suppress(Exception):
+            try:
                 admin = O._load_module('haven_matrix_admin', 'matrix-admin.py')
-                people[data['first']] = admin.Accounts(admin.Server()).owner()
+                marked = admin.Accounts(admin.Server()).owner()
+            except Exception:      # then nobody can say whom to tell, and nothing may be changed
+                raise Refused('owner_unknown') from None
+            if marked:
+                people[data['first']] = marked
         for user, name in people.items():
             if name == account:
                 self._note(user, 'Matrix password')

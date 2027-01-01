@@ -141,6 +141,7 @@
   - def authorize(caller, op, args)
   - def admit(caller, op, args)
   - def note_matrix_reset(caller, account)
+  - def not_locked_for_a_person(account)
   - def closing(user, was_admin, own)
   - def close_later(op, caller, steps, lock, record)
   - def user_secret(op, args, caller, record)

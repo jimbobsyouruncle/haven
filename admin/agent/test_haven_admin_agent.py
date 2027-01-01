@@ -4421,13 +4421,36 @@ class UsersTests(AgentTests):
         self.answer("haven-users-note-matrix", ok=False, error="password_login")
         self.assertTrue(self.call(op="matrix_password_reset", account="bob-chat")["ok"])
 
+    def test_a_matrix_password_is_not_reset_while_the_record_of_people_cannot_be_read(self):
+        def damaged():
+            raise ValueError("damaged")
+
+        self.answer("matrix-admin-accounts", accounts=[
+            {"name": "bob-chat", "display_name": "B", "kind": "person", "state": "active"}])
+        self.answer("matrix-admin-password-reset", name="bob-chat", sample=True)
+        before = len(self.ran("matrix.log"))
+        with mock.patch.object(self.server.agent.owners, "_state", damaged):
+            response = self.call(op="matrix_password_reset", account="bob-chat")
+        self.assertFalse(response["ok"])
+        self.assertNotIn("password-reset", json.dumps([c["argv"] for c in self.ran("matrix.log")[before:]]))
+
+    def test_the_matrix_page_does_not_unlock_a_disabled_persons_account(self):
+        self.write_record(people={BOB: "bob-chat"})
+        self.answer("matrix-admin-accounts", accounts=[
+            {"name": "bob-chat", "display_name": "B", "kind": "person", "state": "disabled"}])
+        with mock.patch.object(self.server.agent.owners, "_locks", lambda: {BOB: "bob-chat"}):
+            response = self.call(op="matrix_account_update", account="bob-chat", enabled=True)
+        self.assertFalse(response["ok"])
+        self.assertIn("Users page", response["message"])
+
     def test_a_changed_matrix_link_is_read_and_answered_by_that_person_only(self):
         self.write_record(people={OWNER: "sam"})
         with mock.patch.object(self.server.agent.owners, "_relinks", lambda: {OWNER: "other", BOB: "bobs"}):
             self.assertEqual(self.call(op="matrix_link")["result"], {"account": "other", "current": "sam"})
-        job = self.wait_job(self.call(op="matrix_link_answer", accept=True)["result"]["job"])
+        self.assertFalse(self.call(op="matrix_link_answer", accept=True)["ok"])      # which one did they see?
+        job = self.wait_job(self.call(op="matrix_link_answer", accept=True, account="other")["result"]["job"])
         self.assertEqual(job["state"], "succeeded")
-        self.assertEqual(self.ran()[-1]["argv"], ["answer-link", OWNER, "yes", "--restart"])
+        self.assertEqual(self.ran()[-1]["argv"], ["answer-link", OWNER, "yes", "other", "--restart"])
 
     def test_invite_with_a_matrix_account_makes_it_and_links_it_to_that_person(self):
         result = self.call(op="user_invite", person="bob", role="user", matrix=True)["result"]
@@ -4660,7 +4683,7 @@ class RoleTests(AgentTests):
         "grant_access": ({"persona": BOBS, "hours": 1}, "ffoon"),
         "end_access": ({"persona": BOBS}, "ofoon"),
         "accept_move": ({"persona": BOBS, "confirm": BOBS}, "ffoon"),
-        "matrix_link": ({}, "fooff"), "matrix_link_answer": ({"accept": False}, "fooff"),
+        "matrix_link": ({}, "fooff"), "matrix_link_answer": ({"accept": False, "account": "sam"}, "fooff"),
     }
     ADMIN_ONLY = (
         "set_persona_limit", "doctor", "deploy_status", "deploy_log", "backup_status", "backup_run",

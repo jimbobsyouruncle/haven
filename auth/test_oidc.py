@@ -488,6 +488,24 @@ class EndedSessionTests(SignInCase):
         self.assertNotIn(b"zed", body)
 
 
+    def test_dismissing_never_hides_a_notice_that_is_not_there_yet(self):
+        row = lambda at: {"at": at, "name": "eve", "what": "sign-in"}
+        self.publish(notices={"uuid-ann": [row(self.now - 20), row(self.now - 10)]})
+        cookie = self.sign_in()[1]
+        headers = {"Origin": APEX, "Cookie": cookie}
+        for through in ("999999999999", str(self.now), str(self.now - 15)):     # none is a published time
+            form = urllib.parse.urlencode({"next": ROOT, "through": through})
+            self.assertEqual(self.request("POST", "/auth/notice", body=form, headers=headers)[0], 403, through)
+        self.assertIn(b"reset your", self.get("/auth/notice", cookie)[2])
+        # A value from the future that is already stored hides nothing.
+        with open(os.path.join(self.published, "dismissed.json"), "w") as out:
+            json.dump({"uuid-ann": 999999999999}, out)
+        self.assertIn(b"reset your", self.get("/auth/notice", cookie)[2])
+        form = urllib.parse.urlencode({"next": ROOT, "through": str(self.now - 10)})
+        self.assertEqual(self.request("POST", "/auth/notice", body=form, headers=headers)[0], 302)
+        self.assertEqual(self.get("/auth/notice", cookie)[0], 302)
+
+
 class OpenWebuiTests(SignInCase):
     """#693: Open WebUI keeps its own token in the browser, and opens without a form."""
 

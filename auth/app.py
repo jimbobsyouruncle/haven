@@ -288,11 +288,12 @@ def _load_sessions(directory):
 
 
 def _dismissed(directory):
-    """{user: the time up to which they dismissed their notices}. Unreadable: they are shown again."""
+    """{user: the time up to which they dismissed their notices}. Unreadable: they are shown again.
+    A time that has not come yet was never a notice's, and hides nothing."""
     try:
         with open(os.path.join(directory, "dismissed.json"), encoding="ascii") as handle:
             data = json.loads(handle.read(MAX_MAP_BYTES))
-        return {user: at for user, at in data.items() if type(at) is int}
+        return {user: at for user, at in data.items() if type(at) is int and at <= time.time()}
     except (OSError, ValueError, AttributeError, RecursionError):
         return {}
 
@@ -1289,7 +1290,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
         user, through = self._person(value)[0], (form.get("through") or [""])[0]
-        if not (user and re.fullmatch(r"[0-9]{1,12}", through)):
+        # Only up to a notice that is published for them now, never one that is still to come.
+        found = _load_sessions(self.config.access_dir)
+        published = {str(row["at"]) for row in found[1].get(user, ())} if found and user else set()
+        if through not in published:
             self._send(403, "forbidden\n")
             return
         try:

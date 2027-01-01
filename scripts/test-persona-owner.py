@@ -249,12 +249,14 @@ class Matrix(Base):
         self.add('default', 'research', 'research')
         self.stub.users['other'] = {'admin': False}
         self.ok('link', 'bob', 'other')
-        self.refused('no changed Matrix account', 'answer-link', ALICE, 'yes', '--restart')    # not theirs
-        self.assertIn('Declined', self.ok('answer-link', BOB, 'no', '--restart'))
+        self.refused('no changed Matrix account', 'answer-link', ALICE, 'yes', 'other', '--restart')    # not theirs
+        for answer in ('yes', 'no'):      # they saw a proposal that has since been replaced
+            self.refused('is no longer the one', 'answer-link', BOB, answer, 'older', '--restart')
+        self.assertIn('Declined', self.ok('answer-link', BOB, 'no', 'other', '--restart'))
         self.assertEqual(self.env()['MATRIX_ALLOWED_USERS'], '@bob-chat:example.test')
-        self.refused('no changed Matrix account', 'answer-link', BOB, 'yes', '--restart')
+        self.refused('no changed Matrix account', 'answer-link', BOB, 'yes', 'other', '--restart')
         self.ok('link', 'bob', 'other')
-        self.assertIn('Accepted', self.ok('answer-link', BOB, 'yes', '--restart'))
+        self.assertIn('Accepted', self.ok('answer-link', BOB, 'yes', 'other', '--restart'))
         self.assertEqual(self.state()['people'], {BOB: 'other'})
         self.assertNotIn('MATRIX_ALLOWED_USERS', self.env())
         self.add('default', 'research', 'research')

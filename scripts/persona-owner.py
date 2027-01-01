@@ -565,8 +565,9 @@ def _free(admin, data, account):
         raise _Refused(f'Matrix refused that account: {error}') from None
 
 
-def _answer_link(uid, answer, restart):
-    """The person's own answer to a changed Matrix link. `uid` is theirs, from their signed statement."""
+def _answer_link(uid, answer, seen, restart):
+    """The person's own answer to a changed Matrix link. `uid` is theirs, from their signed statement,
+    and `seen` the account their page showed: an answer is for that one only."""
     if answer not in ('yes', 'no') or not UUID.fullmatch(uid):
         raise _Refused('usage')
     with _apply_lock():
@@ -574,6 +575,8 @@ def _answer_link(uid, answer, restart):
         account = pending.pop(uid, None)
         if account is None:
             raise _Refused('no changed Matrix account is waiting for you')
+        if account != seen:
+            raise _Refused(f'{seen} is no longer the one waiting for you. Look at the new one and answer again')
         if answer == 'yes':
             _free(_load_module('haven_matrix_admin', 'matrix-admin.py'), data, account)
             # Their personas obey the old account until the pairing is ended; the new one needs a new code.
@@ -707,7 +710,7 @@ def _main(argv):
     commands = {'assign': (_assign, 1), 'status': (_status, 0), 'check': (_check, 0), 'link': (_link, 2),
                 'move': (_move, 2), 'accept': (_accept, 2), 'cancel': (_cancel, 1), 'map': (_write_map, 0),
                 'grant': (_give_access, 3), 'end': (_end_access, 1), 'accept-by': (_accept_by, 2),
-                'limit': (_set_limit, 2), 'answer-link': (_answer_link, 2),
+                'limit': (_set_limit, 2), 'answer-link': (_answer_link, 3),
                 'lock-matrix': (lambda uid: _lock_matrix(uid, 'lock'), 1),
                 'unlock-matrix': (lambda uid: _lock_matrix(uid, 'unlock'), 1),
                 'first': (lambda: print((_state() or {}).get('first', '')), 0)}
