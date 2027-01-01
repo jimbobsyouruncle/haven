@@ -117,15 +117,20 @@ radius are CSS custom properties, light and dark by the system setting. The
 icons are inline SVG defined once in `ICONS`. No new CSP source, script or
 style attribute is used.
 
+A 404 means there is no such page. When a person opens one, Caddy sends the browser to
+`https://hub.<TLS_DOMAIN>/` instead (#690); `/hub` and `/deploy-log` keep their own, and
+requests that are not page loads get the console's 404 unchanged. So a failure to reach the
+agent must never be a 404.
+
 - **Persona page (#477).** `GET /persona?name=<name>` shows only that persona: one tile per
   routed app, linking to `https://<persona>-<app>.<TLS_DOMAIN>/` (the `haven_auth` cookie covers
   subdomains, so no second login is needed), the container state from the agent, a live check
   from the browser (a `no-cors` request: it proves only that the route answers), a note for
   apps without a browser route, the FileBrowser password controls and the change forms. It is
   reached from a name in the Personas table or the sidebar sub-list. `name` must match the
-  persona name rule exactly once: a missing, repeated or malformed `name` gives a 400 page,
-  and a valid name the agent does not list gives a 404 "not found" page. Neither echoes the
-  value. Old `/?persona=<name>` and `/personas?persona=<name>` links answer 303 to this page.
+  persona name rule exactly once. A missing, repeated or malformed `name`, or a valid name the
+  agent does not list, gives a 404 "not found" page, which echoes no value. If the list cannot
+  be read the page is a 502. Old `/?persona=<name>` and `/personas?persona=<name>` links answer 303 to this page.
   The `haven_admin_persona` last-selected cookie is **dropped**: routing no longer needs it,
   and the console no longer sets or reads it (an existing one is ignored).
 - **Restyle of the persona page and the other pages (#442).** Presentation only: routes, CSRF,

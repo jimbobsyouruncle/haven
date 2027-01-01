@@ -94,6 +94,8 @@ preserving every enabled state exactly as found.
                     the final summary
   -h, --help        this text
 
+A password over 72 bytes is refused (the bcrypt limit).
+
 With no flag the password is prompted twice with echo off. When stdin is not a
 terminal the password is read from stdin instead (two lines, or one line and
 then EOF). A password is never accepted on the command line.
@@ -173,6 +175,12 @@ read_password() {
   fi
   if (( have_second )) && [[ "$second" != "$first" ]]; then
     fail_msg "the two passwords do not match"
+    return 1
+  fi
+  # bcrypt reads 72 bytes: older releases drop the rest without saying so and newer
+  # ones raise. Bytes, not characters; printf is a builtin, so nothing reaches argv.
+  if (( $(printf '%s' "$first" | wc -c) > 72 )); then
+    fail_msg "the password is longer than 72 bytes, which bcrypt cannot hash; choose a shorter one"
     return 1
   fi
   NEW_PASSWORD="$first"

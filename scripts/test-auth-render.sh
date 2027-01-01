@@ -216,7 +216,9 @@ admin_route_expected="$(printf '%s\n' \
   '		handle @haven_admin {' \
   '			@admin_auth path /auth/admin-*' \
   '			handle @admin_auth {' \
-  '				reverse_proxy auth:8080' \
+  '				reverse_proxy auth:8080 {' \
+  '					import hub_on_404 /auth/login' \
+  '				}' \
   '			}' \
   '			handle {' \
   '				route {' \
@@ -230,13 +232,14 @@ admin_route_expected="$(printf '%s\n' \
   '						header_up -Authorization' \
   '						header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""' \
   '						header_down -Clear-Site-Data' \
+  '						import hub_on_404 /hub /deploy-log' \
   '					}' \
   '				}' \
   '			}' \
   '		}')"
 n_admin_on="$(grep -c 'reverse_proxy haven-admin:8090' "$WORK/on" || true)"
 if [[ "$n_admin_on" == "1" ]] &&
-   [[ "$(wildcard_block "$WORK/on" | grep -v '^[[:space:]]*#' | grep -A21 '@haven_admin host')" == "$admin_route_expected" ]]; then
+   [[ "$(wildcard_block "$WORK/on" | grep -v '^[[:space:]]*#' | grep -A24 '@haven_admin host')" == "$admin_route_expected" ]]; then
   pass "auth-on render routes admin.{\$TLS_DOMAIN} to haven-admin:8090 once, in the wildcard site, with haven_auth/Authorization stripped"
 else
   fail "auth-on render does not carry exactly the expected admin route in the wildcard site"
