@@ -146,6 +146,8 @@ the gate reads a 60-byte hash. `HAVEN_AUTH_USER`, `AUTH_ENABLED` and
 - Every login failure returns the same 401 and the same body. Both the
   username comparison and the bcrypt check always run, so timing does not
   separate a wrong user from a wrong password.
+- bcrypt reads 72 bytes of a password and the service compares only those, with
+  bcrypt 4 or 5. `reset-passwords.sh` refuses a new password over 72 bytes.
 - The cookie is `<exp>.<HMAC-SHA256 hex of exp>` keyed by
   `HAVEN_AUTH_COOKIE_SECRET`, and is verified with a constant-time
   comparison. Cookie values are never logged and never echoed into errors.

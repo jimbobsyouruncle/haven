@@ -1539,7 +1539,7 @@ def flows(directory, ca):
     print('--- Caddy')
     rendered = render('on dns auth kanidm', ca=ca)
     snippets = ''.join(re.search(rf'^\({name}\) \{{\n.*?^\}}\n', rendered, re.S | re.M)[0]
-                       for name in ('trusted_only', 'secure_headers', 'hsts'))
+                       for name in ('trusted_only', 'secure_headers', 'hsts', 'page_request', 'hub_on_404'))
     config = os.path.dirname(directory) + '/Caddyfile'
     with open(config, 'w') as out:
         logs = ''.join(re.findall(r'^\tlog\b.*?^\t\}\n', rendered, re.S | re.M))
@@ -1574,6 +1574,19 @@ def flows(directory, ca):
     for path in ('/v1/auth', '/v1/self', '/%76%31/self', '//v1/self', '/V1/self', '/scim/v1/Entry',
                  '/ui/admin/persons', '/ui/api/admin/groups', '/ui/%61pi/admin/persons'):
         check(f'{path} is a 404 at Caddy', ' 404' in curl(address, path, '--path-as-is'))
+    # #690: only Kanidm's own 404 for a page a person opens goes to the hub.
+    page = ('-H', 'Accept: text/html')
+    for path in ('/nothing', '/ui/nothing?x=1'):
+        reply = curl(address, path, *page).lower()
+        check(f'a page Kanidm does not have goes to the hub: {path}',
+              ' 302' in reply and 'location: https://hub.haven.test/' in reply.splitlines())
+        check(f'and is still a 404 for anything else: {path}', ' 404' in curl(address, path))
+    for path in ('/ui/login', '/ui/reset?token=' + link, '/ui/reset?token=not-a-link', '/ui/oauth2?client_id=nothing',
+                 '/oauth2/openid/haven/.well-known/openid-configuration', '/pkg/style.css', '/pkg/nothing.css',
+                 '/v1/self', '/ui/admin/persons'):
+        reply = curl(address, path, *page)
+        check(f'the same answer with or without asking for a page: {path.partition("?")[0]}',
+              'hub.haven.test' not in reply and reply.split()[1:2] == curl(address, path).split()[1:2])
     check('a persona network gets nothing', 'HTTP/' not in curl(persona, '/ui/login'))
     curl(address, '/ui/reset?token=' + link)
     docker('stop', 'haven-kanidm')

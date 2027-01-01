@@ -9,9 +9,9 @@ import sys
 
 # The published per-map budget, enforced here after normalization. It is the
 # only binding limit: scripts/check-agent-context.sh runs this wrapper.
-# 48 KiB: 40 KiB ran out of headroom as the admin console grew (#372, PR #465);
-# the budget is a ceiling, so agents only read what the maps actually contain.
-MAX_BYTES = 49152
+# 56 KiB: 40 KiB ran out of headroom as the admin console grew (#372, PR #465)
+# and 48 KiB as sign-in through Kanidm did (#690); the budget is a ceiling, so agents only read what the maps actually contain.
+MAX_BYTES = 57344
 # Normalization removes test case names, shell boilerplate and image pins, so
 # the raw upstream output can be much larger than the result. Give upstream a
 # wide sanity bound so it never fails a map that fits after normalization.

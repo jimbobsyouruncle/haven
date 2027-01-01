@@ -23,6 +23,9 @@
 #   Part 3 (same Caddy): the #690 dead ends. Opening a page under an unknown
 #   name, or on an app that cannot be reached, goes to hub.<TLS_DOMAIN>;
 #   nothing else does, and an outage of auth or the console never redirects.
+#   An unknown page on an address that does exist goes there too, including a
+#   404 from the console, the auth service or Kanidm (stubbed here;
+#   test-kanidm.py --real runs the real one).
 #
 #   Caddy comes from CADDY_BIN, then `caddy` on PATH, then docker (the pinned
 #   caddy:2.11.9-alpine image, host networking). With none of them, Part 2 is
@@ -81,6 +84,9 @@ render() {  # VARIANTS OUTFILE
 }
 render "on dns auth" "$WORK/auth.Caddyfile"
 render "on dns" "$WORK/noauth.Caddyfile"
+# Every site the request tests serve. The persona route to Matrix binds an
+# address only a real host has, so it is cut out again below.
+render "on dns auth matrix matrixroute kanidm" "$WORK/sites.Caddyfile"
 
 # --- Part 1: structure --------------------------------------------------------
 # First line number of PATTERN inside the block that starts at HEADER_RE (a
@@ -173,6 +179,17 @@ class H(http.server.BaseHTTPRequestHandler):
         if "hangup" in self.path:  # a running app that drops the connection
             self.close_connection = True
             return
+        # A server's own "not found": Kanidm, the console and the auth service.
+        if self.headers.get("X-Stub-Missing") and (role != "auth" or self.path.startswith("/auth/")):
+            body = b"upstream-not-found"
+            self.send_response(404)
+            self.send_header("X-Upstream", "kept")
+            self.send_header("Set-Cookie", "haven_auth=planted; Path=/")
+            self.send_header("Clear-Site-Data", '"cookies"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD": self.wfile.write(body)
+            return
         if role == "auth" and self.headers.get("X-Signed-Out"):
             self.send_response(302)
             self.send_header("Location", "http://login.invalid/")
@@ -203,7 +220,10 @@ printf 'import persona_app gamma web 127.0.0.1 %s\nimport persona_app delta web 
 # Only environment-shaped edits: scheme, upstreams, TLS solver, global options.
 {
   printf '{\n\tauto_https off\n\tadmin off\n\thttp_port %s\n}\n' "$CADDY_PORT"
-  awk '/^# --- HTTP -> HTTPS redirect/ {exit} f {print} /^\(trusted_only\) \{/ && !f {f=1; print}' "$WORK/auth.Caddyfile" |
+  awk '/^# --- HTTP -> HTTPS redirect/ {exit} f {print} /^\(trusted_only\) \{/ && !f {f=1; print}' "$WORK/sites.Caddyfile" |
+    awk '/^http:\/\/:8009 \{/ {skip=1} !skip {print} skip && /^\}$/ {skip=0}' |
+    sed -e '/^\t\t\ttransport http {$/,/^\t\t\t}$/d' -e "s#https://kanidm:8443#127.0.0.1:${APP_PORT}#" \
+      -e "s#synapse:8008#127.0.0.1:${APP_PORT}#g" |
     awk '/^\(tls_dns\) \{/ {skip=1} !skip {print} skip && /^\}$/ {skip=0}' |
     grep -v '^[[:space:]]*import tls_dns$' |
     sed -E -e 's#^https://#http://#' \
@@ -246,7 +266,8 @@ SEEN="$(wc -l < "$WORK/hits")"
 send() {
   local host="$1" method="$2" new; shift 2
   local target=(); [[ -n "${REQ_TARGET:-}" ]] && target=(--request-target "$REQ_TARGET")
-  CODE="$(curl -s -o /dev/null -m 10 --path-as-is -D "$WORK/hdrs" -w '%{http_code}' -X "$method" -H "Host: ${host}" "${target[@]}" "$@" "http://127.0.0.1:${CADDY_PORT}${REQ_PATH:-/x}" || true)"
+  : > "$WORK/body"
+  CODE="$(curl -s -o "$WORK/body" -m 10 --path-as-is -D "$WORK/hdrs" -w '%{http_code}' -X "$method" -H "Host: ${host}" "${target[@]}" "$@" "http://127.0.0.1:${CADDY_PORT}${REQ_PATH:-/x}" || true)"
   LOCATION="$(tr -d '\r' < "$WORK/hdrs" | awk -F': ' 'tolower($1)=="location" {print $2; exit}')"
   new="$(tail -n "+$((SEEN + 1))" "$WORK/hits")"
   AUTH_HITS="$(grep -c '^auth ' <<<"$new" || true)"
@@ -460,6 +481,67 @@ for host in "alpha-hermes.${TLS_DOMAIN}" "${TLS_DOMAIN}"; do
   REQ_PATH=/hangup ends 502 "${host}: a running app that drops the connection" "$host" GET "${OPEN[@]}"
 done
 
+# An unknown page on an address that does exist, answered by Caddy itself.
+for spot in "status.${TLS_DOMAIN} /nothing" "status.${TLS_DOMAIN} /status/nothing" "status.${TLS_DOMAIN} /status/full" \
+  "${TLS_DOMAIN} /status/nothing" "${TLS_DOMAIN} /status/full" "${TLS_DOMAIN} /hub/nothing" "matrix.${TLS_DOMAIN} /" \
+  "matrix.${TLS_DOMAIN} /nothing"; do
+  host="${spot% *}"; REQ_PATH="${spot#* }"
+  ends hub "unknown page ${host}${REQ_PATH}" "$host" GET "${OPEN[@]}"
+  ok_if "${host}${REQ_PATH}: nothing is forwarded to a service" test "$APP_HITS$STATUS_HITS" = 00
+  ends 404 "${host}${REQ_PATH}, a script request" "$host" GET -H 'Sec-Fetch-Dest: empty' -H 'Sec-Fetch-Mode: cors'
+  ends 404 "${host}${REQ_PATH}, an image request" "$host" GET -H 'Accept: image/*'
+  ends 404 "${host}${REQ_PATH}, POST" "$host" POST "${PLAIN[@]}" -H 'Sec-Fetch-Site: same-origin'
+  ends 404 "${host}${REQ_PATH}, WebSocket" "$host" GET "${PLAIN[@]}" -H 'Connection: Upgrade' -H 'Upgrade: websocket'
+  if [[ "$host" != matrix.* ]]; then
+    send "$host" GET "${OPEN[@]}" -H 'X-Signed-Out: 1'
+    ok_if "${host}${REQ_PATH}: signed out, the sign-in comes first" test "$CODE $LOCATION" = "302 http://login.invalid/"
+  fi
+done
+for path in /_matrix/key/v2/server /_matrix /_synapse/admin/v1/users; do
+  REQ_PATH="$path" ends 404 "the Matrix API keeps its own error: ${path}" "matrix.${TLS_DOMAIN}" GET "${OPEN[@]}"
+done
+
+# A server's own 404: to the hub for a page, unchanged for anything else.
+MISSING=(-H 'X-Stub-Missing: 1')
+untouched() {  # DESC HOST METHOD [curl args...]: the server's 404, as it sent it bar the Haven cookie.
+  local desc="$1"; shift
+  send "$@" "${MISSING[@]}"
+  if [[ "$CODE" == 404 && -z "$LOCATION" ]] && grep -qi '^x-upstream: kept' "$WORK/hdrs" &&
+    { [[ "$2" == HEAD ]] || grep -q upstream-not-found "$WORK/body"; }; then pass "own 404 kept: $desc"
+  else fail "$desc: want the server's 404; got $CODE ${LOCATION:-no Location}"; fi
+  # The auth service is the one server whose Haven cookie is its own.
+  [[ "${REQ_PATH:-}" == /auth/* ]] || ok_if "$desc: no Haven cookie or Clear-Site-Data gets through" \
+    test "$(grep -Eic '^(set-cookie: *haven_auth|clear-site-data)' "$WORK/hdrs" || true)" = 0
+}
+for spot in "admin.${TLS_DOMAIN} /nothing" "admin.${TLS_DOMAIN} /persona" "admin.${TLS_DOMAIN} /auth/admin-nothing" \
+  "${TLS_DOMAIN} /auth/nothing" "id.${TLS_DOMAIN} /nothing" "id.${TLS_DOMAIN} /ui/nothing"; do
+  host="${spot% *}"; REQ_PATH="${spot#* }"
+  ends hub "a server's 404 for a page: ${host}${REQ_PATH}" "$host" GET "${OPEN[@]}" "${MISSING[@]}"
+  ends hub "a server's 404, no Sec-Fetch headers: ${host}${REQ_PATH}" "$host" GET "${PLAIN[@]}" "${MISSING[@]}"
+  untouched "${host}${REQ_PATH} fetch()" "$host" GET -H 'Sec-Fetch-Dest: empty' -H 'Sec-Fetch-Mode: cors'
+  untouched "${host}${REQ_PATH} image" "$host" GET -H 'Accept: image/*'
+  untouched "${host}${REQ_PATH} POST" "$host" POST "${PLAIN[@]}" -H 'Sec-Fetch-Site: same-origin'
+  ends 200 "a page the server has: ${host}${REQ_PATH}" "$host" GET "${OPEN[@]}"
+done
+REQ_PATH=/nothing send "admin.${TLS_DOMAIN}" GET "${OPEN[@]}" "${MISSING[@]}" -H 'X-Signed-Out: 1'
+ok_if "signed out, an unknown console page goes to the sign-in" test "$CODE $LOCATION" = "302 http://login.invalid/"
+# Paths that keep their own 404: what the hub and the sign-in lead through, so
+# there is no loop, and Kanidm's setup links, OpenID Connect and files.
+for spot in "admin.${TLS_DOMAIN} /hub" "admin.${TLS_DOMAIN} /deploy-log" "${TLS_DOMAIN} /auth/login" \
+  "id.${TLS_DOMAIN} /ui/oauth2?client_id=x" "id.${TLS_DOMAIN} /ui/oauth2/consent" "id.${TLS_DOMAIN} /ui/login" \
+  "id.${TLS_DOMAIN} /ui/login/begin" "id.${TLS_DOMAIN} /ui/reset?token=x" "id.${TLS_DOMAIN} /oauth2/openid/x" \
+  "id.${TLS_DOMAIN} /.well-known/x" "id.${TLS_DOMAIN} /pkg/x.css" "id.${TLS_DOMAIN} /status"; do
+  host="${spot% *}"; REQ_PATH="${spot#* }"
+  untouched "${host}${REQ_PATH}" "$host" GET "${OPEN[@]}"
+done
+for path in /v1/self /scim/v1/Entry /ui/admin/persons /ui/api/admin/groups; do
+  REQ_PATH="$path" ends 404 "blocked Kanidm admin address ${path}" "id.${TLS_DOMAIN}" GET "${OPEN[@]}"
+done
+REQ_PATH='/nothing?token=LEAKCHECK' ends hub "the requested address is not carried along" "id.${TLS_DOMAIN}" GET "${OPEN[@]}" "${MISSING[@]}"
+caddy_output() { if [[ "$run_mode" == bin ]]; then cat "$WORK/caddy.log"; else docker logs "$CADDY_CONTAINER" 2>&1; fi; }
+ok_if "the requested address is in no proxy log" test "$(caddy_output | grep -c LEAKCHECK || true)" = 0
+unset REQ_PATH
+
 # Each outage: a plain error, never a redirect, so the hub cannot loop.
 kill "$WEBUI_PID"; wait "$WEBUI_PID" 2>/dev/null || true
 ends hub "stopped Open WebUI" "${TLS_DOMAIN}" GET "${OPEN[@]}"
@@ -494,7 +576,7 @@ for _ in $(seq 1 60); do
   sleep 0.5
 done
 CADDY_PORT="$STRICT_PORT"
-for host in "hermes.${LOCAL_DOMAIN}" 192.0.2.10 "$unknown" "gamma-web.${TLS_DOMAIN}" "$hub" "admin.${TLS_DOMAIN}" "status.${TLS_DOMAIN}"; do
+for host in "hermes.${LOCAL_DOMAIN}" 192.0.2.10 "$unknown" "gamma-web.${TLS_DOMAIN}" "$hub" "admin.${TLS_DOMAIN}" "status.${TLS_DOMAIN}" "id.${TLS_DOMAIN}" "matrix.${TLS_DOMAIN}"; do
   ends 000 "untrusted source is aborted: ${host}" "$host" GET "${OPEN[@]}" "${PLAIN[@]}"
 done
 

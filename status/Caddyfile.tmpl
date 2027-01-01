@@ -98,6 +98,35 @@
 	}
 }
 
+# #690: an unknown page on an address that does exist. Opening it goes to the
+# hub. The target is fixed, so nothing of the request is carried along.
+(dead_end) {
+	@dead_end {
+		import page_request
+	}
+	header @dead_end Cache-Control no-store
+	redir @dead_end https://hub.{$TLS_DOMAIN}/ 302
+}
+
+# #690: the same for a server behind Caddy, only when it answers 404 itself.
+# Every other answer, and a 404 to anything but a page, is passed on as it is.
+# The arguments are paths that keep their own 404; the hub and the sign-in must
+# never reach the hub through them, or the browser would loop.
+(hub_on_404) {
+	@missing status 404
+	handle_response @missing {
+		route {
+			@missing_page {
+				import page_request
+				not path {args[:]}
+			}
+			header @missing_page Cache-Control no-store
+			redir @missing_page https://hub.{$TLS_DOMAIN}/ 302
+			copy_response
+		}
+	}
+}
+
 # Install a root-controlled import inside the authenticated wildcard route.
 (persona_files) {
 	@files_{args[0]} host {args[0]}-files.{$TLS_DOMAIN}
@@ -305,6 +334,9 @@ https://{$TLS_DOMAIN} {
 			redir @status_page https://admin.{$TLS_DOMAIN}/status 302
 			@status_open path /status/healthz /status/health-summary /status/api
 			reverse_proxy @status_open status:8088
+			#@auth
+			import dead_end
+			#@on
 			respond 404
 		}
 	}
@@ -317,6 +349,9 @@ https://{$TLS_DOMAIN} {
 			import secure_headers
 			@hub_page path /hub /hub/
 			redir @hub_page https://admin.{$TLS_DOMAIN}/hub 302
+			#@auth
+			import dead_end
+			#@on
 			respond 404
 		}
 	}
@@ -362,7 +397,9 @@ https://{$TLS_DOMAIN} {
 	handle /auth* {
 		import trusted_only
 		import secure_headers
-		reverse_proxy auth:8080
+		reverse_proxy auth:8080 {
+			import hub_on_404 /auth/login
+		}
 	}
 	#@on
 	handle {
@@ -391,6 +428,9 @@ https://status.{$TLS_DOMAIN} {
 		redir @status_page https://admin.{$TLS_DOMAIN}/status 302
 		@status_open path /status/healthz /status/health-summary /status/api
 		reverse_proxy @status_open status:8088
+		#@auth
+		import dead_end
+		#@on
 		respond 404
 	}
 }
@@ -430,7 +470,9 @@ https://*.{$TLS_DOMAIN} {
 			# still passed the haven_auth gate above) and go to the auth service.
 			@admin_auth path /auth/admin-*
 			handle @admin_auth {
-				reverse_proxy auth:8080
+				reverse_proxy auth:8080 {
+					import hub_on_404 /auth/login
+				}
 			}
 			handle {
 				# route keeps the strip, the gate and the proxy in this order
@@ -446,6 +488,9 @@ https://*.{$TLS_DOMAIN} {
 						header_up -Authorization
 						header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""
 						header_down -Clear-Site-Data
+						# #690: /hub is where the hub leads. The deploy log page
+						# answers 404 to say that there is no deployment yet.
+						import hub_on_404 /hub /deploy-log
 					}
 				}
 			}
@@ -461,11 +506,7 @@ https://*.{$TLS_DOMAIN} {
 			}
 		}
 		# #690: any other name that got this far has no app.
-		@dead_end {
-			import page_request
-		}
-		header @dead_end Cache-Control no-store
-		redir @dead_end https://hub.{$TLS_DOMAIN}/ 302
+		import dead_end
 		#@on
 		respond 404
 	}
@@ -485,11 +526,7 @@ http:// {
 			path /status/healthz
 		}
 		respond @healthcheck 200
-		@dead_end {
-			import page_request
-		}
-		header @dead_end Cache-Control no-store
-		redir @dead_end https://hub.{$TLS_DOMAIN}/ 302
+		import dead_end
 		respond 404
 	}
 }
@@ -519,6 +556,14 @@ https://matrix.{$TLS_DOMAIN} {
 				header_down -Clear-Site-Data
 			}
 		}
+		#@matrixroute
+		# #690: only a page outside the Matrix API. This marker means Matrix and
+		# the login build, which is where the hub exists.
+		@not_api not path /_matrix /_matrix/* /_synapse /_synapse/*
+		route @not_api {
+			import dead_end
+		}
+		#@matrix
 		respond 404
 	}
 }
@@ -601,6 +646,10 @@ https://id.{$TLS_DOMAIN} {
 			header_up Cookie "(^|;)[[:blank:]]*haven_auth[[:blank:]]*=[^;]*" ""
 			header_down Set-Cookie "^[[:blank:]]*haven_auth[[:blank:]]*=.*" ""
 			header_down -Clear-Site-Data
+			# #690: Kanidm's own "not found" for a page goes to the hub. The
+			# paths of the sign-in, setup links, OpenID Connect and files keep
+			# whatever Kanidm answers.
+			import hub_on_404 /ui/oauth2 /ui/oauth2/* /ui/login /ui/login/* /ui/reset /ui/reset/* /oauth2/* /.well-known/* /pkg/* /status
 			transport http {
 				tls_server_name id.{$TLS_DOMAIN}
 				tls_trust_pool inline {

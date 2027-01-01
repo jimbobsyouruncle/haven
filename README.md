@@ -563,7 +563,7 @@ Agents read these maps first and open only the files they actually need. That ke
 
 The cost of that first read, and the alternatives measured against it, are in [`docs/agent-context-index-design.md`](docs/agent-context-index-design.md). That document is a design and evidence record; it does not change the two files or the check below.
 
-Both files are generated from the tracked file list, are deterministic (no timestamps or commit SHAs), and must stay under 49152 bytes each. Regenerate them after any change that adds, removes, or renames a tracked file:
+Both files are generated from the tracked file list, are deterministic (no timestamps or commit SHAs), and must stay under 57344 bytes each. Regenerate them after any change that adds, removes, or renames a tracked file:
 
 ```bash
 python3 scripts/generate-agent-context.py <path-to-generate.py>

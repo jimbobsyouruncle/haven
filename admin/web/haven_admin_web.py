@@ -3873,13 +3873,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.html(status, lambda token: render_personas(self.server.domain, personas, error))
 
     def persona_page(self, name, error=None, status=200):
-        """GET /persona?name=...: an invalid name is 400 and an unknown one 404; neither is echoed."""
+        """GET /persona?name=...: an invalid or unknown name is 404 and is not echoed.
+
+        A 404 means there is no such page: Caddy sends the browser on to the hub (#690),
+        so a failed list is 502."""
         personas, error = self.read_list(error)
         valid = name if isinstance(name, str) and PERSONA_NAME.fullmatch(name) else None
         entry = next((p for p in personas if p.get("persona") == valid), None) if valid else None
         catalog = None
         if entry is None and status == 200:
-            status = 404 if valid else 400
+            status = 502 if error else 404
         elif entry is not None and not entry.get("error"):
             catalog, error = self.read_catalog(error)
         return self.html(status, lambda token: render_persona(self.server.domain, valid, personas, error, catalog, token))
@@ -3947,13 +3950,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if len(ids) != 1 or not JOB_ID.fullmatch(ids[0]):
             return self.respond(404, "Unknown job.\n")
         nav = self.nav_names()
-        job, entry, error = None, None, None
+        job, entry, error, missing = None, None, None, 404
         try:
             job = self.agent({"op": "job", "id": ids[0]})
             if not isinstance(job, dict):
-                job, error = None, "The admin agent sent an invalid response."
+                job, error, missing = None, "The admin agent sent an invalid response.", 502
         except AgentError as failure:
             error = str(failure)
+            missing = 404 if failure.status == 409 else failure.status     # 409: the agent has no such job
         persona = job.get("persona") if job else None
         # An archived persona has no status and no app links.
         if job and job.get("state") == "succeeded" and isinstance(persona, str) and PERSONA_NAME.fullmatch(persona) \
@@ -3963,7 +3967,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 entry = entry if isinstance(entry, dict) else None
             except AgentError as failure:
                 error = f"The app links are not available: {failure}"
-        return self.respond(200 if job else 404, render_job(self.server.domain, job, entry, error, nav),
+        return self.respond(200 if job else missing, render_job(self.server.domain, job, entry, error, nav),
                             "text/html; charset=utf-8")
 
     def system(self, error=None, status=200, notice=None):

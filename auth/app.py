@@ -1068,14 +1068,7 @@ class Handler(BaseHTTPRequestHandler):
             username.encode("utf-8", "replace"),
             self.config.user.encode("utf-8", "replace"),
         )
-        try:
-            password_ok = bcrypt.checkpw(
-                password.encode("utf-8", "replace"), self.config.password_hash
-            )
-        except ValueError:
-            # A malformed stored hash must still cost a bcrypt check.
-            bcrypt.checkpw(password.encode("utf-8", "replace"), _DUMMY_HASH)
-            password_ok = False
+        password_ok = _check_password(self.config, password)
         # The typed name is recorded only when it is the configured one.
         account = self.config.user if user_ok else "unknown account"
         if not (user_ok and password_ok):
@@ -1091,12 +1084,13 @@ class Handler(BaseHTTPRequestHandler):
 
 def _check_password(config, password):
     """bcrypt check shared by login and re-entry; a bad stored hash still costs one."""
+    # bcrypt reads 72 bytes. 4.x drops the rest by itself and 5.x raises, so it is cut
+    # here: a longer password set before keeps working with either.
+    secret = password.encode("utf-8", "replace")[:72]
     try:
-        return bcrypt.checkpw(
-            password.encode("utf-8", "replace"), config.password_hash
-        )
+        return bcrypt.checkpw(secret, config.password_hash)
     except ValueError:
-        bcrypt.checkpw(password.encode("utf-8", "replace"), _DUMMY_HASH)
+        bcrypt.checkpw(b"", _DUMMY_HASH)
         return False
 
 
