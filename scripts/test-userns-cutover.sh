@@ -47,7 +47,7 @@ echo "docker \$*" >> "$fake/log"
 case "\$*" in
   *DockerRootDir*) echo "$tmp" ;;
   *SecurityOptions*) [[ -e "$fake/remapped" ]] && echo '["name=seccomp","name=userns"]' || echo '["name=seccomp"]' ;;
-  'ps -q') [[ ! -e "$fake/running" ]] || echo abc ;;
+  'ps -q') [[ ! -e "$fake/running" ]] || printf 'abc\\ndef\\n' ;;
   stop*) rm -f "$fake/running" ;;
 esac
 STUB
@@ -141,6 +141,8 @@ check "finish without a switch is refused" "1 no" "$rc $(changed)"
 touch "$data/status-verifier/backup.sock"
 run SWITCH switch
 check "switch: succeeds" "0 yes" "$rc $(has 'RESULT: SWITCHED')"
+check "switch: every running container is stopped, one id per word" yes \
+  "$(grep -qx 'docker stop abc def' "$fake/log" && echo yes || echo no)"
 [[ $rc == 0 ]] || printf '%s\n' "$out"
 check "switch: the status page's old socket is gone" no "$([[ -e "$data/status-verifier/backup.sock" ]] && echo yes || echo no)"
 check "switch: nothing starts before the reboot" "yes no" "$(has 'sudo reboot') $(grep -q '^deploy' "$fake/log" && echo yes || echo no)"

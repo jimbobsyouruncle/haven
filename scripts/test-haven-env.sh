@@ -145,7 +145,6 @@ CH="${TMPROOT}/clonehome"
 mkdir -p "$CH"
 DUMP_SCRIPT="${TMPROOT}/dump.sh"
 cat > "$DUMP_SCRIPT" <<'DUMPEOF'
-# shellcheck source=/dev/null
 source "$HAVEN_LIB" >/dev/null 2>&1
 for v in HAVEN_APP_DIR HAVEN_ENV_FILE HAVEN_STACK_ENV_FILE \
          HAVEN_DATA_DIR \

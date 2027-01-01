@@ -177,11 +177,13 @@ stop_units() {
 
 stop_all() {
   local ids
+  local -a running=()
   say "Stopping Haven"
   stop_units
   ids="$(docker ps -q)"
-  # shellcheck disable=SC2086 # one container id per word
-  [[ -z "$ids" ]] || docker stop $ids >/dev/null
+  # One container id per line. read reports end of input as failure.
+  read -r -d '' -a running <<<"$ids" || true
+  [[ -z "$ids" ]] || docker stop "${running[@]}" >/dev/null
   [[ -z "$(docker ps -q)" ]] || { printf 'A container is still running.\n' >&2; return 1; }
   # The status page never removes its socket when it is stopped, and refuses to
   # start on one with another owner. It holds no data.

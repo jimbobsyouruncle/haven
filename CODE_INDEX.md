@@ -421,7 +421,6 @@
 - cmd_host_info()
 
 ## backup/backup-forget-persona.sh
-- cleanup()
 - say()
 - event()
 - write_result()
@@ -1775,10 +1774,9 @@
 - add()
 - want()
 - refuse()
-- probe_denied()
+- deny()
 - finish()
 - host_uid_of()
-- eq()
 - check_r2()
 - persona_chains_present()
 - check_r3()
@@ -1788,8 +1786,6 @@
 - check_r5()
 - check_r6()
 - check_r7()
-- as_capture()
-- as_nobody()
 - listing()
 - reown()
 - reverse_ledger()

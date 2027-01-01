@@ -201,18 +201,18 @@ check_hermes_autostart() {
   echo "Hermes gateway autostart is pinned to the default profile."
 }
 
-# shellcheck disable=SC2016,SC1003 # The Dockerfile needles are literal text, not shell.
+# The Dockerfile needles are literal text, not shell.
 check_webui_pin() {
   local fail=0 needle
   for needle in \
-    'ENV HERMES_WEBUI_AGENT_DIR="${HERMES_INSTALL_DIR}"' \
-    'ENV HERMES_WEBUI_PYTHON="${HERMES_INSTALL_DIR}/.hermes/venv/bin/python"' \
+    "ENV HERMES_WEBUI_AGENT_DIR=\"\${HERMES_INSTALL_DIR}\"" \
+    "ENV HERMES_WEBUI_PYTHON=\"\${HERMES_INSTALL_DIR}/.hermes/venv/bin/python\"" \
     'ENV HERMES_WEBUI_SERVER_CWD="/root/.hermes/webui"' \
     'ENV HERMES_WEBUI_DISABLE_LOCAL_VENV=1' \
     'ENV HERMES_DISABLE_LAZY_INSTALLS=1' \
     'COPY dependency-guard.py /usr/local/lib/haven/hermes-dependency-guard.py' \
     'COPY verify-pinned-extras.py /usr/local/lib/haven/hermes-verify-pinned-extras.py' \
-    '/usr/local/lib/haven/hermes-verify-pinned-extras.py "${HERMES_INSTALL_DIR}" all' \
+    "/usr/local/lib/haven/hermes-verify-pinned-extras.py \"\${HERMES_INSTALL_DIR}\" all" \
     '-I -B /usr/local/lib/haven/hermes-dependency-guard.py /opt/hermes-agent || exit 1; hermes -p default gateway run' \
     'ENV HERMES_HOME="/root/.hermes"' \
     'ARG HERMES_WEBUI_COMMIT=1e2e4dde6520e5d96bb5b20dfb2f65aa890eeb5e' \
@@ -226,7 +226,7 @@ check_webui_pin() {
     'install -o 0 -g 0 -m 0555 /tmp/haven-layer/secret-guard.py /opt/haven/agent-hooks/secret-guard.py' \
     'install -o 0 -g 0 -m 0644 /tmp/haven-layer/config.yaml /etc/hermes/config.yaml' \
     'install -o 0 -g 0 -m 0644 /tmp/haven-layer/managed.env /etc/hermes/.env' \
-    'HERMES_HOME="$home" hermes -p "$profile" config get hooks.pre_tool_call --json'; do
+    "HERMES_HOME=\"\$home\" hermes -p \"\$profile\" config get hooks.pre_tool_call --json"; do
     if ! grep -Fq -- "$needle" hermes/Dockerfile; then
       echo "::error::hermes/Dockerfile is missing: ${needle}"
       fail=1
@@ -239,7 +239,7 @@ check_webui_pin() {
   # The apt layer must install shellcheck, not merely name it in a
   # comment: the container has no root at runtime and the apt lists are
   # cleaned, so a dropped package cannot be added back later.
-  if ! grep -Fq 'shellcheck && \' hermes/Dockerfile; then
+  if ! grep -Fq "shellcheck && \\" hermes/Dockerfile; then
     echo "::error::hermes/Dockerfile does not install shellcheck in its apt package list"
     fail=1
   fi

@@ -282,11 +282,11 @@ test_exit() {
     write_result "$(
       printf 'time=%s exit=%s status=%s reason=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$rc" "$status" "$RT_REASON"
       printf 'snapshot=%s databases_checked=%s databases_passed=%s persona_paths=%s scratch_removed=%s scratch_encrypted=%s scratch_erased=%s\n' \
-        "$RT_SNAP" "${TOTAL:-0}" "${GOOD:-0}" "$RT_PERSONA_PATHS" "$removed" "$VALIDATION_ENCRYPTED" "$VALIDATION_ERASED"
+        "$RT_SNAP" "${TOTAL:-0}" "${GOOD:-0}" "$RT_PERSONA_PATHS" "$removed" "$(_vs_encrypted)" "$(_vs_erased)"
       printf 'run=%s\n' "${INVOCATION_ID:-none}"
     )"
     event "restore_test_result" "status=${status}" "reason=${RT_REASON}" "scratch_removed=${removed}" \
-          "scratch_encrypted=${VALIDATION_ENCRYPTED}"
+          "scratch_encrypted=$(_vs_encrypted)"
   fi
   if [[ "$cleaned" == no ]] || { [[ "$removed" == no ]] && (( ! KEEP_SCRATCH )); }; then rc=1; fi
   exit "$rc"
