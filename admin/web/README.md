@@ -39,7 +39,7 @@ or verified on a host yet.
   address. Only the container's own loopback `GET /healthz` is exempt.
 - Its only backend is the agent socket (`/run/haven-admin/agent.sock`, the
   read-only bind of `${HAVEN_DATA_DIR}/admin-agent`). It sends the reads
-  `list`, `catalog`, `status`, `job`, `deploy_status` and `backup_status`, the
+  `list`, `list_names`, `catalog`, `status`, `job`, `deploy_status` and `backup_status`, the
   `doctor` read job, the read `deploy_log` (`GET /deploy-log`, the redacted tail of the latest deploy's run log, #429), the write `backup_run` (`POST /backup-run` from its confirmation page `GET /backup-run`, no field, #429), and the writes `create_persona`,
   `set_apps`, `set_internet`, `disable_persona`, `enable_persona` and
   `archive_persona` and `restore_persona`, the read `list_archives`, the read `encryption_status` and the writes
@@ -55,7 +55,7 @@ or verified on a host yet.
 - Each agent request carries the `X-Haven-Identity` header of the browser
   request it serves, as `identity` (#686). The agent checks it. The console
   never stores, logs or shows it.
-- **Who sees what** (#686). The agent says who is looking in its `list` and
+- **Who sees what** (#686). The agent says who is looking in its `list`, `list_names` and
   `catalog` answers, and whose each persona is. Only while it has not answered
   does the role in the statement stand. Nothing the browser sends counts. This
   chooses what is shown: the agent and the auth service judge every action.
@@ -127,9 +127,12 @@ sidebar item for the current page has `aria-current="page"`: Status on `/` and
 `/archives`, System health on `/system` and doctor jobs. The persona page
 (`/persona?name=...`), and pages about one persona (its job, confirmation pages), mark that
 persona's sub-item `aria-current="true"`.
-Persona names in the sidebar come only from the agent's `list` (validated
-names, HTML-escaped); each page makes one extra read-only `list` call for it,
-and an agent failure just leaves the persona items out. On screens narrower
+Persona names in the sidebar come only from the agent (validated names,
+HTML-escaped). A page that needs the full `list` takes them from it. Every other
+page, and the role check before an admin page, asks for `list_names`, which starts
+no program on the host (#713), as do the Create persona page and the archive
+pages' name-in-use check. An agent from before `list_names`, during a deploy, is
+asked for `list` instead. An agent failure leaves the persona items out. On screens narrower
 than 48rem the sidebar is hidden behind a **Menu** link. Without JavaScript the
 link goes to the `#nav` anchor, which CSS shows with `:target`; with
 JavaScript it toggles the sidebar and focus moves into it. Colours, spacing and
@@ -175,8 +178,9 @@ agent must never be a 404.
   age, from `backup_status`, to `/system`) and **Last deploy** (result and
   commit, from `deploy_status`, to `/system`). A failed agent read shows
   "unknown" in its widget and the rest still renders. A page load makes one
-  call to the status service and one per agent read; the sidebar reuses the
-  `list` result.
+  call to the status service and one per agent read, up to three of them beside
+  `list` (#713); the sidebar reuses the `list` result. **Apps** shows "unknown"
+  when the containers could not be read.
   - *Data source.* `GET http://status:8088/status/full` (`HAVEN_ADMIN_STATUS`,
     default `status:8088`), read server-side with a 3 second timeout and a 1 MiB
     cap, no redirects and no proxy. The status container joins `admin-net` in the

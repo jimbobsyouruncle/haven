@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.parse
 from pathlib import Path
 
@@ -85,7 +86,8 @@ class FakeAgent(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.requests = []
         self.role = "admin"
         self.reply = {"ok": True, "result": {"personas": []}}
-        # Replies for other operations; "list" (and anything unset) gets self.reply.
+        # Replies for other operations; "list" (and anything unset) gets self.reply, and so does
+        # "list_names" (#713), whose rows are the list's with less in them, unless a test sets its own.
         # Encryption is on by default (#504): without the marker a persona cannot be created.
         self.replies = {"catalog": {"ok": True, "result": CATALOG},
                         "matrix_cleanups": {"ok": True, "result": {"state": "ok", "open": [], "truncated": False}},
@@ -98,9 +100,10 @@ class FakeAgent(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             def handle(handler):
                 request = json.loads(handler.rfile.readline())
                 self.requests.append(request)
-                reply = self.replies.get(request.get("op"), self.reply)
+                op = request.get("op")
+                reply = self.replies.get(op, self.replies.get("list", self.reply) if op == "list_names" else self.reply)
                 # The agent says who is looking (#686): an admin unless a test says otherwise.
-                if (self.role and isinstance(reply, dict) and request.get("op") in ("list", "catalog")
+                if (self.role and isinstance(reply, dict) and op in ("list", "list_names", "catalog")
                         and isinstance(reply.get("result"), dict)):
                     reply = dict(reply, result={"viewer": {"role": self.role}, **reply["result"]})
                 reply = reply if isinstance(reply, bytes) else json.dumps(reply).encode()
@@ -1660,7 +1663,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('<form method="post" action="/doctor">', body)
         self.assertIn(f'name="csrf" value="', body)
         self.assertTrue(any(c.startswith("__Host-haven_admin_csrf=") for c in headers["cookies"]))
-        self.assertEqual([r["op"] for r in self.agent.requests], ["list", "deploy_status", "backup_status"])
+        self.assertEqual([r["op"] for r in self.agent.requests], ["list_names", "deploy_status", "backup_status"])
         self.assertIn('<a href="/backup-run">Start a backup</a>', body)
         self.assertIn('<a href="/deploy-log">Show the deploy log</a>', body)
 
@@ -1817,7 +1820,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("&lt;img src=x onerror=alert(1)&gt;", body)
         for secret in SECRETS:
             self.assertNotIn(secret, body)
-        self.assertEqual([r["op"] for r in self.agent.requests], ["list", "job"])
+        self.assertEqual([r["op"] for r in self.agent.requests], ["list_names", "job"])
 
     def test_doctor_job_running_and_failed(self):
         self.doctor_job(state="running", result=None, message=None,
@@ -1920,7 +1923,7 @@ class ConsoleTests(unittest.TestCase):
             self.status.requests.clear()
             self.get(path)
             self.assertEqual(self.status_calls(), [("GET", "/status/full")], path)
-            self.assertEqual(sorted(self.agent_ops()), ["backup_status", "deploy_status", "list", "matrix_cleanups", "secrets_list"], path)
+            self.assertEqual(sorted(self.agent_ops()), ["backup_status", "deploy_status", "list", "list_names", "matrix_cleanups", "secrets_list"], path)
 
     def test_status_page_when_the_status_service_is_down(self):
         self.personas(persona("assistant"))
@@ -2032,7 +2035,7 @@ class ConsoleTests(unittest.TestCase):
         self.personas(persona("assistant"))
         self.get("/status")
         self.assertEqual(self.writes(), [])
-        self.assertTrue(set(self.agent_ops()) <= {"list", "deploy_status", "backup_status", "secrets_list", "matrix_cleanups"})
+        self.assertTrue(set(self.agent_ops()) <= {"list", "list_names", "deploy_status", "backup_status", "secrets_list", "matrix_cleanups"})
 
     def test_old_dashboard_bookmarks_redirect_to_the_new_pages(self):
         self.personas(persona("assistant"))
@@ -2073,7 +2076,7 @@ class ConsoleTests(unittest.TestCase):
             self.assertNotIn(gone, body)
         self.assertIn("<noscript>", body)  # the Hermes note also works with JavaScript off
         self.assertEqual(self.current_items(body), ["/create"])
-        self.assertEqual(self.agent.requests, [{"op": "list"}, {"op": "catalog"}, {"op": "encryption_status"}])
+        self.assertEqual(self.agent.requests, [{"op": "list_names"}, {"op": "catalog"}, {"op": "encryption_status"}])
 
     def test_the_old_hub_address_leads_to_the_personas_and_never_back_to_the_hub(self):
         """#691: Caddy sends /hub to the hub. This answers only while Caddy is still the older one."""
@@ -2269,7 +2272,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("Turn on encryption for new personas", body)
         self.assertNotIn("<form", body)  # the page itself only links to confirmation pages
         self.assertEqual(self.writes(), [])
-        self.assertEqual([r["op"] for r in self.agent.requests if r["op"] != "list"], ["encryption_status"])
+        self.assertEqual([r["op"] for r in self.agent.requests if r["op"] != "list_names"], ["encryption_status"])
         _, _, other = self.get("/personas")
         self.assertIn('href="/encryption"', other)
 
@@ -4663,7 +4666,7 @@ class RoleTests(ConsoleTests):
                     self.assertEqual((status, headers["Location"]), (303, "/personas"))
                     continue
                 self.assertEqual(status, 403, (role, path))
-                self.assertEqual({r["op"] for r in self.agent.requests}, {"list"}, path)
+                self.assertEqual({r["op"] for r in self.agent.requests}, {"list_names"}, path)
                 for link in self.ADMIN_LINKS:
                     self.assertNotIn(link, body, (role, path))
             self.assertEqual(self.status.requests, [])
@@ -4713,7 +4716,7 @@ class RoleTests(ConsoleTests):
         self.assertNotIn("encryption_status", [r["op"] for r in self.agent.requests])
         self.agent.requests.clear()
         status, _, body = self.get("/matrix")
-        self.assertEqual(sorted(r["op"] for r in self.agent.requests), ["list", "matrix_profiles"])
+        self.assertEqual(sorted(r["op"] for r in self.agent.requests), ["list_names", "matrix_profiles"])
         self.assertNotIn("/matrix-account", body)
 
     def test_the_owner_grants_ends_and_sees_who_opened(self):
@@ -4923,6 +4926,92 @@ class CapabilityTests(ConsoleTests):
         for action in ("connect", "code"):
             self.assertNotIn(f'href="/matrix/{action}?persona=assistant', body)
         self.assertEqual(self.get("/matrix/code?persona=assistant&profile=default")[0], 400)
+
+
+class NamesTests(ConsoleTests):
+    """#713: a page that needs no more than the names asks for the names."""
+
+    vars().update({n: None for n in dir(ConsoleTests) if n.startswith("test_")})
+
+    ARCHIVE = "gone-20261201T000000Z"
+
+    def setUp(self):
+        super().setUp()
+        self.personas(persona("assistant"))
+        self.agent.replies["status"] = {"ok": True, "result": persona("assistant")}
+        self.agent.replies["list_archives"] = {"ok": True, "result": {"archives": [
+            {"archive": self.ARCHIVE, "persona": "gone", "archived": "2026-12-01T00:00:00Z", "size": 10}]}}
+
+    def pages(self):
+        name = self.ARCHIVE
+        return ("/create", "/archives", f"/restore?archive={name}", f"/archives-bulk?action=rehydrate&archive={name}",
+                f"/delete-archive?archive={name}", "/delete?persona=assistant", "/system", "/secrets",
+                "/encryption", "/matrix", "/rotate-all", "/backup-run", "/credential-set?persona=assistant")
+
+    def ops(self):
+        return [r["op"] for r in self.agent.requests]
+
+    def test_pages_that_need_only_names_never_ask_for_the_full_list(self):
+        for path in self.pages():
+            with self.subTest(path=path):
+                self.agent.requests.clear()
+                _, _, body = self.get(path)
+                self.assertIn('href="/persona?name=assistant"', body)
+                self.assertNotIn("list", self.ops())
+                self.assertEqual(self.ops().count("list_names"), 1)     # one answer serves the request
+
+    def test_an_agent_from_before_is_asked_for_the_full_list(self):
+        self.agent.replies["list_names"] = {"ok": False, "error": "unknown_op", "message": "Unknown operation."}
+        for path in self.pages():
+            with self.subTest(path=path):
+                self.agent.requests.clear()
+                _, _, body = self.get(path)
+                self.assertIn('href="/persona?name=assistant"', body)
+                self.assertEqual((self.ops().count("list_names"), self.ops().count("list")), (1, 1))
+
+    def test_a_failed_names_read_is_shown_and_not_replaced(self):
+        self.agent.replies["list_names"] = {"ok": False, "error": "internal", "message": "names failed"}
+        for path in ("/create", "/archives", f"/restore?archive={self.ARCHIVE}", "/secrets"):
+            with self.subTest(path=path):
+                self.agent.requests.clear()
+                _, _, body = self.get(path)
+                self.assertNotIn("list", self.ops())
+                self.assertIn("names failed", body)
+
+    def test_the_pairing_rule_holds_with_names_alone(self):
+        self.personas(owned("theirs", yours=False), owned("mine"))
+        row = {"profile": "default", "account": "a", "state": "connected", "chat": "syncing", "pinned": False,
+               "off": False, "no_key": False}
+        self.agent.replies["matrix_profiles"] = {"ok": True, "result": {"personas": [
+            {"persona": name, "state": "ok", "profiles": [row]} for name in ("theirs", "mine")], "truncated": False}}
+        _, _, body = self.get("/matrix")
+        self.assertNotIn("list", self.ops())
+        self.assertIn("/matrix/code?persona=mine", body)
+        self.assertNotIn("/matrix/code?persona=theirs", body)
+
+    def test_the_status_reads_run_side_by_side(self):
+        others = ("deploy_status", "backup_status", "secrets_list", "matrix_cleanups")
+        met, beside = threading.Barrier(2, timeout=5), threading.Event()
+        real, overlapped = web.call_agent, []
+
+        def call(path, request, *more):
+            if request["op"] == "list":
+                overlapped.append(beside.wait(5))      # another read is on its way while `list` runs
+            elif request["op"] in others:
+                beside.set()
+                met.wait()          # returns only when a second of these is waiting too
+            return real(path, request, *more)
+        with mock.patch.object(web, "call_agent", call):
+            status, _, _ = self.get("/status")
+        self.assertEqual((status, overlapped, met.broken), (200, [True], False))
+        self.assertEqual(sorted(self.ops()), sorted([*others, "list", "list_names"]))
+
+    def test_containers_that_cannot_be_read_are_unknown(self):
+        self.personas(persona("assistant", containers=None))
+        _, _, body = self.get("/status")
+        self.assertIn("The containers could not be read.", body)
+        self.assertNotIn("0 stopped", body)
+
 
 
 if __name__ == "__main__":

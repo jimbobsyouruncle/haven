@@ -18,6 +18,7 @@ checks them again. Python standard library only.
 """
 import base64
 import collections
+import concurrent.futures
 import datetime
 import hmac
 import html
@@ -43,6 +44,7 @@ _QR.loader.exec_module(qr_code)
 
 MAX_RESPONSE = 4 * 1024 * 1024
 AGENT_TIMEOUT = 300
+STATUS_WORKERS = 3     # Status page reads sent beside `list`, each its own connection to the agent (#713)
 # The status service (ADR-0009, status page amendment, #440): the only network peer besides Caddy.
 STATUS_TARGET = ("status", 8088)
 STATUS_TIMEOUT = 3
@@ -3737,6 +3739,10 @@ def apps_widget(result):
     entries = result.get("personas") if isinstance(result, dict) else None
     if not isinstance(entries, list):
         return widget("Apps", "/personas", badge("unknown", "muted"), "The agent did not answer.")
+    # One `docker ps` answers for every persona (#713): when it fails, nothing is known, which is not
+    # the same as no app running.
+    if any(isinstance(p, dict) and "containers" in p and p["containers"] is None for p in entries):
+        return widget("Apps", "/personas", badge("unknown", "muted"), "The containers could not be read.")
     states = [state for p in entries if isinstance(p, dict) and isinstance(p.get("containers"), dict)
               for state in p["containers"].values()]
     running = sum(1 for s in states if s == "running")
@@ -3875,6 +3881,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not super().parse_request():
             return False
         self.listing = None     # this request's one `list` answer
+        self.names = None       # and its one `list_names` answer
         VIEWER.role = claimed_role(self.headers.get_all("X-Haven-Identity") or [])
         VIEWER.others = frozenset()
         peer = self.client_address[0]
@@ -3912,26 +3919,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def agent(self, request):
-        """One agent call. `list` is slow, so one answer serves the whole request. Its answer and the
-        catalog's say who is looking (#686)."""
-        if request == {"op": "list"} and self.listing is not None:
-            if isinstance(self.listing, AgentError):
-                raise self.listing
-            return self.listing
+        """One agent call. `list` is slow, so one answer serves the whole request, and so does one of
+        `list_names` (#713). Their answers and the catalog's say who is looking (#686)."""
+        memo = {"list": "listing", "list_names": "names"}.get(request["op"])
+        if memo and getattr(self, memo) is not None:
+            if isinstance(getattr(self, memo), AgentError):
+                raise getattr(self, memo)
+            return getattr(self, memo)
         try:
             result = self.send_agent(request)
         except AgentError as failure:
             if failure.code == "sign_in":
                 VIEWER.role = None      # the agent judged the statement and refused it
-            if request == {"op": "list"}:
-                self.listing = failure
+            if memo:
+                setattr(self, memo, failure)
             raise
-        if request["op"] in ("list", "catalog") and isinstance(result, dict):
+        if request["op"] in ("list", "list_names", "catalog") and isinstance(result, dict):
             viewer = result.get("viewer")
             if isinstance(viewer, dict) and viewer.get("role") in ("admin", "user"):
                 VIEWER.role = viewer["role"]
-        if request == {"op": "list"}:
-            self.listing = result
+        if memo:
+            setattr(self, memo, result)
             rows = result.get("personas") if isinstance(result, dict) else None
             VIEWER.others = frozenset(
                 str(p.get("persona")) for p in rows if isinstance(p, dict) and isinstance(p.get("access"), dict)
@@ -3965,18 +3973,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
         token = secrets.token_urlsafe(32)
         return token, f"{CSRF_COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict"
 
+    def read_names(self):
+        """The list's answer with names only (#713), for the menu and wherever no more is needed. This
+        request's full list serves if it was already read. A page may be newer than the agent during a
+        deploy: one that does not know the read is asked for the full list instead."""
+        if self.listing is None:
+            try:
+                return self.agent({"op": "list_names"})
+            except AgentError as failure:
+                if failure.code != "unknown_op":
+                    raise
+        return self.agent({"op": "list"})
+
     def nav_names(self):
-        """Persona names for the sidebar, from the agent's list only. Any failure gives an empty menu."""
+        """Persona names for the sidebar, from the agent only. Any failure gives an empty menu."""
         try:
-            result = self.agent({"op": "list"})
+            result = self.read_names()
             return persona_names([p for p in (result or {}).get("personas", []) if isinstance(p, dict)])
         except (AgentError, AttributeError, TypeError):
             return []
 
-    def read_list(self, error=None):
-        """One agent `list` call: (entries, error). A failure gives no entries and a message."""
+    def read_list(self, error=None, names=False):
+        """One agent `list` call, or its names alone: (entries, error). A failure gives no entries and a
+        message."""
         try:
-            result = self.agent({"op": "list"})
+            result = self.read_names() if names else self.agent({"op": "list"})
             return listed((result or {}).get("personas")), error
         except AgentError as failure:
             return [], error or str(failure)
@@ -4020,7 +4041,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.html(status, lambda token: render_persona(self.server.domain, valid, personas, error, catalog, token))
 
     def create_page(self, error=None, status=200, preselect=None):
-        personas, error = self.read_list(error)
+        personas, error = self.read_list(error, names=True)
         catalog, error = self.read_catalog(error) if (not error or personas) else (None, error)
         on = VIEWER.role == "user" or self.encryption_on()      # a user cannot ask; the agent still refuses
         return self.html(status, lambda token: render_create(self.server.domain, personas, error, catalog, token,
@@ -4046,12 +4067,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         its own widget to "unknown"; the sidebar names reuse the same list.
         """
         reads = {}
-        for name in ("list", "deploy_status", "backup_status", "secrets_list", "matrix_cleanups"):
-            try:
-                result = self.agent({"op": name})
-                reads[name] = result if isinstance(result, dict) else None
-            except AgentError:
-                reads[name] = None
+        # Each read is its own connection to the agent, which serves 16 at once. Only `list` runs on this
+        # thread, because its answer also says who is looking.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=STATUS_WORKERS) as pool:
+            others = {name: pool.submit(self.send_agent, {"op": name})
+                      for name in ("deploy_status", "backup_status", "secrets_list", "matrix_cleanups")}
+            for name in ("list", *others):
+                try:
+                    result = others[name].result() if name in others else self.agent({"op": name})
+                    reads[name] = result if isinstance(result, dict) else None
+                except AgentError as failure:
+                    if failure.code == "sign_in":
+                        VIEWER.role = None      # the agent judged the statement and refused it
+                    reads[name] = None
         listing = reads["list"]
         entries = listing.get("personas") if listing else None
         nav = persona_names([p for p in entries if isinstance(p, dict)]) if isinstance(entries, list) else []
@@ -4144,7 +4172,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         archives, in_use = [], set()
         try:
             archives = archive_entries(self.agent({"op": "list_archives"}))
-            in_use = {p.get("persona") for p in (self.agent({"op": "list"}) or {}).get("personas", [])
+            in_use = {p.get("persona") for p in (self.read_names() or {}).get("personas", [])
                       if isinstance(p, dict)}
         except AgentError as failure:
             error = error or str(failure)
@@ -4204,7 +4232,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             listed = {a["archive"]: a for a in archive_entries(self.agent({"op": "list_archives"}))}
             if archive not in listed:
                 raise FormError("No such archive.")
-            names = {p.get("persona") for p in (self.agent({"op": "list"}) or {}).get("personas", [])
+            names = {p.get("persona") for p in (self.read_names() or {}).get("personas", [])
                      if isinstance(p, dict)}
             if listed[archive]["persona"] in names:
                 raise FormError("A persona with that name already exists.")
@@ -4345,7 +4373,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """
         try:
             listing = {a["archive"]: a for a in archive_entries(self.agent({"op": "list_archives"}))}
-            in_use = {p.get("persona") for p in (self.agent({"op": "list"}) or {}).get("personas", [])
+            in_use = {p.get("persona") for p in (self.read_names() or {}).get("personas", [])
                       if isinstance(p, dict)}
         except AgentError as failure:
             return self.archives(error=str(failure), status=failure.status)
@@ -4637,7 +4665,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def ask_role(self, op):
         """Ask the agent who is looking; its refusal, if any, is returned."""
         try:
-            self.agent({"op": op})
+            self.read_names() if op == "list_names" else self.agent({"op": op})
         except AgentError as failure:
             return str(failure)
         return None
@@ -4652,7 +4680,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(200, "ok\n")
         # "/" with a query is an old bookmark of a persona, not the Status page.
         if parsed.path in ADMIN_PAGES and not (parsed.path == "/" and parsed.query):
-            error = self.ask_role("list")
+            error = self.ask_role("list_names")
             if not is_admin():
                 if parsed.path == "/" and VIEWER.role == "user":
                     return self.respond(303, "Moved.\n", extra=[("Location", "/personas")])
