@@ -297,6 +297,9 @@ def _load_script(name, file):
 
 
 haven_statement = _load_script("haven_statement", "haven_statement.py")
+haven_log = _load_script("haven_log", "../kanidm/log.py")      # the record of sign-ins (#689)
+MAX_OPENED = 20
+OPENER = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 USER_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 Caller = collections.namedtuple("Caller", "role user")      # role: cli, admin or user
 
@@ -1294,6 +1297,40 @@ def archives_of(cfg, persona):
         return []
     return [name for name in names if (match := ARCHIVE_NAME.fullmatch(name)) and match.group(1) == persona
             and os.path.lexists(archived_declaration(cfg, name))]
+
+
+def grant_openings(cfg, persona, until):
+    """Which admins opened the persona on the grant that ends at `until`, newest first, from the auth
+    service's record (#686). None if that cannot be read. What the record holds is data, not trusted."""
+    if cfg.data_dir is None:
+        return None
+    folder, latest = cfg.data_dir / "events" / "auth", {}
+    try:
+        if not stat.S_ISDIR(os.lstat(folder).st_mode):
+            return None
+        # The current file first, so that a rotation between the two reads loses nothing.
+        for name in (haven_log._NAME, haven_log._OLD):
+            path = str(folder / name)
+            try:      # the reader takes a file it cannot open for an empty one, so that is found out here
+                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            except FileNotFoundError:
+                continue
+            try:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    return None
+            finally:
+                os.close(descriptor)
+            for record in haven_log._lines(path):
+                if (record.get("event"), record.get("persona"), record.get("grant_until")) != (
+                        "grant_opened", persona, str(until)):
+                    continue
+                who = record.get("account")
+                who = who if isinstance(who, str) and OPENER.fullmatch(who) else "unknown account"
+                latest[who] = max(haven_log._when(record), latest.get(who, 0))
+    except (OSError, OverflowError):
+        return None
+    return [{"account": who, "time": time.strftime(UTCNOW, time.gmtime(when))}
+            for who, when in sorted(latest.items(), key=lambda row: -row[1])[:MAX_OPENED]]
 
 
 def persona_names(cfg):
@@ -2677,6 +2714,24 @@ class Agent:
             return {"ok": False, "error": "audit", "message": "The audit log could not be written."}
         return response
 
+    def seen_by(self, caller):
+        """For the console: whose each persona is to this caller, a running grant and a proposed move."""
+        record, now = self.record_of_owners(), int(time.time())
+
+        def access(persona):
+            owner = declared_owner(self.cfg, persona)
+            found = {"yours": owner == caller.user}
+            grant = record and self.owners._grant(record, persona, owner, now)
+            if grant:
+                found["grant_until"] = grant["until"]
+                if found["yours"]:      # the owner alone is shown who came in
+                    found["opened"] = grant_openings(self.cfg, persona, grant["until"])
+            move = ((record or {}).get("moves") or {}).get(persona)
+            if move and found["yours"] and move["from"] == caller.user:
+                found["move_to"] = move["name"]
+            return found
+        return access
+
     def read(self, op, args, caller):
         def see(job_id):
             return self.may_see(caller, job_id)
@@ -2684,21 +2739,27 @@ class Agent:
         def own(name):
             return declared_owner(self.cfg, name) == caller.user
         keep = own if caller.role == "user" else None
+        web = caller.role != "cli"
+        viewer = {"viewer": {"role": caller.role}} if web else {}
+        access = self.seen_by(caller) if web and op in ("list", "status") else None
         if op == "list":
             personas = list_personas(self.cfg, keep)
             for entry in personas:
                 if entry.get("persona") and "error" not in entry:
                     entry["last_apply"] = self.jobs.latest(entry["persona"], see)
-            return {"personas": [p for p in personas if not keep or keep(p["persona"])]}
+                    if access:
+                        entry["access"] = access(entry["persona"])
+            return dict(viewer, personas=[p for p in personas if not keep or keep(p["persona"])])
         if op == "status":
             return dict(persona_summary(self.cfg, args["persona"]),
-                        last_apply=self.jobs.latest(args["persona"], see))
+                        last_apply=self.jobs.latest(args["persona"], see),
+                        **({"access": access(args["persona"])} if access else {}))
         if op == "list_archives":
             return {"archives": [a for a in list_archives(self.cfg)
                                  if not keep or archive_owner(self.cfg, a["archive"]) == caller.user]}
         if op == "catalog":
-            return {"apps": list(reviewed_apps(self.cfg).values()),
-                    "capabilities": list(reviewed_capabilities(self.cfg).values())}
+            return dict(viewer, apps=list(reviewed_apps(self.cfg).values()),
+                        capabilities=list(reviewed_capabilities(self.cfg).values()))
         if op == "deploy_status":
             return deploy_status(self.cfg)
         if op == "backup_status":

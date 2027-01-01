@@ -4512,6 +4512,80 @@ class RoleTests(AgentTests):
         (self.cfg.secrets_dir / "github-persona-oldowner.secret").unlink()
         self.finish(self.call(op="restore_persona", archive=OLD_OWNER))
 
+    def test_list_and_status_tell_the_console_whose_each_persona_is(self):
+        def access(who, role, **request):
+            result = self.as_user(who, role, **request)["result"]
+            self.assertEqual(result.get("viewer"), {"role": role} if request["op"] == "list" else None)
+            rows = result.get("personas", [result])
+            return {row["persona"]: row["access"] for row in rows}
+
+        self.assertEqual(access(ADMIN, "admin", op="list")[BOBS], {"yours": False})
+        self.assertEqual(access(BOB, "user", op="list"), {BOBS: {"yours": True}})
+        self.assertTrue(self.as_user(BOB, op="grant_access", persona=BOBS, hours=2)["ok"])
+        self.assertEqual(self.as_user(ADMIN, "admin", op="catalog")["result"]["viewer"], {"role": "admin"})
+        record = json.loads(self.cfg.owner_record.read_text())
+        record["moves"][BOBS] = {"from": BOB, "to": CAROL, "name": "carol"}
+        self.write_record(**record)
+        until = record["grants"][BOBS]["until"]
+        # The running grant is for every admin to see; the proposed move for the owner alone.
+        self.assertEqual(access(ADMIN, "admin", op="status", persona=BOBS),
+                         {BOBS: {"yours": False, "grant_until": until}})
+        # This host has no folder for the auth service's record: that is "could not be read", not nobody.
+        self.assertEqual(access(BOB, "user", op="status", persona=BOBS),
+                         {BOBS: {"yours": True, "grant_until": until, "move_to": "carol", "opened": None}})
+        # Root on the command line is nobody's viewer, and its answers are as before.
+        self.cfg.cli_uid = os.getuid()
+        listed = self.send({"op": "list"})["result"]
+        self.assertNotIn("viewer", listed)
+        self.assertFalse([row for row in listed["personas"] if "access" in row])
+
+    def test_the_owner_alone_is_told_which_admins_opened_it_on_this_grant(self):
+        self.assertTrue(self.as_user(BOB, op="grant_access", persona=BOBS, hours=2)["ok"])
+        until = json.loads(self.cfg.owner_record.read_text())["grants"][BOBS]["until"]
+        folder = self.cfg.data_dir / "events" / "auth"
+        folder.mkdir(parents=True)
+        log = agent.haven_log
+
+        def opened(who=BOB, role="user"):
+            result = self.as_user(who, role, op="status", persona=BOBS)["result"]
+            return result["access"].get("opened", "absent")
+
+        def write(account, when, persona=BOBS, grant=until, event="grant_opened", directory=folder):
+            log._write(str(directory), event, "success", when=when, persona=persona, account=account,
+                       grant_until=str(grant))
+
+        self.assertEqual(opened(), [])
+        now = int(time.time())
+        write("ann", now - 60)
+        write("ann", now - 30)
+        write('<b>"x', now - 20)
+        write("old", now - 90, grant=until - 1)                  # an earlier grant
+        write("other", now - 90, persona=OWNERS_PERSONA)
+        write("signin", now - 90, event="haven_sign_in")
+        other = self.cfg.data_dir / "events" / "kanidm"
+        other.mkdir()
+        write("forged", now, directory=other)                    # only the auth service's folder counts
+        stamp = lambda when: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))
+        expected = [{"account": "unknown account", "time": stamp(now - 20)}, {"account": "ann", "time": stamp(now - 30)}]
+        self.assertEqual(opened(), expected)
+        self.assertEqual(opened(ADMIN, "admin"), "absent")
+        os.replace(folder / "events.jsonl", folder / "events.jsonl.1")      # rotated during the grant
+        write("cat", now - 10)
+        self.assertEqual([row["account"] for row in opened()], ["cat", "unknown account", "ann"])
+        # The mark survives the reader's own rotation, by size.
+        with mock.patch.object(log, "_MAX_BYTES", 1):
+            write("dee", now)
+        self.assertEqual([row["account"] for row in opened()], ["dee", "cat"])
+        for number in range(40):
+            write("a%02d" % number, now + number)
+        self.assertEqual(len(opened()), agent.MAX_OPENED)
+        (folder / "events.jsonl.1").unlink()
+        (folder / "events.jsonl.1").mkdir()                      # not a file: never "nobody"
+        self.assertIsNone(opened())
+        (folder / "events.jsonl.1").rmdir()
+        (folder / "events.jsonl.1").symlink_to(folder / "events.jsonl")
+        self.assertIsNone(opened())
+
     def test_only_the_owner_grants_and_the_grant_is_used_ended_and_never_renewed(self):
         directory = self.credential_persona()      # "test", owned by OWNER
         reveal = {"op": "app_credential_reveal", "persona": "test", "app": "files"}

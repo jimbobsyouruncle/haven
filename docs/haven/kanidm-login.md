@@ -191,6 +191,7 @@ One JSON line per event, oldest first, with the time in UTC. It works while Kani
 | --- | --- | --- |
 | `sign_in` | A sign-in at Kanidm succeeded or failed. A name Kanidm does not know is `unknown account`: the typed text is not kept, because it may be a password | `kanidm` |
 | `haven_sign_in` | A sign-in to Haven succeeded or failed (`auth`), with either login, or Kanidm refused it to someone who is not an admin (`kanidm`) | `auth`, `kanidm` |
+| `grant_opened` | An admin opened another person's persona on the owner's permission: once for each session, persona and grant. If it cannot be written, the persona does not open | `auth` |
 | `sign_in_settings_opened` | Someone opened an account's passkeys, password and code settings, by setup link or signed in | `kanidm` |
 | `account_created`, `role_changed`, `setup_link_made`, `email_set`, `open_webui_linked` | `kanidm.py` did it, or tried and failed. No email is recorded | `admin` |
 | `kanidm_enabled`, `kanidm_disabled`, `sign_in_switched`, `open_webui_switched`, `login_database_restored` | The root commands | `admin` |
@@ -206,7 +207,7 @@ No line holds a password, code, token, cookie, setup link, request address or bo
 - Changes made to Kanidm without Haven's tool. Disabling and removing accounts is not in the tool yet (#687).
 
 **Limits.** The files are under `$HAVEN_DATA_DIR/events/`, readable by root and the one service that writes each.
-Personas and the web do not reach them, and the nightly backup does not take them. Each writer keeps two files of at
+Personas and the web do not reach them, except that a\npersona's owner is shown the `grant_opened` lines for that persona. The nightly backup does not take them. Each writer keeps two files of at
 most 2 MB, and nothing older than 90 days is shown. Anyone who can reach the sign-in page can fill a file with failed
 sign-ins and push older ones out. The Kanidm lines are read from its text log, so treat them as a record of what
 Kanidm said, not as proof against someone who can control what Kanidm logs.

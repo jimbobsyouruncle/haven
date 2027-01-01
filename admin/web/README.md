@@ -54,8 +54,24 @@ or verified on a host yet.
   `matrix_group_create`, `matrix_group_members` and `matrix_group_delete`.
 - Each agent request carries the `X-Haven-Identity` header of the browser
   request it serves, as `identity` (#686). The agent checks it. The console
-  never stores, logs or shows it. The pages that grant access, end it and
-  accept a move, and the smaller console for standard users, do not exist yet.
+  never stores, logs or shows it.
+- **Who sees what** (#686). The agent says who is looking in its `list` and
+  `catalog` answers, and whose each persona is. Only while it has not answered
+  does the role in the statement stand. Nothing the browser sends counts. This
+  chooses what is shown: the agent and the auth service judge every action.
+  - Admin only: Status, System health, Encryption, Secrets, the Matrix server,
+    its accounts and groups, and the shared services on the Hub. Anyone else
+    gets a refusal page. Every page and form is listed by role, and one that
+    is not listed does not exist.
+  - A standard user sees their own personas, archives, jobs and Matrix
+    profiles, with Internet or Off and no removal from backups. They cannot
+    sign in until [#687](https://github.com/jimbobsyouruncle/haven/issues/687).
+  - A persona's owner gives admins access for 1 to 24 hours, ends it, and
+    accepts a proposed move on the persona page (`POST /grant`, `/end-access`
+    and `/accept-move`). Other admins get no app links, password forms or
+    pairing for it, except passwords and links while a grant runs.
+  - While access is on, the owner sees which admins opened the persona. The
+    page says so when none has, or when the record cannot be read.
 - `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps`,
   `/internet`, `/enable`, `/disable`, `/app-enable`, `/app-disable` and
   `/archive`, `/restore` (rehydrate an archive; no re-entry window, by the owner's decision), `/credential-reveal`, `/credential-reset`, `/credential-set` (typed password; a form on `GET /credential-set`, linked after an apply that leaves `files` enabled; these four need no re-entry window (#492) and answer with the password page, never a redirect), `/doctor` (a read job, with only the CSRF field), `/backup-run` (starts one backup; from its confirmation page, with only the CSRF and confirm fields), and `/encryption-enable`, `/encrypt` and `/remove-plaintext` (#490: each from its confirmation page with the typed phrase or persona name; no re-entry window, by the owner's decision on #492). Every

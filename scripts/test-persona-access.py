@@ -163,14 +163,14 @@ class Running(unittest.TestCase):
         cls.work = tempfile.mkdtemp()
         cls.addClassCleanup(shutil.rmtree, cls.work)
         signin, cls.access = (os.path.join(cls.work, name) for name in ('signin', 'access'))
-        for directory in (signin, cls.access, cls.work + '/routes'):
+        for directory in (signin, cls.access, cls.work + '/routes', cls.work + '/events'):
             os.mkdir(directory)
         for name in ('client', 'ca.pem'):
             with open(os.path.join(signin, name), 'w') as handle:
                 handle.write('stub\n')
 
         config = app.Config(base_env(HAVEN_AUTH_ACCESS_DIR=cls.access, HAVEN_AUTH_SIGNIN_DIR=signin,
-                                     HOST='127.0.0.1'))
+                                     HOST='127.0.0.1', HAVEN_AUTH_EVENTS_DIR=cls.work + '/events'))   # #686
         config.port = 0
         cls.auth = serve(app.build_server(config))
         cls.auth.handle_error = lambda *args: None      # Caddy drops connections it is done with
