@@ -241,6 +241,27 @@ class Matrix(Base):
         self.add()
         self.assertEqual(self.env()['MATRIX_ALLOWED_USERS'], '@bob-chat:example.test')
 
+    def test_two_owners_each_persona_invites_and_obeys_only_its_own_owner(self):
+        """#687: Bob owns research and Alice owns writer. While its owner has no linked account, writer
+        is refused: it is never given Alice's or Bob's."""
+        self.ok('assign', 'alice')
+        self.ok('link', 'bob', 'bob-chat')
+        self.declare('research', BOB)
+        self.add('default', 'research', 'research')
+        self.declare('writer', CAROL)
+        before = sorted(self.stub.users), len(self.stub.rooms)
+        self.assertEqual(self.error('add', 'writer', 'default', 'writer', '--restart'), 'no_linked_account')
+        self.assertEqual((sorted(self.stub.users), len(self.stub.rooms)), before)
+        self.declare('writer', ALICE)
+        self.add('default', 'writer', 'writer')
+        for persona, owner, other in (('research', '@bob-chat:example.test', P.OWNER),
+                                      ('writer', P.OWNER, '@bob-chat:example.test')):
+            env = self.env(persona=persona)
+            room = self.stub.rooms[env['MATRIX_ALLOWED_ROOMS']]['request']
+            self.assertEqual(room['invite'], [owner, '@%s:example.test' % persona])
+            self.assertEqual(env['MATRIX_ALLOWED_USERS'], owner)
+            self.assertNotIn(other, json.dumps([room, env]))
+
     def test_cleanup_deletes_the_uploads_of_the_personas_own_owner(self):
         self.ok('assign', 'alice')
         self.ok('link', 'bob', 'bob-chat')

@@ -315,6 +315,7 @@
 - scripts/deploy-trigger.sh
 - scripts/generate-agent-context.py - Generate Haven's architectural maps with the pinned shared generator.
 - scripts/haven-secrets.py - Root-only secret store and OpenRouter key rotation for personas (ADR-0014, #570).
+- scripts/haven-users.py - The people who can sign in, as root on the host, for the admin agent (ADR-0016, "Managing users", #6
 - scripts/haven_statement.py - Checks the auth service's statement of who is asking (ADR-0016, #685), for the root agent (#686).
 - scripts/hermes-capabilities-probe.py - Runs inside a Hermes image built with both Finance capabilities (#602).
 - scripts/kanidm-upkeep.py - Upgrades, restore and health checks for the Kanidm login server (#682).
@@ -387,6 +388,7 @@
 - scripts/test-git-reason.sh - FILE: scripts/test-git-reason.sh
 - scripts/test-haven-env.sh - FILE: scripts/test-haven-env.sh
 - scripts/test-haven-secrets.py - Offline tests for scripts/haven-secrets.py (ADR-0014, #570).
+- scripts/test-haven-users.py - Offline tests for scripts/haven-users.py (#687): the real tool, kanidm.py and persona-owner.py, real
 - scripts/test-hermes-capabilities.sh - CI only, on the disposable ARM64 runner, after the Hermes smoke build (#602).
 - scripts/test-install-auth-env-leak.sh - FILE: scripts/test-install-auth-env-leak.sh
 - scripts/test-install-health.sh - FILE: scripts/test-install-health.sh
