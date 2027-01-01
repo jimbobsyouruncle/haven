@@ -850,6 +850,8 @@
 ## scripts/check-repo-static.sh
 - usage()
 - check_shell_syntax()
+- is_shell_file()
+- check_shellcheck_exceptions()
 - check_python_syntax()
 - check_proxy_allowlist()
 - check_secure_headers()
