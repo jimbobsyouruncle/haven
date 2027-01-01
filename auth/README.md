@@ -128,6 +128,14 @@ to `console.pub`. Caddy logs the headers of a request it could not proxy, so its
 `scripts/haven_statement.py` checks a statement for the root agent (#686). A statement for another
 purpose needs its own key (#695).
 
+## Changes to people (#687)
+
+Root publishes `sessions.json` beside the map: when each person's sessions were ended, notices of resets, and who has a
+changed Matrix link to accept. A Kanidm session whose sign-in (`auth_time`) is not newer than the end is refused on its
+next request, and the next sign-in asks Kanidm again with `max_age=0`. An unreadable file refuses every Kanidm session;
+the password login is not affected. `GET /auth/notice` shows what the person has not dismissed, and `POST /auth/notice`
+(exact `Origin`) records the dismissal in `dismissed.json` in the statement folder.
+
 ## Password re-entry (#411)
 
 Since #492 the only use of this proof is opening the console: `GET

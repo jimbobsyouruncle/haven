@@ -139,7 +139,11 @@ warning. `hub.<TLS_DOMAIN>` must resolve to Jarvis, like the other Haven names.
 ## Managing people
 
 Admins use the **Users** page of the admin console to invite, change and remove people. Standard users cannot sign in to
-Haven yet. The page does not reset another admin's working sign-in; on the host, use `sudo ./scripts/kanidm.py setup-link NAME`.
+Haven yet.
+
+A reset, disable, removal or changed role ends that person's Haven sessions at once. The person whose sign-in or Matrix
+password was reset sees who did it, and when, at their next sign-in until they dismiss it. A changed Matrix account for
+someone who already has one waits until they accept it. A setup link made on the host is not announced.
 
 ## Enrol two passkeys or security keys
 
