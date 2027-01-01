@@ -541,8 +541,7 @@ LOGROTATE="${REPO_ROOT}/deploy/logrotate/haven-tls"
 if [[ -f "$LOGROTATE" ]]; then
   # logrotate does not expand shell variables, so a "${VAR}" path silently
   # rotates nothing. The shipped file must use the plain placeholder instead.
-  # shellcheck disable=SC2016  # searching for a literal ${ in the file
-  if grep -q '\${' "$LOGROTATE"; then
+  if grep -q "\\\${" "$LOGROTATE"; then
     bad "logrotate file still contains a \${...} literal, which logrotate will not expand"
   else
     ok "logrotate file contains no \${...} literal path"

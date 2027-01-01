@@ -434,16 +434,14 @@ printf 'Matrix accounts at restore passed.\n'
 # removes persona data, key files or secrets.
 # The patterns are literal source text.
 mapfile -t copies < <(grep -nE '(^|[^a-z_-])(cp|mv|rsync|tar|dd|cat)( |$)' "$scripts/persona-restore.sh" | grep -v '^[0-9]*: *#')
-# shellcheck disable=SC2016 # The patterns are literal source text.
-[[ ${#copies[@]} == 1 && "${copies[0]}" == *'cp --preserve=mode,ownership,timestamps -T -- "$archived_declaration"'* ]] ||
+[[ ${#copies[@]} == 1 && "${copies[0]}" == *"cp --preserve=mode,ownership,timestamps -T -- \"\$archived_declaration\""* ]] ||
   { printf 'Unexpected copies in persona-restore.sh:\n'; printf '%s\n' "${copies[@]}"; exit 1; } >&2
 mapfile -t removals < <(grep -nE '(^|[^a-z_-])(rm|rmdir|shred|unlink|find .*-delete)( |$)' \
   "$scripts/persona-restore.sh" | grep -v '^[0-9]*: *#')
 for line in "${removals[@]}"; do
-  # shellcheck disable=SC2016 # The patterns are literal source text.
   case "$line" in
-    *'rm -- "$archive/.restoring"'*|*'rmdir -- "$archive"'*|*'rm -f -- "$declarations/.$persona.env.new"'*|\
-    *'rm -- "$archived_declaration"'*|*'rm -- "$archive/ARCHIVE" "$archive/.restoring"'*) ;;
+    *"rm -- \"\$archive/.restoring\""*|*"rmdir -- \"\$archive\""*|*"rm -f -- \"\$declarations/.\$persona.env.new\""*|\
+    *"rm -- \"\$archived_declaration\""*|*"rm -- \"\$archive/ARCHIVE\" \"\$archive/.restoring\""*) ;;
     *) printf 'Unexpected removal in persona-restore.sh: %s\n' "$line" >&2; exit 1 ;;
   esac
 done

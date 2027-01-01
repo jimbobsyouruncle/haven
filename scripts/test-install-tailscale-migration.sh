@@ -117,12 +117,18 @@ chmod 644 "$LAYOUT"
 # --- stubs -------------------------------------------------------------------
 for d in docker git jq openssl sqlite3 rsync hostname nproc \
          loginctl setfacl apt-get sudo restic; do
-  # shellcheck disable=SC2016  # $0 must expand inside the generated stub
-  printf '#!/usr/bin/env bash\nprintf "%%s stub\\n" "$0"\nexit 0\n' > "$BIN/$d"
+  cat > "$BIN/$d" <<'EOF'
+#!/usr/bin/env bash
+printf "%s stub\n" "$0"
+exit 0
+EOF
 done
 # `id` answers without a real account; chown is a no-op.
-# shellcheck disable=SC2016  # $1 and $@ must expand inside the generated stub
-printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "-u" ]] || [[ "${1:-}" == "-g" ]]; then printf "1000\\n"; exit 0; fi\nexec /usr/bin/id "$@"\n' > "$BIN/id"
+cat > "$BIN/id" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-u" ]] || [[ "${1:-}" == "-g" ]]; then printf "1000\n"; exit 0; fi
+exec /usr/bin/id "$@"
+EOF
 printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN/chown"
 # sleep returns at once so the wait loops spin without real delay.
 printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN/sleep"

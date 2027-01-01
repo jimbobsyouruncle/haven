@@ -161,10 +161,9 @@ keys_mode unencrypted
 make_archive alpha-20261219T120000Z
 make_archive beta-20261219T120000Z
 before="$(snapshot)"
-# shellcheck disable=SC2016 # Literal hostile names.
 for bad in ../alpha-20261219T120000Z alpha-20261219T120000Z/x 'alpha-20261219T120000Z ' Alpha-20261219T120000Z \
            alpha-2026 alpha '' -alpha-20261219T120000Z canvas-20261219T120000Z hermes-20261219T120000Z \
-           webui-20261219T120000Z 'alpha-20261219T120000Z;id' '$(id)-20261219T120000Z' ./alpha-20261219T120000Z \
+           webui-20261219T120000Z 'alpha-20261219T120000Z;id' "\$(id)-20261219T120000Z" ./alpha-20261219T120000Z \
            /alpha-20261219T120000Z; do
   reject 'persona-delete:' --archive "$bad"
 done
