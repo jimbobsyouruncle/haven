@@ -14,7 +14,7 @@ declaration="$scratch/persona.env"
 printf 'HAVEN_DATA_DIR=%s\n' "$scratch" > "$HAVEN_ENV_FILE"
 printf 'PERSONA_ID=%s\nPERSONA_APPS=hermes,files,sample-web\nPERSONA_INTERNET=false\n' "$persona" > "$declaration"
 # #695: a made-up key of the Haven sign-in. The runner has no auth service.
-openssl ecparam -name prime256v1 -genkey -noout -out "$scratch/files.key"
+openssl ecparam -name secp384r1 -genkey -noout -out "$scratch/files.key"
 openssl pkey -in "$scratch/files.key" -pubout -out "$scratch/files.pub"
 export HAVEN_FILES_KEY_FILE="$scratch/files.pub"
 
@@ -84,13 +84,13 @@ import base64, json, subprocess, sys, time
 key, group, subject, seconds = sys.argv[1:]
 def b64(raw): return base64.urlsafe_b64encode(raw).rstrip(b'=').decode()
 claims = {'sub': subject, 'groups': [group], 'exp': int(time.time()) + int(seconds)}
-head = b64(b'{"alg":"ES256","typ":"JWT"}') + '.' + b64(json.dumps(claims).encode())
-der = subprocess.run(['openssl', 'dgst', '-sha256', '-sign', key], input=head.encode(),
+head = b64(b'{"alg":"ES384","typ":"JWT"}') + '.' + b64(json.dumps(claims).encode())
+der = subprocess.run(['openssl', 'dgst', '-sha384', '-sign', key], input=head.encode(),
                      capture_output=True, check=True).stdout
 at, raw = 2, b''
 for _ in range(2):
     size = der[at + 1]
-    raw += der[at + 2:at + 2 + size].lstrip(b'\0').rjust(32, b'\0')
+    raw += der[at + 2:at + 2 + size].lstrip(b'\0').rjust(48, b'\0')
     at += 2 + size
 print(head + '.' + b64(raw))
 PY

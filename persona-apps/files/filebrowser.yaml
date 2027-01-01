@@ -23,7 +23,7 @@ auth:
     jwt:
       enabled: true
       header: X-Haven-Files
-      algorithm: ES256
+      algorithm: ES384
       userIdentifier: sub
       groupsClaim: groups
       userGroups: ["files-${HAVEN_PERSONA}"]
