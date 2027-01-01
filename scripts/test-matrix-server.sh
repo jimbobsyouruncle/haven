@@ -219,6 +219,17 @@ done
 echo encrypted > "$W/fake/dir-state"
 check "without TLS: left out" test "$(gate no dns)" = '0 0'
 check "with HTTP validation: left out" test "$(gate yes http)" = '0 0'
+# What install.sh reads of the gate's results, and what Compose then inherits.
+handed() {  # TLS -> "ACTIVE|HASH LENGTH BEFORE|AFTER THE EXPORT"
+  ( TLS_ENABLED="$1" TLS_VALIDATION=dns; matrix_deploy_gate "$REPO" > "$W/out" 2>&1
+    seen() { sh -c 'echo "${#HAVEN_MATRIX_CONFIG_HASH}"'; }
+    if matrix_active; then echo -n "on|$(seen)|"; else echo -n "off|$(seen)|"; fi
+    matrix_export_config_hash; seen )
+}
+check "the hash reaches Compose only once exported" test "$(handed yes)" = 'on|0|64'
+check "a left-out deploy is not active and has no hash" test "$(handed no)" = 'off|0|0'
+check "install.sh exports the hash where it adds the overlay" test \
+  "$(grep -A1 'matrix/docker-compose.matrix.yml' "$REPO/install.sh" | tail -n1)" = '  matrix_export_config_hash'
 # The flag for the status page (#668): in the stack env file, and in the
 # environment, where install.sh still holds the previous deploy's value.
 flag() {  # TLS VALIDATION PREVIOUS -> "EXPORTED|FILE LINES"
@@ -246,7 +257,7 @@ for file in docker-compose.yml docker-compose.yml.tmpl; do
 done
 
 check "install.sh adds the overlay only when included" test \
-  "$(grep -B1 'matrix/docker-compose.matrix.yml' "$REPO/install.sh" | head -n1)" = 'if (( HAVEN_MATRIX_ACTIVE )); then'
+  "$(grep -B1 'matrix/docker-compose.matrix.yml' "$REPO/install.sh" | head -n1)" = 'if matrix_active; then'
 
 # --- doctor -------------------------------------------------------------------
 pass() { printf 'PASS %s\n' "$*"; }
