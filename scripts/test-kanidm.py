@@ -1554,7 +1554,8 @@ def flows(directory, ca):
     print('--- Caddy')
     rendered = render('on dns auth kanidm', ca=ca)
     snippets = ''.join(re.search(rf'^\({name}\) \{{\n.*?^\}}\n', rendered, re.S | re.M)[0]
-                       for name in ('trusted_only', 'secure_headers', 'hsts', 'page_request', 'hub_on_404'))
+                       for name in ('trusted_only', 'secure_headers', 'drop_haven_headers', 'hsts', 'page_request',
+                                    'hub_on_404'))
     config = os.path.dirname(directory) + '/Caddyfile'
     with open(config, 'w') as out:
         logs = ''.join(re.findall(r'^\tlog\b.*?^\t\}\n', rendered, re.S | re.M))
