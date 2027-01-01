@@ -17,6 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 W = os.path.realpath(tempfile.mkdtemp())
 os.environ.update(HAVEN_KANIDM_TEST='1', HAVEN_KANIDM_STATE=W + '/kanidm', HAVEN_OWNER_TEST='1',
                   HAVEN_OWNER_STATE=W + '/owners/state.json', HAVEN_PERSONA_DECLARATIONS=W + '/personas',
+                  HAVEN_OWNER_MAP=W + '/access/map.json',
                   HAVEN_PERSONA_ENCRYPTION_TEST='1', HAVEN_PERSONA_APPLY_LOCK=W + '/apply.lock')
 os.environ.pop('HAVEN_APPLY_LOCK_FD', None)
 
@@ -158,6 +159,14 @@ class Base(unittest.TestCase):
         self.assertEqual(self.tool(*argv, **more), {'ok': False, 'error': code})
         self.assertEqual(json.dumps(self.fake.people, sort_keys=True, default=sorted), before)
 
+    def kept(self, name):
+        with open(W + '/owners/' + name) as handle:
+            return json.load(handle)
+
+    def published(self):
+        with open(W + '/access/sessions.json') as handle:
+            return json.load(handle)
+
     def groups(self, ident):
         return self.fake.people[ident]['groups']
 
@@ -289,14 +298,64 @@ class Changes(Base):
     def test_reset(self):
         self.record()
         self.assertIn('link', self.ok('reset', CAT, by=ANN))
-        with open(W + '/owners/resets.json') as handle:
-            text = handle.read()
-        self.assertEqual(json.loads(text)[CAT]['by'], ANN)
-        self.assertNotIn('CANARY', text)
+        self.assertEqual([(row['by'], row['name'], row['what']) for row in self.kept('resets.json')[CAT]],
+                         [(ANN, 'ann', 'sign-in')])
+        self.assertNotIn('CANARY', json.dumps([self.kept('resets.json'), self.published()]))
         self.assertEqual(os.stat(W + '/owners/resets.json').st_mode & 0o777, 0o600)
-        self.refused('reset_admin', 'reset', BEN, by=ANN)
-        self.fake.people[BEN]['ready'] = False      # an invite that ran out
+        # Another admin's working sign-in, now that they are told of it.
         self.assertIn('link', self.ok('reset', BEN, by=ANN))
+        self.assertEqual(self.published()['notices'][BEN][0]['name'], 'ann')
+
+    def test_resetting_your_own_ends_your_sessions_and_tells_nobody(self):
+        self.assertIn('link', self.ok('reset', BEN, by=BEN))
+        self.assertIn(BEN, self.published()['ended'])
+        self.assertEqual(self.published()['notices'], {})
+
+    def test_demote_reset_promote_still_tells_them_and_each_change_ends_their_sessions(self):
+        with mock.patch.object(H.time, 'time', side_effect=[1000, 2000, 2001, 3000, 4000, 5000]):
+            self.ok('role', BEN, 'user', by=ANN)
+            self.assertEqual(self.published()['ended'][BEN], 1000)
+            self.ok('reset', BEN, by=ANN)
+            self.ok('role', BEN, 'admin', by=ANN)
+        self.assertEqual([row['name'] for row in self.published()['notices'][BEN]], ['ann'])
+        self.assertGreater(self.published()['ended'][BEN], 2000)
+
+    def test_a_second_reset_adds_to_the_first_and_the_old_record_still_reads(self):
+        with open(W + '/owners/resets.json', 'w') as out:
+            json.dump({CAT: {'by': BEN, 'at': 5}}, out)        # as the release before wrote it
+        os.chmod(W + '/owners/resets.json', 0o600)
+        self.ok('reset', CAT, by=ANN)
+        self.assertEqual([row['by'] for row in self.kept('resets.json')[CAT]], [BEN, ANN])
+
+    def test_a_second_link_for_someone_who_never_signed_in_is_told_too(self):
+        self.fake.people[BEN]['ready'] = False
+        self.ok('invite', 'ben', 'admin', by=ANN)
+        self.assertEqual(self.published()['notices'][BEN][0]['name'], 'ann')
+        self.ok('invite', 'eve', 'user', by=ANN)            # a new person has nobody to be told about
+        self.assertEqual(list(self.published()['notices']), [BEN])
+
+    def test_disable_ends_sessions_and_removal_keeps_the_end_and_drops_the_notices(self):
+        self.ok('reset', CAT, by=ANN)
+        self.assertEqual(self.ok('disable', CAT, by=ANN)['admin'], False)
+        self.assertIn(CAT, self.published()['ended'])
+        self.ok('remove', CAT, 'cat', by=ANN)
+        self.assertIn(CAT, self.published()['ended'])
+        self.assertEqual(self.published()['notices'], {})
+        self.assertEqual(os.stat(W + '/access/sessions.json').st_mode & 0o777, 0o640)
+
+    def test_a_record_that_cannot_be_read_stops_the_reset_before_any_link_is_shown(self):
+        with open(W + '/owners/resets.json', 'w') as out:
+            out.write('not json')
+        os.chmod(W + '/owners/resets.json', 0o600)
+        self.assertEqual(self.tool('reset', CAT, by=ANN), {'ok': False, 'error': 'owner_record'})
+
+    def test_a_matrix_password_reset_of_another_persons_account_is_told(self):
+        self.record(people={CAT: 'cat-chat'})
+        self.ok('note-matrix', 'nobody', by=ANN)
+        self.assertFalse(os.path.exists(W + '/owners/resets.json'))
+        self.ok('note-matrix', 'cat-chat', by=ANN)
+        self.assertEqual(self.published()['notices'][CAT][0]['what'], 'Matrix password')
+        self.assertNotIn(CAT, self.published()['ended'])
 
 
 class Passkeys(Base):
@@ -313,13 +372,10 @@ class Passkeys(Base):
                     self.refused('exists', 'invite', name, role, by=ANN)
                     self.fake.people[ident].pop(kind)
 
-    def test_another_admin_cannot_reset_them_and_a_reset_of_a_user_is_noted(self):
+    def test_a_reset_of_them_by_another_admin_is_noted(self):
         self.passkey_only(BEN)
-        self.refused('reset_admin', 'reset', BEN, by=ANN)
-        self.passkey_only(CAT)
-        self.ok('reset', CAT, by=ANN)
-        with open(W + '/owners/resets.json') as handle:
-            self.assertEqual(json.load(handle)[CAT]['by'], ANN)
+        self.ok('reset', BEN, by=ANN)
+        self.assertEqual(self.kept('resets.json')[BEN][0]['by'], ANN)
 
     def test_they_count_as_an_admin_who_can_sign_in(self):
         self.passkey_only(BEN)
@@ -348,7 +404,6 @@ class Passkeys(Base):
             with self.subTest(status=status):
                 self.fake.status = status
                 self.refused('exists', 'invite', 'cat', 'user', by=ANN)
-                self.refused('reset_admin', 'reset', BEN, by=ANN)
                 self.refused('last_admin', 'disable', BEN)
                 tool = K._connect()
                 tool._admin_token = lambda: 'SERVICE-TOKEN'

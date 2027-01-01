@@ -51,6 +51,13 @@ the map. Listing records no grant opening.
 signed with a key made at start-up that never leaves this process; the public key
 is written for the root agent (scripts/haven_statement.py checks it).
 
+Changes to people (#687): root also publishes sessions.json beside the map. A Kanidm session whose
+sign-in is not newer than the person's end time there is refused, which ends it at once after a
+reset, disable, removal or change of role; the next sign-in asks Kanidm for the person again
+(max_age=0), so a browser still signed in at Kanidm does not pass. A file that cannot be read
+refuses every Kanidm session. It also says who reset whose sign-in or Matrix password: the person
+sees that at sign-in and on the hub until they dismiss it at /auth/notice.
+
 Always unauthenticated: GET /healthz.
 """
 
@@ -187,6 +194,11 @@ _NOTICE_PAGE = """<!DOCTYPE html>
 </html>
 """
 
+_DISMISS_FORM = """<form method="post" action="/auth/notice">
+<input type="hidden" name="next" value="{next}"><input type="hidden" name="through" value="{through}">
+<button type="submit">I have seen this</button>
+</form>"""
+
 _SIGNOUT_FORM = """<form method="post" action="/auth/logout">
 <button type="submit">Sign out</button>
 </form>"""
@@ -238,6 +250,87 @@ class _Refused(Exception):
 
 class _Unreachable(Exception):
     """No usable answer from Kanidm."""
+
+
+class _Stale(Exception):
+    """A sign-in that is older than the end of this person's sessions (#687)."""
+
+
+def _load_sessions(directory):
+    """(ended, notices, links) as root published them, or None if they cannot be read.
+
+    Nothing has been published before the first deploy that writes the file: that is empty.
+    """
+    try:
+        descriptor = os.open(os.path.join(directory, "sessions.json"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {}, {}, {}
+    except OSError:
+        return None
+    try:
+        with os.fdopen(descriptor, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ValueError()
+            text = handle.read(MAX_MAP_BYTES + 1)
+        if len(text) > MAX_MAP_BYTES:
+            raise ValueError()
+        data = json.loads(text)
+        if set(data) != {"version", "ended", "notices", "links"} or data["version"] != 1:
+            raise ValueError()
+        if not (all(type(at) is int for at in data["ended"].values())
+                and all(type(row["at"]) is int and isinstance(row["name"], str) and isinstance(row["what"], str)
+                        for rows in data["notices"].values() for row in rows)
+                and all(isinstance(account, str) for account in data["links"].values())):
+            raise ValueError()
+        return dict(data["ended"].items()), dict(data["notices"].items()), dict(data["links"].items())
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None
+
+
+def _dismissed(directory):
+    """{user: the time up to which they dismissed their notices}. Unreadable: they are shown again."""
+    try:
+        with open(os.path.join(directory, "dismissed.json"), encoding="ascii") as handle:
+            data = json.loads(handle.read(MAX_MAP_BYTES))
+        return {user: at for user, at in data.items() if type(at) is int}
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return {}
+
+
+_DISMISS_LOCK = threading.Lock()
+
+
+def _dismiss(directory, user, through):
+    with _DISMISS_LOCK:
+        data = _dismissed(directory)
+        data[user] = max(through, data.get(user, 0))
+        handle, temporary = tempfile.mkstemp(prefix=".new.", dir=directory)
+        with os.fdopen(handle, "w", encoding="ascii") as out:
+            json.dump(data, out)
+        os.replace(temporary, os.path.join(directory, "dismissed.json"))
+
+
+def _unread(config, user):
+    """(notices not yet dismissed, the changed Matrix account waiting for them or None)."""
+    found = _load_sessions(config.access_dir)
+    if not found or not user:
+        return [], None
+    seen = _dismissed(config.statement_dir).get(user, 0)
+    return [row for row in found[1].get(user, ()) if row["at"] > seen], found[2].get(user)
+
+
+def _notice_text(domain, rows, link):
+    """The paragraphs of a notice. Names and accounts are data."""
+    parts = ["<p><strong>%s</strong> reset your %s on %s.</p>" % (
+        html.escape(row["name"] or "Someone"), html.escape(row["what"]),
+        time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(row["at"]))) for row in rows]
+    if rows:
+        parts.append("<p>If you did not ask for this, tell another admin.</p>")
+    if link:
+        parts.append('<p>An admin wants to change your Matrix account to <strong>%s</strong>. Nothing changes '
+                     'unless <a href="https://admin.%s/matrix-link">you accept</a>.</p>'
+                     % (html.escape(link), html.escape(domain)))
+    return "".join(parts)
 
 
 def _signin(directory):
@@ -310,8 +403,9 @@ def _signed_claims(keys, token, issuer):
 class _Kanidm:
     """Sign-ins under way and open sessions. In memory: a restart ends them all."""
 
-    def __init__(self, domain, redirect_uri, max_age):
+    def __init__(self, domain, redirect_uri, max_age, access_dir=DEFAULT_ACCESS_DIR):
         self.domain, self.redirect_uri, self.max_age = domain, redirect_uri, max_age
+        self.access_dir = access_dir
         self.issuer = "https://id.%s/oauth2/openid/%s" % (domain, CLIENT_ID)
         self._lock = threading.Lock()
         self._pending = {}
@@ -376,7 +470,13 @@ class _Kanidm:
         claims = self._admin(signin, token, flow["nonce"])
         # Kanidm's own record of when the person last authenticated, never our prompt parameter.
         auth_time = claims.get("auth_time")
-        fresh = isinstance(auth_time, int) and auth_time >= int(flow["started"]) - CLOCK_SLACK
+        auth_time = auth_time if isinstance(auth_time, int) else 0
+        ended = _load_sessions(self.access_dir)
+        if ended is None:
+            raise _Unreachable()
+        if auth_time <= ended[0].get(claims["sub"], -1):
+            raise _Stale()
+        fresh = auth_time >= int(flow["started"]) - CLOCK_SLACK
         if flow["again"] and not fresh:
             raise _Refused()
         sid = secrets.token_urlsafe(32)
@@ -388,7 +488,7 @@ class _Kanidm:
                 del self._rows[next(iter(self._rows))]
             self._rows[self._key(sid)] = {
                 # Only admins get a session until #687; _admin refuses everyone else.
-                "account": _who(claims).get("account"),
+                "account": _who(claims).get("account"), "auth_time": auth_time,
                 "user": claims["sub"], "role": "admin", "nonce": flow["nonce"], "refresh": refresh, "expires": expires,
                 "checked": started, "tried": started, "lock": threading.Lock()}
         return sid, expires, fresh, claims
@@ -418,6 +518,11 @@ class _Kanidm:
         with row["lock"]:       # a refresh token works once, so one request refreshes at a time
             now = time.monotonic()
             if row["expires"] <= time.time() or row.get("ended"):
+                return self._end(sid, row)
+            published = _load_sessions(self.access_dir)     # read on every request, as the map is
+            if published is None:
+                return None
+            if row.get("auth_time", 0) <= published[0].get(row["user"], -1):
                 return self._end(sid, row)
             if now - row["checked"] < RECHECK_SECONDS:
                 return row["expires"]
@@ -1122,6 +1227,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             sid, expires, fresh, claims = self.kanidm._finish(signin, flow, code)
+        except _Stale:
+            if flow["again"]:
+                self._notice(403, "Sign-in refused", "Your sessions were ended. Sign in again.", again)
+            else:       # once: the fresh sign-in has `again` set
+                self._kanidm_start(signin, flow["target"], True)
+            return
         except _Refused as refused:
             self._record("refused", "kanidm", **_who(refused.claims))
             self._notice(403, "Sign-in refused", "Only Haven admins can sign in.", again)
@@ -1141,7 +1252,52 @@ class Handler(BaseHTTPRequestHandler):
         headers = [("Set-Cookie", self._session_header(sid, self.config.cookie_max_age))]
         if not same and self._webui_sign_in():
             headers += self._forget_webui()
-        self._redirect(flow["target"], headers)
+        rows, link = _unread(self.config, claims["sub"])
+        target = flow["target"]
+        if rows or link:
+            target = "%sauth/notice?next=%s" % (self.targets.default, urllib.parse.quote(target, safe=""))
+        self._redirect(target, headers)
+
+    def _notice_page(self, query):
+        """GET /auth/notice: what the signed-in person has not dismissed (#687)."""
+        target = self.targets.sanitize((query.get("next") or [""])[0])
+        value, exp = self._session()
+        if not exp:
+            self._login_redirect(target)
+            return
+        user = self._person(value)[0]
+        rows, link = _unread(self.config, user)
+        if not (rows or link):
+            self._redirect(target)
+            return
+        extra = _notice_text(self.config.tls_domain, rows, link)
+        if rows:
+            extra += _DISMISS_FORM.format(next=html.escape(target, quote=True),
+                                          through=max(row["at"] for row in rows))
+        extra += '<p><a href="%s">Continue</a></p>' % html.escape(target, quote=True)
+        self._notice(200, "Please read", "", extra)
+
+    def _notice_dismiss(self):
+        """POST /auth/notice: the person has seen the notices up to one of them."""
+        value, exp = self._session()
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if not (exp and self._origin_allowed() and 0 < length <= MAX_FORM_BYTES):
+            self._send(403, "forbidden\n", close=True)
+            return
+        form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+        user, through = self._person(value)[0], (form.get("through") or [""])[0]
+        if not (user and re.fullmatch(r"[0-9]{1,12}", through)):
+            self._send(403, "forbidden\n")
+            return
+        try:
+            _dismiss(self.config.statement_dir, user, int(through))
+        except OSError:
+            self._notice(503, "Not saved", "Haven could not save that. The notice will be shown again.")
+            return
+        self._redirect(self.targets.sanitize((form.get("next") or [""])[0]))
 
     def _logout(self):
         """POST /auth/logout: end this Haven session."""
@@ -1250,6 +1406,10 @@ class Handler(BaseHTTPRequestHandler):
         if _signin(self.config.signin_dir) is not None:     # the old password has no Kanidm profile
             account.insert(0, '<a href="https://id.%s/ui/profile">Your profile</a>' % html.escape(domain))
         main = _hub_main(access, _load_apps(self.config.access_dir), domain, role, user, now)
+        rows, link = _unread(self.config, user)
+        if rows or link:
+            main = ('<section aria-label="Notice"><p role="alert"><a href="%sauth/notice">Please read: something '
+                    'about your account changed</a></p></section>' % html.escape(self.targets.default)) + main
         self._send(200, _HUB_PAGE.format(style=_HUB_STYLE, account="".join(account), main=main),
                    [("Content-Security-Policy", _HUB_CSP)])
 
@@ -1319,6 +1479,8 @@ class Handler(BaseHTTPRequestHandler):
                              '<p><a href="%s">Sign in</a></p>' % html.escape(self.targets.default, quote=True))
             else:
                 self._notice(200, "Sign out", "End your Haven session on this browser.", _SIGNOUT_FORM)
+        elif parsed.path == "/auth/notice":
+            self._notice_page(urllib.parse.parse_qs(parsed.query))
         elif parsed.path == "/auth/admin-session":
             self._admin_session(urllib.parse.parse_qs(parsed.query))
         elif parsed.path == "/verify-admin":
@@ -1422,6 +1584,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/auth/logout":
             self._logout()
             return
+        if parsed.path == "/auth/notice":
+            self._notice_dismiss()
+            return
         if parsed.path in ("/auth/login", "/auth/reauth") and _signin(self.config.signin_dir) is not None:
             # No page asks for a password while Kanidm sign-in is on.
             self._send(403, "forbidden\n", close=True)
@@ -1501,6 +1666,7 @@ def build_server(config):
                 config.tls_domain,
                 "https://%s/auth/oidc/callback" % config.tls_domain,
                 config.cookie_max_age,
+                config.access_dir,
             ),
         },
     )

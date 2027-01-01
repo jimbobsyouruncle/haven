@@ -424,6 +424,7 @@
 ## auth/app.py
 - class _Refused(Exception)
 - class _Unreachable(Exception)
+- class _Stale(Exception)
 - class _Kanidm()
 - class Config()
 - class RateLimiter()
@@ -1163,6 +1164,7 @@
   - def keep_an_admin(row)
   - def owner_of_haven()
   - def listing()
+  - def note_matrix(account)
   - def invite(name, role)
   - def reset(user)
   - def role(user, role)

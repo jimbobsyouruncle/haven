@@ -22,6 +22,11 @@ persona's root-owned declaration. A missing or malformed one means nobody.
 moves (root, 0600). <map> says for each persona hostname who owns it, and who
 the owner of Haven is; the auth service may only read it and decides by it (#685).
 apps.json beside it lists each persona's apps for the hub (#691).
+
+Beside <state> are three records (#687), root only: ended.json says when each person's sessions
+were last ended, resets.json who reset whose sign-in or Matrix password until they are told, and
+relinks.json a changed Matrix account that its person has not accepted yet. The first two, and
+who has a change to accept, are published for the auth service as sessions.json beside <map>.
 """
 import contextlib
 import fcntl
@@ -121,6 +126,62 @@ def _state():
 def _save(data):
     os.makedirs(os.path.dirname(STATE), mode=0o700, exist_ok=True)
     _write(STATE, (json.dumps(data, sort_keys=True) + '\n').encode(), 0o600, 0, 0)
+
+
+ENDED, RESETS, RELINKS = 'ended.json', 'resets.json', 'relinks.json'
+MOST_NOTICES = 10                       # for one person; the oldest go first
+
+
+def _records(name, good):
+    """One of the records beside the state, {user: value}. A damaged one refuses."""
+    path = os.path.join(os.path.dirname(STATE), name)
+    try:
+        text = _read(path, 256 * 1024)
+        data = json.loads(text) if text else {}
+        if not all(UUID.fullmatch(who) and good(value) for who, value in data.items()):
+            raise ValueError
+        return data
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        raise _Refused(f'{path} cannot be read safely') from None
+
+
+def _keep(name, data):
+    os.makedirs(os.path.dirname(STATE), mode=0o700, exist_ok=True)
+    _write(os.path.join(os.path.dirname(STATE), name), (json.dumps(data, sort_keys=True) + '\n').encode(), 0o600, 0, 0)
+
+
+def _ended():
+    return _records(ENDED, lambda at: type(at) is int)
+
+
+def _resets():
+    """{user: [{by, name, at, what}]}. The first release of #687 kept one {by, at} for each user."""
+    found = _records(RESETS, lambda value: all(
+        UUID.fullmatch(row['by']) and type(row['at']) is int
+        for row in (value if isinstance(value, list) else [value])))
+    return {who: value if isinstance(value, list) else [value] for who, value in found.items()}
+
+
+def _relinks():
+    return _records(RELINKS, lambda account: ACCOUNT.fullmatch(account))
+
+
+def _map_folder(config):
+    folder = os.path.dirname(MAP)
+    group = int(config['base']) + AUTH_GID
+    # Only root and the login service's group enter. `install -d` repairs an existing folder too.
+    owned = ['-o', '0', '-g', str(group)] if os.geteuid() == 0 else []
+    subprocess.run(['install', '-d', *owned, '-m', '0750', folder], check=True, capture_output=True)
+    return folder, group
+
+
+def _publish_sessions():
+    """What the auth service needs of the records (#687): when sessions ended, and what to tell whom."""
+    folder, group = _map_folder(_settings())
+    notices = {who: [{'at': row['at'], 'name': str(row.get('name') or ''), 'what': row.get('what') or 'sign-in'}
+                     for row in rows] for who, rows in _resets().items()}
+    text = json.dumps({'version': 1, 'ended': _ended(), 'notices': notices, 'links': _relinks()}, sort_keys=True)
+    _write(os.path.join(folder, 'sessions.json'), (text + '\n').encode(), 0o640, 0, group)
 
 
 def _limits():
@@ -279,10 +340,8 @@ def _write_map():
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             config = _settings()
-            group = int(config['base']) + AUTH_GID
-            # Only root and the login service's group enter. `install -d` repairs an existing folder too.
-            owned = ['-o', '0', '-g', str(group)] if os.geteuid() == 0 else []
-            subprocess.run(['install', '-d', *owned, '-m', '0750', folder], check=True, capture_output=True)
+            _folder, group = _map_folder(config)
+            _publish_sessions()
             domain, hosts, apps = config['domain'], {}, {}
             data, now, labels = _state(), int(time.time()), _routes()
             for persona, path in _live().items() if domain else ():
@@ -439,18 +498,50 @@ def _link(name, account):
         if data['people'].get(uid) == account:
             print('Already linked.')
             return
-        if uid in data['people']:
-            raise _Refused('they already have an account. Changing it needs their acceptance (#687)')
-        try:
-            accounts = admin.Accounts(admin.Server())
-            accounts.target(account, change=False)
-            if account in (accounts.owner(), *data['people'].values()):
-                raise _Refused('that account is another person\'s')
-        except admin.Refused as error:
-            raise _Refused(f'Matrix refused that account: {error}') from None
+        _free(admin, data, account)
+        if uid in data['people']:       # a change is theirs to accept (ADR-0016)
+            pending = _relinks()
+            pending[uid] = account
+            _keep(RELINKS, pending)
+            _publish_sessions()
+            print(f'Proposed: {name} must accept {account} before anything changes.')
+            return
         data['people'][uid] = account
         _save(data)
     print(f'{account} is now the Matrix account of {name}.')
+
+
+def _free(admin, data, account):
+    """Refuse an account that is not an active person's, or is already somebody's."""
+    try:
+        accounts = admin.Accounts(admin.Server())
+        accounts.target(account, change=False)
+        if account in (accounts.owner(), *data['people'].values()):
+            raise _Refused('that account is another person\'s')
+    except admin.Refused as error:
+        raise _Refused(f'Matrix refused that account: {error}') from None
+
+
+def _answer_link(uid, answer, restart):
+    """The person's own answer to a changed Matrix link. `uid` is theirs, from their signed statement."""
+    if answer not in ('yes', 'no') or not UUID.fullmatch(uid):
+        raise _Refused('usage')
+    with _apply_lock():
+        data, pending = _required(), _relinks()
+        account = pending.pop(uid, None)
+        if account is None:
+            raise _Refused('no changed Matrix account is waiting for you')
+        if answer == 'yes':
+            _free(_load_module('haven_matrix_admin', 'matrix-admin.py'), data, account)
+            # Their personas obey the old account until the pairing is ended; the new one needs a new code.
+            for persona, path in sorted(_live().items()):
+                if _owner(path) == uid:
+                    _release_matrix(persona, restart)
+            data['people'][uid] = account
+            _save(data)
+        _keep(RELINKS, pending)
+        _publish_sessions()
+    print('Accepted. Connect your personas to Matrix again.' if answer == 'yes' else 'Declined. Nothing changed.')
 
 
 def _move(persona, name):
@@ -573,9 +664,9 @@ def _main(argv):
     commands = {'assign': (_assign, 1), 'status': (_status, 0), 'check': (_check, 0), 'link': (_link, 2),
                 'move': (_move, 2), 'accept': (_accept, 2), 'cancel': (_cancel, 1), 'map': (_write_map, 0),
                 'grant': (_give_access, 3), 'end': (_end_access, 1), 'accept-by': (_accept_by, 2),
-                'limit': (_set_limit, 2),
+                'limit': (_set_limit, 2), 'answer-link': (_answer_link, 2),
                 'first': (lambda: print((_state() or {}).get('first', '')), 0)}
-    accepting = argv[:1] in (['accept'], ['accept-by'])
+    accepting = argv[:1] in (['accept'], ['accept-by'], ['answer-link'])
     restart = accepting and argv[-1] == '--restart'
     words = argv[1:-1] if restart else argv[1:]
     try:

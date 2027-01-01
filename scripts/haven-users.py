@@ -5,6 +5,7 @@
   ready                    only the latter
   invite NAME admin|user   create the person and print a one-time setup link
   reset ID                 a new setup link
+  note-matrix ACCOUNT      before the Matrix password of another person's account is reset
   role ID admin|user
   disable ID | enable ID
   remove ID NAME           refused while they own a persona or an archive
@@ -15,7 +16,8 @@ agent puts first, is the signed-in admin: they must still be one, and not disabl
 The Kanidm part is kanidm.py, loaded as a module, with the service token it stored.
 Every command prints one JSON line: {"ok": true, ...} or {"ok": false, "error": CODE}.
 A setup link is in that line once and nowhere else: never in a log, an argument or the
-environment. Nothing changes while Haven asks for its old password or Kanidm is silent.
+environment. Reset, disable, remove and a changed role end the person's Haven sessions at
+once; whoever reset another person's sign-in is told to them at their next one. Nothing changes while Haven asks for its old password or Kanidm is silent.
 Linking a Matrix account and the persona limit stay in persona-owner.py.
 """
 import contextlib
@@ -148,15 +150,48 @@ class Users:
             held = [owner for _label, _path, owner in O._everything()]
         except O._Refused:      # an unfinished archive: the list still shows
             held = None
-        limits, rows = O._limits(), self.people()
+        limits, rows, proposed = O._limits(), self.people(), O._relinks()
         for row in rows:
             row.update(name=clean(row['name']), ready=self._ready(row['user']) is not False,
                        owner_of_haven=bool(data) and data['first'] == row['user'],
                        owns=None if held is None else held.count(row['user']),
                        limit=limits.get(row['user'], O.PERSONAS),
-                       matrix=data['people'].get(row['user']) if data else None)
+                       matrix=data['people'].get(row['user']) if data else None,
+                       proposed=proposed.get(row['user']))
         rows.sort(key=lambda row: row['name'])
         return {'people': rows[:MOST], 'truncated': len(rows) > MOST, 'assigned': bool(data)}
+
+    def _end(self, user):
+        """End their Haven sessions: the auth service refuses any sign-in made up to now."""
+        try:
+            ended = O._ended()
+            ended[user] = int(time.time())
+            O._keep(O.ENDED, ended)
+            O._publish_sessions()
+        except Exception:  # noqa: BLE001 - the change is made: say what is not
+            raise Refused('not_ended') from None
+
+    def _note(self, user, what):
+        """Kept until they dismiss it, whatever happens to their role meanwhile."""
+        if self.by is None or self.by == user:
+            return
+        resets = O._resets()
+        row = {'by': self.by, 'name': clean(self.person(self.by)['name']), 'at': int(time.time()), 'what': what}
+        resets[user] = (resets.get(user, []) + [row])[-O.MOST_NOTICES:]
+        O._keep(O.RESETS, resets)
+        O._publish_sessions()
+
+    def note_matrix(self, account):
+        data = O._state()
+        people = dict(data['people']) if data else {}
+        if data:        # the owner of Haven's is the one marked under Matrix, Accounts
+            with contextlib.suppress(Exception):
+                admin = O._load_module('haven_matrix_admin', 'matrix-admin.py')
+                people[data['first']] = admin.Accounts(admin.Server()).owner()
+        for user, name in people.items():
+            if name == account:
+                self._note(user, 'Matrix password')
+        return {}
 
     def _record(self, event, row, **more):
         K._record(event, 'success', account=row['name'], user_id=row['user'], by=self.by, **more)
@@ -180,6 +215,7 @@ class Users:
         # Run again after it stopped part way: only someone who never set up a sign-in is finished.
         if row and (self._ready(name) is not False or row['disabled'] or row['role'] not in ('none', role)):
             raise Refused('exists')
+        existed = bool(row)
         if not row:
             try:
                 self.call('POST', '/v1/person', {'attrs': {'name': [name], 'displayname': [name]}})
@@ -192,8 +228,11 @@ class Users:
         if row['role'] == 'none':
             self.call('POST', f'/v1/group/{GROUPS[role]}/_attr/member', [name])
             self._record('role_changed', row, role=GROUPS[role])
+        link = self._link(name)
+        if existed:     # a second link for an account that was there already
+            self._note(row['user'], 'sign-in')
         data = O._state()
-        return {'user': row['user'], 'name': name, 'link': self._link(name),
+        return {'user': row['user'], 'name': name, 'link': link,
                 'matrix': data['people'].get(row['user']) if data else None}
 
     def reset(self, user):
@@ -201,15 +240,10 @@ class Users:
         other = self.by is not None and self.by != user
         if other and user == self.owner_of_haven():
             raise Refused('owner_of_haven')
-        ready = self._ready(user) is not False
-        # Until the notice at next sign-in exists (#687), another admin's working sign-in
-        # is reset only by root on the host, never unnoticed from the console.
-        if other and ready and row['role'] == 'admin':
-            raise Refused('reset_admin')
         link = self._link(row['name'])
-        if ready and other:
-            _note_reset(user, self.by)
-        return {'user': user, 'name': clean(row['name']), 'link': link}
+        self._note(user, 'sign-in')     # before anyone sees the link
+        self._end(user)
+        return {'user': user, 'name': clean(row['name']), 'link': link, 'admin': row['role'] == 'admin'}
 
     def role(self, user, role):
         row = self.person(user)
@@ -225,7 +259,8 @@ class Users:
         for method, group in steps:
             self.call(method, f'/v1/group/{group}/_attr/member', [row['name']])
         self._record('role_changed', row, role=GROUPS[role])
-        return {'changed': True}
+        self._end(user)
+        return {'changed': True, 'admin': row['role'] == 'admin'}
 
     def disable(self, user):
         row = self.person(user)
@@ -234,7 +269,8 @@ class Users:
         self.keep_an_admin(row)
         self.call('PUT', f'/v1/person/{user}/_attr/account_expire', [GONE])
         self._record('account_disabled', row)
-        return {'changed': True}
+        self._end(user)
+        return {'changed': True, 'admin': row['role'] == 'admin'}
 
     def enable(self, user):
         row = self.person(user)
@@ -257,20 +293,14 @@ class Users:
         # Their Matrix link stays recorded: they know its password, so it is never given to someone else.
         self.call('DELETE', f'/v1/person/{user}')
         self._record('account_removed', row)
-        return {'changed': True}
+        for name, records in ((O.RESETS, O._resets()), (O.RELINKS, O._relinks())):
+            if records.pop(user, None) is not None:
+                O._keep(name, records)
+        self._end(user)
+        return {'changed': True, 'admin': row['role'] == 'admin'}
 
 
-def _note_reset(user, by):
-    """Who reset whose sign-in and when, for the notice at their next one (#687 part 2)."""
-    path = os.path.join(os.path.dirname(O.STATE), 'resets.json')
-    text = O._read(path, 256 * 1024)
-    resets = json.loads(text) if text else {}
-    resets[user] = {'by': by, 'at': int(time.time())}
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    O._write(path, (json.dumps(resets, sort_keys=True) + '\n').encode(), 0o600, 0, 0)
-
-
-CHANGES = {'invite': 2, 'reset': 1, 'role': 2, 'disable': 1, 'enable': 1, 'remove': 2}
+CHANGES = {'invite': 2, 'reset': 1, 'role': 2, 'disable': 1, 'enable': 1, 'remove': 2, 'note-matrix': 1}
 
 
 def run(argv):
@@ -289,7 +319,7 @@ def run(argv):
     with O._apply_lock(), K._lock([K.TOOL_LOCK], 'busy'):
         users = Users(*connect(), by)
         users.actor()
-        return getattr(users, command)(*words)
+        return getattr(users, command.replace('-', '_'))(*words)
 
 
 def main(argv=None):

@@ -236,10 +236,29 @@ class Matrix(Base):
         self.ok('link', 'bob', 'bob-chat')
         self.assertIn('Already', self.ok('link', 'bob', 'bob-chat'))
         self.stub.users['other'] = {'admin': False}
-        self.refused('needs their acceptance', 'link', 'bob', 'other')
+        self.assertIn('must accept', self.ok('link', 'bob', 'other'))
+        self.assertEqual(self.state()['people'], {BOB: 'bob-chat'})     # nothing changed yet
         self.assertEqual(self.error('add', 'writer', 'work', 'bob-chat', '--restart'), 'name_taken')
         self.add()
         self.assertEqual(self.env()['MATRIX_ALLOWED_USERS'], '@bob-chat:example.test')
+
+    def test_a_changed_link_waits_for_that_person_and_then_ends_their_pairings(self):
+        self.ok('assign', 'alice')
+        self.ok('link', 'bob', 'bob-chat')
+        self.declare('research', BOB)
+        self.add('default', 'research', 'research')
+        self.stub.users['other'] = {'admin': False}
+        self.ok('link', 'bob', 'other')
+        self.refused('no changed Matrix account', 'answer-link', ALICE, 'yes', '--restart')    # not theirs
+        self.assertIn('Declined', self.ok('answer-link', BOB, 'no', '--restart'))
+        self.assertEqual(self.env()['MATRIX_ALLOWED_USERS'], '@bob-chat:example.test')
+        self.refused('no changed Matrix account', 'answer-link', BOB, 'yes', '--restart')
+        self.ok('link', 'bob', 'other')
+        self.assertIn('Accepted', self.ok('answer-link', BOB, 'yes', '--restart'))
+        self.assertEqual(self.state()['people'], {BOB: 'other'})
+        self.assertNotIn('MATRIX_ALLOWED_USERS', self.env())
+        self.add('default', 'research', 'research')
+        self.assertEqual(self.env()['MATRIX_ALLOWED_USERS'], '@other:example.test')
 
     def test_two_owners_each_persona_invites_and_obeys_only_its_own_owner(self):
         """#687: Bob owns research and Alice owns writer. While its owner has no linked account, writer
