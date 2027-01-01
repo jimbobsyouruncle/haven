@@ -40,10 +40,14 @@ ANN, BEN, CAT = uid('a'), uid('b'), uid('c')
 
 
 class Fake:
-    """Kanidm's people and groups, in memory. Every call is kept."""
+    """Kanidm's people and groups, in memory. Every call is kept.
+
+    As Kanidm 1.12.4 answers: `_credential/_status` tells of the password and code only (`ready` here).
+    Passkeys are only in the person's `passkeys` and `attested_passkeys` attributes."""
 
     def __init__(self):
         self.people, self.log, self.count, self.slow, self.answering = {}, [], 0, 0, True
+        self.status = None      # set to answer something else for `_credential/_status`
 
     def add(self, name, ident, groups=(), ready=True, **attrs):
         self.people[ident] = dict(attrs, name=[name], uuid=[ident], groups=set(groups), ready=ready)
@@ -68,6 +72,9 @@ class Fake:
         if path == '/v1/self':
             return {'youare': {'attrs': {'name': ['haven_service']}}}
         if parts[0] == 'group':
+            if method == 'GET':
+                return {'attrs': {'member': [row['name'][0] + '@id.haven.test' for row in self.people.values()
+                                             if parts[1] in row['groups']]}}
             for name in body:
                 row = self.find(name)
                 (row['groups'].add if method == 'POST' else row['groups'].discard)(parts[1])
@@ -83,7 +90,7 @@ class Fake:
             return None
         row = self.find(parts[1])
         if parts[2:] == ['_credential', '_status']:
-            return {'creds': [1] if row['ready'] else []}
+            return self.status if self.status is not None else {'creds': [1] if row['ready'] else []}
         if parts[2:3] == ['_credential']:
             return {'token': 'LINK-CANARY'}
         if parts[2:] == ['_attr', 'account_expire']:
@@ -290,6 +297,68 @@ class Changes(Base):
         self.refused('reset_admin', 'reset', BEN, by=ANN)
         self.fake.people[BEN]['ready'] = False      # an invite that ran out
         self.assertIn('link', self.ok('reset', BEN, by=ANN))
+
+
+class Passkeys(Base):
+    """A person who set up only a passkey has a sign-in, though `_credential/_status` names none."""
+
+    def passkey_only(self, ident, kind='passkeys'):
+        self.fake.people[ident].update({'ready': False, kind: ['a passkey']})
+
+    def test_invite_never_gives_a_link_to_their_account(self):
+        for ident, name, role in ((BEN, 'ben', 'admin'), (CAT, 'cat', 'user')):
+            for kind in ('passkeys', 'attested_passkeys'):
+                with self.subTest(name=name, kind=kind):
+                    self.passkey_only(ident, kind)
+                    self.refused('exists', 'invite', name, role, by=ANN)
+                    self.fake.people[ident].pop(kind)
+
+    def test_another_admin_cannot_reset_them_and_a_reset_of_a_user_is_noted(self):
+        self.passkey_only(BEN)
+        self.refused('reset_admin', 'reset', BEN, by=ANN)
+        self.passkey_only(CAT)
+        self.ok('reset', CAT, by=ANN)
+        with open(W + '/owners/resets.json') as handle:
+            self.assertEqual(json.load(handle)[CAT]['by'], ANN)
+
+    def test_they_count_as_an_admin_who_can_sign_in(self):
+        self.passkey_only(BEN)
+        self.ok('disable', ANN)      # ben can still sign in
+        self.ok('enable', ANN)
+        self.fake.people[ANN]['ready'] = False
+        self.refused('last_admin', 'disable', BEN)
+
+    def test_the_list_shows_them_as_set_up(self):
+        self.passkey_only(BEN)
+        self.assertEqual({row['name']: row['ready'] for row in self.ok('list')['people']},
+                         {'ann': True, 'ben': True, 'cat': True})
+
+    def test_sign_in_can_be_turned_on_when_the_admins_use_only_passkeys(self):
+        tool = K._connect()
+        tool._admin_token = lambda: 'SERVICE-TOKEN'
+        self.passkey_only(ANN)
+        self.passkey_only(BEN)
+        self.assertTrue(tool._an_admin_can_sign_in())
+        for ident in (ANN, BEN):
+            self.fake.people[ident].pop('passkeys')
+        self.assertFalse(tool._an_admin_can_sign_in())
+
+    def test_an_answer_that_cannot_be_read_opens_nothing(self):
+        for status in ({}, {'creds': 'x'}, []):
+            with self.subTest(status=status):
+                self.fake.status = status
+                self.refused('exists', 'invite', 'cat', 'user', by=ANN)
+                self.refused('reset_admin', 'reset', BEN, by=ANN)
+                self.refused('last_admin', 'disable', BEN)
+                tool = K._connect()
+                tool._admin_token = lambda: 'SERVICE-TOKEN'
+                self.assertFalse(tool._an_admin_can_sign_in())
+
+    def test_invite_does_not_give_another_admin_the_owner_of_havens_account(self):
+        self.record(first=BEN)
+        self.fake.people[BEN]['ready'] = False      # never set up
+        self.refused('owner_of_haven', 'invite', 'ben', 'admin', by=ANN)
+        self.assertIn('link', self.ok('invite', 'ben', 'admin', by=BEN))
 
 
 class Together(Base):

@@ -635,15 +635,30 @@ class Kanidm:
         secret = self._client_secret(CLIENT)
         _put(os.path.join(SIGNIN, 'client'), secret + '\n', int(base) + AUTH_UID, 0o640)
 
+    @staticmethod
+    def has_sign_in(call, ident):
+        """Whether this person has set up a sign-in: True, False, or None if it cannot be read.
+
+        `_credential/_status` tells of a password and code only; Kanidm 1.12 keeps passkeys in
+        attributes of the person.
+        """
+        try:
+            creds = call('GET', f'/v1/person/{ident}/_credential/_status')['creds']
+            attrs = call('GET', f'/v1/person/{ident}')['attrs']
+            found = [creds, attrs.get('passkeys', []), attrs.get('attested_passkeys', [])]
+        except (Refused, KeyError, TypeError, AttributeError):
+            return None
+        return any(found) if all(isinstance(value, list) for value in found) else None
+
     def _an_admin_can_sign_in(self):
         admin = self._admin_token()
-        group = self.api.call('GET', f'/v1/group/{ADMINS}', admin) or {}
-        for member in group.get('attrs', {}).get('member', []):
-            path = f'/v1/person/{member.split("@")[0]}/_credential/_status'
-            with contextlib.suppress(Refused, AttributeError):
-                if self.api.call('GET', path, admin).get('creds'):
-                    return True
-        return False
+
+        def call(method, path):
+            return self.api.call(method, path, admin)
+
+        group = call('GET', f'/v1/group/{ADMINS}') or {}
+        return any(self.has_sign_in(call, member.split('@')[0]) is True
+                   for member in group.get('attrs', {}).get('member', []))
 
     def _groups_of(self, token, name):
         person = self.api.call('GET', f'/v1/person/{name}', token)

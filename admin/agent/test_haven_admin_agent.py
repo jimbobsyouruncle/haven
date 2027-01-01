@@ -234,6 +234,8 @@ for name in names:
         break
 else:
     answer = '{"ok": true}'
+if '"sample": true' in answer:      # a made-up password, built here so that no test writes one to a file
+    answer = json.dumps(dict(json.loads(answer), password="P" * 24))
 print(answer)
 sys.exit(0 if '"ok": true' in answer else 1)
 """
@@ -4243,6 +4245,8 @@ with open(os.path.join(here, "users.log"), "a") as log:
                           "lock": os.readlink("/proc/self/fd/" + fd) if fd != "none" else None}) + "\\n")
 path = os.path.join(here, tool + "-" + words[0] + ".out")
 answer = open(path).read() if os.path.exists(path) else '{"ok": true}'
+if '"sample": true' in answer:      # a made-up setup link, built here so that no test writes one to a file
+    answer = json.dumps(dict(json.loads(answer), link="https://id.example.test/ui/reset?token=" + "LINK-CANARY-123"))
 print(answer)
 sys.exit(1 if '"ok": false' in answer or answer.startswith("persona-owner: ") else 0)
 """
@@ -4261,11 +4265,11 @@ class UsersTests(AgentTests):
         for name in ("haven-users.py", "persona-owner.py"):
             (self.scripts / name).write_text(FAKE_USERS)
         (self.scripts / "matrix-admin.py").write_text(FAKE_MATRIX)
-        self.answer("haven-users-invite", user=BOB, name="bob", link=LINK, matrix=None)
-        self.answer("haven-users-reset", user=BOB, name="bob", link=LINK)
+        self.answer("haven-users-invite", user=BOB, name="bob", sample=True, matrix=None)
+        self.answer("haven-users-reset", user=BOB, name="bob", sample=True)
         self.answer("haven-users-list", people=[self.person(BOB, "bob", role="user")], assigned=True)
         self.answer("matrix-admin-accounts", accounts=[])
-        self.answer("matrix-admin-account-add", name="bob", password=SECRET_PASSWORD)
+        self.answer("matrix-admin-account-add", name="bob", sample=True)
 
     def answer(self, what, ok=True, **more):
         (self.scripts / f"{what}.out").write_text(json.dumps(dict(more, ok=ok)))
@@ -4388,7 +4392,7 @@ class UsersTests(AgentTests):
         self.assertEqual((result["made"], result["linked"], result["password"]), (True, False, SECRET_PASSWORD))
         self.assertIn("made but not linked: that account is another person's", result["message"])
         # Run again once the account is linked: nothing is made or linked a second time.
-        self.answer("haven-users-invite", user=BOB, name="bob", link=LINK, matrix="bob")
+        self.answer("haven-users-invite", user=BOB, name="bob", sample=True, matrix="bob")
         before = len(self.calls(self.scripts / "matrix.log"))
         again = self.call(op="user_invite", person="bob", role="user", matrix=True)["result"]["matrix"]
         self.assertEqual((again["made"], again["linked"]), (False, True))

@@ -102,8 +102,11 @@ class Users:
                 'role': 'admin' if K.ADMINS in groups else 'user' if K.USERS in groups else 'none'}
 
     def _ready(self, ident):
-        """Whether they have set up a sign-in."""
-        return bool((self.call('GET', f'/v1/person/{ident}/_credential/_status') or {}).get('creds'))
+        """Whether they have set up a sign-in: True, False, or None if it cannot be read.
+
+        Each caller reads None as the safer answer.
+        """
+        return self.tool.has_sign_in(self.call, ident)
 
     def people(self):
         found = self.call('GET', '/v1/person') or []
@@ -132,7 +135,7 @@ class Users:
         """Another enabled admin who can sign in must stay."""
         if row['role'] == 'admin' and not any(
                 other['role'] == 'admin' and not other['disabled'] and other['user'] != row['user']
-                and self._ready(other['user']) for other in self.people()):
+                and self._ready(other['user']) is True for other in self.people()):
             raise Refused('last_admin')
 
     @staticmethod
@@ -147,7 +150,7 @@ class Users:
             held = None
         limits, rows = O._limits(), self.people()
         for row in rows:
-            row.update(name=clean(row['name']), ready=self._ready(row['user']),
+            row.update(name=clean(row['name']), ready=self._ready(row['user']) is not False,
                        owner_of_haven=bool(data) and data['first'] == row['user'],
                        owns=None if held is None else held.count(row['user']),
                        limit=limits.get(row['user'], O.PERSONAS),
@@ -171,8 +174,11 @@ class Users:
         if not K.NAME.fullmatch(name) or K.RESERVED.fullmatch(name):
             raise Refused('bad_name')
         row = self._row(self.call('GET', f'/v1/person/{name}'))
+        # A setup link for the owner of Haven's account goes to nobody else.
+        if row and self.by not in (None, row['user']) and row['user'] == self.owner_of_haven():
+            raise Refused('owner_of_haven')
         # Run again after it stopped part way: only someone who never set up a sign-in is finished.
-        if row and (self._ready(name) or row['disabled'] or row['role'] not in ('none', role)):
+        if row and (self._ready(name) is not False or row['disabled'] or row['role'] not in ('none', role)):
             raise Refused('exists')
         if not row:
             try:
@@ -195,7 +201,7 @@ class Users:
         other = self.by is not None and self.by != user
         if other and user == self.owner_of_haven():
             raise Refused('owner_of_haven')
-        ready = self._ready(user)
+        ready = self._ready(user) is not False
         # Until the notice at next sign-in exists (#687), another admin's working sign-in
         # is reset only by root on the host, never unnoticed from the console.
         if other and ready and row['role'] == 'admin':

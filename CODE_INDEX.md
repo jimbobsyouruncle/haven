@@ -1187,6 +1187,7 @@
   - def password_token(username, password)
 - class Kanidm()
   - def setup()
+  - def has_sign_in(call, ident)
   - def create_admin(token, name)
   - def set_email(token, name, email)
   - def webui_account(token, name)
