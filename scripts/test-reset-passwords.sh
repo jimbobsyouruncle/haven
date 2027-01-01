@@ -43,9 +43,8 @@
 #   1  one or more cases failed
 #   2  a required tool is missing, or the script under test is absent
 # ---------------------------------------------------------------------------
-# Every single-quoted `$` below is a bcrypt or compose-escape fixture that must
-# stay literal: expansion is the thing under test.
-# shellcheck disable=SC2016
+# Every escaped or single-quoted `$` below is a bcrypt or compose-escape fixture that
+# must stay literal: expansion is the thing under test.
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -88,7 +87,7 @@ mkdir -p "$BIN" "$PYSTUB" "$STATE" "$LOGS"
 
 # The fixture password. It contains `$` on purpose: the escape path and the
 # stdin-only path both have to survive it.
-PASSWORD='Test-Passw0rd!$2b$hunter2'
+PASSWORD="Test-Passw0rd!\$2b\$hunter2"
 
 # ---------------------------------------------------------------------------
 # Fixture Python packages (what the containers would import)
@@ -362,7 +361,7 @@ EOF
   # A `$`-rich legacy placeholder. It exercises compose escaping and
   # byte-preservation without being a real hash, or even a bcrypt-shaped one, so
   # the generic secret detector has nothing to match and nothing is suppressed.
-  LEGACY_FIXTURE_HASH='LEGACY$PLACEHOLDER$HASH$VALUE$000000000000000000000000000000'
+  LEGACY_FIXTURE_HASH="LEGACY\$PLACEHOLDER\$HASH\$VALUE\$000000000000000000000000000000"
   printf '%s\n' "# operator notes, do not reorder" \
     "TLS_DOMAIN=daemonhub.dev" \
     "" \
@@ -504,11 +503,11 @@ mode_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 # 1. Escaping: doubled once, never quadrupled
 # ---------------------------------------------------------------------------
 echo "== escaping =="
-check "a raw \$ is doubled" '$$a$$b$$c' "$(tls_compose_escape '$a$b$c')"
+check "a raw \$ is doubled" "\$\$a\$\$b\$\$c" "$(tls_compose_escape "\$a\$b\$c")"
 check "escaping is idempotent" \
-  "$(tls_compose_escape '$a$b$c')" "$(tls_compose_escape "$(tls_compose_escape '$a$b$c')")"
+  "$(tls_compose_escape "\$a\$b\$c")" "$(tls_compose_escape "$(tls_compose_escape "\$a\$b\$c")")"
 check "an escaped value never becomes quadrupled" 'no' \
-  "$(if [[ "$(tls_compose_escape "$(tls_compose_escape '$2b$12$x')")" == *'$$$$'* ]]; then echo yes; else echo no; fi)"
+  "$(if [[ "$(tls_compose_escape "$(tls_compose_escape "\$2b\$12\$x")")" == *'$$$$'* ]]; then echo yes; else echo no; fi)"
 
 # ---------------------------------------------------------------------------
 # 2. The happy path: all three legs applied
@@ -551,7 +550,7 @@ check "the hash is escaped for compose" "yes" \
 check "the hash is never quadrupled" "no" \
   "$(if [[ "$written_hash" == *'$$$$'* ]]; then echo yes; else echo no; fi)"
 check "cost 12 is in the escaped value" "yes" \
-  "$(if [[ "$written_hash" == '$$2b$$12$$'* ]]; then echo yes; else echo no; fi)"
+  "$(if [[ "$written_hash" == "\$\$2b\$\$12\$\$"* ]]; then echo yes; else echo no; fi)"
 check "unescaping gives back a 60-byte bcrypt hash" "60" \
   "$(tls_compose_unescape "$written_hash" | tr -d '\n' | wc -c | tr -d ' ')"
 
@@ -652,7 +651,7 @@ check "no env backup was written" "0" \
 echo "== env file without a trailing newline =="
 fresh_fixture nonewline
 printf '%s\n%s\n%s' "TLS_DOMAIN=daemonhub.dev" \
-  'HAVEN_AUTH_HASH=$2a$14$LEGACYPLACEHOLDER' "LAST_LINE=no-newline" \
+  "HAVEN_AUTH_HASH=\$2a\$14\$LEGACYPLACEHOLDER" "LAST_LINE=no-newline" \
   > "${FX}/env/stack.env"
 run_reset nonewline "$PASSWORD"
 check "exit status is 0" "0" "$RUN_RC"

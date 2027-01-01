@@ -184,8 +184,7 @@ expect_rc "the apply lock is released after giving up" 0 60 "$importer" --apply 
 ok "a busy data lock is named in the message, bounded and changes nothing; the next run works"
 
 # The test must catch the old behaviour: an exclusive data lock held across the launcher calls.
-# shellcheck disable=SC2016 # The pattern is literal.
-sed 's/^take_lock "\$lock" -s "\$data_lock_what"$/take_lock "$lock" -x "$data_lock_what"/' \
+sed "s/^take_lock \"\\\$lock\" -s \"\\\$data_lock_what\"\$/take_lock \"\$lock\" -x \"\$data_lock_what\"/" \
   "$tree/scripts/$importer" > "$tree/scripts/regression.sh"
 if cmp -s "$tree/scripts/$importer" "$tree/scripts/regression.sh"; then fail "regression copy was not changed"; fi
 rc=0

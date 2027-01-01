@@ -45,8 +45,7 @@ reset() {
 }
 # EUID is readonly in bash, so the root check is exercised through a copy of the
 # library with the one test line swapped; the production file is not edited.
-# shellcheck disable=SC2016 # the replacement text is meant literally
-sed 's/(( EUID == 0 ))/[[ "${HAVEN_TEST_ROOT:-0}" == 1 ]]/' "$here/lib/userns-setup.sh" > "$tmp/userns-setup-test.sh"
+sed "s/(( EUID == 0 ))/[[ \"\${HAVEN_TEST_ROOT:-0}\" == 1 ]]/" "$here/lib/userns-setup.sh" > "$tmp/userns-setup-test.sh"
 mkdir -p "$tmp/lib"; cp "$tmp/userns-setup-test.sh" "$tmp/lib/userns-setup.sh"
 run() {
   rc=0

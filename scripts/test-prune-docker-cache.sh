@@ -366,13 +366,20 @@ I_STACK="$WORK/i-etc/stack.env"
   printf 'HAVEN_GID=1000\n'
 } > "$I_LAYOUT"
 chmod 644 "$I_LAYOUT"
-# shellcheck disable=SC2016  # $0 must expand inside the generated stub
 for d in docker git jq openssl sqlite3 rsync tailscale hostname nproc \
          loginctl setfacl apt-get sudo restic; do
-  printf '#!/usr/bin/env bash\nprintf "%%s stub\\n" "$0"\nexit 0\n' > "$I_BIN/$d"
+  cat > "$I_BIN/$d" <<'EOF'
+#!/usr/bin/env bash
+printf "%s stub\n" "$0"
+exit 0
+EOF
 done
-# shellcheck disable=SC2016  # $@ must expand inside the generated stub
-printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "-u" ]]; then printf "1000\\n"; exit 0; fi\nif [[ "${1:-}" == "-g" ]]; then printf "1000\\n"; exit 0; fi\nexec /usr/bin/id "$@"\n' > "$I_BIN/id"
+cat > "$I_BIN/id" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-u" ]]; then printf "1000\n"; exit 0; fi
+if [[ "${1:-}" == "-g" ]]; then printf "1000\n"; exit 0; fi
+exec /usr/bin/id "$@"
+EOF
 printf '#!/usr/bin/env bash\nexit 0\n' > "$I_BIN/chown"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$I_BIN/sleep"
 cat > "$I_BIN/getent" <<'EOF'

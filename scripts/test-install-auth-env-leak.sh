@@ -136,8 +136,11 @@ seed_stack
 # --- stubs -------------------------------------------------------------------
 for d in git jq openssl sqlite3 rsync tailscale hostname \
          loginctl setfacl apt-get restic; do
-  # shellcheck disable=SC2016  # $0 must expand inside the generated stub
-  printf '#!/usr/bin/env bash\nprintf "%%s stub\\n" "$0"\nexit 0\n' > "$BIN/$d"
+  cat > "$BIN/$d" <<'EOF'
+#!/usr/bin/env bash
+printf "%s stub\n" "$0"
+exit 0
+EOF
 done
 # nproc must answer with a number: install.sh uses it in arithmetic.
 printf '#!/usr/bin/env bash\nprintf "4\\n"\n' > "$BIN/nproc"
@@ -146,8 +149,12 @@ cat > "$BIN/sudo" <<'EOF'
 printf '%s\n' "$*" >> "${SUDO_ARGV_LOG:-/dev/null}"
 exit 0
 EOF
-# shellcheck disable=SC2016  # $@ must expand inside the generated stub
-printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "-u" ]]; then printf "1000\\n"; exit 0; fi\nif [[ "${1:-}" == "-g" ]]; then printf "1000\\n"; exit 0; fi\nexec /usr/bin/id "$@"\n' > "$BIN/id"
+cat > "$BIN/id" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-u" ]]; then printf "1000\n"; exit 0; fi
+if [[ "${1:-}" == "-g" ]]; then printf "1000\n"; exit 0; fi
+exec /usr/bin/id "$@"
+EOF
 printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN/chown"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN/sleep"
 cat > "$BIN/getent" <<'EOF'

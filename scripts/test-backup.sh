@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2317,SC2329  # helpers and the EXIT trap are called indirectly
 # ---------------------------------------------------------------------------
 # FILE: scripts/test-backup.sh
 # Fixture test for backup/backup.sh.
@@ -79,10 +78,7 @@ done
 [[ -f "$BACKUP_SRC" ]] || { echo "error: backup.sh not found at $BACKUP_SRC" >&2; exit 2; }
 
 TMPROOT=""
-cleanup() {
-  [[ -n "$TMPROOT" && -d "$TMPROOT" ]] && rm -rf "$TMPROOT"
-}
-trap cleanup EXIT
+trap '[[ -z "$TMPROOT" || ! -d "$TMPROOT" ]] || rm -rf "$TMPROOT"' EXIT
 
 TMPROOT="$(mktemp -d)"
 STUB="$TMPROOT/stub"
@@ -345,12 +341,14 @@ assert() {  # assert <description> <condition...>
     FAILURES=$(( FAILURES + 1 ))
   fi
 }
+# verdict <description>: assert the status of the command just before it, on the
+# same line. For this script's own helpers, so that ShellCheck sees the calls.
+verdict() { local status=$?; assert "$1" test "$status" -eq 0; }
 log_has()    { grep -q "event=$1" "$LOG"; }
 log_lacks()  { ! grep -q "event=$1" "$LOG"; }
 sqlite_log_has()   { grep -qF -- "$1" "$SQLITE_LOG"; }
 sqlite_log_lacks() { ! grep -qF -- "$1" "$SQLITE_LOG"; }
 docker_log_has()   { grep -qF -- "stop $1" "$DOCKER_LOG"; }
-docker_log_lacks() { ! grep -qF -- "stop $1" "$DOCKER_LOG"; }
 
 # ---------------------------------------------------------------------------
 # Case a: a single-quote name is rejected; it is never copied and never reaches
@@ -363,9 +361,9 @@ EVIL="evil'x.db"
 printf 'SQLite format 3\0not really' > "$REPO/hermes_data/${EVIL}"
 run_backup "case-a"
 check "case a: incomplete exit code" 3 "$RUN_RC"
-assert "case a: db_path_rejected emitted"        log_has 'db_path_rejected'
-assert "case a: backup_failed NOT emitted"       log_lacks 'backup_failed'
-assert "case a: backup_incomplete emitted"       log_has 'backup_incomplete'
+log_has 'db_path_rejected'; verdict "case a: db_path_rejected emitted"
+log_lacks 'backup_failed'; verdict "case a: backup_failed NOT emitted"
+log_has 'backup_incomplete'; verdict "case a: backup_incomplete emitted"
 assert "case a: raw name never logged"           bash -c "! grep -qF \"evil'x\" '$LOG'"
 assert "case a: no database staged"              bash -c "[[ -z \"\$(find '$CAPTURE/databases/hermes_data' -type f 2>/dev/null)\" ]]"
 assert "case a: name never reached sqlite3"      bash -c "! grep -qF 'ATTACH DATABASE' '$SQLITE_LOG'"
@@ -383,8 +381,8 @@ printf 'SQLite format 3\0' > "$REPO/hermes_data/-dash.db"
 printf 'SQLite format 3\0' > "$REPO/hermes_data/$(printf 'new\nline').db"
 run_backup "case-a2"
 check "case a2: incomplete exit code" 3 "$RUN_RC"
-assert "case a2: db_path_rejected emitted"  log_has 'db_path_rejected'
-assert "case a2: backup_failed NOT emitted" log_lacks 'backup_failed'
+log_has 'db_path_rejected'; verdict "case a2: db_path_rejected emitted"
+log_lacks 'backup_failed'; verdict "case a2: backup_failed NOT emitted"
 assert "case a2: no database staged"        bash -c "[[ -z \"\$(find '$CAPTURE/databases/hermes_data' -type f 2>/dev/null)\" ]]"
 assert "case a2: no copy was ever opened"   bash -c "! grep -qE '(star|q\\?|dash)' '$SQLITE_LOG'"
 rm -rf "$REPO/hermes_data"
@@ -400,7 +398,7 @@ check "case b: success exit code" 0 "$RUN_RC"
 STAGED="$CAPTURE/databases/hermes_data/wal.db"
 assert "case b: staged database exists"          test -f "$STAGED"
 assert "case b: all rows kept through the copy"  bash -c "[[ \"\$( '$REAL_SQLITE3' '$STAGED' 'select count(*) from t;' 2>/dev/null )\" == 5 ]]"
-assert "case b: backup_success emitted"          log_has 'backup_success'
+log_has 'backup_success'; verdict "case b: backup_success emitted"
 assert "case b: paused capture reported"         grep -qF 'Paused for point-in-time capture' "$TMPROOT/out"
 assert "case b: no NUL warning"                  bash -c "! grep -q 'ignored null byte' '$TMPROOT/out'"
 DOCKER_STOPPED=open-webui run_backup "case-b-stopped"
@@ -433,8 +431,8 @@ else
   run_backup "case-c"
   chmod 755 "$REPO/hermes_data/sub"
   check "case c: incomplete exit code" 3 "$RUN_RC"
-  assert "case c: hermes_data_unreadable emitted"  log_has 'hermes_data_unreadable'
-  assert "case c: NO backup_failed emitted"        log_lacks 'backup_failed'
+  log_has 'hermes_data_unreadable'; verdict "case c: hermes_data_unreadable emitted"
+  log_lacks 'backup_failed'; verdict "case c: NO backup_failed emitted"
   assert "case c: no container was stopped"        bash -c "! grep -q '^stop ' '$DOCKER_LOG'"
 fi
 
@@ -450,11 +448,11 @@ ln -s "$TMPROOT/outside.db" "$REPO/hermes_data/link.db"
 : > "$SQLITE_LOG"
 run_backup "case-d"
 check "case d: success exit code" 0 "$RUN_RC"
-assert "case d: non_sqlite_db_skipped emitted"  log_has 'non_sqlite_db_skipped'
-assert "case d: backup_success emitted"         log_has 'backup_success'
+log_has 'non_sqlite_db_skipped'; verdict "case d: non_sqlite_db_skipped emitted"
+log_has 'backup_success'; verdict "case d: backup_success emitted"
 assert "case d: notes.db not staged"            bash -c "[[ ! -e '$CAPTURE/databases/hermes_data/notes.db' ]]"
 assert "case d: near-magic files not staged"     bash -c "[[ ! -e '$CAPTURE/databases/hermes_data/truncated.db' && ! -e '$CAPTURE/databases/hermes_data/binary.db' ]]"
-assert "case d: database symlink never reaches SQLite" sqlite_log_lacks 'link.db'
+sqlite_log_lacks 'link.db'; verdict "case d: database symlink never reaches SQLite"
 assert "case d: database symlink not staged"     test ! -e "$CAPTURE/databases/hermes_data/link.db"
 
 # ---------------------------------------------------------------------------
@@ -466,8 +464,8 @@ sqlite3 "$REPO/hermes_data/state.db" 'CREATE TABLE s(k); INSERT INTO s VALUES (1
 for n in {1..20}; do cp "$REPO/hermes_data/state.db" "$REPO/hermes_data/state-$n.db"; done
 run_backup "case-e"
 check "case e: success exit code" 0 "$RUN_RC"
-assert "case e: backup_success emitted"       log_has 'backup_success'
-assert "case e: backup_incomplete NOT emitted" log_lacks 'backup_incomplete'
+log_has 'backup_success'; verdict "case e: backup_success emitted"
+log_lacks 'backup_incomplete'; verdict "case e: backup_incomplete NOT emitted"
 check "case e: all 22 databases staged" 22 "$(find "$CAPTURE/databases" -type f | wc -l)"
 assert "case e: no NUL warning"               bash -c "! grep -q 'ignored null byte' '$TMPROOT/out'"
 assert "case e: intentional opt-out diagnosed" grep -qF 'Container pause disabled by BACKUP_NO_PAUSE=1' "$TMPROOT/out"
@@ -485,8 +483,8 @@ check "case f: success exit code" 0 "$RUN_RC"
 STAGED_ON="$CAPTURE/databases/hermes_data/online.db"
 assert "case f: online database staged"   test -f "$STAGED_ON"
 assert "case f: online rows preserved"    bash -c "[[ \"\$( '$REAL_SQLITE3' '$STAGED_ON' 'select count(*) from t;' 2>/dev/null )\" == 3 ]]"
-assert "case f: .backup path used"        sqlite_log_has '.backup "'
-assert "case f: VACUUM INTO never used"   sqlite_log_lacks 'VACUUM INTO'
+sqlite_log_has '.backup "'; verdict "case f: .backup path used"
+sqlite_log_lacks 'VACUUM INTO'; verdict "case f: VACUUM INTO never used"
 
 # ---------------------------------------------------------------------------
 # Case h: a database in the retained hermes_data tree cannot be captured. The
@@ -500,9 +498,9 @@ rm -f "$REPO/webui_data/webui.db"; mkdir -p "$REPO/webui_data"
 sqlite3 "$REPO/webui_data/webui.db" 'CREATE TABLE chat(id); INSERT INTO chat VALUES (1);'
 run_backup "case-h"
 check "case h: incomplete exit code" 3 "$RUN_RC"
-assert "case h: NO backup_failed"              log_lacks 'backup_failed'
-assert "case h: backup_incomplete logged"      log_has 'backup_incomplete'
-assert "case h: cold_copy_failed logged"       log_has 'cold_copy_failed'
+log_lacks 'backup_failed'; verdict "case h: NO backup_failed"
+log_has 'backup_incomplete'; verdict "case h: backup_incomplete logged"
+log_has 'cold_copy_failed'; verdict "case h: cold_copy_failed logged"
 assert "case h: no container stopped"          bash -c "! grep -q '^stop ' '$DOCKER_LOG'"
 assert "case h: boom.db not staged"            bash -c "[[ ! -e '$CAPTURE/databases/hermes_data/boom.db' ]]"
 assert "case h: other hermes db still staged"  bash -c "[[ -f '$CAPTURE/databases/hermes_data/keep.db' ]]"
@@ -518,8 +516,8 @@ export SQLITE_FAIL_MARKER=webui.db
 run_backup "case-j"
 unset SQLITE_FAIL_MARKER
 check "case j: incomplete exit code" 3 "$RUN_RC"
-assert "case j: open-webui IS stopped"    docker_log_has 'open-webui'
-assert "case j: NO backup_failed"         log_lacks 'backup_failed'
+docker_log_has 'open-webui'; verdict "case j: open-webui IS stopped"
+log_lacks 'backup_failed'; verdict "case j: NO backup_failed"
 
 # ---------------------------------------------------------------------------
 # Case k: stopping open-webui fails. The cold copy is skipped (nothing may be
@@ -531,8 +529,8 @@ export DOCKER_FAIL_STOP=open-webui
 run_backup "case-k"
 unset SQLITE_FAIL_MARKER DOCKER_FAIL_STOP
 check "case k: incomplete exit code" 3 "$RUN_RC"
-assert "case k: NO backup_failed"                          log_lacks 'backup_failed'
-assert "case k: backup_incomplete logged"                  log_has 'backup_incomplete'
+log_lacks 'backup_failed'; verdict "case k: NO backup_failed"
+log_has 'backup_incomplete'; verdict "case k: backup_incomplete logged"
 assert "case k: stop failure recorded as incomplete reason" bash -c "grep -q 'cold_copy_stop_failed:open-webui' '$LOG'"
 assert "case k: webui db not staged"                       bash -c "[[ ! -e '$CAPTURE/databases/webui_data/webui.db' ]]"
 
@@ -817,7 +815,7 @@ assert "case o: staging present before upload" test -d "$STAGE"
 run_backup_env BACKUP_CONF_DIR="$CONF" HAVEN_WORK_DIR="$STAGE_WORK" -- --non-interactive --upload-only
 check "case o: --upload-only exit code" 0 "$RUN_RC"
 assert "case o: staging REMOVED after successful upload" bash -c "[[ ! -d '$STAGE' ]]"
-assert "case o: complete:true tag used"  log_has 'backup_success'
+log_has 'backup_success'; verdict "case o: complete:true tag used"
 
 # Case p: --upload-only of an INCOMPLETE capture still uploads but exits 3, and
 # the snapshot is tagged complete:false.
@@ -829,7 +827,7 @@ check "case p: stage incomplete exit code" 3 "$RUN_RC"
 run_backup_env BACKUP_CONF_DIR="$CONF" HAVEN_WORK_DIR="$STAGE_WORK" -- --non-interactive --upload-only
 check "case p: --upload-only incomplete exit code" 3 "$RUN_RC"
 assert "case p: staging removed after upload" bash -c "[[ ! -d '$STAGE' ]]"
-assert "case p: backup_incomplete emitted"    log_has 'backup_incomplete'
+log_has 'backup_incomplete'; verdict "case p: backup_incomplete emitted"
 
 # ---------------------------------------------------------------------------
 # Case q: CREDENTIALS_DIRECTORY. When systemd sets it, backup.sh reads r2.env
@@ -842,7 +840,7 @@ rm -rf "$REPO/hermes_data"; mkdir -p "$REPO/hermes_data"
 sqlite3 "$REPO/hermes_data/state.db" 'CREATE TABLE s(k); INSERT INTO s VALUES (1);'
 run_backup_env BACKUP_CONF_DIR="$EMPTYCONF" CREDENTIALS_DIRECTORY="$CRED" BACKUP_NO_PAUSE=1 -- --non-interactive
 check "case q: credentials-directory run exit code" 0 "$RUN_RC"
-assert "case q: credentials read from CREDENTIALS_DIRECTORY" log_has 'backup_success'
+log_has 'backup_success'; verdict "case q: credentials read from CREDENTIALS_DIRECTORY"
 
 # ---------------------------------------------------------------------------
 # Case r: BACKUP_CONTAINER_CONTROL=external. backup.sh must issue NO docker
@@ -917,7 +915,7 @@ rm -rf "$REPO/hermes_data"; mkdir -p "$REPO/hermes_data"
 sqlite3 "$REPO/hermes_data/state.db" 'CREATE TABLE s(k); INSERT INTO s VALUES (1);'
 run_backup_env HAVEN_BACKUP_MODE=system HAVEN_BACKUP_CRED_DIR="$SYSCRED" BACKUP_CONF_DIR="$SYSCONF" BACKUP_NO_PAUSE=1 -- --non-interactive
 check "case s3: system-mode backup exit code" 0 "$RUN_RC"
-assert "case s3: backup_success logged" log_has 'backup_success'
+log_has 'backup_success'; verdict "case s3: backup_success logged"
 
 # Case s4: with the files ONLY in BACKUP_CONF_DIR (empty cred dir), backup.sh
 # dies naming the HAVEN_BACKUP_CRED_DIR path.
@@ -985,7 +983,7 @@ cp "$CONF/r2.env" "$CRED400/r2.env"; chmod 400 "$CRED400/r2.env"
 cp "$CONF/repo-password" "$CRED400/repo-password"; chmod 400 "$CRED400/repo-password"
 run_backup_env CREDENTIALS_DIRECTORY="$CRED400" BACKUP_NO_PAUSE=1 -- --non-interactive
 check "case t1: systemd copy at 0400 passes" 0 "$RUN_RC"
-assert "case t1: backup_success logged" log_has 'backup_success'
+log_has 'backup_success'; verdict "case t1: backup_success logged"
 
 # Case t2: a systemd credential copy at 0440 PASSES (fails on base, exit 1).
 CRED440="$TMPROOT/cred440"; mkdir -p "$CRED440"
@@ -993,7 +991,7 @@ cp "$CONF/r2.env" "$CRED440/r2.env"; chmod 440 "$CRED440/r2.env"
 cp "$CONF/repo-password" "$CRED440/repo-password"; chmod 440 "$CRED440/repo-password"
 run_backup_env CREDENTIALS_DIRECTORY="$CRED440" BACKUP_NO_PAUSE=1 -- --non-interactive
 check "case t2: systemd copy at 0440 passes" 0 "$RUN_RC"
-assert "case t2: backup_success logged" log_has 'backup_success'
+log_has 'backup_success'; verdict "case t2: backup_success logged"
 
 # Case t3: a USER-MODE (HAVEN_BACKUP_CRED_DIR) file at 0644 still dies, and
 # the message keeps the chmod advice.
@@ -1199,7 +1197,7 @@ assert "case w5: outside file copied as a plain file" cmp -s "$W_DATA/notes.db" 
 assert "case w5: workspace file copied as a plain file" \
   cmp -s "$W_DATA/workspace/proj/export.db" "$W_FILES/workspace/proj/export.db"
 assert "case w5: not staged as a database snapshot" test ! -e "$W_DBS/notes.db"
-assert "case w5: skipped-as-database event is still logged" log_has 'non_sqlite_db_skipped'
+log_has 'non_sqlite_db_skipped'; verdict "case w5: skipped-as-database event is still logged"
 rm -f "$W_DATA/notes.db" "$W_DATA/workspace/proj/export.db"
 
 # w6: the rest of webui_data is captured by exclusion. Model caches and the
@@ -1592,9 +1590,9 @@ matrix_backup() {  # a full run; the restic stub copies what would be uploaded
 no_key_bytes() { [[ -d "$matrix_upload" ]] && ! grep -rqF -- "$key_marker" "$matrix_upload" "$TMPROOT/out" "$LOG"; }
 matrix_backup
 check "#631: a backup without Matrix keys is complete" 0 "$RUN_RC"
-assert "#631: the run is recorded as a success" log_has 'backup_success'
+log_has 'backup_success'; verdict "#631: the run is recorded as a success"
 assert "#631: the manifest records complete persona data" grep -Eq '^persona_capture +: complete ' "$matrix_upload/MANIFEST.txt"
-assert "#631: no key byte is staged, uploaded or logged" no_key_bytes
+no_key_bytes; verdict "#631: no key byte is staged, uploaded or logged"
 for f in "${kept[@]}"; do
   assert "#631: $f is still backed up" cmp -s "$PERSONA_FIXTURE_ROOT/$f" "$matrix_upload/files/personas/alpha/$f"
 done
@@ -1611,7 +1609,7 @@ cp "$TMPROOT/backup.sh.real" "$BACKUP"
 mkdir -m 0700 "$PERSONA_FIXTURE_ROOT/stray"
 matrix_backup
 check "#631: a failure on other persona data is still incomplete" 3 "$RUN_RC"
-assert "#631: the incomplete run holds no key byte" no_key_bytes
+no_key_bytes; verdict "#631: the incomplete run holds no key byte"
 rmdir "$PERSONA_FIXTURE_ROOT/stray"
 # A link that would carry key bytes past the exclusion: the Hermes home is not
 # captured at all, the run is incomplete and the other data is still captured.
@@ -1620,8 +1618,8 @@ for linked in platforms platforms/matrix/store platforms/matrix/store/crypto.db 
   ln -s "$(realpath --relative-to="$(dirname -- "$hermes_home/$linked")" "$hermes_home/moved")" "$hermes_home/$linked"
   matrix_backup
   check "#631 linked $linked: the run is incomplete" 3 "$RUN_RC"
-  assert "#631 linked $linked: a fixed event names the reason" log_has 'persona_matrix_keys status=linked'
-  assert "#631 linked $linked: no key byte is staged or uploaded" no_key_bytes
+  log_has 'persona_matrix_keys status=linked'; verdict "#631 linked $linked: a fixed event names the reason"
+  no_key_bytes; verdict "#631 linked $linked: no key byte is staged or uploaded"
   assert "#631 linked $linked: the Hermes home is left out" test ! -e "$matrix_upload/files/personas/alpha/persona"
   assert "#631 linked $linked: other persona data is uploaded" test -f "$matrix_upload/files/personas/alpha/projects/shared.txt"
   rm "$hermes_home/$linked"
@@ -1680,7 +1678,7 @@ assert "#560 s1: staged stack.env is a 0600 regular file" \
   bash -c '[[ -f "$1" && ! -L "$1" && "$(stat -c %a "$1")" == 600 ]]' _ "$STAGE/env/stack.env"
 assert "#560 s1: the layout file is still staged as env/.env" cmp -s "$STACK_LAYOUT" "$STAGE/env/.env"
 assert "#560 s1: manifest records the stack file as captured" grep -Eq '^stack_env +: complete$' "$STAGE/MANIFEST.txt"
-assert "#560 s1: no stack secret in output, log, STATUS or manifest" no_secret_anywhere "$STACK_SECRET" "$fixture_key"
+no_secret_anywhere "$STACK_SECRET" "$fixture_key"; verdict "#560 s1: no stack secret in output, log, STATUS or manifest"
 # A stack file that cannot be copied as a regular file makes the run incomplete.
 # (haven-env canonicalises the setting, so a symlink is resolved before this
 # script sees it; the staging step still refuses a link, and any non-regular
@@ -1694,9 +1692,9 @@ done
 run_backup_env "${stack_link_args[@]}" HAVEN_ENV_FILE="$STACK_LAYOUT" -- --non-interactive --stage-only
 check "#560 s1: a stack file that is not a regular file makes the run incomplete" 3 "$RUN_RC"
 assert "#560 s1: nothing is staged for it" test ! -e "$STAGE/env/stack.env"
-assert "#560 s1: fixed reason code stack_env_incomplete" status_has_reason stack_env_incomplete
+status_has_reason stack_env_incomplete; verdict "#560 s1: fixed reason code stack_env_incomplete"
 assert "#560 s1: manifest says incomplete" grep -Eq '^stack_env +: incomplete$' "$STAGE/MANIFEST.txt"
-assert "#560 s1: no stack secret leaks on failure" no_secret_anywhere "$STACK_SECRET"
+no_secret_anywhere "$STACK_SECRET"; verdict "#560 s1: no stack secret leaks on failure"
 # The same file for both settings: nothing extra is staged.
 run_backup_env "${stack_args[@]}" HAVEN_ENV_FILE="$STACK_FILE" -- --non-interactive --stage-only
 check "#560 s1: stack file equal to the layout file is complete" 0 "$RUN_RC"
@@ -1720,7 +1718,7 @@ assert "#560 s1: manifest counts the declarations" grep -Eq '^persona_declaratio
 # Arguments are passed to the child shell.
 assert "#560 s1: nothing from persona-keys is staged or named" \
   bash -c 'cd "$1" && ! grep -rqF -- "$2" env files databases && [[ -z "$(find env files databases \( -name "*.key" -o -name persona-keys \) | head -n1)" ]]' _ "$STAGE" "$KEY_MARK"
-assert "#560 s1: the key marker is absent from output and log" no_secret_anywhere "$KEY_MARK"
+no_secret_anywhere "$KEY_MARK"; verdict "#560 s1: the key marker is absent from output and log"
 
 # #629: the Matrix directory and its service key are outside the backup, even
 # when they are readable. Plain sentinels stand in for the unlocked files.
@@ -1736,15 +1734,15 @@ check "#629: a run beside Matrix data is complete" 0 "$RUN_RC"
 # Arguments are passed to the child shell.
 assert "#629: nothing of Matrix is staged or named" \
   bash -c 'cd "$1" && ! grep -rqaF -- "$2" env files databases && [[ -z "$(find env files databases -path "*matrix*" -print -quit)" ]]' _ "$STAGE" "$MATRIX_MARK"
-assert "#629: no Matrix database is opened" sqlite_log_lacks matrix-server
-assert "#629: the sentinel is absent from output and log" no_secret_anywhere "$MATRIX_MARK"
+sqlite_log_lacks matrix-server; verdict "#629: no Matrix database is opened"
+no_secret_anywhere "$MATRIX_MARK"; verdict "#629: the sentinel is absent from output and log"
 rm -rf "$REPO/matrix-server"
 # A declaration that is a symlink is not followed.
 ln -s "$CONF/repo-password" "$ETC_FAKE/personas/evil.env"
 run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
 check "#560 s1: a symlinked declaration makes the run incomplete" 3 "$RUN_RC"
 assert "#560 s1: the symlinked declaration is not staged" test ! -e "$STAGE/env/personas/evil.env"
-assert "#560 s1: fixed reason persona_declarations_incomplete" status_has_reason persona_declarations_incomplete
+status_has_reason persona_declarations_incomplete; verdict "#560 s1: fixed reason persona_declarations_incomplete"
 # Arguments are passed to the child shell.
 assert "#560 s1: the repository password is not staged" bash -c 'cd "$1" && ! grep -rqF -- "test-password" env files databases' _ "$STAGE"
 rm -f "$ETC_FAKE/personas/evil.env"
@@ -1753,9 +1751,9 @@ rm -f "$ETC_FAKE/personas/evil.env"
 printf 'PERSONA_NAME=ghost\nPERSONA_APPS=hermes\n' > "$ETC_FAKE/personas/ghost.env"
 run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
 check "#560 s2: a declared persona with no data directory and no reservation is incomplete" 3 "$RUN_RC"
-assert "#560 s2: reason persona_declared_no_data" status_has_reason persona_declared_no_data
-assert "#560 s2: reason persona_declared_no_reservation" status_has_reason persona_declared_no_reservation
-assert "#560 s2: the declared name is not in the STATUS file, log or output" no_secret_anywhere ghost
+status_has_reason persona_declared_no_data; verdict "#560 s2: reason persona_declared_no_data"
+status_has_reason persona_declared_no_reservation; verdict "#560 s2: reason persona_declared_no_reservation"
+no_secret_anywhere ghost; verdict "#560 s2: the declared name is not in the STATUS file, log or output"
 # A reservation with data but no declaration is fine, as is a retired reservation.
 rm -f "$ETC_FAKE/personas/ghost.env"
 mkdir -m 0700 "$REPO/ghost_data"
@@ -1767,27 +1765,27 @@ printf 'PERSONA_NAME=beta\nPERSONA_APPS=hermes\n' > "$ETC_FAKE/personas/beta.env
 mkdir -m 0700 "$REPO/beta_data"
 run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
 check "#560 s2: a declared persona with storage but no reservation is incomplete" 3 "$RUN_RC"
-assert "#560 s2: reason persona_declared_no_reservation (storage present)" status_has_reason persona_declared_no_reservation
-assert "#560 s2: no_data is not reported when the data directory exists" status_lacks_reason persona_declared_no_data
+status_has_reason persona_declared_no_reservation; verdict "#560 s2: reason persona_declared_no_reservation (storage present)"
+status_lacks_reason persona_declared_no_data; verdict "#560 s2: no_data is not reported when the data directory exists"
 rm -f "$ETC_FAKE/personas/beta.env"; rmdir "$REPO/beta_data" 2>/dev/null || true
 
 # Section 2: identity record missing while a declaration or persona storage exists.
 mv "$PERSONA_FIXTURE_RECORD" "$PERSONA_FIXTURE_RECORD.away"
 run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
 check "#560 s2: missing .persona-identities with a declaration is incomplete" 3 "$RUN_RC"
-assert "#560 s2: reason persona_identities_missing (declaration)" status_has_reason persona_identities_missing
+status_has_reason persona_identities_missing; verdict "#560 s2: reason persona_identities_missing (declaration)"
 mkdir -p "$TMPROOT/no-decl"
 run_backup_env "${canvas_args[@]}" HAVEN_PERSONA_DECLARATIONS="$TMPROOT/no-decl" -- --non-interactive --stage-only
 check "#560 s2: missing .persona-identities with persona storage is incomplete" 3 "$RUN_RC"
-assert "#560 s2: reason persona_identities_missing (storage)" status_has_reason persona_identities_missing
+status_has_reason persona_identities_missing; verdict "#560 s2: reason persona_identities_missing (storage)"
 mv "$PERSONA_FIXTURE_RECORD.away" "$PERSONA_FIXTURE_RECORD"
 
 # Section 2: webui.db is missing.
 mv "$REPO/webui_data/webui.db" "$REPO/webui_data/webui.db.away"
 run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
 check "#560 s2: a run without webui.db is incomplete" 3 "$RUN_RC"
-assert "#560 s2: reason webui_db_missing" status_has_reason webui_db_missing
-assert "#560 s2: the event is logged" log_has webui_db_missing
+status_has_reason webui_db_missing; verdict "#560 s2: reason webui_db_missing"
+log_has webui_db_missing; verdict "#560 s2: the event is logged"
 mv "$REPO/webui_data/webui.db.away" "$REPO/webui_data/webui.db"
 
 # Section 2: persona and Canvas databases are quick_checked in staging.
@@ -1795,7 +1793,7 @@ corrupt_db() { { printf 'SQLite format 3\0'; head -c 8192 /dev/urandom; } > "$1"
 corrupt_db "$PERSONA_FIXTURE_ROOT/notes/broken.db"
 run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
 check "#560 s2: a corrupt persona database makes the run incomplete" 3 "$RUN_RC"
-assert "#560 s2: reason db_quick_check_failed" status_has_reason db_quick_check_failed
+status_has_reason db_quick_check_failed; verdict "#560 s2: reason db_quick_check_failed"
 assert "#560 s2: event names a count and scope, never a path" grep -Eq 'event=db_quick_check_failed scope=state count=1' "$LOG"
 # Arguments are passed to the child shell.
 assert "#560 s2: the database name is not logged" bash -c '! grep -q "broken" "$1" "$2"' _ "$LOG" "$STAGE/STATUS"
@@ -1804,7 +1802,7 @@ rm -f "$PERSONA_FIXTURE_ROOT/notes/broken.db"
 corrupt_db "$CANVAS_FIXTURE_ROOT/persona/broken.sqlite"
 run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
 check "#560 s2: a corrupt Canvas database makes the run incomplete" 3 "$RUN_RC"
-assert "#560 s2: Canvas corruption uses the same reason" status_has_reason db_quick_check_failed
+status_has_reason db_quick_check_failed; verdict "#560 s2: Canvas corruption uses the same reason"
 rm -f "$CANVAS_FIXTURE_ROOT/persona/broken.sqlite"
 # Under projects/ a broken file is an event only (a deliberate fixture).
 corrupt_db "$PERSONA_FIXTURE_ROOT/projects/fixture.db"
@@ -1812,7 +1810,7 @@ corrupt_db "$CANVAS_FIXTURE_ROOT/projects/fixture.sqlite"
 run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
 check "#560 s2: a broken database under projects/ stays complete" 0 "$RUN_RC"
 assert "#560 s2: it is logged as an event" grep -Eq 'event=db_quick_check_failed scope=projects count=2' "$LOG"
-assert "#560 s2: no incomplete reason for it" status_lacks_reason db_quick_check_failed
+status_lacks_reason db_quick_check_failed; verdict "#560 s2: no incomplete reason for it"
 rm -f "$PERSONA_FIXTURE_ROOT/projects/fixture.db" "$CANVAS_FIXTURE_ROOT/projects/fixture.sqlite"
 
 # Failed persona pause: the helper's failure marker turns "paused" into "online".
@@ -1903,8 +1901,10 @@ if [[ ${1:-} == --canvas-root ]]; then
   sudo -n install -m 0600 -o 24567 -g 24567 "$CANVAS_CAPTURE/files/canvas_data/projects/worktree.txt" \
     "$root_data/canvas_data/projects/prior.txt"
   mkdir -p "$root_app/bin"
-  # shellcheck disable=SC2016 # Expanded by the stub, not here.
-  printf '#!/usr/bin/env bash\nprintf %%s "${CANVAS_WRITERS:-}"\n' > "$root_app/bin/docker"
+  cat > "$root_app/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+printf %s "${CANVAS_WRITERS:-}"
+EOF
   chmod +x "$root_app/bin/docker"
   sed -n '/^canvas_restore_ids() {/,/^)/p' "$REPO_SRC/backup/restore.sh" > "$root_app/function.sh"
   root_rc=0
@@ -2047,11 +2047,11 @@ if [[ ${1:-} == --canvas-root ]]; then
   printf 'd\n' > "$RH/kanban/state.db"
   chmod 0700 "$RH/profiles/reviewer/agent-hooks"  # drifted mode is repaired
   own4_rc=0
-  # shellcheck disable=SC2024 # Keep fixture logs owned by the test account.
-  sudo -n env HAVEN_DATA_DIR="$RD" HAVEN_UID=24568 HAVEN_GID=24569 \
+  # The braces keep the redirect, so the fixture log stays owned by the test account.
+  { sudo -n env HAVEN_DATA_DIR="$RD" HAVEN_UID=24568 HAVEN_GID=24569 \
     bash -c 'set -Eeuo pipefail
       warn() { echo "WARN $*"; }; ok() { echo "OK $*"; }; event() { echo "EVENT $*"; }
-      source "$1"; restore_hermes_ownership' _ "$OWN/restore-own.sh" > "$TMPROOT/out" 2>&1 || own4_rc=$?
+      source "$1"; restore_hermes_ownership' _ "$OWN/restore-own.sh"; } > "$TMPROOT/out" 2>&1 || own4_rc=$?
   check "own4: root-run restore ownership succeeds" 0 "$own4_rc"
   assert "own4: data owned by HAVEN_UID:HAVEN_GID" test \
     "$(stat -c '%u:%g' "$RH" "$RH/kanban/state.db" "$RH/profiles/builder/.env" | sort -u)" = 24568:24569
@@ -2141,8 +2141,8 @@ mkfrepo; forget_request alpha
 run_forget
 check "forget: success exits 0" 0 "$RUN_RC"
 assert "forget: no snapshot lists alpha" bash -c "! grep -rqE '/files/personas/alpha/' '$FREPO'/*/paths"
-assert "forget: alpha-two (same prefix) intact" frepo_lists alpha-two
-assert "forget: beta intact" frepo_lists beta
+frepo_lists alpha-two; verdict "forget: alpha-two (same prefix) intact"
+frepo_lists beta; verdict "forget: beta intact"
 assert "forget: env/persona-identities and shared files intact" bash -c "grep -q 'env/persona-identities' '$FREPO/s1/paths' && grep -q 'hermes/state.db' '$FREPO/s2/paths'"
 assert "forget: prune ran after the rewrite" bash -c "[[ -e '$FREPO/.pruned' ]] && [[ \"\$(head -1 '$FLOG' | cut -d' ' -f1)\" == rewrite ]]"
 assert "forget: rewrite is scoped to this host and the haven tags" grep -qE '^rewrite --forget --host .+ --tag haven --tag hybrid-ai --exclude /\*\*/files/personas/alpha --exclude /\*\*/env/personas/alpha\.env$' "$FLOG"
@@ -2152,8 +2152,8 @@ assert "forget: result file says removed" grep -qx 'persona=alpha status=removed
 assert "forget: result file is world-readable, not writable" test "$(stat -c %a "$FWORK/forget-result")" = 644
 assert "forget: request file consumed" test ! -e "$FWORK/forget-request"
 assert "forget: staging directory untouched" test -f "$STAGEKEEP/marker"
-assert "forget: result event logged" log_has 'forget_result'
-assert "forget: nothing from credentials or restic is printed" no_leak
+log_has 'forget_result'; verdict "forget: result event logged"
+no_leak; verdict "forget: nothing from credentials or restic is printed"
 
 # F2: several personas in one request.
 mkfrepo; forget_request alpha beta
@@ -2167,9 +2167,9 @@ mkfrepo; forget_request alpha
 run_forget FAKE_RESTIC_LOCK=1
 check "forget: locked repository exits 75 (busy)" 75 "$RUN_RC"
 assert "forget: busy result recorded" grep -q 'persona=alpha status=busy reason=repository_locked_rewrite' "$FWORK/forget-result"
-assert "forget: nothing rewritten while locked" frepo_lists alpha
+frepo_lists alpha; verdict "forget: nothing rewritten while locked"
 assert "forget: no prune while locked" test ! -e "$FREPO/.pruned"
-assert "forget: lock detail not leaked" no_leak
+no_leak; verdict "forget: lock detail not leaked"
 
 # F4: the nightly backup, upload or check unit is active (or its state cannot be
 # read): never starts restic.
@@ -2186,20 +2186,20 @@ mkfrepo; forget_request alpha
 run_forget FAKE_RESTIC_DENY=rewrite
 check "forget: Object Lock denial on rewrite exits 4" 4 "$RUN_RC"
 assert "forget: distinct blocked result" grep -qx 'persona=alpha status=blocked_object_lock reason=delete_denied_rewrite' "$FWORK/forget-result"
-assert "forget: nothing printed from credentials on denial" no_leak
+no_leak; verdict "forget: nothing printed from credentials on denial"
 assert "forget: denial prunes nothing" test ! -e "$FREPO/.pruned"
 mkfrepo; forget_request alpha
 run_forget FAKE_RESTIC_DENY=prune
 check "forget: Object Lock denial on prune exits 4" 4 "$RUN_RC"
 assert "forget: prune denial is blocked, naming the stage" grep -qx 'persona=alpha status=blocked_object_lock reason=delete_denied_prune' "$FWORK/forget-result"
-assert "forget: nothing printed from credentials on prune denial" no_leak
+no_leak; verdict "forget: nothing printed from credentials on prune denial"
 
 # F6: any other restic failure fails closed.
 mkfrepo; forget_request alpha
 run_forget FAKE_RESTIC_FAIL=rewrite
 check "forget: unknown restic failure exits 1" 1 "$RUN_RC"
 assert "forget: failed result" grep -qx 'persona=alpha status=failed reason=rewrite_failed' "$FWORK/forget-result"
-assert "forget: failure output not leaked" no_leak
+no_leak; verdict "forget: failure output not leaked"
 
 # F7: bad requests never reach restic.
 bad_request() {  # bad_request <label> <expected rc> <names...>
@@ -2208,7 +2208,7 @@ bad_request() {  # bad_request <label> <expected rc> <names...>
   run_forget
   check "forget: $label exits $want" "$want" "$RUN_RC"
   assert "forget: $label ran no restic command" test ! -s "$FLOG"
-  assert "forget: $label left the repository alone" frepo_lists alpha
+  frepo_lists alpha; verdict "forget: $label left the repository alone"
 }
 bad_request "path traversal name" 2 '../alpha'
 bad_request "uppercase name" 2 'Alpha'
@@ -2329,23 +2329,22 @@ rt_no_secret() {
 run_sched -- --scheduled
 check "weekly restore test: success exit code" 0 "$RUN_RC"
 assert "weekly restore test: scratch copy removed" test ! -e "$VS_DIR"
-assert "weekly restore test: result says success" rt_result_has '^time=[0-9TZ:-]+ exit=0 status=success reason=ok$'
-assert "weekly restore test: result names snapshot, databases and removal" \
-  rt_result_has '^snapshot=beef5678 databases_checked=2 databases_passed=2 persona_paths=2 scratch_removed=yes scratch_encrypted=yes scratch_erased=yes$'
+rt_result_has '^time=[0-9TZ:-]+ exit=0 status=success reason=ok$'; verdict "weekly restore test: result says success"
+rt_result_has '^snapshot=beef5678 databases_checked=2 databases_passed=2 persona_paths=2 scratch_removed=yes scratch_encrypted=yes scratch_erased=yes$'; verdict "weekly restore test: result names snapshot, databases and removal"
 assert "weekly restore test: the named snapshot is the one sized, restored and listed" \
   bash -c "grep -q '^stats .* beef5678 ' '$RTCALLS' && grep -q '^restore beef5678 ' '$RTCALLS' && grep -q '^ls --json beef5678 ' '$RTCALLS'"
 assert "weekly restore test: restore excludes the persona tree" grep -Fq -- '--exclude /**/files/personas' "$RTCALLS"
 assert "weekly restore test: persona paths verified by a data subset check" grep -Eq '^check --read-data-subset=[0-9]+/20$' "$RTCALLS"
 assert "weekly restore test: persona paths listed without restoring them" grep -Eq '^ls --json' "$RTCALLS"
 assert "weekly restore test: lock and result are not world-writable" test "$(stat -c %a "$RTWORK/restore-test-result")" = 644
-assert "weekly restore test: credentials never printed or logged" rt_no_secret
+rt_no_secret; verdict "weekly restore test: credentials never printed or logged"
 
 # Persona plaintext must never remain: if restic ignored the exclusion, fail closed and clean up.
 run_sched RESTORE_IGNORE_EXCLUDE=1 -- --scheduled
 assert "persona leak: run fails" test "$RUN_RC" -ne 0
 assert "persona leak: scratch copy removed" test ! -e "$VS_DIR"
-assert "persona leak: result is failed with the persona reason" rt_result_has 'status=failed reason=persona_plaintext$'
-assert "persona leak: result says the scratch was removed" rt_result_has 'scratch_removed=yes scratch_encrypted=yes scratch_erased=yes$'
+rt_result_has 'status=failed reason=persona_plaintext$'; verdict "persona leak: result is failed with the persona reason"
+rt_result_has 'scratch_removed=yes scratch_encrypted=yes scratch_erased=yes$'; verdict "persona leak: result says the scratch was removed"
 
 # Integrity failure: failed result, scratch removed.
 RT_BAD="$TMPROOT/rt-bad-snapshot"; rm -rf "$RT_BAD"; mkdir -p "$RT_BAD/databases"
@@ -2353,20 +2352,20 @@ printf 'not a database\n' > "$RT_BAD/databases/corrupt.db"
 run_sched SNAPSHOT_SRC="$RT_BAD" -- --scheduled
 assert "integrity failure: run fails" test "$RUN_RC" -ne 0
 assert "integrity failure: scratch copy removed" test ! -e "$VS_DIR"
-assert "integrity failure: result is failed" rt_result_has 'status=failed reason='
+rt_result_has 'status=failed reason='; verdict "integrity failure: result is failed"
 assert "integrity failure: repository data check not reached" bash -c "! grep -q '^check' '$RTCALLS'"
 
 # Repository data check failure fails closed.
 run_sched RESTIC_CHECK_RC=1 -- --scheduled
 assert "repository check failure: run fails" test "$RUN_RC" -ne 0
-assert "repository check failure: result names it" rt_result_has 'status=failed reason=repo_check_failed$'
+rt_result_has 'status=failed reason=repo_check_failed$'; verdict "repository check failure: result names it"
 assert "repository check failure: scratch removed" test ! -e "$VS_DIR"
 
 # An unknown snapshot fails closed before anything is restored.
 for RT_CASE in RESTIC_LS_RC=1 RESTIC_LS_NO_HEADER=1; do
   run_sched "$RT_CASE" -- --scheduled
   assert "snapshot lookup ($RT_CASE): run fails" test "$RUN_RC" -ne 0
-  assert "snapshot lookup ($RT_CASE): result names the reason" rt_result_has 'status=failed reason=snapshot_lookup$'
+  rt_result_has 'status=failed reason=snapshot_lookup$'; verdict "snapshot lookup ($RT_CASE): result names the reason"
   assert "snapshot lookup ($RT_CASE): nothing was restored" bash -c "! grep -q '^restore' '$RTCALLS'"
 done
 
@@ -2374,7 +2373,7 @@ done
 run_sched DF_AVAIL=2000000000 STATS_SIZE=5000000000 -- --scheduled
 assert "space guard: too little room fails" test "$RUN_RC" -ne 0
 assert "space guard: nothing was restored" bash -c "! grep -q '^restore' '$RTCALLS'"
-assert "space guard: result names the reason" rt_result_has 'status=failed reason=disk_space$'
+rt_result_has 'status=failed reason=disk_space$'; verdict "space guard: result names the reason"
 assert "space guard: no scratch directory created" test ! -e "$VS_DIR"
 run_sched DF_AVAIL=1000000000 STATS_SIZE=1000 -- --scheduled
 assert "space guard: the safety margin counts" test "$RUN_RC" -ne 0
@@ -2426,8 +2425,8 @@ assert "kill: the scratch copy existed while running" rt_scratch
 kill -TERM -- "-$RT_PID" 2>/dev/null || true
 wait "$RT_PID" 2>/dev/null || true
 assert "kill: scratch copy removed after TERM" test ! -e "$VS_DIR"
-assert "kill: result records a failure" rt_result_has 'status=failed'
-assert "kill: result says the scratch was removed" rt_result_has 'scratch_removed=yes scratch_encrypted=yes scratch_erased=yes$'
+rt_result_has 'status=failed'; verdict "kill: result records a failure"
+rt_result_has 'scratch_removed=yes scratch_encrypted=yes scratch_erased=yes$'; verdict "kill: result says the scratch was removed"
 
 # --clean-scratch: plaintext copies of earlier versions go, even read-only ones;
 # a symlink is never followed and nothing outside the work directory is touched.
@@ -2481,8 +2480,8 @@ assert "#667 the scratch directory is gone afterwards" test ! -e "$VS_DIR"
 BEFORE="$(tree_state)"
 run_sched RESTIC_CACHE_DIR="$VSC/cache" -- --scheduled
 check "#667 no encryption: the restore test fails" 1 "$RUN_RC"
-assert "#667 no encryption: fixed reason" rt_result_has 'status=failed reason=scratch_not_encrypted$'
-assert "#667 no encryption: recorded as neither encrypted nor erased" rt_result_has 'scratch_encrypted=no scratch_erased=no$'
+rt_result_has 'status=failed reason=scratch_not_encrypted$'; verdict "#667 no encryption: fixed reason"
+rt_result_has 'scratch_encrypted=no scratch_erased=no$'; verdict "#667 no encryption: recorded as neither encrypted nor erased"
 assert "#667 no encryption: no restic command ran" test ! -s "$RTCALLS"
 assert "#667 no encryption: nothing written" test "$BEFORE" = "$(tree_state)"
 
@@ -2521,7 +2520,7 @@ assert "#667 check: a failed clean-up never reads as erased" \
 rm -rf "${VS_DIR:?}" "${VS_CONTROL:?}"
 run_sched -- --scheduled
 assert "#667 restore test: a failed clean-up fails the run" test "$RUN_RC" -ne 0
-assert "#667 restore test: a failed clean-up is recorded as not erased" rt_result_has 'scratch_removed=no scratch_encrypted=yes scratch_erased=no$'
+rt_result_has 'scratch_removed=no scratch_encrypted=yes scratch_erased=no$'; verdict "#667 restore test: a failed clean-up is recorded as not erased"
 rm -f "$VS_STUB/fail-destroy"
 rm -rf "${RTWORK:?}/.backup-staging"
 
@@ -2570,17 +2569,17 @@ unit_run bb1
 check "#667 unit: the restore test succeeds" 0 "$UNIT_RC"
 assert "#667 unit: not reported erased before root destroyed the key" \
   grep -q 'scratch_encrypted=yes scratch_erased=no$' <<< "$UNIT_RESULT"
-assert "#667 unit: reported erased afterwards" rt_result_has 'scratch_encrypted=yes scratch_erased=yes$'
+rt_result_has 'scratch_encrypted=yes scratch_erased=yes$'; verdict "#667 unit: reported erased afterwards"
 assert "#667 unit: the journal gets both facts" grep -Fq 'scratch_encrypted=yes scratch_erased=yes' "$RTROOT/destroy.out"
 rm -rf "${VS_DIR:?}" "${VS_CONTROL:?}"
 : > "$VS_STUB/fail-destroy"
 unit_run bb2
 check "#667 unit: a failed destroy fails the unit step" 1 "$DESTROY_RC"
-assert "#667 unit: a failed destroy never reads as erased" rt_result_has 'scratch_erased=no$'
+rt_result_has 'scratch_erased=no$'; verdict "#667 unit: a failed destroy never reads as erased"
 rm -f "$VS_STUB/fail-destroy"
 run_sched HAVEN_VALIDATION_RUN=restore-test INVOCATION_ID=bb3 -- --scheduled
 check "#667 unit: without a prepared directory the test fails" 1 "$RUN_RC"
-assert "#667 unit: an earlier run's directory is not used" rt_result_has 'reason=scratch_not_encrypted$'
+rt_result_has 'reason=scratch_not_encrypted$'; verdict "#667 unit: an earlier run's directory is not used"
 helper -- destroy-scratch manual
 helper -- prepare-scratch "$VSC"
 check "#667 the helper takes no path" 2 "$RUN_RC"
@@ -2649,7 +2648,7 @@ mv "$LOGIN_DIR.real" "$LOGIN_DIR"
 rm "$LOGIN_DIR"/backup-*
 login_backup
 check "case l3: on without a backup is incomplete" 3 "$RUN_RC"
-assert "case l3: says why" log_has 'login_backup_missing'
+log_has 'login_backup_missing'; verdict "case l3: says why"
 rm "$LOGIN_STATE/enabled"
 login_backup
 check "case l4: turned off without a backup is complete" 0 "$RUN_RC"

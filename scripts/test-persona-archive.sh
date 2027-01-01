@@ -320,8 +320,7 @@ printf 'Matrix accounts at archive passed.\n'
 # the original declaration after a verified copy and the script's own marker.
 mapfile -t removals < <(grep -nE '(^|[^a-z_-])(rm|rmdir|shred|unlink|userdel -r|find .*-delete)( |$)' \
   "$scripts/persona-archive.sh" | grep -v '^[0-9]*: *#')
-# shellcheck disable=SC2016 # The patterns are literal source text.
-[[ ${#removals[@]} == 3 && "${removals[0]}" == *'"${docker_cli[@]}" rm -- "${stale[@]}"'* &&
-   "${removals[1]}" == *'rm -- "$declaration"' && "${removals[2]}" == *'rm -- "$target/.archiving"' ]] ||
+[[ ${#removals[@]} == 3 && "${removals[0]}" == *"\"\${docker_cli[@]}\" rm -- \"\${stale[@]}\""* &&
+   "${removals[1]}" == *"rm -- \"\$declaration\"" && "${removals[2]}" == *"rm -- \"\$target/.archiving\"" ]] ||
   { printf 'Unexpected removals in persona-archive.sh:\n'; printf '%s\n' "${removals[@]}"; exit 1; } >&2
 printf 'Persona archive fixtures passed.\n'

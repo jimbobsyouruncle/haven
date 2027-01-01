@@ -703,15 +703,12 @@ check "and it was not deleted" calls_lacks 'userdel'
 # ---- static properties of the harness -------------------------------------------------------------------
 no_prod_paths() { grep -v '^ *#' "$harness" > "$scratch/code" || true; ! grep -q -e 'persona-identities' -e '/etc/haven/' -e 'persona-keys.py' "$scratch/code"; }
 prod_socket_guarded() { [[ "$(grep -c 'PROD_SOCK' "$harness")" -le 6 ]] && grep -q 'refused production daemon command' "$harness"; }
-# shellcheck disable=SC2016 # matches the harness's literal text
 dockerd_only_in_ns() { # one launch, in the step that `ip netns exec` runs
   [[ "$(grep -c -e 'dockerd --config-file' "$harness")" == 1 ]] &&
-    grep -q -F 'exec ip netns exec "$1" bash -c "$2"' "$harness"
+    grep -q -F "exec ip netns exec \"\$1\" bash -c \"\$2\"" "$harness"
 }
-# shellcheck disable=SC2016 # matches the harness's literal text
-image_dirs_open() { grep -q -F 'chmod 0755 "$root" "$root/bin"' "$harness"; }
-# shellcheck disable=SC2016 # matches the harness's literal text
-one_network_per_probe() { ! grep -q -e '--user "$uid:$gid" --network' "$harness"; }
+image_dirs_open() { grep -q -F "chmod 0755 \"\$root\" \"\$root/bin\"" "$harness"; }
+one_network_per_probe() { ! grep -q -e "--user \"\$uid:\$gid\" --network" "$harness"; }
 check "the harness never names the production key store or ledger" no_prod_paths
 check "the production socket is only reachable through the read-only listing wrapper" prod_socket_guarded
 check "dockerd is only ever started inside the namespace" dockerd_only_in_ns
