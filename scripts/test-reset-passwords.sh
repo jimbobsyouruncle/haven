@@ -765,6 +765,26 @@ check "the mismatch is reported" "yes" \
   "$(if output_of emptysecondtty | grep 'the two passwords do not match' >/dev/null; then echo yes; else echo no; fi)"
 
 # ---------------------------------------------------------------------------
+# bcrypt reads 72 BYTES: a longer password is refused before either leg (#690)
+# ---------------------------------------------------------------------------
+echo "== a password over 72 bytes is refused =="
+# 36 two-byte characters are 72 bytes; one more byte is 73 bytes and 37 characters.
+AT_LIMIT="$(printf '\303\251%.0s' {1..36})"
+fresh_fixture toolong
+cp "${FX}/env/stack.env" "${WORK}/stack-toolong.before"
+run_reset toolong "${AT_LIMIT}x"
+check "exit status is 2" "2" "$RUN_RC"
+check "the refusal names the limit" "yes" \
+  "$(if grep -q 'longer than 72 bytes' "${LOGS}/toolong.err"; then echo yes; else echo no; fi)"
+check "the password is not in the output" "none" \
+  "$(if output_of toolong | grep -F -- "$AT_LIMIT" >/dev/null; then echo found; else echo none; fi)"
+check "the env file is unchanged" "yes" \
+  "$(if cmp -s "${FX}/env/stack.env" "${WORK}/stack-toolong.before"; then echo yes; else echo no; fi)"
+fresh_fixture atlimit
+run_reset atlimit "$AT_LIMIT"
+check "exactly 72 bytes is accepted" "0" "$RUN_RC"
+
+# ---------------------------------------------------------------------------
 # 15. Subprocess output is scrubbed: a hostile helper cannot leak a secret
 # ---------------------------------------------------------------------------
 echo "== a helper that echoes the password to stderr does not leak it =="

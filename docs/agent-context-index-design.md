@@ -434,7 +434,7 @@ a mechanical regeneration, not a format change.
 ## 8. Addendum: test-file normalization in the wrapper (#549)
 
 The sections above describe the design as proposed. The budget has since moved
-to `MAX_BYTES = 49152` in `scripts/generate-agent-context.py`, which runs the
+to `MAX_BYTES = 57344` in `scripts/generate-agent-context.py`, which runs the
 pinned generator and then normalizes `CODE_INDEX.md`. When it reached 49145
 bytes, test-file helper names were the cheapest content to drop. The rule is:
 
@@ -446,7 +446,7 @@ bytes, test-file helper names were the cheapest content to drop. The rule is:
   only resemble tests (`attest-tool.sh`, `contest.py`, `test_support/util.py`)
   and production functions named `test_*`. The existing image-pin and
   `self`/`cls` normalizations are unchanged.
-* The limit stays 49152 and is enforced after normalization; an over-limit map
+* The limit stayed 49152 then (57344 since #690) and is enforced after normalization; an over-limit map
   still fails regeneration and the freshness check. The pinned generator and
   workflow are unchanged. Output is deterministic and rollback is a revert.
 

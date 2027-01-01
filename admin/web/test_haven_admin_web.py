@@ -273,11 +273,10 @@ class ConsoleTests(unittest.TestCase):
 
     def test_unknown_or_hostile_persona_name_is_a_not_found_page(self):
         self.personas(persona("assistant"))
-        for query, want in (("name=nobody", 404), ("name=Assistant", 400), (f"name={urllib.parse.quote(HOSTILE)}", 400),
-                            ("", 400), ("name=", 400), ("name=assistant&name=assistant", 400), ("name=..%2Fx", 400),
-                            ("name=" + "a" * 27, 400), ("persona=assistant", 400)):
+        for query in ("name=nobody", "name=Assistant", f"name={urllib.parse.quote(HOSTILE)}", "", "name=",
+                      "name=assistant&name=assistant", "name=..%2Fx", "name=" + "a" * 27, "persona=assistant"):
             status, headers, body = self.get("/persona?" + query)
-            self.assertEqual(status, want, query)
+            self.assertEqual(status, 404, query)
             self.assertNotIn("<script>alert", body)
             self.assertNotIn("nobody", body)
             self.assertIn('<p class="empty">', body, query)
@@ -289,6 +288,16 @@ class ConsoleTests(unittest.TestCase):
         self.agent.requests.clear()
         self.get("/persona?name=nobody")
         self.assertEqual(self.agent.requests, [{"op": "list"}])
+
+    def test_an_outage_is_never_a_not_found_page(self):
+        """Caddy sends a 404 page on to the hub (#690), which would hide why the page failed."""
+        for reply, job in (({"ok": False, "error": "not_found", "message": "Unknown job id."}, 404), (b"not json", 502)):
+            self.agent.reply = reply
+            self.assertEqual(self.get(f"/job?id={JOB}")[0], job, reply)
+        self.assertEqual(self.get("/persona?name=research")[0], 502)
+        self.agent.reply = {"ok": True, "result": ["not", "an", "object"]}
+        self.assertEqual(self.get(f"/job?id={JOB}")[0], 502)
+        self.assertEqual(self.get("/persona?name=research")[0], 502)
 
     def test_persona_with_a_list_error_shows_it_without_forms(self):
         self.personas({"persona": "broken", "error": HOSTILE})

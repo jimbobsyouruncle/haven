@@ -292,6 +292,46 @@ class LoginTests(ServerCase):
         self.assertEqual(len(seen), 1, "failures must be byte-identical")
 
 
+class LongPasswordTests(ServerCase):
+    """bcrypt reads 72 bytes; 5.x raises on more, 4.x did not. Same answers with either."""
+
+    # 24 three-byte characters are the 72 bytes; the rest was never part of the hash.
+    LONG = "\u20ac" * 24 + "tail"
+    overrides = {
+        "HAVEN_AUTH_HASH": bcrypt.hashpw(("\u20ac" * 24).encode(), bcrypt.gensalt(rounds=4)).decode(),
+        "HAVEN_AUTH_RATE_LIMIT": "100",
+    }
+
+    def reauth(self, password):
+        return self.request(
+            "POST", "/auth/reauth",
+            body=urllib.parse.urlencode({"password": password}),
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Origin": APEX,
+                     "Cookie": "haven_auth=%s" % self.signed(int(time.time()) + 60)},
+        )
+
+    def test_an_existing_long_password_keeps_working(self):
+        for password in (self.LONG, "\u20ac" * 24):
+            self.assertEqual(self.post(USER, password)[0], 302)
+            self.assertEqual(self.reauth(password)[0], 302)
+
+    def test_a_wrong_long_password_is_refused_after_one_check(self):
+        for password in ("x" * 73, "x" * 5000, "\u20ac" * 23 + "abcd", "\u20ac" * 23, "a\x00b" + "x" * 80):
+            for attempt in (lambda: self.post(USER, password), lambda: self.reauth(password)):
+                with mock.patch.object(app.bcrypt, "checkpw", wraps=bcrypt.checkpw) as checks:
+                    status, _, body = attempt()
+                self.assertEqual(status, 401, len(password))
+                self.assertIn(SEEN, body)
+                self.assertEqual(checks.call_count, 1, len(password))
+
+    def test_a_malformed_stored_hash_still_costs_a_check(self):
+        self.config.password_hash = b"not-a-hash"
+        for attempt in (lambda: self.post(USER, self.LONG), lambda: self.reauth(self.LONG)):
+            with mock.patch.object(app.bcrypt, "checkpw", wraps=bcrypt.checkpw) as checks:
+                self.assertEqual(attempt()[0], 401)
+            self.assertEqual(checks.call_count, 2)
+
+
 class RateLimitTests(ServerCase):
     overrides = {"HAVEN_AUTH_RATE_LIMIT": "3", "HAVEN_AUTH_RATE_WINDOW": "60"}
 
