@@ -4,6 +4,7 @@
 No root, Docker, Caddy or network. The fake scripts record their argv and
 stdin and fail on request, so the apply sequence can be checked end to end.
 """
+import base64
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -231,7 +232,36 @@ sys.exit(0 if '"ok": true' in answer else 1)
 """
 
 
+# Synthetic user IDs: the owner of Haven, another admin, and two standard users.
+OWNER, ADMIN, BOB, CAROL = ("%s-0000-4000-8000-000000000000" % (c * 8) for c in "abcd")
+
+
+def openssl(*args, data=b""):
+    return subprocess.run(["openssl", *args], input=data, capture_output=True, check=True, timeout=30).stdout
+
+
+def make_key(folder, name="console"):
+    """An Ed25519 key pair as the auth service's: (private path, public path)."""
+    private, public = Path(folder) / f"{name}.key", Path(folder) / f"{name}.pub"
+    openssl("genpkey", "-algorithm", "ed25519", "-out", str(private))
+    openssl("pkey", "-in", str(private), "-pubout", "-out", str(public))
+    return private, public
+
+
+def sign(private, user, role="admin", issued=None, seconds=60, purpose="haven-console"):
+    issued = int(time.time()) if issued is None else issued
+    claims = {"purpose": purpose, "sub": user, "role": role, "iat": issued, "exp": issued + seconds}
+    text = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    with tempfile.NamedTemporaryFile() as message:
+        message.write(text.encode())
+        message.flush()
+        signature = openssl("pkeyutl", "-sign", "-rawin", "-inkey", str(private), "-in", message.name)
+    return text + "." + base64.urlsafe_b64encode(signature).decode().rstrip("=")
+
+
 class AgentTests(unittest.TestCase):
+    """The agent as the web console sees it, signed in as the owner of Haven unless a test says otherwise."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
@@ -279,8 +309,14 @@ class AgentTests(unittest.TestCase):
             admin_uid=os.getuid(), admin_gid=os.getgid(), owner_uid=os.getuid(),
             docker=[str(docker)], data_dir=root / "data", journalctl=[str(journalctl)], doctor_lock_path=root / "doctor.lock",
             secrets_dir=root / "secrets",
+            statement_key=root / "console.pub", owner_record=root / "owners/state.json",
         )
         self.cfg.marker = root / "marker"
+        # The test process stands for the console (the admin UID), not for root on the command line.
+        self.cfg.cli_uid = -1
+        self.private, _ = make_key(root)
+        (root / "owners").mkdir(mode=0o700)
+        self.write_record()
         self.start_server()
 
     def start_server(self):
@@ -313,8 +349,24 @@ class AgentTests(unittest.TestCase):
                 data += chunk
         return json.loads(data)
 
-    def call(self, **request):
+    def write_record(self, **more):
+        """The record of owners, as persona-owner.py writes it."""
+        path = self.cfg.owner_record
+        path.write_text(json.dumps(dict({"version": 1, "first": OWNER, "people": {}, "moves": {}, "grants": {}},
+                                        **more)))
+        path.chmod(0o600)
+
+    def statement(self, user=OWNER, role="admin", **more):
+        return sign(self.private, user, role, **more)
+
+    def send(self, request):
         return self.raw(json.dumps(request).encode() + b"\n")
+
+    def call(self, **request):
+        return self.send(dict({"identity": self.statement()}, **request))
+
+    def as_user(self, who, role="user", /, **request):
+        return self.send(dict(request, identity=self.statement(who, role)))
 
     def audit_lines(self):
         """Audit records so far, or the recorded script calls with calls=True."""
@@ -499,7 +551,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(job["state"], "succeeded")
         self.assertEqual([(s["name"], s["state"]) for s in job["steps"]],
                          [("provision", "succeeded"), ("reconcile", "succeeded"), ("routes", "succeeded")])
-        expected = "PERSONA_ID=research\nPERSONA_APPS=hermes,files\nPERSONA_INTERNET=false\n"
+        expected = f"PERSONA_ID=research\nPERSONA_APPS=hermes,files\nPERSONA_INTERNET=false\nPERSONA_OWNER={OWNER}\n"
         live = self.decl / "research.env"
         self.assertEqual(live.read_text(), expected)
         self.assertEqual(stat.S_IMODE(live.stat().st_mode), 0o600)
@@ -532,7 +584,8 @@ class AgentTests(unittest.TestCase):
         job = self.wait_job(response["result"]["job"])
         self.assertEqual(job["state"], "succeeded")
         self.assertEqual((self.decl / "developer.env").read_text(),
-                         "PERSONA_ID=developer\nPERSONA_APPS=canvas,files\nPERSONA_INTERNET=true\n")
+                         "PERSONA_ID=developer\nPERSONA_APPS=canvas,files\nPERSONA_INTERNET=true\n"
+                         f"PERSONA_OWNER={OWNER}\n")
         listed = {p["persona"]: p for p in self.call(op="list")["result"]["personas"]}
         self.assertEqual(listed["developer"]["apps"], ["canvas", "files"])
         before = self.calls()
@@ -595,7 +648,7 @@ class AgentTests(unittest.TestCase):
         self.assertIn(("disable_persona", "succeeded"), ops)
         self.assertIn(("enable_persona", "succeeded"), ops)
 
-    def test_a_persona_keeps_its_owner_and_a_new_one_gets_the_owner_of_haven(self):
+    def test_a_persona_keeps_its_owner_and_one_made_on_the_command_line_gets_the_owner_of_haven(self):
         # #684: every change rewrites the declaration, and none may drop or invent an owner.
         owner = "11111111-0000-4000-8000-000000000000"
         declared = "PERSONA_ID=assistant\nPERSONA_APPS=hermes\nPERSONA_INTERNET=false\n"
@@ -606,6 +659,7 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(live.read_text(), declared.replace("=hermes", "=") + line)
         tool = self.scripts / "persona-owner.py"
         tool.write_text(f"print('{owner}')\n")
+        self.cfg.cli_uid = os.getuid()
         self.wait_job(self.call(op="create_persona", persona="research", apps=["hermes"], internet=False)["result"]["job"])
         self.assertTrue((self.decl / "research.env").read_text().endswith(f"PERSONA_OWNER={owner}\n"))
         tool.write_text("raise SystemExit(2)\n")
@@ -805,7 +859,7 @@ class AgentTests(unittest.TestCase):
 
     def raw_call(self, **request):
         """A request with no re-entry value at all, as a bulk archive sends it."""
-        return self.raw(json.dumps(request).encode() + b"\n")
+        return self.call(**request)
 
     # delete (#410) -----------------------------------------------------------
 
@@ -1807,7 +1861,8 @@ class AgentTests(unittest.TestCase):
 
     def credential_persona(self, record=OLD, apps="hermes,files", mode=0o600):
         """A declared persona, its root-only record, and a docker that finds a files container."""
-        self.declare("test", f"PERSONA_ID=test\nPERSONA_APPS={apps}\nPERSONA_INTERNET=true\n", mode=0o600)
+        self.declare("test", f"PERSONA_ID=test\nPERSONA_APPS={apps}\nPERSONA_INTERNET=true\nPERSONA_OWNER={OWNER}\n",
+                     mode=0o600)
         (self.root / "docker").write_text(FAKE_DOCKER_FILES)
         state = self.root / "data/test_data"
         state.mkdir(mode=0o700)
@@ -2497,6 +2552,7 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(self.call(op="reapply_routes")["ok"])
 
     def test_cli_lists_existing_persona(self):
+        self.cfg.cli_uid = os.getuid()      # haven-admin runs as root
         self.declare("assistant", "PERSONA_ID=assistant\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")
         result = subprocess.run(
             [sys.executable, "-IB", str(HERE / "haven-admin"), "--socket", str(self.cfg.socket_path), "list"],
@@ -3499,7 +3555,7 @@ class AgentTests(unittest.TestCase):
     def matrix_setup(self):
         for tool in ("persona-matrix", "matrix-admin"):
             (self.scripts / f"{tool}.py").write_text(FAKE_MATRIX)
-        self.declare("alpha", "PERSONA_ID=alpha\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n")
+        self.declare("alpha", f"PERSONA_ID=alpha\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\nPERSONA_OWNER={OWNER}\n")
 
     def matrix_answer(self, output, **answer):
         (self.scripts / f"{output}.out").write_text(json.dumps(dict({"ok": True}, **answer)))
@@ -3760,7 +3816,9 @@ class AgentTests(unittest.TestCase):
         response = self.call(op="matrix_profile_code", persona="alpha", profile="default", client="192.0.2.9")
         self.assertEqual(response["result"], {"code": code, "expires_seconds": 600})
         call = self.matrix_calls()[-1]
-        self.assertEqual((call["argv"], call["lock"]), (["code", "alpha", "default", "--json-code"], None))
+        # #686: the code is made under the apply lock, so the persona cannot change owner in between.
+        self.assertEqual((call["argv"], call["lock"]),
+                         (["code", "alpha", "default", "--json-code"], str(self.cfg.lock_path)))
         self.assertEqual([(l["result"], l["args"]) for l in self.audit_lines()][-2:],
                          [("accepted", {"persona": "alpha", "profile": "default"}),
                           ("ok", {"persona": "alpha", "profile": "default"})])
@@ -4208,6 +4266,424 @@ class CapabilityTests(AgentTests):
                 self.assertEqual(path.read_text(), head + expected)
         response = self.call(op="set_apps", persona="alpha", apps=["files"], capabilities=["finance-calc"])
         self.assertEqual(response["error"], "invalid_field")
+
+
+# persona-owner.py as the agent runs it, with the test's paths, lock, people and no Kanidm or Matrix.
+OWNER_TOOL = """import importlib.util, os, sys
+os.environ.update(HAVEN_OWNER_TEST="1", HAVEN_OWNER_STATE={state!r}, HAVEN_OWNER_MAP={map!r},
+                  HAVEN_PERSONA_DECLARATIONS={declarations!r})
+spec = importlib.util.spec_from_file_location("owner_tool", {real!r})
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+load = tool._load_module
+def patched(name, file):
+    module = load(name, file)
+    if file == "haven-secrets.py":
+        module.APPLY_LOCK = {lock!r}
+    return module
+tool._load_module = patched
+tool._settings = lambda: {{"data": {data!r}, "domain": "example.test", "base": "0"}}
+tool._person = lambda name: ({people!r}[name], {{"haven_users"}})
+tool._release_matrix = lambda persona, restart: None
+sys.exit(tool._main(sys.argv[1:]))
+"""
+
+BOBS, OLD_BOB = "bobs", "oldbob-20270101T000000Z"
+OWNERS_PERSONA, OLD_OWNER = "theirs", "oldowner-20270101T000000Z"
+
+
+class RoleTests(AgentTests):
+    """ADR-0016 (#686): a rule for every operation and role, and what a standard user can learn."""
+
+    vars().update({n: None for n in dir(AgentTests) if n.startswith("test_")})
+
+    def setUp(self):
+        super().setUp()
+        (self.scripts / "persona-owner.py").write_text(OWNER_TOOL.format(
+            state=str(self.cfg.owner_record), map=str(self.root / "access/map.json"), declarations=str(self.decl),
+            real=str(HERE.parents[1] / "scripts/persona-owner.py"), lock=str(self.cfg.lock_path),
+            data=str(self.root / "data"), people={"bob": BOB, "carol": CAROL}))
+        self.persona(BOBS, BOB)
+        self.persona(OWNERS_PERSONA, OWNER)
+        self.archive(OLD_BOB, BOB)
+        self.archive(OLD_OWNER, OWNER)
+
+    def persona(self, name, owner, apps="hermes,files", internet="true"):
+        return self.declare(name, f"PERSONA_ID={name}\nPERSONA_APPS={apps}\nPERSONA_INTERNET={internet}\n"
+                            + (f"PERSONA_OWNER={owner}\n" if owner else ""), mode=0o600)
+
+    def archive(self, name, owner):
+        persona = name.rsplit("-", 1)[0]
+        folder = self.root / "data/persona-archive" / name
+        folder.mkdir(parents=True, mode=0o700)
+        path = folder / f"{persona}.env"
+        path.write_text(f"PERSONA_ID={persona}\nPERSONA_APPS=\nPERSONA_OWNER={owner}\n")
+        path.chmod(0o600)
+        listed = self.scripts / "list.out"
+        with listed.open("a") as out:
+            out.write(f"{name}\t{persona}\t2027-01-01T00:00:00Z\t10\tno\n")
+
+    def finish(self, response):
+        self.assertTrue(response["ok"], response)
+        return self.wait_job(response["result"]["job"])
+
+    def outcome(self, caller, op, args):
+        try:
+            self.server.agent.authorize(caller, op, args)
+        except agent.Refused as refused:
+            return refused.args[0]
+        return "ok"
+
+    # One row per operation. The letters are, in order: root on the command line, an admin who does not own
+    # the target, an admin who does, its owner as a standard user, another standard user.
+    # o allowed, f "forbidden", n "not found".
+    TABLE = {
+        "list": ({}, "ooooo"), "catalog": ({}, "ooooo"), "status": ({"persona": BOBS}, "oooon"),
+        "job": ({"id": None}, "oooon"), "list_archives": ({}, "ooooo"),
+        "create_persona": ({"persona": "fresh", "apps": ["hermes"], "internet": True}, "ooooo"),
+        "restore_persona": ({"archive": OLD_BOB}, "oooon"),
+        "set_apps": ({"persona": BOBS, "apps": ["hermes"]}, "oooon"),
+        "set_internet": ({"persona": BOBS, "internet": False}, "oooon"),
+        "enable_persona": ({"persona": BOBS, "apps": ["hermes"]}, "oooon"),
+        "disable_persona": ({"personas": [BOBS]}, "oooon"),
+        "archive_persona": ({"persona": BOBS, "confirm": BOBS}, "oooon"),
+        "delete_persona": ({"archives": [OLD_BOB], "confirm_archives": [OLD_BOB]}, "oooon"),
+        "app_credential_reveal": ({"persona": BOBS, "app": "files"}, "ofoon"),
+        "app_credential_set": ({"persona": BOBS, "app": "files", "password": "A" * 32}, "ofoon"),
+        "app_credential_reset": ({"persona": BOBS, "app": "files"}, "ofoon"),
+        "matrix_profiles": ({"persona": BOBS}, "oooon"), "matrix_cleanups": ({}, "ooooo"),
+        "matrix_profile_connect": ({"persona": BOBS, "profile": "default", "account": "a"}, "oooon"),
+        "matrix_profile_disconnect": ({"persona": BOBS, "profile": "default"}, "oooon"),
+        "matrix_profile_remove": ({"persona": BOBS, "profile": "default", "confirm_account": "a"}, "oooon"),
+        "matrix_profile_code": ({"persona": BOBS, "profile": "default"}, "ofoon"),
+        "grant_access": ({"persona": BOBS, "hours": 1}, "ffoon"),
+        "end_access": ({"persona": BOBS}, "ofoon"),
+        "accept_move": ({"persona": BOBS, "confirm": BOBS}, "ffoon"),
+    }
+    ADMIN_ONLY = (
+        "set_persona_limit", "doctor", "deploy_status", "deploy_log", "backup_status", "backup_run",
+        "reapply_routes", "encryption_status", "enable_persona_encryption", "encrypt_persona",
+        "remove_persona_plaintext", "secrets_list", "secrets_check", "secrets_test", "secret_set",
+        "github_token_set", "secret_rotate", "secret_policy_set", "key_reminder_set", "key_reminder_done",
+        "cloudflare_rotate", "rotate_all_keys", "matrix_status", "matrix_accounts", "matrix_devices",
+        "matrix_account_create", "matrix_password_reset", "matrix_account_update", "matrix_device_remove",
+        "matrix_account_remove", "matrix_restart", "matrix_groups", "matrix_group_create", "matrix_group_members",
+        "matrix_group_delete")
+
+    def table(self):
+        return dict(self.TABLE, **{op: ({"persona": BOBS}, "oooff") for op in self.ADMIN_ONLY})
+
+    def test_every_operation_has_a_rule_for_every_role(self):
+        table = self.table()
+        # A new operation fails here until it has a rule in the agent and a row in this test.
+        self.assertEqual(set(agent.OPERATIONS), set(agent.RULES))
+        self.assertEqual(set(agent.OPERATIONS), set(table))
+        self.write_record(people={BOB: "bob-chat", CAROL: "carol-chat"})
+        job = self.server.agent.jobs.create("set_apps", {"persona": BOBS}, [], by=ADMIN, owners=[(BOBS, BOB)])
+        callers = (agent.Caller("cli", None), agent.Caller("admin", ADMIN), agent.Caller("admin", BOB),
+                   agent.Caller("user", BOB), agent.Caller("user", CAROL))
+        for op, (args, expected) in table.items():
+            if op == "job":
+                args = {"id": job["id"]}
+            for caller, letter in zip(callers, expected):
+                with self.subTest(op=op, caller=caller):
+                    want = {"o": "ok", "f": "forbidden", "n": "not_found"}[letter]
+                    self.assertEqual(self.outcome(caller, op, args), want)
+
+    def test_an_operation_without_a_rule_is_refused_on_the_web_only(self):
+        rules = dict(agent.RULES)
+        del rules["catalog"]
+        with mock.patch.object(agent, "RULES", rules):
+            self.assertEqual(self.call(op="catalog")["error"], "forbidden")
+            self.assertEqual(self.as_user(BOB, op="catalog")["error"], "forbidden")
+            self.cfg.cli_uid = os.getuid()
+            self.assertTrue(self.call(op="catalog")["ok"])
+
+    def test_another_persons_persona_looks_like_one_that_does_not_exist(self):
+        self.write_record(people={BOB: "bob-chat"})
+        before = {p.name: p.read_text() for p in self.decl.iterdir()}
+        ghost = {BOBS: "ghost", OWNERS_PERSONA: "ghost", OLD_BOB: "ghost-20270101T000000Z",
+                 OLD_OWNER: "ghost-20270101T000000Z"}
+
+        def swapped(value, names):
+            if isinstance(value, list):
+                return [swapped(item, names) for item in value]
+            return names.get(value, value) if isinstance(value, str) else value
+
+        for op, (args, _) in self.TABLE.items():
+            if not {"persona", "personas", "archive", "archives"} & set(args) or op == "create_persona":
+                continue
+            theirs = {k: swapped(v, {BOBS: OWNERS_PERSONA, OLD_BOB: OLD_OWNER}) for k, v in args.items()}
+            absent = {k: swapped(v, ghost) for k, v in theirs.items()}
+            with self.subTest(op=op):
+                first = self.as_user(BOB, op=op, **theirs)
+                self.assertEqual(first, self.as_user(BOB, op=op, **absent))
+                self.assertEqual(first["error"], "not_found")
+        # A batch that names one of theirs does nothing at all, and an admin-only operation says so.
+        self.assertEqual(self.as_user(BOB, op="disable_persona", personas=[BOBS, OWNERS_PERSONA])["error"], "not_found")
+        self.assertEqual(self.as_user(BOB, op="doctor")["error"], "forbidden")
+        self.assertEqual({p.name: p.read_text() for p in self.decl.iterdir()}, before)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.server.agent.jobs._jobs, {})
+
+    def test_a_standard_user_sees_only_their_own(self):
+        listed = self.as_user(BOB, op="list")["result"]["personas"]
+        self.assertEqual([p["persona"] for p in listed], [BOBS])
+        self.assertEqual([p["persona"] for p in self.call(op="list")["result"]["personas"]], [BOBS, OWNERS_PERSONA])
+        self.assertEqual([a["archive"] for a in self.as_user(BOB, op="list_archives")["result"]["archives"]], [OLD_BOB])
+        self.persona("unowned", None)
+        self.assertEqual(self.as_user(BOB, op="status", persona="unowned")["error"], "not_found")
+        self.assertEqual([p["persona"] for p in self.as_user(CAROL, op="list")["result"]["personas"]], [])
+        # Nothing was read about the others for a standard user.
+        self.assertNotIn(OWNERS_PERSONA, json.dumps(self.as_user(BOB, op="list")))
+
+    def test_jobs_follow_the_owner_and_a_reused_name_shows_no_old_job(self):
+        mine = self.call(op="set_internet", persona=BOBS, internet=False)      # an admin, on Bob's persona
+        self.finish(mine)
+        job = mine["result"]["job"]
+        theirs = self.call(op="set_internet", persona=OWNERS_PERSONA, internet=False)
+        self.finish(theirs)
+        self.assertTrue(self.as_user(BOB, op="job", id=job)["ok"])
+        self.assertEqual(self.as_user(CAROL, op="job", id=job)["error"], "not_found")
+        unknown = self.as_user(BOB, op="job", id="0" * 32)
+        self.assertEqual(self.as_user(BOB, op="job", id=theirs["result"]["job"]), unknown)
+        self.assertEqual(self.as_user(BOB, op="status", persona=BOBS)["result"]["last_apply"]["id"], job)
+        # The name passes to another person: neither the old job nor its output follows it.
+        self.persona(BOBS, CAROL)
+        self.assertEqual(self.as_user(BOB, op="job", id=job)["error"], "not_found")
+        self.assertIsNone(self.as_user(CAROL, op="status", persona=BOBS)["result"]["last_apply"])
+        self.assertEqual(self.as_user(CAROL, op="job", id=job)["error"], "not_found")
+        # A batch over one name's archives of two people is nobody's alone.
+        self.archive("oldbob-20270102T000000Z", CAROL)
+        names = ["oldbob-20270102T000000Z", OLD_BOB]
+        batch = self.call(op="delete_persona", archives=names, confirm_archives=names)["result"]["job"]
+        self.wait_job(batch)
+        for who in (BOB, CAROL):
+            self.assertEqual(self.as_user(who, op="job", id=batch)["error"], "not_found")
+
+    def test_a_standard_users_limits(self):
+        def create(name, user=BOB, **more):
+            request = dict({"op": "create_persona", "persona": name, "apps": ["hermes"], "internet": True}, **more)
+            return self.as_user(user, **request)
+
+        for internet in ("lan", "tailscale"):
+            self.assertEqual(create("two", internet=internet)["error"], "forbidden")
+            self.assertEqual(self.as_user(BOB, op="set_internet", persona=BOBS, internet=internet)["error"],
+                             "forbidden")
+        self.assertEqual(self.as_user(BOB, op="delete_persona", persona=BOBS, confirm=BOBS,
+                                      remove_from_backups=True)["error"], "forbidden")
+        self.finish(self.as_user(BOB, op="set_internet", persona=BOBS, internet=False))
+        self.finish(create("two"))
+        self.assertTrue((self.decl / "two.env").read_text().endswith(f"PERSONA_OWNER={BOB}\n"))
+        self.finish(create("three"))
+        self.finish(self.as_user(BOB, op="disable_persona", persona="three"))      # disabled still counts
+        self.assertEqual(create("four")["error"], "limit")
+        self.assertEqual(self.as_user(BOB, op="restore_persona", archive=OLD_BOB)["error"], "limit")
+        self.assertFalse((self.decl / "four.env").exists())
+        self.assertEqual(self.as_user(BOB, op="set_persona_limit", user=BOB, max_personas=9)["error"], "forbidden")
+        self.assertEqual(self.call(op="set_persona_limit", user=BOB, max_personas=21)["error"], "invalid_field")
+        self.assertTrue(self.call(op="set_persona_limit", user=BOB, max_personas=4)["ok"])
+        self.finish(create("four"))
+        self.assertEqual(create("five")["error"], "limit")
+        # Admins have no limit.
+        for name in ("a", "b", "c"):
+            self.finish(self.call(op="create_persona", persona=name, apps=["hermes"], internet="lan"))
+        (self.cfg.owner_record.parent / "limits.json").write_text("{damaged")
+        self.assertEqual(create("five")["error"], "failed")
+
+    def test_a_name_stays_with_the_owner_of_its_archives_and_stored_keys(self):
+        request = {"op": "create_persona", "apps": ["hermes"], "internet": True}
+        live = self.as_user(CAROL, persona=BOBS, **request)
+        self.assertEqual(live["error"], "exists")
+        # An archived name answers as a live one does, and an admin cannot take it over either.
+        self.assertEqual(self.as_user(CAROL, persona="oldbob", **request), live)
+        self.assertEqual(self.call(persona="oldbob", **request)["error"], "exists")
+        self.cfg.secrets_dir.mkdir(mode=0o700)
+        (self.cfg.secrets_dir / "github-persona-gone.secret").write_text("x")
+        self.assertEqual(self.as_user(CAROL, persona="gone", **request), live)
+        self.assertEqual(self.calls(), [])
+        self.finish(self.call(persona="oldowner", **request))      # their own archive's name
+        # Two people's archives of one name, as after a move: no restore may pick up the other's stored key.
+        self.archive("oldowner-20270102T000000Z", BOB)
+        (self.decl / "oldowner.env").unlink()
+        (self.cfg.secrets_dir / "github-persona-oldowner.secret").write_text("x")
+        self.assertEqual(self.call(op="restore_persona", archive=OLD_OWNER)["error"], "exists")
+        self.assertEqual(self.as_user(BOB, op="restore_persona", archive="oldowner-20270102T000000Z")["error"], "exists")
+        (self.cfg.secrets_dir / "github-persona-oldowner.secret").unlink()
+        self.finish(self.call(op="restore_persona", archive=OLD_OWNER))
+
+    def test_only_the_owner_grants_and_the_grant_is_used_ended_and_never_renewed(self):
+        directory = self.credential_persona()      # "test", owned by OWNER
+        reveal = {"op": "app_credential_reveal", "persona": "test", "app": "files"}
+
+        def admin(**request):
+            return self.as_user(ADMIN, "admin", **request)
+
+        self.assertEqual(admin(**reveal)["error"], "forbidden")
+        self.assertEqual(admin(op="grant_access", persona="test", hours=1)["error"], "forbidden")
+        for hours in (0, 25, 48, "24", True, 1.5):
+            self.assertEqual(self.call(op="grant_access", persona="test", hours=hours)["error"], "invalid_field")
+        self.cfg.cli_uid = os.getuid()
+        self.assertEqual(self.call(op="grant_access", persona="test", hours=1)["error"], "forbidden")
+        self.cfg.cli_uid = -1
+        self.assertTrue(self.call(op="grant_access", persona="test", hours=24)["ok"])
+        grant = json.loads(self.cfg.owner_record.read_text())["grants"]["test"]
+        self.assertEqual((grant["by"], grant["until"] - grant["from"]), (OWNER, 86400))
+        hosts = json.loads((self.root / "access/map.json").read_text())["hosts"]
+        self.assertEqual(hosts["test-files.example.test"]["grant"], {"until": grant["until"]})
+        self.assertEqual(admin(**reveal)["result"], {"password": self.OLD})
+        self.assertTrue(self.audit_lines()[-1]["grant"])
+        # Using it changes nothing about its end, and Matrix pairing is still the owner's.
+        self.assertEqual(json.loads(self.cfg.owner_record.read_text())["grants"]["test"], grant)
+        self.assertEqual(admin(op="matrix_profile_code", persona="test", profile="default")["error"], "forbidden")
+        self.assertEqual(admin(op="grant_access", persona="test", hours=24)["error"], "forbidden")
+        self.assertEqual(admin(op="end_access", persona="test")["error"], "forbidden")
+        self.assertEqual(self.as_user(BOB, **reveal)["error"], "not_found")
+        self.assertTrue(self.call(op="end_access", persona="test")["ok"])
+        self.assertEqual(admin(**reveal)["error"], "forbidden")
+        # A grant that has ended, or claims more than 24 hours, opens nothing.
+        now = int(time.time())
+        for row in ({"by": OWNER, "from": now - 90000, "until": now - 1},
+                    {"by": OWNER, "from": now, "until": now + 86401}, {"by": ADMIN, "from": now, "until": now + 60}):
+            self.write_record(grants={"test": row})
+            self.assertEqual(admin(**reveal)["error"], "forbidden", row)
+        self.assertEqual((directory / "files-admin-password").read_text(), self.OLD + "\n")
+
+    def test_the_owner_accepts_a_move(self):
+        accept = {"op": "accept_move", "persona": BOBS, "confirm": BOBS}
+        self.assertEqual(self.as_user(BOB, **accept)["error"], "conflict")
+        self.write_record(moves={BOBS: {"from": BOB, "to": CAROL, "name": "carol"}})
+        self.assertEqual(self.call(**accept)["error"], "forbidden")
+        self.assertEqual(self.as_user(CAROL, **accept)["error"], "not_found")
+        response = self.as_user(BOB, **accept)
+        self.assertTrue(response["ok"], response)
+        for _ in range(100):      # the starter may follow it even once the persona is no longer theirs
+            job = self.as_user(BOB, op="job", id=response["result"]["job"])["result"]
+            if job["state"] != "running":
+                break
+            time.sleep(0.05)
+        self.assertEqual(job["state"], "succeeded", job)
+        self.assertTrue((self.decl / f"{BOBS}.env").read_text().endswith(f"PERSONA_OWNER={CAROL}\n"))
+        self.assertEqual(self.as_user(BOB, op="status", persona=BOBS)["error"], "not_found")
+        self.assertTrue(self.as_user(CAROL, op="status", persona=BOBS)["ok"])
+
+    def test_an_owner_that_changes_between_check_and_action_stops_it(self):
+        real_lock = agent.try_lock
+
+        def moved_first(path):
+            self.persona(BOBS, CAROL)      # a move that finished just before this request got the lock
+            return real_lock(path)
+
+        for request in ({"op": "set_internet", "internet": False}, {"op": "app_credential_reset", "app": "files"},
+                        {"op": "matrix_profile_code", "profile": "default"}, {"op": "end_access"}):
+            with self.subTest(request=request):
+                self.write_record(people={BOB: "bob-chat"})
+                self.persona(BOBS, BOB)
+                with mock.patch.object(agent, "try_lock", moved_first):
+                    self.assertEqual(self.as_user(BOB, persona=BOBS, **request)["error"], "not_found")
+                self.assertEqual(self.calls(), [])
+
+        def moved_while_reading(cfg, persona):
+            self.persona(BOBS, CAROL)
+            return "S" * 32
+
+        self.persona(BOBS, BOB)
+        with mock.patch.object(agent, "read_password_record", moved_while_reading):
+            response = self.as_user(BOB, op="app_credential_reveal", persona=BOBS, app="files")
+        self.assertEqual(response["error"], "not_found")
+        self.assertNotIn("S" * 32, json.dumps(response))
+
+    def test_matrix_for_a_standard_user(self):
+        self.matrix_setup()
+        self.persona("alpha", BOB)
+        listing = {"op": "matrix_profiles"}
+        self.assertEqual(self.as_user(BOB, **listing)["error"], "forbidden")      # no linked account yet
+        self.write_record(people={BOB: "bob-chat"})
+        self.matrix_answer("persona-matrix-list", profiles=[{"profile": "default", "account": "alpha",
+                                                             "state": "connected"}])
+        self.assertEqual([p["persona"] for p in self.as_user(BOB, **listing)["result"]["personas"]], ["alpha", BOBS])
+        def unfinished(cfg):
+            return {"state": "ok", "truncated": False, "open": [
+                {"name": "alpha", "what": "lock", "reason": "waiting"},
+                {"name": "secretagent", "what": "cleanup", "reason": "waiting"}]}
+
+        with mock.patch.object(agent, "matrix_cleanups", unfinished):
+            self.assertEqual([r["name"] for r in self.as_user(BOB, op="matrix_cleanups")["result"]["open"]], ["alpha"])
+            self.assertEqual(len(self.call(op="matrix_cleanups")["result"]["open"]), 2)
+
+    def test_only_the_owner_of_haven_moves_their_matrix_mark(self):
+        args = {"account": "someone", "owner": True}
+        self.assertEqual(self.outcome(agent.Caller("admin", ADMIN), "matrix_account_update", args), "forbidden")
+        self.assertEqual(self.outcome(agent.Caller("admin", OWNER), "matrix_account_update", args), "ok")
+        self.assertEqual(self.outcome(agent.Caller("cli", None), "matrix_account_update", args), "ok")
+
+    def test_the_command_line_client_sets_limits_and_ends_access(self):
+        self.cfg.cli_uid = os.getuid()
+        for argv in (["limit", BOB, "5"], ["end-access", BOBS]):
+            result = subprocess.run(
+                [sys.executable, "-IB", str(HERE / "haven-admin"), "--socket", str(self.cfg.socket_path), *argv],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads((self.cfg.owner_record.parent / "limits.json").read_text()), {BOB: 5})
+
+    # the statement --------------------------------------------------------
+
+    def test_the_web_needs_a_good_statement_and_the_command_line_none(self):
+        other, _ = make_key(self.root, "other")
+        good = self.statement()
+        head, signature = good.split(".")
+        forged = head + "." + signature[:10] + ("A" if signature[10] != "A" else "B") + signature[11:]
+        bad = {"none": None, "empty": "", "not one": "x.y", "another key": sign(other, OWNER),
+               "altered": forged, "expired": self.statement(issued=int(time.time()) - 61),
+               "from the future": self.statement(issued=int(time.time()) + 30),
+               "too long-lived": self.statement(seconds=3600), "another purpose": self.statement(purpose="files"),
+               "another role": self.statement(role="root")}
+        for label, identity in bad.items():
+            with self.subTest(label):
+                request = {"op": "set_internet", "persona": BOBS, "internet": False}
+                if identity is not None:
+                    request["identity"] = identity
+                # No field says who the caller is: only the socket's peer credentials do.
+                self.assertEqual(self.send(request)["error"], "sign_in")
+                self.assertEqual(self.send(dict(request, interface="cli"))["error"], "bad_request")
+        self.assertEqual(self.send({"op": "list", "identity": 7})["error"], "bad_request")
+        self.assertEqual(self.send({"op": "list", "identity": "a" * 2000})["error"], "bad_request")
+        self.assertEqual(self.calls(), [])
+        # A clock a few seconds off is accepted.
+        self.assertTrue(self.send({"op": "list", "identity": self.statement(issued=int(time.time()) + 3)})["ok"])
+        self.cfg.cli_uid = os.getuid()
+        self.assertTrue(self.send({"op": "list"})["ok"])
+        self.assertEqual((self.audit_lines()[-1]["role"], self.audit_lines()[-1]["user"]), ("cli", None))
+
+    def test_in_production_only_uid_0_is_the_command_line(self):
+        cfg = agent.Config("/app", "/decl", "/s/sock", "/s/audit", "/s/lock", admin_uid=1000)
+        self.assertEqual(cfg.cli_uid, 0)
+        self.assertEqual((str(cfg.statement_key), str(cfg.owner_record)),
+                         ("/etc/haven/statement/console.pub", "/etc/haven/owners/state.json"))
+
+    def test_a_new_key_takes_over_at_once(self):
+        old = self.statement()
+        self.private, _ = make_key(self.root)      # the auth service restarted
+        self.assertEqual(self.send({"op": "list", "identity": old})["error"], "sign_in")
+        self.assertTrue(self.call(op="list")["ok"])
+
+    def test_without_a_recorded_owner_the_message_names_the_command(self):
+        self.cfg.owner_record.unlink()
+        response = self.send({"op": "list"})
+        self.assertEqual(response["error"], "sign_in")
+        self.assertIn("persona-owner.py assign NAME", response["message"])
+
+    def test_the_audit_log_names_the_user_and_never_the_statement(self):
+        identity = self.statement(BOB, "user")
+        self.assertTrue(self.send({"op": "list", "identity": identity})["ok"])
+        self.finish(self.send({"op": "set_internet", "persona": BOBS, "internet": False, "identity": identity}))
+        lines = [line for line in self.audit_lines() if line["op"] != "job"]      # the helper polls as the owner
+        self.assertGreaterEqual(len(lines), 3)
+        for line in lines:
+            self.assertEqual((line["user"], line["role"]), (BOB, "user"), line)
+        written = self.cfg.audit_log.read_text() + json.dumps(list(self.server.agent.jobs._jobs.values()))
+        for part in (identity, identity.split(".")[0], identity.split(".")[1]):
+            self.assertNotIn(part, written)
 
 
 if __name__ == "__main__":
