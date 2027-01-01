@@ -1,7 +1,7 @@
 # Haven persona app: Agent Canvas (#564). Paths are relative to persona-apps/.
-# Sign-in at the edge is the Haven login (the reviewed route). Canvas keeps its
-# own Agent Server key, which it generates and the owner enters once in the UI;
-# Haven never holds it. See ADR-0008. The settings-encryption key is the only
+# Sign-in is the Haven login (the reviewed route). Canvas generates its own Agent
+# Server key and puts it in its page, so nobody types it; Haven never holds it.
+# See ADR-0008. The settings-encryption key is the only
 # Haven-provisioned secret: the launcher mounts its derived, persona-owned file
 # read-only, and the entrypoint below reads it into the environment.
 services:
@@ -42,6 +42,9 @@ services:
       XDG_CONFIG_HOME: /persona/.config
       OH_PERSISTENCE_DIR: /persona/.openhands
       AGENT_CANVAS_DISABLE_TELEMETRY: "1"
+      # No key prompt. Anyone who can load the page gets the key: that is a person the
+      # Haven login let in, or another app of this persona. Never publish the port.
+      AGENT_CANVAS_ALLOW_LAN_SESSION_KEY: "true"
       AGENT_SERVER_PORT: "18000"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/canvas/').then(r => { if (!r.ok) process.exitCode = 1 }).catch(() => { process.exitCode = 1 })"]

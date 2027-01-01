@@ -7,6 +7,7 @@
 #    no published port and no global IPv6 address, with the reviewed limits;
 #  - its health check passes and the UI answers from the persona network, while another
 #    persona's network cannot reach it;
+#  - the page carries the Agent Server key, so the browser never asks for it;
 #  - the Canvas-generated Agent Server key and a conversation survive recreation;
 #  - #600: scripts/haven-secrets.py installs and rotates an OpenRouter key in Canvas, a
 #    linked LLM profile uses the replacement, and both survive recreation.
@@ -173,6 +174,17 @@ search=/api/conversations/search
 [[ "$(api not-the-key GET "$search" | status_of)" =~ ^40[13]$ ]]
 echo "The Agent Server accepts Canvas's own key and refuses a missing or wrong one."
 
+# No key prompt: the page carries the current key, does not ask for one, and is never cached.
+page_has_key() {
+  [[ "$(KEY="$1" docker run --rm --network "$alpha" -e KEY --entrypoint node "$image" -e '
+    fetch(process.argv[1], { signal: AbortSignal.timeout(10000) }).then(async r => { const t = await r.text();
+      console.log(r.status, t.includes(`__AGENT_CANVAS_SESSION_API_KEY__="${process.env.KEY}"`),
+        t.includes("__AGENT_CANVAS_AUTH_REQUIRED__=true"), r.headers.get("cache-control")); })
+      .catch(() => console.log("000"))' "http://$ip:8000/canvas/")" == '200 true false no-store' ]]
+}
+page_has_key "$key"
+echo 'The page carries the key and shows no key prompt.'
+
 workspace="/home/openhands/.openhands/agent-canvas/workspaces/$(python3 -IB -c 'import secrets; print(secrets.token_hex(16))')"
 body='{"agent":{"kind":"Agent","tools":[],"llm":{"model":"openai/gpt-4o-mini","api_key":"synthetic-unused"}},"workspace":{"kind":"LocalWorkspace","working_dir":"'"$workspace"'"}}'
 created="$(WANT_ID=1 api "$key" POST /api/conversations "$body")"
@@ -201,6 +213,7 @@ wait_healthy
 c="$(cname)"
 [[ "$(api "$new_key" GET "$search" | status_of)" == 200 ]]
 [[ "$(api "$key" GET "$search" | status_of)" =~ ^40[13]$ ]]
+page_has_key "$new_key"
 echo "A key the owner writes to the key file is used after the app restarts."
 [[ "$(stat -c '%u:%g:%a' "$key_file")" == "$uid:$gid:600" || "$(stat -c '%u:%g' "$key_file")" == "$uid:$gid" ]]
 
