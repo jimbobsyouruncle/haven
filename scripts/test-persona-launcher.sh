@@ -8,7 +8,7 @@ scripts="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [[ "${HAVEN_LAUNCHER_TEST_NS:-}" != 1 ]]; then
   ns=(unshare --mount)
   (( EUID == 0 )) || ns=(unshare --map-root-user --mount)
-  # shellcheck disable=SC2016 # Expanded by the child shell.
+  # Expanded by the child shell.
   exec "${ns[@]}" env HAVEN_LAUNCHER_TEST_NS=1 bash -c \
     'mount --make-rprivate / && mount -t tmpfs tmpfs /run && exec bash "$0"' "${BASH_SOURCE[0]}"
 fi
@@ -227,7 +227,7 @@ printf 'synthetic: config\n' > "$STUB_DATA/alpha_data/.secrets/files-config.yaml
 chmod 400 "$STUB_DATA/alpha_data/.secrets/files-config.yaml"
 if launch reconcile "$files"; then check "a config with the wrong owner is refused" false; fi
 check "a config with the wrong owner is refused" grep -q 'secret config has unsafe ownership or mode' "$scratch/out"
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+# Arguments are passed to the child shell.
 check "the refusal prints no secret path or content" \
   bash -c '! grep -Eq "synthetic|\.secrets" "$1"' _ "$scratch/out"
 check "a refused config starts nothing" test "$(calls ' up ')" = 0
@@ -249,7 +249,7 @@ chmod 400 "$STUB_DATA/alpha_data/.secrets/canvas-env"
 if launch reconcile "$canvas"; then check "a Canvas env file with the wrong owner is refused" false; fi
 check "the Canvas env file reaches the app check (generic secret rule)" \
   grep -q 'app canvas secret config has unsafe ownership or mode' "$scratch/out"
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+# Arguments are passed to the child shell.
 check "the Canvas refusal prints no secret value or path" \
   bash -c '! grep -Eq "synthetic|\.secrets|OH_SECRET" "$1"' _ "$scratch/out"
 check "a refused Canvas env file starts nothing" test "$(calls ' up ')" = 0

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016 # Single quotes keep arguments for the child shells.
+# Single quotes keep arguments for the child shells.
 # Real fscrypt fixture for the encrypted backup staging directory (#561, ADR-0011
 # amendment). Run as root in a disposable environment with e2fsprogs, setpriv
 # and python3. A scratch ext4 image with the `encrypt` feature is loop-mounted;

@@ -1631,7 +1631,6 @@ if [[ -f "${BACKUP_CONF}/r2.env" && -f "${BACKUP_CONF}/repo-password" ]]; then
     # backup scripts share one canonical order. doctor.sh is a manual read-only
     # tool, never a systemd unit, so the CREDENTIALS_DIRECTORY branch is
     # defensive only: the ${BACKUP_CONF} fallback is what actually runs.
-    # shellcheck disable=SC2016
     PW_FILE="$(
       timeout 30 bash -c '
         set -a; while IFS= read -r l; do

@@ -8,7 +8,7 @@ umask 077
 scripts="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 (( EUID == 0 )) || { echo 'This fixture needs root for directory ownership.' >&2; exit 1; }
 if [[ "${HAVEN_ARCHIVE_TEST_NS:-}" != 1 ]]; then
-  # shellcheck disable=SC2016 # Expanded by the child shell.
+  # Expanded by the child shell.
   exec unshare --mount env HAVEN_ARCHIVE_TEST_NS=1 bash -c \
     'mount --make-rprivate / && mount -t tmpfs tmpfs /run && exec bash "$0"' "${BASH_SOURCE[0]}"
 fi

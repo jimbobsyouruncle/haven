@@ -265,7 +265,7 @@ TEST_DIR=""
 
 # EXIT trap for every test restore: the scratch copy never outlives the run
 # (success, failure, TERM or INT), and a scheduled run records its result.
-# shellcheck disable=SC2329  # invoked by the EXIT trap
+# invoked by the EXIT trap
 test_exit() {
   local rc=$? removed=yes status=failed cleaned=yes
   trap - ERR EXIT
