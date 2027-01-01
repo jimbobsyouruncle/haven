@@ -22,8 +22,8 @@ pin appears once more on the test side, in `auth/requirements-test.txt`.
 | GET | `/healthz` | 200, no authentication. |
 | GET | `/auth/login` | Login form. `next` is carried in a hidden input. |
 | POST | `/auth/login` | Verifies credentials, sets the cookie, 302 to `next`. |
-| GET | `/verify` | 200 on a valid cookie, otherwise 302 to the login form. Carries no freshness header (removed in #492). |
-| GET | `/verify-admin` | The admin route's gate (#425): 200 only with a valid `haven_auth` **and** a live `__Host-haven_admin` cookie bound to it. A valid `haven_auth` without the admin cookie is a 302 to `/auth/admin-session` on the admin host; no `haven_auth` is the normal login redirect. |
+| GET | `/verify` | Without a valid cookie, 302 to the login form. With one, [decides by hostname](#who-may-open-what-685): 200, or a refusal. Carries no freshness header (removed in #492). |
+| GET | `/verify-admin` | The admin route's gate (#425): 200 only for an admin with a valid `haven_auth` **and** a live `__Host-haven_admin` cookie bound to it, with the [identity statement](#identity-statement). A valid `haven_auth` without the admin cookie is a 302 to `/auth/admin-session` on the admin host; no `haven_auth` is the normal login redirect. |
 | GET | `/auth/admin-session` | Admin host only (other `Host` values never get a cookie). Needs a valid `haven_auth` and an open password re-entry window (the password at console sign-in), then sets the admin cookie and 302s to `next` (which must be on the admin host). Without the window it 302s to `/auth/reauth` and back. |
 | POST | `/auth/admin-logout` | Admin host only, `Origin` exactly `https://admin.<TLS_DOMAIN>`. Revokes the session server-side and clears the cookie. |
 | GET | `/auth/reauth` | Password re-entry form (`next` as for login). A missing or invalid session is sent to the login form. |
@@ -44,6 +44,8 @@ Names only. No value belongs in a tracked file.
 | `HAVEN_AUTH_RATE_WINDOW` | no | Window in seconds, default 60. |
 | `HAVEN_AUTH_REAUTH_WINDOW` | no | Seconds a password re-entry stays fresh, default 300. |
 | `HAVEN_AUTH_SIGNIN_DIR` | no | Where the Kanidm sign-in files are, default `/signin` (mounted read-only). |
+| `HAVEN_AUTH_ACCESS_DIR` | no | Where root's `map.json` is, default `/access` (mounted read-only). |
+| `HAVEN_AUTH_STATEMENT_DIR` | no | Where the public key of the identity statements is written, default `/statement`. |
 | `HAVEN_AUTH_ADMIN_MAX_AGE` | no | Admin session absolute lifetime in seconds, default 28800 (8 h). |
 | `HAVEN_AUTH_ADMIN_IDLE` | no | Admin session idle limit in seconds, default 1800 (30 min). |
 | `PORT` | no | Default 8080. |
@@ -68,6 +70,33 @@ On while `signin/client` exists, which only `sudo scripts/kanidm.py sign-in on` 
 - answers every password `POST` with 403.
 
 `GET`/`POST /auth/logout` ends a session. A request with two `haven_auth` cookies is refused in either mode.
+
+## Who may open what (#685)
+
+`/verify` answers for the one hostname in `X-Forwarded-Host`, which Caddy sets itself.
+
+| Hostname | Opens for |
+| --- | --- |
+| `<TLS_DOMAIN>`, `admin.`, `hub.`, `status.` | Admins |
+| `<persona>-<app>.` in the map | Its owner; an admin while its grant has not ended (answered with `X-Haven-Grant: 1`) |
+| Anything else, or any persona while the map cannot be used | Nobody |
+
+- The map is `/access/map.json`, written by `scripts/persona-owner.py` and read on every request, so a move or an
+  ended grant applies to the next one. A missing, unreadable, malformed, older or other-domain map is not used at all.
+- A persona that may not be opened and a name that does not exist get the same answer: 302 to `https://hub.` for a
+  page, otherwise 404. The four Haven sites answer 403 and never redirect, so the hub cannot loop.
+- The password login has no user ID of its own. It is the owner of Haven, named in the map.
+- The role is the session's, which Kanidm is asked about at least once a minute. Only admins get a session until #687.
+- The proxy cuts anything opened on a grant after 4 minutes (`persona_proxy` in `status/Caddyfile.tmpl`).
+
+### Identity statement
+
+`/verify-admin` answers `X-Haven-Identity`: `<claims>.<signature>`, base64url, Ed25519. The claims are `purpose`
+(`haven-console`), `sub`, `role`, `iat` and `exp`, 60 seconds apart. Caddy copies it to the console only and removes
+any client's copy on every site. The key is made when the service starts and is never written; only the public key is,
+to `console.pub`. Caddy logs the headers of a request it could not proxy, so its loggers delete this one.
+`scripts/haven_statement.py` checks a statement for the root agent (#686). A statement for another
+purpose needs its own key (#695).
 
 ## Password re-entry (#411)
 

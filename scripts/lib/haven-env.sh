@@ -149,10 +149,9 @@ _haven_canon() {
 # the shell, and mounting a literal "~/data" directory is a confusing failure.
 _haven_expand_tilde() {
   # Match a literal "~" on purpose: a value read from a file is not expanded.
-  # shellcheck disable=SC2088
   case "$1" in
-    "~/"*) printf '%s' "${HOME:-}/${1#\~/}" ;;
-    "~")   printf '%s' "${HOME:-}" ;;
+    \~/*) printf '%s' "${HOME:-}/${1#\~/}" ;;
+    \~)   printf '%s' "${HOME:-}" ;;
     *)     printf '%s' "$1" ;;
   esac
 }

@@ -64,7 +64,7 @@ fi
 # inside the child so the function exists there.
 run_find_unreadable() {
   if (( ${#probe_pre[@]} > 0 )); then
-    # shellcheck disable=SC2016  # $1/$2 must expand inside the child bash, not here
+    # $1/$2 must expand inside the child bash, not here
     "${probe_pre[@]}" bash -c 'source "$1"; find_unreadable "$2"' _ "$PROBE_LIB" "$1"
   else
     find_unreadable "$1"
@@ -157,7 +157,7 @@ else
     chmod 0755 "$LOCKTREE"
   fi
   # Sanity: the dropped uid really cannot read the file.
-  # shellcheck disable=SC2016  # $1 must expand inside the child bash, not here
+  # $1 must expand inside the child bash, not here
   if (( ${#probe_pre[@]} > 0 )) && "${probe_pre[@]}" bash -c ': < "$1"' _ "${LOCKTREE}/locked.bin" 2>/dev/null; then
     bad "mode-000 fixture is readable by the dropped uid (does not reproduce)"
   else

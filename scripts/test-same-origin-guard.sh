@@ -583,6 +583,9 @@ done
 sleep 0.5
 ok_if "no backend hit arrived after its request was counted" test "$(wc -l < "$WORK/hits")" = "$SEEN"
 
+# --- #685: who may open what, with the real auth service behind Caddy ---------
+ok_if "access by owner, role and grant (test-persona-access.py)" python3 -B "${HAVEN_APP_DIR}/scripts/test-persona-access.py"
+
 if (( FAILED )); then
   printf '\nsame-origin guard tests FAILED\n' >&2
   exit 1

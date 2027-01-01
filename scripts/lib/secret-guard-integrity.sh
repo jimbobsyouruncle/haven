@@ -139,7 +139,7 @@ _sg_layer() {
 
   # One exec for all metadata. The script is fixed text; the paths are
   # positional arguments. Each path prints exactly one line.
-  # shellcheck disable=SC2016 # expanded by the container's sh, not here
+  # expanded by the container's sh, not here
   if ! meta="$(_sg_exec /bin/sh -c 'for p in "$@"; do
         if [ -L "$p" ]; then echo symlink
         elif [ ! -e "$p" ]; then echo missing
@@ -180,7 +180,8 @@ _sg_layer() {
   local -a hdst=("$SECRET_GUARD_IMAGE_PATH" /etc/hermes/config.yaml /etc/hermes/.env)
   # #602: the root-owned list of capabilities built into the image, if any.
   local selected
-  # shellcheck disable=SC2016 # expanded by the container's sh, not here
+  local -a selected_ids=()
+  # expanded by the container's sh, not here
   if ! selected="$(_sg_exec /bin/sh -c 'if [ -e "$1" ]; then cat -- "$1"; fi' sh \
       /opt/haven/capabilities/selected 2>/dev/null)"; then
     printf 'unverified - layer_unreadable\n'
@@ -204,8 +205,9 @@ _sg_layer() {
     if [[ "${hparts[$i]}" == managed_config && -n "$selected" ]]; then
       # #602: the image adds its selected capabilities to the managed config.
       # The same script that built it says what that file must now be.
-      # shellcheck disable=SC2086 # ids are separate words
-      want="$(set -o pipefail; python3 -I -B "${app%/}/hermes/capabilities/catalog.py" config "${hsrc[$i]}" $selected \
+      # The ids are separate words, on the one line the check above allows.
+      read -r -a selected_ids <<<"$selected"
+      want="$(set -o pipefail; python3 -I -B "${app%/}/hermes/capabilities/catalog.py" config "${hsrc[$i]}" "${selected_ids[@]}" \
         2>/dev/null | sha256sum | cut -d' ' -f1)" || want=""
     else
       want="$(sha256sum -- "${hsrc[$i]}" 2>/dev/null | cut -d' ' -f1)" || want=""
@@ -264,7 +266,7 @@ secret_guard_integrity() {
   _sg_layer "$app" "$owner"
 
   _sg_profile default
-  # shellcheck disable=SC2016 # expanded by the container's sh, not here
+  # expanded by the container's sh, not here
   if ! names="$(_sg_exec /bin/sh -c 'r="$1"
       if [ -L "$r" ] || { [ -e "$r" ] && [ ! -d "$r" ]; }; then exit 3; fi
       [ -d "$r" ] || exit 0

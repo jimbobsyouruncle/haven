@@ -421,7 +421,6 @@
 - cmd_host_info()
 
 ## backup/backup-forget-persona.sh
-- cleanup()
 - say()
 - event()
 - write_result()
@@ -1107,6 +1106,9 @@
 - def run_command(argv, manager_factory, stdin, runpod_factory, github_factory)
 - def main(argv, manager_factory, stdin)
 
+## scripts/haven_statement.py
+- def verify(statement, purpose, key_path, now)
+
 ## scripts/hermes-capabilities-probe.py
 - def check(condition, text)
 - def call(name, args)
@@ -1257,6 +1259,7 @@
 - kanidm_refuse_release_skip()
 - kanidm_record_release()
 - kanidm_deploy_gate()
+- persona_access_gate()
 
 ## scripts/lib/userns-base.sh
 - haven_userns_base()
@@ -1771,10 +1774,9 @@
 - add()
 - want()
 - refuse()
-- probe_denied()
+- deny()
 - finish()
 - host_uid_of()
-- eq()
 - check_r2()
 - persona_chains_present()
 - check_r3()
@@ -1784,8 +1786,6 @@
 - check_r5()
 - check_r6()
 - check_r7()
-- as_capture()
-- as_nobody()
 - listing()
 - reown()
 - reverse_ledger()

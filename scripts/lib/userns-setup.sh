@@ -113,9 +113,8 @@ userns_fresh_setup() {
   [[ ! -e "$daemon_json" ]] || { saved="$(mktemp)"; cp -p -- "$daemon_json" "$saved"; }
   userns_enable "$daemon_json" "$dir" "$base" "$user"
   if systemctl restart docker && userns_remap_on; then
-    userns_write_base "$base_file" "$base"
-    # shellcheck disable=SC2034 # read by the caller
-    USERNS_NEW_BASE="$base"
+    USERNS_NEW_BASE="$base" # the caller reads it
+    userns_write_base "$base_file" "$USERNS_NEW_BASE"
     [[ -z "$saved" ]] || rm -f -- "$saved"
     return 10
   fi

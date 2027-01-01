@@ -229,7 +229,7 @@ The owner decided:
    the reserved persona name `canvas`, which still names the standalone service
    (`haven-canvas`, `canvas_data`), and that service is unchanged.
 2. **Sign-in is the Haven login at the edge, and Canvas keeps its own one-time
-   key prompt.** Without the Haven login, Caddy refuses the page, API and
+   key prompt.** (The prompt is gone since the [2027-01-01 amendment](#amendment-2027-01-01--canvas-opens-without-a-key-prompt).) Without the Haven login, Caddy refuses the page, API and
    WebSocket. With it, Canvas shows only its own key prompt, once, on first use.
    Haven neither generates, holds nor injects an Agent Server key. The earlier
    wish that the browser never be asked for a key was dropped. The Canvas UI
@@ -265,6 +265,21 @@ Consequences:
   workspaces under the second path. Checkouts live in the shared `projects` folder.
 - **Review.** This is an ADR and authentication change, so the owner merges it.
   Canvas stays optional per persona, and the standalone service remains until #566.
+
+## Amendment 2027-01-01 — Canvas opens without a key prompt
+
+The owner decided that the Haven login is enough for Agent Canvas, with no key to type. This replaces the prompt in
+decision 2 above and in the 2026-12-26 amendment below. Approved when the owner merges this text.
+
+- **How.** The pinned Canvas (1.42.0) has a setting, `AGENT_CANVAS_ALLOW_LAN_SESSION_KEY=true`, that puts its server key in the page it
+  serves. Decision 2 said this needs loopback, a proxy or an upstream bug; that was wrong. The key stays on, Canvas still generates
+  it, and Haven still does not hold or inject it. The page is served with `Cache-Control: no-store`.
+- **What still protects Canvas.** Its maker advises the setting only where the network cannot reach the page. Here the port is not
+  published, Caddy asks for the Haven login before the page, API and WebSocket, and the persona firewall admits only Caddy.
+- **What the owner accepts.** Any other app of the same persona can load the page, so it can read the key. An agent in the persona's Hermes
+  could then read Canvas's conversations, use its stored credentials and run commands in Canvas. Those apps already count as one trust domain (below).
+  Work that must be kept from a persona's Hermes belongs in another persona.
+- **Undo.** Remove the setting and restart Canvas. The prompt returns with the same key.
 
 ## Amendment 2026-12-26 — Haven uses Canvas's server key in place (#600)
 

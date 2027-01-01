@@ -23,7 +23,7 @@ if [[ "${HAVEN_LOCKS_TEST_NS:-}" != 1 ]]; then
     ns=(unshare --map-users=0:"$(id -u)":1 --map-users=1:100000:65535
         --map-groups=0:"$(id -g)":1 --map-groups=1:100000:65535 --mount)
   fi
-  # shellcheck disable=SC2016 # Expanded by the child shell.
+  # Expanded by the child shell.
   exec "${ns[@]}" env HAVEN_LOCKS_TEST_NS=1 bash -c \
     'mount --make-rprivate / && mount -t tmpfs tmpfs /run && mount -t tmpfs tmpfs /mnt && exec bash "$0"' \
     "${BASH_SOURCE[0]}"

@@ -222,9 +222,8 @@ resolve_paths() {
     # Point the library's fallback probe at this run's layout file. With
     # ROOT_PREFIX "/" this equals the built-in default, so it is a no-op there.
     export HAVEN_ENV_FILE_FALLBACK="$LAYOUT_ENV"
-    # The path is dynamic (it comes from the resolved app dir), so tell the
-    # linter to skip following it rather than name a literal relative path.
-    # shellcheck source=/dev/null
+    # The path comes from the resolved app dir; check it as this repo's copy.
+    # shellcheck source=scripts/lib/haven-env.sh
     source "$clone_lib"
     APP_DIR="$(host_path "$HAVEN_APP_DIR")"
     DATA_DIR="$(host_path "$HAVEN_DATA_DIR")"

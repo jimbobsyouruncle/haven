@@ -1337,6 +1337,8 @@ canvas_retire stop
 matrix_deploy_gate "$APP_DIR"
 # #681: and the Kanidm login server, only while the owner has it on.
 kanidm_deploy_gate "$APP_DIR"
+# #685: and the map of who may open which persona, before the auth service needs it.
+persona_access_gate "$APP_DIR"
 
 tls_render_and_install
 

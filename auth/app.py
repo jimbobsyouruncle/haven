@@ -33,6 +33,17 @@ Every sign-in that succeeds, fails or is refused is recorded (#689) with the
 account and the client address, never a password, code, token or the typed text
 of an unknown name. The writer is kanidm/log.py, mounted as haven_log.py.
 
+Who may open what (#685, ADR-0016): /verify answers for the requested hostname.
+Haven's own sites are for admins. A persona hostname opens for its owner, or for
+an admin while the owner's grant lasts (answered with X-Haven-Grant, so that
+Caddy closes what it opens). Owners and grants come from the map that root writes
+(scripts/persona-owner.py), read on every request. Any other hostname, or a map
+that cannot be used, opens nothing. The password login is the owner of Haven.
+
+/verify-admin also answers with X-Haven-Identity, a statement of who is asking,
+signed with a key made at start-up that never leaves this process; the public key
+is written for the root agent (scripts/haven_statement.py checks it).
+
 Always unauthenticated: GET /healthz.
 """
 
@@ -49,7 +60,9 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -73,6 +86,14 @@ ADMIN_COOKIE_NAME = "__Host-haven_admin"
 ADMIN_KEY_LABEL = b"haven-auth/admin-session/v1"
 MAX_FORM_BYTES = 16384
 DEFAULT_SIGNIN_DIR = "/signin"
+DEFAULT_ACCESS_DIR = "/access"           # root's map of persona hostnames, read-only
+DEFAULT_STATEMENT_DIR = "/statement"     # where the public key of the statements goes
+MAX_MAP_BYTES = 1 << 20
+GRANT_SECONDS = 24 * 3600                # ADR-0016: no grant lasts longer
+SHARED_SITES = ("", "admin.", "hub.", "status.")      # before TLS_DOMAIN: for admins
+STATEMENT_PURPOSE = "haven-console"
+STATEMENT_SECONDS = 60
+_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 KANIDM_ADDRESS = ("172.28.252.2", 8443)   # its fixed place on haven-kanidm
 KANIDM_TIMEOUT = 5
 CLIENT_ID, ADMIN_GROUP = "haven", "haven_admins"
@@ -319,9 +340,16 @@ class _Kanidm:
             while len(self._rows) >= MAX_SESSIONS:
                 del self._rows[next(iter(self._rows))]
             self._rows[self._key(sid)] = {
-                "user": claims["sub"], "nonce": flow["nonce"], "refresh": refresh, "expires": expires,
+                # Only admins get a session until #687; _admin refuses everyone else.
+                "user": claims["sub"], "role": "admin", "nonce": flow["nonce"], "refresh": refresh, "expires": expires,
                 "checked": started, "tried": started, "lock": threading.Lock()}
         return sid, expires, fresh, claims
+
+    def _person(self, sid):
+        """(user ID, role) of a session, (None, None) if it has ended."""
+        with self._lock:
+            row = self._rows.get(self._key(sid))
+        return (row["user"], row["role"]) if row else (None, None)
 
     def _drop(self, sid):
         with self._lock:
@@ -404,6 +432,86 @@ def _who(claims):
             "user_id": user if re.fullmatch(r"[0-9a-f-]{36}", user) else None}
 
 
+def _id_or_none(value):
+    return value is None or (isinstance(value, str) and _ID.fullmatch(value) is not None)
+
+
+def _load_access(directory, domain):
+    """(owner of Haven, {hostname: row}) from root's map, or None: then no persona opens.
+
+    Anything unexpected, a map of an earlier release or of another domain included,
+    makes the whole map unusable rather than one row of it.
+    """
+    try:
+        descriptor = os.open(os.path.join(directory, "map.json"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ValueError()
+            text = handle.read(MAX_MAP_BYTES + 1)
+        if len(text) > MAX_MAP_BYTES:
+            raise ValueError()
+        data = json.loads(text)
+        if set(data) != {"version", "owner", "hosts"} or data["version"] != 2 or not _id_or_none(data["owner"]):
+            raise ValueError()
+        for host, row in data["hosts"].items():
+            grant = row.get("grant")
+            if not (set(row) <= {"persona", "owner", "grant"} and host.startswith(row["persona"] + "-")
+                    and host.endswith("." + domain) and host == host.lower() and _id_or_none(row["owner"])
+                    and (grant is None or (set(grant) == {"until"} and type(grant["until"]) is int))):
+                raise ValueError()
+        return data["owner"], data["hosts"]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None
+
+
+def _decide(access, domain, role, user, host, now):
+    """"open", "grant" (an admin, on the owner's permission) or None for one hostname."""
+    if role not in ("admin", "user"):
+        return None
+    if host in [prefix + domain for prefix in SHARED_SITES]:
+        return "open" if role == "admin" else None
+    row = access[1].get(host) if access else None
+    if not row or row["owner"] is None:
+        return None
+    if user == row["owner"]:
+        return "open"
+    until = (row.get("grant") or {}).get("until", 0)
+    if role == "admin" and now < until <= now + GRANT_SECONDS:
+        return "grant"
+    return None
+
+
+def _b64(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _new_signer(directory):
+    """A signing key of this process's own, with its public half written for the agent, or None."""
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        key = Ed25519PrivateKey.generate()
+        public = key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        handle, temporary = tempfile.mkstemp(prefix=".new.", dir=directory)
+        with os.fdopen(handle, "wb") as out:
+            os.fchmod(out.fileno(), 0o644)     # a public key
+            out.write(public)
+        os.replace(temporary, os.path.join(directory, "console.pub"))
+    except (ImportError, OSError):
+        sys.stderr.write("auth: no key for identity statements: none will be signed\n")
+        return None
+    return key
+
+
+def _statement(key, user, role, now):
+    """<claims>.<Ed25519 signature>, both base64url. Never logged."""
+    claims = {"purpose": STATEMENT_PURPOSE, "sub": user, "role": role, "iat": now, "exp": now + STATEMENT_SECONDS}
+    text = _b64(json.dumps(claims, sort_keys=True, separators=(",", ":")).encode())
+    return text + "." + _b64(key.sign(text.encode()))
+
+
 def _positive_int(raw, default):
     try:
         value = int(str(raw).strip())
@@ -460,6 +568,8 @@ class Config:
         )
         self.signin_dir = environ.get("HAVEN_AUTH_SIGNIN_DIR") or DEFAULT_SIGNIN_DIR
         self.events_dir = environ.get("HAVEN_AUTH_EVENTS_DIR") or "/events"
+        self.access_dir = environ.get("HAVEN_AUTH_ACCESS_DIR") or DEFAULT_ACCESS_DIR
+        self.statement_dir = environ.get("HAVEN_AUTH_STATEMENT_DIR") or DEFAULT_STATEMENT_DIR
         self.admin_host = "admin." + self.tls_domain
         self.admin_key = hmac.new(
             self.cookie_secret, ADMIN_KEY_LABEL, hashlib.sha256
@@ -674,6 +784,8 @@ class Handler(BaseHTTPRequestHandler):
     fresh = None
     admin = None
     kanidm = None
+    signer = None
+    map_usable = True
 
     def log_message(self, fmt, *args):
         # Method and path only. No cookies, no bodies, no credentials, and no
@@ -745,6 +857,57 @@ class Handler(BaseHTTPRequestHandler):
     def _admin_cookie(self):
         found = self._cookies(ADMIN_COOKIE_NAME)
         return found[-1] if found else None
+
+    def _person(self, value):
+        """(user ID, role) behind a live session. The user ID is None for the password login."""
+        if _signin(self.config.signin_dir) is None:
+            return None, "admin"        # the emergency login is for the owner of Haven only
+        return self.kanidm._person(value)
+
+    def _access(self):
+        access = _load_access(self.config.access_dir, self.config.tls_domain)
+        if (access is not None) != type(self).map_usable:
+            type(self).map_usable = access is not None
+            sys.stderr.write("auth: the persona access map %s\n" % (
+                "can be used again" if access else "cannot be used: no persona can be opened"))
+        return access
+
+    def _identity(self, value, access):
+        user, role = self._person(value)
+        # The password login is the owner of Haven, whom only the map names.
+        if role == "admin" and user is None and access:
+            user = access[0]
+        return user, role
+
+    def _requested_host(self):
+        """The one hostname Caddy says was asked for, without its port, or ""."""
+        values = self.headers.get_all("X-Forwarded-Host") or ()
+        if len(values) != 1 or not values[0].isascii():
+            return ""
+        match = re.fullmatch(r"([a-z0-9.-]+)(?::[0-9]{1,5})?", values[0].strip().lower())
+        return match[1] if match else ""
+
+    def _page_request(self):
+        """As (page_request) in the Caddyfile: a person is opening a page."""
+        if self.headers.get("X-Forwarded-Method", "") != "GET" or self.headers.get("Upgrade") is not None:
+            return False
+        dest = self.headers.get("Sec-Fetch-Dest", "")
+        if dest:
+            return dest == "document"
+        accept = ",".join(self.headers.get_all("Accept") or ())
+        return not self.headers.get("Sec-Fetch-Mode", "") and "text/html" in accept
+
+    def _refuse(self, host):
+        """The same answer for a persona that may not be opened and for a name that does not exist.
+
+        Only Haven's own sites, the hub among them, never send anyone to the hub, so it cannot loop.
+        """
+        if host in [prefix + self.config.tls_domain for prefix in SHARED_SITES]:
+            self._send(403, "forbidden\n")
+        elif self._page_request():
+            self._redirect("https://hub.%s/" % self.config.tls_domain)
+        else:
+            self._send(404, "not found\n")
 
     def _session(self):
         """(haven_auth value, its expiry); the expiry is None unless the session is live."""
@@ -881,9 +1044,16 @@ class Handler(BaseHTTPRequestHandler):
         if not exp:
             self._verify()
             return
+        user, role = self._identity(value, self._access())
+        if role != "admin":
+            self._send(403, "forbidden\n")
+            return
         admin_value = self._admin_cookie()
         if admin_value is not None and self.admin.check(admin_value, value):
-            self._send(200, "ok\n")
+            headers = []
+            if self.signer is not None and user is not None:
+                headers = [("X-Haven-Identity", _statement(self.signer, user, role, int(time.time())))]
+            self._send(200, "ok\n", headers)
             return
         # Haven login but no live admin session: go and get one. The location
         # is fixed to the admin host; the request only supplies the return path.
@@ -970,8 +1140,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, "not found\n")
 
     def _verify(self):
-        if self._session()[1]:
-            self._send(200, "ok\n")
+        value, exp = self._session()
+        if exp:
+            access, host = self._access(), self._requested_host()
+            user, role = self._identity(value, access)
+            answer = _decide(access, self.config.tls_domain, role, user, host, time.time())
+            if answer is None:
+                self._refuse(host)
+                return
+            self._send(200, "ok\n", [("X-Haven-Grant", "1")] if answer == "grant" else None)
             return
         # Rebuild what Caddy asked for, but only trust it if it is https on
         # our own domain; otherwise send the browser to the domain root.
@@ -1127,6 +1304,7 @@ def main(argv=None):
     if (sys.argv[1:] if argv is None else argv) == ["check-sign-in"]:
         return _check_signin(config)
     server = build_server(config)
+    server.RequestHandlerClass.signer = _new_signer(config.statement_dir)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

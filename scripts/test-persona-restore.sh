@@ -11,7 +11,7 @@ umask 077
 scripts="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 (( EUID == 0 )) || { echo 'This fixture needs root for directory ownership.' >&2; exit 1; }
 if [[ "${HAVEN_RESTORE_TEST_NS:-}" != 1 ]]; then
-  # shellcheck disable=SC2016 # Expanded by the child shell.
+  # Expanded by the child shell.
   exec unshare --mount env HAVEN_RESTORE_TEST_NS=1 bash -c \
     'mount --make-rprivate / && mount -t tmpfs tmpfs /run && exec bash "$0"' "${BASH_SOURCE[0]}"
 fi
@@ -432,7 +432,7 @@ printf 'Matrix accounts at restore passed.\n'
 
 # Rename only: the script copies nothing but the declaration, and no code path
 # removes persona data, key files or secrets.
-# shellcheck disable=SC2016 # The patterns are literal source text.
+# The patterns are literal source text.
 mapfile -t copies < <(grep -nE '(^|[^a-z_-])(cp|mv|rsync|tar|dd|cat)( |$)' "$scripts/persona-restore.sh" | grep -v '^[0-9]*: *#')
 # shellcheck disable=SC2016 # The patterns are literal source text.
 [[ ${#copies[@]} == 1 && "${copies[0]}" == *'cp --preserve=mode,ownership,timestamps -T -- "$archived_declaration"'* ]] ||

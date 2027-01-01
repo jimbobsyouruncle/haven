@@ -367,23 +367,17 @@ the encrypted persona directory) and checkouts in the shared `projects` folder,
 which FileBrowser shows too. Other apps of the same persona, such as Hermes, can
 reach Canvas's ports on the persona network; another persona cannot.
 
-**Signing in.** Open `https://<persona>-canvas.<TLS_DOMAIN>` and sign in to Haven.
-Without the Haven login the page, API and WebSocket are all refused. Canvas then
-shows its own API-key screen **once**, because the pinned Canvas refuses to put its key into a page that
-is not bound to loopback (its start-up log says so). Haven does not store or supply
-this key; to change the provider key below, it uses it in place, inside the Canvas container. Canvas generates it on first start and writes it, without a trailing
-newline, to
-`$HAVEN_DATA_DIR/<persona>_data/canvas/.openhands/agent-canvas/api-key.txt`
-(owned by the persona's UID, mode `0600`; the start-up log names this file and
-never prints the key). Read it as root and paste it into Canvas when it asks. If
-the screen asks for a server address, Canvas's upstream documentation says each
-backend entry holds a name, an address and the key; use this page's own address.
+**Signing in.** Open `https://<persona>-canvas.<TLS_DOMAIN>` and sign in to Haven. That is the only sign-in: Canvas
+opens without asking for a key. Without the Haven login the page, API and WebSocket are all refused.
 
-```bash
-sudo cat "$HAVEN_DATA_DIR/developer_data/canvas/.openhands/agent-canvas/api-key.txt"; echo
-```
+Canvas still has an Agent Server key of its own. It generates the key on first start, keeps it in
+`$HAVEN_DATA_DIR/<persona>_data/canvas/.openhands/agent-canvas/api-key.txt` (owned by the persona's UID, mode `0600`) and
+puts it in the page it serves, so your browser uses it by itself. **Other apps of the same persona can load that page
+too**, so an agent in the persona's Hermes could read Canvas's conversations and run commands in Canvas. To keep the two
+apart, use separate personas. Haven does not store this key; to change the provider key below, it uses it in place,
+inside the Canvas container.
 
-**Setting your own key instead.** Write it into the same file and restart only
+**Changing that key.** You only need this if the key has leaked. Write a new one into the same file and restart only
 Canvas. Use 32 or more letters, digits, hyphens or underscores. Keep the file's
 owner and mode, which `tee` does when the file exists:
 
@@ -395,7 +389,7 @@ sudo sh -c './scripts/persona-hermes.sh restart canvas < /etc/haven/personas/dev
 ```
 
 The CI smoke test starts the pinned image under this contract and shows that Canvas
-generates the file, accepts that key and refuses a missing or wrong one, keeps the
+generates the file, serves it in the page without a prompt, accepts that key and refuses a missing or wrong one, keeps the
 key and a conversation across recreation, and uses a replaced key after a restart.
 
 **Provider key from Haven (#600).** With the OpenRouter management key stored, a persona created with Canvas and
@@ -818,8 +812,32 @@ Accepting signs the persona's Matrix accounts out, removes everyone from their r
 keep what they stored) and changes the owner. The new owner connects again under **Agents**, which makes a new room and
 needs a new code. The persona's app passwords are not changed, so reset the FileBrowser password.
 
-Haven writes `/etc/haven/access/map.json` (persona hostname, owner and any running grant) for the login service.
-Nothing reads it yet (#685).
+Haven writes `/etc/haven/access/map.json` (persona hostname, owner, any running grant and who the owner of Haven is)
+for the login service, which decides by it who may open what.
+
+### Who may open what
+
+The login service checks every request by its hostname
+([ADR-0016](../docs/haven/adr/0016-multi-user-login.md#where-access-is-checked)):
+
+- **Open WebUI, Ollama, the status pages, the console and the hub** are for admins.
+- **A persona's apps** are for its owner, or for an admin while the owner's grant lasts (the console cannot make a
+  grant yet, #686). A persona without an owner opens for nobody.
+- **The old password login** (`kanidm.py sign-in off`) is the owner of Haven: their own personas, never anyone else's.
+  Until `persona-owner.py assign` has recorded that owner, which needs Kanidm, no persona opens with it or otherwise.
+- A persona you may not open behaves like a name that does not exist: a page goes to the hub, anything else gets
+  "not found". Access opened on a grant, a live connection included, is cut after 4 minutes at most.
+
+**If your own persona sends you to the hub**, check that you signed in with the Kanidm account that owns it, then
+write the map again. A missing or damaged map opens no persona, while the console and the other Haven pages still work:
+
+```bash
+sudo /opt/haven/scripts/persona-owner.py status
+sudo /opt/haven/scripts/persona-owner.py map
+sudo docker logs haven-auth 2>&1 | grep "access map"
+```
+
+A deploy writes the map before it starts the login service, and stops if it cannot.
 
 **Rolling back to a Haven without owners:** older code refuses a declaration with this line. Remove the lines first,
 then deploy the older version:
@@ -827,7 +845,7 @@ then deploy the older version:
 ```bash
 sudo sh -c 'sed -i "/^PERSONA_OWNER=/d" /etc/haven/personas/*.env'
 sudo sh -c 'sed -i "/^PERSONA_OWNER=/d" HAVEN_DATA_DIR/persona-archive/*/*.env'   # your data directory
-sudo rm -rf /etc/haven/owners /etc/haven/access
+sudo rm -rf /etc/haven/owners /etc/haven/access /etc/haven/statement
 ```
 
 ## Backups and recovery
@@ -865,4 +883,4 @@ once the first steps it can check are done.
   privileged images, published ports and host mounts are rejected.
 - All apps in one persona share its identity and `projects` folder. Use a
   separate persona for anything that must be kept apart.
-- Haven has one owner login. There is no per-persona or multi-user sign-in.
+- Only admins can sign in to Haven, until the last part of multi-user sign-in (#687).

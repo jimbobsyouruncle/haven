@@ -118,7 +118,8 @@ repo="$(dirname "$script_dir")"
   source "$script_dir/lib/tls.sh"
   tls_render_to_file "$repo/status/Caddyfile.tmpl" "on auth matrix matrixroute" "$scratch/rendered"
 )
-for section in trusted_only secure_headers auth same_origin_guard page_request dead_app dead_end hub_on_404 persona_files persona_app; do
+for section in trusted_only secure_headers drop_haven_headers auth same_origin_guard page_request dead_app dead_end hub_on_404 \
+  persona_headers persona_proxy persona_files persona_app; do
   sed -n "/^(${section}) {$/,/^}$/p" "$scratch/rendered"
 done > "$scratch/proxy.caddy"
 cat >> "$scratch/proxy.caddy" <<'EOF'
@@ -140,7 +141,16 @@ docker network create "$auth_net" >/dev/null
 docker network create --ipv6=false --subnet 10.231.32.0/29 \
   --opt com.docker.network.bridge.name=haven-files-in "$proxy_net" >/dev/null
 docker build -q -t haven-auth:persona-fixture "$repo/auth" >/dev/null
+# #685: the map of who owns each hostname. The password login is the owner of Haven.
+mkdir -m 0755 "$scratch/access"
+chmod 0755 "$scratch"
+python3 -I -c 'import json, sys
+owner = "11111111-1111-4111-8111-111111111111"
+hosts = {"test-%s.fixture.test" % app: {"persona": "test", "owner": owner} for app in ("files", "web")}
+json.dump({"version": 2, "owner": owner, "hosts": hosts}, sys.stdout)' > "$scratch/access/map.json"
+chmod 0644 "$scratch/access/map.json"
 docker run -d --name "$auth" --network "$auth_net" --network-alias auth \
+  -v "$scratch/access:/access:ro" \
   -e TLS_DOMAIN=fixture.test -e HAVEN_AUTH_USER=fixture \
   -e HAVEN_AUTH_HASH=unused -e HAVEN_AUTH_COOKIE_SECRET=persona-fixture \
   haven-auth:persona-fixture >/dev/null

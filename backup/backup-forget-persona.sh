@@ -64,13 +64,8 @@ REQUEST_OWNER_UID=0
 PERSONAS=()
 WORKDIR=""
 
-# shellcheck disable=SC2329  # invoked by the EXIT trap
-cleanup() {
-  local rc=$?
-  [[ -n "$WORKDIR" && -d "$WORKDIR" ]] && rm -rf -- "$WORKDIR"
-  exit "$rc"
-}
-trap cleanup EXIT
+# The trap calls no exit of its own, so the script's exit status is kept.
+trap '[[ -z "$WORKDIR" || ! -d "$WORKDIR" ]] || rm -rf -- "$WORKDIR"' EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 
