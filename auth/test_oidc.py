@@ -469,6 +469,7 @@ class EndedSessionTests(SignInCase):
             status, _, body = self.get("/auth/notice?next=" + urllib.parse.quote(ROOT + "welcome"), cookie)
             self.assertEqual(status, 200)
             self.assertIn(b"&lt;b&gt;eve&lt;/b&gt;</strong> reset your sign-in", body)
+            self.assertIn(b'name="viewport"', body)      # readable on a phone
             self.assertIn(b"/matrix-link", body)
         form = urllib.parse.urlencode({"next": ROOT + "welcome", "through": str(self.now)})
         for origin, who in (("https://evil." + DOMAIN, cookie), (APEX, "haven_auth=nothing")):
