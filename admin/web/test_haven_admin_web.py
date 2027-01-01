@@ -5017,6 +5017,24 @@ class UsersTests(ConsoleTests):
         self.assertNotIn("<form", self.get("/matrix-link")[2].split("<main")[1])
 
 
+    def test_a_matrix_account_that_is_not_locked_or_still_locked_is_said_and_can_be_retried(self):
+        for person, words, do in (
+                (account(disabled=True, matrix="old", locked=False), "is <strong>not</strong> locked", "disable"),
+                (account(disabled=True, matrix="old", locked=None), "cannot be asked", "disable"),
+                (account(matrix="old", locked=True, locked_by_haven=True), "is still locked", "enable")):
+            with self.subTest(do=do, words=words):
+                self.users(person)
+                body = self.get("/users")[2]
+                self.assertIn(words, body)
+                self.assertRegex(body, f'class="callout warn"><p>[^/]*.*?do={do}&')
+        self.users(account(disabled=True, matrix="old", locked=True))
+        self.assertNotRegex(self.get("/users")[2], "not</strong> locked|still locked")
+
+    def test_the_reset_and_disable_pages_say_what_goes(self):
+        self.assertIn("password and code are removed", self.get(f"/users/confirm?do=reset&user={UID}")[2])
+        self.assertIn("Matrix account is locked", self.get(f"/users/confirm?do=disable&user={UID}")[2])
+
+
 class ConfigTests(unittest.TestCase):
     def test_config_validation(self):
         self.assertEqual(web.config({"TLS_DOMAIN": "Example.Test"}),

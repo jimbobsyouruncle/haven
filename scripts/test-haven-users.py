@@ -49,6 +49,7 @@ class Fake:
     def __init__(self):
         self.people, self.log, self.count, self.slow, self.answering = {}, [], 0, 0, True
         self.status = None      # set to answer something else for `_credential/_status`
+        self.stuck = set()      # attributes that a DELETE leaves as they were
 
     def add(self, name, ident, groups=(), ready=True, **attrs):
         self.people[ident] = dict(attrs, name=[name], uuid=[ident], groups=set(groups), ready=ready)
@@ -100,6 +101,12 @@ class Fake:
                 row['account_expire'] = body
             else:
                 row.pop('account_expire', None)
+            return None
+        if method == 'DELETE' and parts[2:3] == ['_attr']:
+            if parts[3] == 'primary_credential' and parts[3] not in self.stuck:
+                row['ready'] = False
+            elif parts[3] not in self.stuck:
+                row.pop(parts[3], None)
             return None
         if method == 'DELETE':
             del self.people[row['uuid'][0]]
@@ -305,6 +312,32 @@ class Changes(Base):
         # Another admin's working sign-in, now that they are told of it.
         self.assertIn('link', self.ok('reset', BEN, by=ANN))
         self.assertEqual(self.published()['notices'][BEN][0]['name'], 'ann')
+
+    def test_a_reset_removes_passkeys_password_and_code_before_it_gives_the_link(self):
+        self.fake.people[CAT].update(passkeys=['old'], attested_passkeys=['old too'])
+        self.fake.log.clear()
+        self.assertIn('link', self.ok('reset', CAT, by=ANN))
+        self.assertEqual((self.fake.people[CAT]['ready'], 'passkeys' in self.fake.people[CAT],
+                          'attested_passkeys' in self.fake.people[CAT]), (False, False, False))
+        paths = [(method, path) for method, path, _ in self.fake.log]
+        removed = [i for i, (method, path) in enumerate(paths) if method == 'DELETE' and '/_attr/' in path]
+        link = next(i for i, (_, path) in enumerate(paths) if 'update_intent' in path)
+        self.assertEqual(len(removed), 3)
+        self.assertLess(max(removed), link)
+
+    def test_credentials_that_stay_mean_no_link(self):
+        self.fake.people[CAT]['passkeys'] = ['old']
+        self.fake.stuck = {'passkeys'}
+        self.assertEqual(self.tool('reset', CAT, by=ANN), {'ok': False, 'error': 'not_removed'})
+        self.assertFalse([path for _, path, _ in self.fake.log if 'update_intent' in path])
+
+    def test_the_only_admin_who_can_sign_in_is_not_reset(self):
+        self.fake.people[BEN]['ready'] = False
+        self.refused('reset_last_admin', 'reset', ANN, by=ANN)
+        self.refused('reset_last_admin', 'reset', ANN)            # root on the host has setup-link
+        self.fake.people[BEN]['ready'] = True
+        self.assertIn('link', self.ok('reset', ANN, by=ANN))
+        self.refused('not_admin', 'reset', ANN, by=CAT)
 
     def test_resetting_your_own_ends_your_sessions_and_tells_nobody(self):
         self.assertIn('link', self.ok('reset', BEN, by=BEN))

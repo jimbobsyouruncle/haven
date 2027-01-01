@@ -106,6 +106,7 @@
 - def users_tool(cfg, caller, *args, lock)
 - def users_read(cfg, caller)
 - def link_matrix(cfg, name, account, lock)
+- def lock_matrix(cfg, user, change, lock)
 - def invite_matrix(cfg, name, linked, lock)
 - def matrix_note(rc, out)
 - def matrix_cleanups(cfg)

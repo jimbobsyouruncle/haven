@@ -835,7 +835,9 @@ def users_view(result):
             "limit": row["limit"] if type(row.get("limit")) is int else None,
             "matrix": account if isinstance(account, str) and MATRIX_ACCOUNT.fullmatch(account) else None,
             "proposed": row["proposed"] if isinstance(row.get("proposed"), str)
-            and MATRIX_ACCOUNT.fullmatch(row["proposed"]) else None})
+            and MATRIX_ACCOUNT.fullmatch(row["proposed"]) else None,
+            "locked": row["locked"] if isinstance(row.get("locked"), bool) else None,
+            "locked_by_haven": row.get("locked_by_haven") is True})
     matrix = result.get("matrix") if isinstance(result.get("matrix"), dict) else {}
     accounts = [name for name in matrix.get("accounts") or []
                 if isinstance(name, str) and MATRIX_ACCOUNT.fullmatch(name)]
@@ -872,6 +874,13 @@ def _person_card(person, view):
         actions.append(action("enable", "Enable") if person["disabled"] else action("disable", "Disable"))
         actions.append(action("remove", "Remove", " danger"))
     forms = []
+    if person["disabled"] and person["matrix"] and person["locked"] is not True:
+        words = ("Their Matrix account is <strong>not</strong> locked." if person["locked"] is False else
+                 "Matrix cannot be asked whether their account is locked.")
+        forms.append(f'<div class="callout warn"><p>{words}</p><p>{action("disable", "Lock it")}</p></div>')
+    elif not person["disabled"] and person["locked"] and person["locked_by_haven"]:
+        forms.append('<div class="callout warn"><p>Their Matrix account is still locked.</p>'
+                     f'<p>{action("enable", "Unlock it")}</p></div>')
     if person["proposed"]:
         forms.append(f'<p class="hint">Waiting for them to accept the Matrix account {e(person["proposed"])}.</p>')
     if view["matrix"] and view["accounts"] and not person["owner_of_haven"]:
@@ -938,10 +947,11 @@ def render_user_confirm(domain, do, person, fields, csrf, once, nav=()):
     elif do == "reset":
         title, button = f"Reset the sign-in of {name}?", "Make a new setup link"
         send += hidden("once", once)
-        body = ("<p>You get a new setup link, shown once and valid for 1 hour. Their old passkey or code keeps "
-                "working until they remove it.</p><p>Their sessions end at once and the apps of their personas "
+        body = ('<div class="callout warn"><p><strong>Their passkeys, password and code are removed.</strong> '
+                "They cannot sign in until they use the new setup link, shown once and valid for 1 hour. If it "
+                "runs out, reset again.</p></div><p>Their sessions end at once and the apps of their personas "
                 "restart. At their next sign-in they see that you did this. If this is your own name, you are "
-                "signed out.</p>")
+                "signed out, and only the link lets you back in.</p>")
     elif do == "role":
         title, button = f"Make {name} {'an admin' if role == 'admin' else 'a standard user'}?", "Change role"
         send += hidden("role", role)
@@ -950,11 +960,11 @@ def render_user_confirm(domain, do, person, fields, csrf, once, nav=()):
     elif do == "disable":
         title, button, danger = f"Disable {name}?", "Disable", ' class="danger"'
         body = ("<p>They can no longer sign in, and their sessions end at once. The apps of their personas "
-                "restart, which closes live connections into them. Their data and Matrix account are not "
-                "changed.</p>")
+                "restart, which closes live connections into them. Their linked Matrix account is locked. "
+                "Their data is kept.</p>")
     elif do == "enable":
         title, button = f"Enable {name}?", "Enable"
-        body = "<p>They can sign in again.</p>"
+        body = "<p>They can sign in again. Their Matrix account is unlocked if Haven locked it.</p>"
     elif do == "remove":
         title, button, danger = f"Remove {name}?", "Remove permanently", ' class="danger"'
         body = ('<div class="callout warn"><p><strong>This is permanent.</strong> It removes their sign-in. Their '

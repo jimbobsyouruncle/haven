@@ -4392,6 +4392,19 @@ class UsersTests(AgentTests):
                     self.assertEqual(any(call.args[1] == ["docker", "restart", "open-webui"]
                                          for call in ran.call_args_list), "restart open-webui" in steps)
 
+    def test_disabling_locks_their_matrix_account_and_stays_done_if_matrix_does_not_confirm(self):
+        self.write_record(people={BOB: "bob-chat"})
+        self.assertEqual(self.call(op="user_disable", user=BOB)["result"], {"done": True})
+        last = self.ran()[-1]
+        self.assertEqual((last["tool"], last["argv"], last["lock"]),
+                         ("persona-owner", ["lock-matrix", BOB], str(self.cfg.lock_path)))
+        self.call(op="user_enable", user=BOB)
+        self.assertEqual(self.ran()[-1]["argv"], ["unlock-matrix", BOB])
+        (self.scripts / "persona-owner-lock-matrix.out").write_text("persona-owner: Matrix did not confirm it: off")
+        self.assertEqual(self.call(op="user_disable", user=BOB)["result"],
+                         {"done": True, "matrix": "Matrix did not confirm it: off"})
+        self.assertIn(["disable", BOB], self.commands())
+
     def test_a_matrix_password_reset_of_someone_else_is_noted_first_or_not_done(self):
         self.write_record(people={BOB: "bob-chat"})
         self.answer("matrix-admin-accounts", accounts=[

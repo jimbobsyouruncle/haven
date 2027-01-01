@@ -111,8 +111,14 @@ lets a standard user sign in.
 - A person who owns a persona or an archive is not removed. A removed person's
   Matrix account stays recorded as theirs, so it is never linked to someone else.
 - Reset, disable, remove and a changed role end their Haven sessions at once,
-  and the next sign-in asks Kanidm for them again. A reset does not remove their
-  old passkey or code.
+  and the next sign-in asks Kanidm for them again.
+- A reset removes their passkeys, attested passkeys, password and code before it
+  gives the link, which also ends Kanidm's own sessions. It is refused where no
+  admin could sign in until the link is used: `kanidm.py setup-link` on the host.
+- Disabling also locks their linked Matrix account (`persona-owner.py
+  lock-matrix`); enabling unlocks it only if Haven locked it. The person is
+  changed even if Matrix does not confirm; the Users page shows that and it can
+  be tried again.
 - The closing job restarts what holds live connections: after a disable or reset
   the apps of their personas, and for an admin also the apps of personas a grant
   has open, and Open WebUI.

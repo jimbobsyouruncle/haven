@@ -4,7 +4,7 @@
   list                     who there is, and whether anything can be changed
   ready                    only the latter
   invite NAME admin|user   create the person and print a one-time setup link
-  reset ID                 a new setup link
+  reset ID                 remove their passkeys, password and code; a new setup link
   note-matrix ACCOUNT      before the Matrix password of another person's account is reset
   role ID admin|user
   disable ID | enable ID
@@ -150,14 +150,14 @@ class Users:
             held = [owner for _label, _path, owner in O._everything()]
         except O._Refused:      # an unfinished archive: the list still shows
             held = None
-        limits, rows, proposed = O._limits(), self.people(), O._relinks()
+        limits, rows, proposed, locked = O._limits(), self.people(), O._relinks(), O._locks()
         for row in rows:
             row.update(name=clean(row['name']), ready=self._ready(row['user']) is not False,
                        owner_of_haven=bool(data) and data['first'] == row['user'],
                        owns=None if held is None else held.count(row['user']),
                        limit=limits.get(row['user'], O.PERSONAS),
                        matrix=data['people'].get(row['user']) if data else None,
-                       proposed=proposed.get(row['user']))
+                       proposed=proposed.get(row['user']), locked_by_haven=row['user'] in locked)
         rows.sort(key=lambda row: row['name'])
         return {'people': rows[:MOST], 'truncated': len(rows) > MOST, 'assigned': bool(data)}
 
@@ -240,10 +240,27 @@ class Users:
         other = self.by is not None and self.by != user
         if other and user == self.owner_of_haven():
             raise Refused('owner_of_haven')
-        link = self._link(row['name'])
-        self._note(user, 'sign-in')     # before anyone sees the link
+        # Until they use the link they cannot sign in, so another admin who can must stay.
+        if self._ready(user) is not False:
+            try:
+                self.keep_an_admin(row)
+            except Refused:
+                raise Refused('reset_last_admin') from None
+        self._note(user, 'sign-in')     # before anything is removed, and before anyone sees the link
+        self._remove_credentials(user)
         self._end(user)
+        link = self._link(row['name'])
         return {'user': user, 'name': clean(row['name']), 'link': link, 'admin': row['role'] == 'admin'}
+
+    def _remove_credentials(self, user):
+        """A lost key, password or code stops working, and Kanidm ends the sessions made with it."""
+        try:
+            for attribute in ('passkeys', 'attested_passkeys', 'primary_credential'):
+                self.call('DELETE', f'/v1/person/{user}/_attr/{attribute}')
+        except K.Refused:
+            raise Refused('not_removed') from None
+        if self._ready(user) is not False:
+            raise Refused('not_removed')
 
     def role(self, user, role):
         row = self.person(user)
@@ -293,7 +310,7 @@ class Users:
         # Their Matrix link stays recorded: they know its password, so it is never given to someone else.
         self.call('DELETE', f'/v1/person/{user}')
         self._record('account_removed', row)
-        for name, records in ((O.RESETS, O._resets()), (O.RELINKS, O._relinks())):
+        for name, records in ((O.RESETS, O._resets()), (O.RELINKS, O._relinks()), (O.LOCKS, O._locks())):
             if records.pop(user, None) is not None:
                 O._keep(name, records)
         self._end(user)

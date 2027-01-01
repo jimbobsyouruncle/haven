@@ -25,7 +25,8 @@ apps.json beside it lists each persona's apps for the hub (#691).
 
 Beside <state> are three records (#687), root only: ended.json says when each person's sessions
 were last ended, resets.json who reset whose sign-in or Matrix password until they are told, and
-relinks.json a changed Matrix account that its person has not accepted yet. The first two, and
+relinks.json a changed Matrix account that its person has not accepted yet, and locks.json the
+Matrix accounts Haven locked when it disabled their person. The first two, and
 who has a change to accept, are published for the auth service as sessions.json beside <map>.
 """
 import contextlib
@@ -128,7 +129,7 @@ def _save(data):
     _write(STATE, (json.dumps(data, sort_keys=True) + '\n').encode(), 0o600, 0, 0)
 
 
-ENDED, RESETS, RELINKS = 'ended.json', 'resets.json', 'relinks.json'
+ENDED, RESETS, RELINKS, LOCKS = 'ended.json', 'resets.json', 'relinks.json', 'locks.json'
 MOST_NOTICES = 10                       # for one person; the oldest go first
 
 
@@ -164,6 +165,48 @@ def _resets():
 
 def _relinks():
     return _records(RELINKS, lambda account: ACCOUNT.fullmatch(account))
+
+
+def _locks():
+    return _records(LOCKS, lambda account: ACCOUNT.fullmatch(account))
+
+
+def _lock_matrix(uid, lock):
+    """Lock a disabled person's linked account, or unlock one that Haven locked. Their link alone
+    says which account is theirs; the server must confirm, and a run can be repeated."""
+    if lock not in ('lock', 'unlock') or not UUID.fullmatch(uid):
+        raise _Refused('usage')
+    with _apply_lock():
+        data, locked = _required(), _locks()
+        account = data['people'].get(uid) if lock == 'lock' else locked.get(uid)
+        if account is None:
+            print('No account to change.')
+            return
+        admin = _load_module('haven_matrix_admin', 'matrix-admin.py')
+        try:
+            server = admin.Server()
+            server.ready()
+            with server.lock():
+                accounts = admin.Accounts(server)
+                found = accounts.target(account)
+                if lock == 'lock':
+                    if found.get('locked') and uid not in locked:
+                        print('Already locked, not by Haven.')
+                        return
+                    locked[uid] = account       # first, so that an interrupted lock is still undone
+                    _keep(LOCKS, locked)
+                accounts.enable(account, lock == 'unlock')
+                if bool((accounts.find(account) or {}).get('locked')) != (lock == 'lock'):
+                    raise _Refused('Matrix did not confirm it')
+        except admin.Refused as error:
+            if lock == 'unlock' and str(error) in ('removed_account', 'unknown_account'):
+                pass
+            else:
+                raise _Refused(f'Matrix did not confirm it: {error}') from None
+        if lock == 'unlock':
+            del locked[uid]
+            _keep(LOCKS, locked)
+    print('Locked.' if lock == 'lock' else 'Unlocked.')
 
 
 def _map_folder(config):
@@ -665,6 +708,8 @@ def _main(argv):
                 'move': (_move, 2), 'accept': (_accept, 2), 'cancel': (_cancel, 1), 'map': (_write_map, 0),
                 'grant': (_give_access, 3), 'end': (_end_access, 1), 'accept-by': (_accept_by, 2),
                 'limit': (_set_limit, 2), 'answer-link': (_answer_link, 2),
+                'lock-matrix': (lambda uid: _lock_matrix(uid, 'lock'), 1),
+                'unlock-matrix': (lambda uid: _lock_matrix(uid, 'unlock'), 1),
                 'first': (lambda: print((_state() or {}).get('first', '')), 0)}
     accepting = argv[:1] in (['accept'], ['accept-by'], ['answer-link'])
     restart = accepting and argv[-1] == '--restart'

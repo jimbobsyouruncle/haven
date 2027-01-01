@@ -141,6 +141,9 @@ warning. `hub.<TLS_DOMAIN>` must resolve to Jarvis, like the other Haven names.
 Admins use the **Users** page of the admin console to invite, change and remove people. Standard users cannot sign in to
 Haven yet.
 
+A reset removes the person's passkeys, password and code; they come back only through the new link. Disabling also locks
+their linked Matrix account.
+
 A reset, disable, removal or changed role ends that person's Haven sessions at once. The person whose sign-in or Matrix
 password was reset sees who did it, and when, at their next sign-in until they dismiss it. A changed Matrix account for
 someone who already has one waits until they accept it. A setup link made on the host is not announced.

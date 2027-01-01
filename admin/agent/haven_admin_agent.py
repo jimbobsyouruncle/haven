@@ -245,6 +245,10 @@ USER_ERRORS = {
     "owns": "They own a persona or an archive. Move or delete those first.",
     "owner_unreadable": "A persona or archive has an unreadable owner, which may be them. Nothing was changed.",
     "owner_record": "The record of persona owners could not be read. Nothing more was changed.",
+    "reset_last_admin": "Nothing was removed: until they used the new link, no admin could sign in. Invite a "
+                        "second admin first, or on the host: sudo ./scripts/kanidm.py setup-link NAME",
+    "not_removed": "Their old sign-in was not confirmed removed, and no link was made. Reset it again.",
+    "not_ended": "The change was made, but their open sessions were not ended. Run a deploy, or try again.",
     "no_owners": "Personas have no owners yet, so nothing was done. On the host: "
                  "sudo ./scripts/persona-owner.py assign NAME",
     "timeout": "It did not finish in time. Check the Users page before trying again.",
@@ -2149,8 +2153,12 @@ def users_read(cfg, caller):
             "owns": row["owns"] if type(row.get("owns")) is int else None,
             "limit": row["limit"] if type(row.get("limit")) is int else None,
             "matrix": matrix_name(account, MATRIX_ACCOUNT),
-            "proposed": matrix_name(row.get("proposed"), MATRIX_ACCOUNT)})
+            "proposed": matrix_name(row.get("proposed"), MATRIX_ACCOUNT),
+            "locked_by_haven": row.get("locked_by_haven") is True})
     matrix = matrix_server_read(cfg, "matrix_accounts")
+    states = {row["name"]: row["state"] for row in matrix.get("accounts", ())}
+    for person in people:       # from the server itself; None where it cannot be asked
+        person["locked"] = states[person["matrix"]] == "disabled" if person["matrix"] in states else None
     taken = {person["matrix"] for person in people}
     return {"state": "ok", "people": people, "truncated": found.get("truncated") is True,
             "assigned": found.get("assigned") is True,
@@ -2173,6 +2181,19 @@ def link_matrix(cfg, name, account, lock):
         if line.startswith("persona-owner: "):
             return matrix_text(line.removeprefix("persona-owner: "))
     return "the account could not be linked"
+
+
+def lock_matrix(cfg, user, change, lock):
+    """persona-owner.py lock-matrix or unlock-matrix. None, or why the server did not confirm it."""
+    rc, out = run(cfg, ["python3", "-IB", str(cfg.scripts / "persona-owner.py"), f"{change}-matrix", user],
+                  timeout=MATRIX_CHANGE_TIMEOUT, pass_fds=(lock,),
+                  env={"PATH": CLEAN_PATH, "LC_ALL": "C", "HAVEN_APPLY_LOCK_FD": str(lock)})
+    if rc == 0:
+        return None
+    for line in out.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("persona-owner: "):
+            return matrix_text(line.removeprefix("persona-owner: "))
+    return "Matrix did not answer"
 
 
 def invite_matrix(cfg, name, linked, lock):
@@ -2922,15 +2943,20 @@ class Agent:
                 return {"done": True, "pending": True} if changed else {"done": True}
             words = [user] + ([args["role"]] if op == "user_role" else [args["typed"]] if op == "user_remove" else [])
             found = users_tool(cfg, caller, op.removeprefix("user_"), *words, lock=lock)
+            done = {"done": True}
+            if op in ("user_disable", "user_enable") and self.record_of_owners() is not None:
+                why = lock_matrix(cfg, user, "lock" if op == "user_disable" else "unlock", lock)
+                if why is not None:     # the person's own change stands; this can be tried again
+                    done["matrix"] = why
             if op == "user_enable" or found.get("changed") is False:
-                return {"done": True}
+                return done
             # Disabling closes the connections into their own personas; a demoted admin keeps those.
             steps = self.closing(user, found.get("admin") is True, own=op == "user_disable")
             if not steps:
-                return {"done": True}
-            job = self.close_later(op, caller, steps, lock, record)
+                return done
+            done["job"] = self.close_later(op, caller, steps, lock, record)
             held = False
-            return {"done": True, "job": job}
+            return done
         finally:
             if held:
                 os.close(lock)

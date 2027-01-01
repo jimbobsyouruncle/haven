@@ -260,6 +260,31 @@ class Matrix(Base):
         self.add('default', 'research', 'research')
         self.assertEqual(self.env()['MATRIX_ALLOWED_USERS'], '@other:example.test')
 
+    def test_disabling_locks_the_linked_account_and_enabling_unlocks_only_what_haven_locked(self):
+        self.ok('assign', 'alice')
+        self.ok('link', 'bob', 'bob-chat')
+        locked = lambda: bool(self.stub.users['bob-chat'].get('locked'))
+        self.assertIn('No account', self.ok('lock-matrix', CAROL))
+        self.assertIn('Locked', self.ok('lock-matrix', BOB))
+        self.assertTrue(locked())
+        self.assertIn('Locked', self.ok('lock-matrix', BOB))        # again is harmless
+        self.assertIn('Unlocked', self.ok('unlock-matrix', BOB))
+        self.assertFalse(locked())
+        self.stub.users['bob-chat']['locked'] = True                # by an admin, on the Matrix page
+        self.assertIn('not by Haven', self.ok('lock-matrix', BOB))
+        self.assertIn('No account', self.ok('unlock-matrix', BOB))
+        self.assertTrue(locked())
+
+    def test_a_lock_that_matrix_does_not_confirm_says_so_and_is_still_undone_later(self):
+        self.ok('assign', 'alice')
+        self.ok('link', 'bob', 'bob-chat')
+        with mock.patch.object(pm.MA.Accounts, 'enable', lambda *_: None):
+            code, out = self.owner('lock-matrix', BOB)
+        self.assertEqual(code, 2, out)
+        self.assertIn('did not confirm', out)
+        self.assertEqual(json.loads(self.read(os.path.join(os.path.dirname(OW.STATE), OW.LOCKS))), {BOB: 'bob-chat'})
+        self.assertIn('Unlocked', self.ok('unlock-matrix', BOB))
+
     def test_two_owners_each_persona_invites_and_obeys_only_its_own_owner(self):
         """#687: Bob owns research and Alice owns writer. While its owner has no linked account, writer
         is refused: it is never given Alice's or Bob's."""

@@ -1464,9 +1464,9 @@ if [[ -e "$owner_record" || -L "$owner_record" ]] &&
   mark_incomplete "persona_owners_incomplete"
 fi
 # #687: beside it, the persona limits an admin set, whose sign-in an admin reset, when sessions
-# were last ended, and a changed Matrix link that waits for its person.
+# were last ended, a changed Matrix link that waits for its person, and accounts Haven locked.
 local owner_extra owner_file
-for owner_extra in limits resets ended relinks; do
+for owner_extra in limits resets ended relinks locks; do
   owner_file="${owner_record%/*}/${owner_extra}.json"
   if [[ -e "$owner_file" || -L "$owner_file" ]] &&
      ! { [[ -f "$owner_file" && ! -L "$owner_file" ]] &&
