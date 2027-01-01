@@ -47,7 +47,7 @@ is refused on the web.
 | Operations | Admin | Standard user |
 | --- | --- | --- |
 | `catalog` | yes | yes |
-| `list`, `status`, `job`, `list_archives`, `matrix_profiles`, `matrix_cleanups` | all | their own only |
+| `list`, `list_names`, `status`, `job`, `list_archives`, `matrix_profiles`, `matrix_cleanups` | all | their own only |
 | `create_persona`, `restore_persona` | yes | at most 3 personas that are not archived (an admin can change it) |
 | `set_apps`, `enable_persona`, `disable_persona`, `archive_persona` | all | their own |
 | `set_internet` | all | their own, Internet or Off |
@@ -87,8 +87,9 @@ is refused on the web.
 
 | Operation | Kind | Fields | Runs |
 | --- | --- | --- | --- |
-| `list` | read | none | Each declaration: `provision-persona.sh --declaration --check`, `persona-app-check.py --routes`, `docker ps` for its project, backup capture log, and `last_apply`, the newest in-memory job for the persona (`null` after an agent restart) |
-| `status` | read | `persona` | The same for one persona |
+| `list` | read | none | One `docker ps` for all personas, split by each container's exact Compose project label. Then each declaration: `provision-persona.sh --declaration --check`, `persona-app-check.py --routes`, backup capture log, and `last_apply`, the newest in-memory job for the persona (`null` after an agent restart). Up to four personas are checked side by side, each check with its own timeout. If `docker ps` fails, every persona's `containers` is `null` |
+| `list_names` | read | none | The names `list` would answer with, for the same role and owner rules, from the declaration files alone. It starts no program. Each entry is `persona` and, on the web, `access.yours`, or `persona` and `error`. It says nothing about a persona's health, and no change relies on it (#713) |
+| `status` | read | `persona` | The same for one persona, with a `docker ps` for its project only |
 | `catalog` | read | none | Reviewed `persona-apps/` definitions and whether each has a browser route |
 | `job` | read | `id` | In-memory job state and redacted step output |
 | `create_persona` | write | `persona`, `apps`, `internet` | Apply sequence for a new declaration |
