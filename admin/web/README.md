@@ -52,6 +52,10 @@ or verified on a host yet.
   `matrix_status`, `matrix_accounts`, `matrix_devices`, `matrix_account_create`, `matrix_password_reset`,
   `matrix_account_update`, `matrix_device_remove`, `matrix_account_remove` and `matrix_restart`, and `matrix_groups`,
   `matrix_group_create`, `matrix_group_members` and `matrix_group_delete`.
+- Each agent request carries the `X-Haven-Identity` header of the browser
+  request it serves, as `identity` (#686). The agent checks it. The console
+  never stores, logs or shows it. The pages that grant access, end it and
+  accept a move, and the smaller console for standard users, do not exist yet.
 - `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps`,
   `/internet`, `/enable`, `/disable`, `/app-enable`, `/app-disable` and
   `/archive`, `/restore` (rehydrate an archive; no re-entry window, by the owner's decision), `/credential-reveal`, `/credential-reset`, `/credential-set` (typed password; a form on `GET /credential-set`, linked after an apply that leaves `files` enabled; these four need no re-entry window (#492) and answer with the password page, never a redirect), `/doctor` (a read job, with only the CSRF field), `/backup-run` (starts one backup; from its confirmation page, with only the CSRF and confirm fields), and `/encryption-enable`, `/encrypt` and `/remove-plaintext` (#490: each from its confirmation page with the typed phrase or persona name; no re-entry window, by the owner's decision on #492). Every

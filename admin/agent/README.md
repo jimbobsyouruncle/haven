@@ -22,7 +22,7 @@ here is deployed or verified on a host yet.
   (interface `web`). Without `HAVEN_ADMIN_UID` only root may connect.
   `HAVEN_ADMIN_UID` and `HAVEN_ADMIN_GID` come from the optional root-owned
   `/etc/haven/admin-agent.env`.
-- One JSON object per connection, at most 4 KiB. Duplicate, unknown or
+- One JSON object per connection, at most 4 KiB, not counting `identity`. Duplicate, unknown or
   missing fields, unknown operations and invalid values are refused before
   anything runs. Persona and app names follow `persona_valid_name` and the
   reviewed `persona-apps/<app>/compose.yml` definitions. `internet` is a JSON
@@ -30,6 +30,52 @@ here is deployed or verified on a host yet.
 - Scripts run with fixed argument vectors, a cleared environment and no shell.
   The agent itself calls only the read-only `docker ps` query that `doctor.sh`
   already makes, for container state, as amended in ADR-0009.
+
+## Who may run what
+
+[ADR-0016](../../docs/haven/adr/0016-multi-user-login.md), #686. `RULES` in the
+agent holds one rule for each operation and role. An operation without a rule
+is refused on the web.
+
+- **Root on the command line** is the one peer with UID 0, as `SO_PEERCRED`
+  reports it. No field in a request can claim it. It needs no statement.
+- **The console** sends `identity`, the auth service's signed statement of who
+  is signed in. The agent checks it with `scripts/haven_statement.py` and
+  `/etc/haven/statement/console.pub`, which it reads each time. Without a good
+  one every operation is refused (`sign_in`). The statement is never recorded.
+
+| Operations | Admin | Standard user |
+| --- | --- | --- |
+| `catalog` | yes | yes |
+| `list`, `status`, `job`, `list_archives`, `matrix_profiles`, `matrix_cleanups` | all | their own only |
+| `create_persona`, `restore_persona` | yes | at most 3 personas that are not archived (an admin can change it) |
+| `set_apps`, `enable_persona`, `disable_persona`, `archive_persona` | all | their own |
+| `set_internet` | all | their own, Internet or Off |
+| `delete_persona` | all | their own, without `remove_from_backups` |
+| `app_credential_reveal`, `app_credential_set`, `app_credential_reset` | the owner, or while the owner's grant lasts | their own |
+| `matrix_profile_connect`, `matrix_profile_disconnect`, `matrix_profile_remove` | all | their own, once their Matrix account is linked |
+| `matrix_profile_code` | the owner only | the owner only, once linked |
+| `grant_access`, `end_access`, `accept_move` | the owner only | the owner only |
+| Every other operation, `set_persona_limit` among them | yes | no |
+
+- Root on the command line may run everything except `grant_access` and
+  `accept_move`.
+- For a standard user, another person's persona, archive or job answers
+  `not_found`, as one that does not exist does. A taken name is refused.
+- The owner is checked again under the apply lock, which a move also takes.
+- A persona name whose archive belongs to another person is refused, because
+  stored keys and tokens follow the name.
+- `matrix_account_update` with `owner` is for the owner of Haven only: that
+  account is the one their personas obey.
+- A job is shown to a standard user if they started it, or if it is only about
+  personas that were and still are theirs.
+
+| Operation | Kind | Fields | Runs |
+| --- | --- | --- | --- |
+| `grant_access` | owner | `persona`, `hours` 1 to 24 | `persona-owner.py grant`: admins may open the persona until then. Nothing renews it |
+| `end_access` | owner | `persona` | `persona-owner.py end` |
+| `accept_move` | write (job) | `persona`, `confirm`, `restart` | `persona-owner.py accept-by`, for a move the root command line proposed |
+| `set_persona_limit` | owner | `user` (user ID), `max_personas` 0 to 20 | `persona-owner.py limit` |
 
 ## Operations
 
@@ -131,7 +177,8 @@ waiting and return `busy` if it is held. Reads take no lock. The deploy-time
 
 One JSON line per request in `${HAVEN_DATA_DIR}/admin-audit/audit.log`
 (directory `0700`, file `0600`): time, interface, peer UID, client address,
-operation, validated arguments and result. A write adds a second line with the
+operation, validated arguments, result, and the user ID and role (`null` and
+`cli` for root). `"grant": true` marks each use of a grant. A write adds a second line with the
 job result. Request bodies, script output and doctor output are never logged.
 If the line cannot be written, the request is refused and nothing runs.
 
@@ -148,6 +195,8 @@ sudo admin/agent/haven-admin enable research hermes,files
 sudo admin/agent/haven-admin archive research --confirm research
 sudo admin/agent/haven-admin archives
 sudo admin/agent/haven-admin restore research-20261219T120000Z
+sudo admin/agent/haven-admin end-access research
+sudo admin/agent/haven-admin limit USER_ID 5
 ```
 
 Write commands wait for the job and print its result. `--no-wait` returns the

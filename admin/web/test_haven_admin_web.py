@@ -4588,6 +4588,51 @@ class ConsoleTests(unittest.TestCase):
             web.qr_code.matrix("x" * 667)
 
 
+class IdentityTests(ConsoleTests):
+    """#686: the statement of who is signed in goes to the agent with this request, and nowhere else."""
+
+    vars().update({n: None for n in dir(ConsoleTests) if n.startswith("test_")})
+    STATEMENT = "eyJzdWIiOiJzeW50aGV0aWMifQ." + "s" * 86
+
+    def test_each_request_forwards_its_own_statement_and_keeps_none(self):
+        self.personas(persona("assistant"))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            status, headers, body = self.get(headers={"X-Haven-Identity": self.STATEMENT})
+        self.assertEqual(status, 200)
+        self.assertTrue(self.agent.requests)
+        self.assertEqual({r.get("identity") for r in self.agent.requests}, {self.STATEMENT})
+        for text in (body, str(headers), err.getvalue()):
+            self.assertNotIn(self.STATEMENT, text)
+        self.agent.requests.clear()
+        self.get()      # the next request has none: the last one's is gone
+        self.assertEqual({r.get("identity") for r in self.agent.requests}, {None})
+
+    def test_a_form_post_and_every_read_of_a_slow_page_carry_it(self):
+        self.personas(persona("assistant"))
+        self.post("/internet", [("persona", "assistant"), ("internet", "off")],
+                  extra={"X-Haven-Identity": self.STATEMENT})
+        self.get("/matrix", headers={"X-Haven-Identity": self.STATEMENT})
+        self.assertIn("matrix_accounts", [r["op"] for r in self.agent.requests])
+        self.assertEqual({r.get("identity") for r in self.agent.requests}, {self.STATEMENT})
+
+    def test_two_statements_are_none(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+        self.addCleanup(conn.close)
+        conn.putrequest("GET", "/personas")
+        conn.putheader("X-Haven-Identity", self.STATEMENT)
+        conn.putheader("X-Haven-Identity", self.STATEMENT)
+        conn.endheaders()
+        conn.getresponse().read()
+        self.assertEqual([r for r in self.agent.requests if "identity" in r], [])
+
+    def test_an_agent_from_before_the_statement_still_answers_during_a_deploy(self):
+        self.agent.replies["catalog"] = {"ok": False, "error": "bad_request", "message": "Unexpected field."}
+        self.get("/create", headers={"X-Haven-Identity": self.STATEMENT})
+        self.assertEqual([r.get("identity") for r in self.agent.requests if r["op"] == "catalog"],
+                         [self.STATEMENT, None])
+
+
 class ConfigTests(unittest.TestCase):
     def test_config_validation(self):
         self.assertEqual(web.config({"TLS_DOMAIN": "Example.Test"}),

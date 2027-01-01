@@ -9,6 +9,11 @@
     sudo ./scripts/persona-owner.py accept PERSONA CURRENT_OWNER [--restart]
     sudo ./scripts/persona-owner.py cancel PERSONA
 
+The admin agent runs these for the console, with the user ID it checked (#686):
+`grant PERSONA OWNER_ID HOURS` and `end PERSONA` (admin access, 24 hours at
+most), `accept-by PERSONA OWNER_ID [--restart]` and `limit USER_ID N` (how many
+personas a standard user may have; <state>'s folder holds limits.json).
+
 The persona scripts use `map`, doctor uses `check` and the agent uses `first`.
 
 The owner is a PERSONA_OWNER line with Kanidm's permanent user ID in the
@@ -38,6 +43,7 @@ DECLARATIONS = os.environ.get('HAVEN_PERSONA_DECLARATIONS') or '/etc/haven/perso
 ROOT = os.geteuid() if TEST else 0
 AUTH_GID = 10002                        # the auth container's group (#683)
 GRANT_SECONDS = 24 * 3600
+PERSONAS = 3                            # ADR-0016: a standard user's personas that are not archived
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 PERSONA = re.compile(r'[a-z][a-z0-9-]{0,25}')
 ACCOUNT = re.compile(r'[a-z][a-z0-9._-]{0,31}')
@@ -113,6 +119,19 @@ def _state():
 def _save(data):
     os.makedirs(os.path.dirname(STATE), mode=0o700, exist_ok=True)
     _write(STATE, (json.dumps(data, sort_keys=True) + '\n').encode(), 0o600, 0, 0)
+
+
+def _limits():
+    """{user ID: how many personas}. Beside the record, so that an older release still reads that one."""
+    text = _read(os.path.join(os.path.dirname(STATE), 'limits.json'), 256 * 1024)
+    limits = json.loads(text) if text else {}
+    if not all(UUID.fullmatch(who) and type(most) is int and 0 <= most <= 20 for who, most in limits.items()):
+        raise ValueError('damaged limits')
+    return limits
+
+
+def _limit(who):
+    return _limits().get(who, PERSONAS)
 
 
 def _owner(path):
@@ -227,8 +246,7 @@ def _routes():
 
 
 def _grant(data, persona, owner, now):
-    """The end of a running grant its owner made, of 24 hours at most. Anything else is no grant. (#686
-    makes grants.)"""
+    """The end of a running grant its owner made, of 24 hours at most. Anything else is no grant."""
     row = data['grants'].get(persona) if data else None
     if (owner and isinstance(row, dict) and set(row) == {'by', 'from', 'until'} and row['by'] == owner
             and type(row['from']) is int and type(row['until']) is int
@@ -444,8 +462,47 @@ def _release_matrix(persona, restart):
         raise _Refused(f'the Matrix pairing could not be ended: {error}{hint}. The owner is unchanged') from None
 
 
-def _accept(persona, current, restart):
-    uid, _groups = _person(current)
+def _set_limit(who, most):
+    if not UUID.fullmatch(who) or not re.fullmatch(r'1?[0-9]|20', most):
+        raise _Refused('use a user ID and a number from 0 to 20')
+    with _apply_lock():
+        limits = dict(_limits(), **{who: int(most)})
+        folder = os.path.dirname(STATE)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        _write(os.path.join(folder, 'limits.json'), (json.dumps(limits, sort_keys=True) + '\n').encode(), 0o600, 0, 0)
+
+
+def _give_access(persona, uid, hours):
+    """The owner lets admins open the persona. A new grant replaces a running one; nothing renews itself."""
+    if not re.fullmatch(r'[1-9]|1[0-9]|2[0-4]', hours):
+        raise _Refused('a grant lasts 1 to 24 hours')
+    with _apply_lock():
+        data = _required()
+        _path, owner = _declared(persona)
+        if uid != owner:
+            raise _Refused('only the owner of a persona can grant access to it')
+        now = int(time.time())
+        data['grants'][persona] = {'by': owner, 'from': now, 'until': now + int(hours) * 3600}
+        _save(data)
+    _write_map()
+
+
+def _end_access(persona):
+    with _apply_lock():
+        data = _required()
+        data['grants'].pop(persona, None)
+        _save(data)
+    _write_map()
+
+
+def _accept_by(persona, uid, restart):
+    _accept(persona, uid, restart, checked=True)
+
+
+def _accept(persona, current, restart, checked=False):
+    """`current` is the owner's Kanidm name, or with `checked` the ID the admin agent took from their
+    signed statement, after the owner typed the persona's name in the console."""
+    uid = current if checked else _person(current)[0]
 
     def look():
         data = _required()
@@ -461,8 +518,12 @@ def _accept(persona, current, restart):
     target, groups = _person(move['name'])
     if target != move['to'] or not groups:
         raise _Refused('the new owner\'s account changed. Propose the move again')
-    _confirm(f'{current} gives {persona}, with its chats and files, to {move["name"]}. Only go on if '
-             f'{current} agrees. This ends its Matrix pairing.', persona)
+    if 'haven_admins' not in groups and sum(
+            1 for path in _live().values() if _owner(path) == target) >= _limit(target):
+        raise _Refused('the new owner already has as many personas as they may have')
+    if not checked:
+        _confirm(f'{current} gives {persona}, with its chats and files, to {move["name"]}. Only go on if '
+                 f'{current} agrees. This ends its Matrix pairing.', persona)
     with _apply_lock():
         data, now, path = look()
         if now != move:
@@ -492,8 +553,11 @@ def _main(argv):
     os.umask(0o077)
     commands = {'assign': (_assign, 1), 'status': (_status, 0), 'check': (_check, 0), 'link': (_link, 2),
                 'move': (_move, 2), 'accept': (_accept, 2), 'cancel': (_cancel, 1), 'map': (_write_map, 0),
+                'grant': (_give_access, 3), 'end': (_end_access, 1), 'accept-by': (_accept_by, 2),
+                'limit': (_set_limit, 2),
                 'first': (lambda: print((_state() or {}).get('first', '')), 0)}
-    restart = argv[:1] == ['accept'] and argv[-1] == '--restart'
+    accepting = argv[:1] in (['accept'], ['accept-by'])
+    restart = accepting and argv[-1] == '--restart'
     words = argv[1:-1] if restart else argv[1:]
     try:
         if os.geteuid() != ROOT:
@@ -501,7 +565,7 @@ def _main(argv):
         if not argv or argv[0] not in commands or len(words) != commands[argv[0]][1]:
             raise _Refused('usage: persona-owner.py assign NAME | status | link NAME ACCOUNT | move PERSONA NAME '
                            '| accept PERSONA CURRENT_OWNER [--restart] | cancel PERSONA')
-        if argv[0] == 'accept':
+        if accepting:
             words = [*words, restart]
         return commands[argv[0]][0](*words) or 0
     except _Refused as error:

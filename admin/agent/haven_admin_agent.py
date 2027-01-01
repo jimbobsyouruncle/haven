@@ -11,6 +11,10 @@ persona-reconcile.sh also takes (handed to persona-encrypt.sh as an inherited
 descriptor, which verifies it). Every request is appended to a root-only
 audit log. app_credential_reveal and app_credential_reset (ADR-0009, #352) answer in
 the response and never record the password. Python standard library only.
+
+Who may run what is RULES (ADR-0016, #686). The web console passes on the auth
+service's signed statement of who is signed in, and the agent checks it itself.
+Root on the command line, told apart by SO_PEERCRED alone, needs none.
 """
 import argparse
 import calendar
@@ -20,6 +24,7 @@ import datetime
 import errno
 import fcntl
 import grp
+import importlib.util
 import ipaddress
 import json
 import os
@@ -39,6 +44,7 @@ import unicodedata
 from pathlib import Path
 
 MAX_REQUEST = 4096
+MAX_IDENTITY = 1200      # the statement, which does not count towards MAX_REQUEST
 MAX_APPS = 16
 # Bulk disable and archive (#478): at most this many personas in one request and one job.
 MAX_BULK = 20
@@ -282,6 +288,19 @@ class Refused(Exception):
     """A request refused with a fixed (code, message). Never echoes input."""
 
 
+def _load_script(name, file):
+    """A module of its own from this checkout's scripts/."""
+    spec = importlib.util.spec_from_file_location(name, str(Path(__file__).resolve().parents[2] / "scripts" / file))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+haven_statement = _load_script("haven_statement", "haven_statement.py")
+USER_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+Caller = collections.namedtuple("Caller", "role user")      # role: cli, admin or user
+
+
 def redact(raw, max_bytes=MAX_OUTPUT_BYTES, max_lines=MAX_OUTPUT_LINES):
     """Mask secret-shaped values in bounded script output; return its last lines."""
     text = _CONTROL.sub("", raw[-max_bytes:].decode("utf-8", errors="replace"))
@@ -317,6 +336,11 @@ class Config:
         self.data_dir = Path(data_dir) if data_dir else None
         # Files that decide storage and apps must belong to this UID (root).
         self.owner_uid = more.pop("owner_uid", 0)
+        # The one peer that is the command line and needs no statement: root, as SO_PEERCRED reports it.
+        self.cli_uid = 0
+        # ADR-0016: the auth service's public key, and the record of owners, grants and moves (#684).
+        self.statement_key = more.pop("statement_key", None) or haven_statement.PUBLIC_KEY
+        self.owner_record = Path(more.pop("owner_record", None) or "/etc/haven/owners/state.json")
         self.docker = list(more.pop("docker", None) or ["docker", "--host", "unix:///var/run/docker.sock"])
         # Read-only query of the deploy unit's job results (deploy_status).
         self.journalctl = list(more.pop("journalctl", None) or ["journalctl"])
@@ -656,6 +680,11 @@ def make_validators(cfg):
             return value
         return validate
 
+    def user_id(value):
+        if not isinstance(value, str) or not USER_ID.fullmatch(value):
+            raise Refused("invalid_field", "That is not a user ID.")
+        return value
+
     def reminder_name(value):
         if not isinstance(value, str) or not REMINDER_NAME.fullmatch(value) or KEY_SHAPED.search(value):
             raise Refused("invalid_field", "Use a lowercase name of up to 32 letters, digits and hyphens. A key is not a name.")
@@ -681,7 +710,7 @@ def make_validators(cfg):
             "date": reminder_date, "sha": sha, "phrase": phrase, "rotate_phrase": rotate_phrase, "password": password, "confirm_archive": confirm_archive, "persona": valid_persona, "apps": apps, "internet": internet, "id": job_id, "confirm": confirm,
             "app": credential_app, "archive": archive, "personas": bulk(valid_persona), "confirms": bulk(confirm),
             "archives": bulk(archive), "confirm_archives": bulk(confirm_archive), "remove_from_backups": flag, "pair_again": flag,
-            "profile": profile, "account": account, "restart": restart, "confirm_account": account,
+            "profile": profile, "account": account, "restart": restart, "hours": bounded(1, 24), "user": user_id, "max_personas": bounded(0, 20), "confirm_account": account,
             "display_name": text, "device": device, "all": flag, "enabled": flag, "owner": flag,
             "matrix_password": matrix_password}
 
@@ -790,6 +819,40 @@ OPERATIONS = {
     "matrix_group_create": ("write", frozenset({"name", "admin", "members"}), frozenset({"name", "admin", "members"})),
     "matrix_group_members": ("write", frozenset({"group", "add", "remove"}), frozenset({"group"})),
     "matrix_group_delete": ("write", frozenset({"group", "confirm"}), frozenset({"group", "confirm"})),
+    # ADR-0016 (#686): the persona's owner lets admins open it, and accepts a proposed move. An admin
+    # sets how many personas a standard user may have.
+    "grant_access": ("owner", frozenset({"persona", "hours"}), frozenset({"persona", "hours"})),
+    "end_access": ("owner", frozenset({"persona"}), frozenset({"persona"})),
+    "set_persona_limit": ("owner", frozenset({"user", "max_personas"}), frozenset({"user", "max_personas"})),
+    "accept_move": ("write", frozenset({"persona", "confirm", "restart"}), frozenset({"persona", "confirm"})),
+}
+# Who may run each operation (ADR-0016): (root on the command line, admin, standard user). None is never.
+# YES: no condition. OWN: a standard user only on their own personas and archives, and sees only those.
+# OWNER: only the persona's owner. GRANT: the owner, or an admin while the owner's grant lasts.
+# An operation that is not named here is refused to everyone on the web.
+YES, OWN, OWNER, GRANT = "yes", "own", "owner", "grant"
+_EVERYONE, _PERSONA, _ADMIN = (YES, YES, YES), (YES, YES, OWN), (YES, YES, None)
+_PASSWORD = (YES, GRANT, OWNER)
+RULES = {
+    "list": _PERSONA, "catalog": _EVERYONE, "status": _PERSONA, "job": _PERSONA, "list_archives": _PERSONA,
+    "create_persona": _PERSONA, "restore_persona": _PERSONA, "set_apps": _PERSONA, "set_internet": _PERSONA,
+    "enable_persona": _PERSONA, "disable_persona": _PERSONA, "archive_persona": _PERSONA, "delete_persona": _PERSONA,
+    "app_credential_reveal": _PASSWORD, "app_credential_set": _PASSWORD, "app_credential_reset": _PASSWORD,
+    "matrix_profiles": _PERSONA, "matrix_cleanups": _PERSONA, "matrix_profile_connect": _PERSONA,
+    "matrix_profile_disconnect": _PERSONA, "matrix_profile_remove": _PERSONA,
+    "matrix_profile_code": (YES, OWNER, OWNER),
+    "grant_access": (None, OWNER, OWNER), "end_access": (YES, OWNER, OWNER), "accept_move": (None, OWNER, OWNER),
+    "set_persona_limit": _ADMIN,
+    "doctor": _ADMIN, "deploy_status": _ADMIN, "deploy_log": _ADMIN, "backup_status": _ADMIN, "backup_run": _ADMIN,
+    "reapply_routes": _ADMIN, "encryption_status": _ADMIN, "enable_persona_encryption": _ADMIN,
+    "encrypt_persona": _ADMIN, "remove_persona_plaintext": _ADMIN,
+    "secrets_list": _ADMIN, "secrets_check": _ADMIN, "secrets_test": _ADMIN, "secret_set": _ADMIN,
+    "github_token_set": _ADMIN, "secret_rotate": _ADMIN, "secret_policy_set": _ADMIN, "key_reminder_set": _ADMIN,
+    "key_reminder_done": _ADMIN, "cloudflare_rotate": _ADMIN, "rotate_all_keys": _ADMIN,
+    "matrix_status": _ADMIN, "matrix_accounts": _ADMIN, "matrix_devices": _ADMIN, "matrix_account_create": _ADMIN,
+    "matrix_password_reset": _ADMIN, "matrix_account_update": _ADMIN, "matrix_device_remove": _ADMIN,
+    "matrix_account_remove": _ADMIN, "matrix_restart": _ADMIN, "matrix_groups": _ADMIN,
+    "matrix_group_create": _ADMIN, "matrix_group_members": _ADMIN, "matrix_group_delete": _ADMIN,
 }
 # ADR-0009 "Bulk disable and archive" (#478): these two ops take either one `persona` (with `confirm`
 # for archive) or `personas` (with `confirms`), never both. The batch runs as one job.
@@ -803,7 +866,8 @@ RESTORE_FORMS = (frozenset({"archive"}), frozenset({"archives"}))
 # Metadata any caller may add: the browser address Caddy forwarded.
 # "reauth_until" is accepted and ignored (#492) so an older console can still talk to this agent
 # during a deploy or rollback. Nothing reads it.
-META_FIELDS = frozenset({"op", "client", "reauth_until"})
+# "identity" is the auth service's statement of who is asking. It is checked, never recorded.
+META_FIELDS = frozenset({"op", "client", "reauth_until", "identity"})
 # Operations that need a password re-entry window. Empty by the owner's decision of 2026-12-20 (#492):
 # typed-name confirms and the admin session are the checks. Kept as a named, tested empty set so an
 # operation cannot gain a window requirement silently.
@@ -814,8 +878,8 @@ SECRET_FIELDS = frozenset({"password", "value", "display_name"})
 
 
 def parse_request(cfg, raw):
-    """Return (op, kind, validated args, client). Raise Refused on anything else."""
-    if len(raw) > MAX_REQUEST:
+    """Return (op, kind, validated args, client, identity). Raise Refused on anything else."""
+    if len(raw) > MAX_REQUEST + MAX_IDENTITY:
         raise Refused("bad_request", "Request too large.")
 
     def unique(pairs):
@@ -831,6 +895,11 @@ def parse_request(cfg, raw):
         raise Refused("bad_request", "Request must be one JSON object.") from None
     if not isinstance(request, dict):
         raise Refused("bad_request", "Request must be one JSON object.")
+    identity = request.get("identity")
+    if identity is not None and (not isinstance(identity, str) or len(identity) > MAX_IDENTITY - 80):
+        raise Refused("bad_request", "Unexpected field.")
+    if len(raw) - len(identity or "") > MAX_REQUEST:
+        raise Refused("bad_request", "Request too large.")
     op = request.get("op")
     if not isinstance(op, str) or op not in OPERATIONS:
         raise Refused("unknown_op", "Unknown operation.")
@@ -901,7 +970,7 @@ def parse_request(cfg, raw):
         raise Refused("invalid_field", "That is not a key this form accepts.")
     if op == "github_token_set" and not GITHUB_TOKEN.fullmatch(args["value"]):
         raise Refused("invalid_field", "That is not a fine-grained GitHub token. Classic tokens are refused.")
-    return op, kind, args, client
+    return op, kind, args, client, identity
 
 
 # --------------------------------------------------------------------------
@@ -919,9 +988,9 @@ def declarations_dir(cfg, persona=None):
     return cfg.declarations / f"{valid_persona(persona)}.env" if persona else cfg.declarations
 
 
-def read_declaration(cfg, persona):
-    """Return (bytes, mode, parsed) of a trusted declaration, or None if absent."""
-    path = declarations_dir(cfg, persona)
+def read_declaration(cfg, persona, path=None):
+    """Return (bytes, mode, parsed) of a trusted declaration, or None if absent. `path` is an archived one."""
+    path = path or declarations_dir(cfg, persona)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
@@ -1196,8 +1265,45 @@ def persona_summary(cfg, persona):
     return summary
 
 
-def list_personas(cfg):
-    names = sorted(entry[:-4] for entry in os.listdir(declarations_dir(cfg)) if entry.endswith(".env"))
+def declared_owner(cfg, persona, path=None):
+    """The owner's user ID in a trusted declaration, else None, which is nobody."""
+    try:
+        found = read_declaration(cfg, persona, path)
+    except (Refused, OSError):
+        return None
+    owner = found and DECLARATION.fullmatch(found[0].decode("ascii")).group(5)
+    return owner if owner and USER_ID.fullmatch(owner) else None
+
+
+def archived_declaration(cfg, archive):
+    persona = ARCHIVE_NAME.fullmatch(archive).group(1)
+    return cfg.data_dir / "persona-archive" / archive / f"{persona}.env"
+
+
+def archive_owner(cfg, archive):
+    if cfg.data_dir is None:
+        return None
+    return declared_owner(cfg, ARCHIVE_NAME.fullmatch(archive).group(1), archived_declaration(cfg, archive))
+
+
+def archives_of(cfg, persona):
+    """The archives of that name that hold a declaration."""
+    try:
+        names = os.listdir(cfg.data_dir / "persona-archive") if cfg.data_dir is not None else []
+    except FileNotFoundError:
+        return []
+    return [name for name in names if (match := ARCHIVE_NAME.fullmatch(name)) and match.group(1) == persona
+            and os.path.lexists(archived_declaration(cfg, name))]
+
+
+def persona_names(cfg):
+    return sorted(entry[:-4] for entry in os.listdir(declarations_dir(cfg)) if entry.endswith(".env"))
+
+
+def list_personas(cfg, keep=None):
+    names = persona_names(cfg)
+    if keep:      # a standard user's own: filtered before anything is read about the others
+        names = [name for name in names if PERSONA_NAME.fullmatch(name) and keep(name)]
     personas = []
     for name in names:
         if not PERSONA_NAME.fullmatch(name) or name in RESERVED_PERSONAS:
@@ -1944,9 +2050,11 @@ def matrix_listing(cfg, persona, deadline):
     return {"persona": persona, "state": "ok", "profiles": rows[0], "truncated": rows[1]}
 
 
-def matrix_profiles(cfg, only=None):
+def matrix_profiles(cfg, only=None, keep=None):
     """Every declared persona with Hermes (or one), each with its profiles."""
-    names = [only] if only else sorted(entry[:-4] for entry in os.listdir(declarations_dir(cfg)) if entry.endswith(".env"))
+    names = [only] if only else persona_names(cfg)
+    if keep:
+        names = [name for name in names if PERSONA_NAME.fullmatch(name) and keep(name)]
     wanted, unreadable, off = [], [], []
     for name in names:
         if not PERSONA_NAME.fullmatch(name) or name in RESERVED_PERSONAS:
@@ -2025,8 +2133,9 @@ class Jobs:
     def __init__(self):
         self._lock = threading.Lock()
         self._jobs = collections.OrderedDict()
+        self._who = {}      # job id: (who started it, {persona: its owner then}). Never sent to a caller.
 
-    def create(self, op, args, steps, personas=None, archives=None):
+    def create(self, op, args, steps, personas=None, archives=None, by=None, owners=None):
         job = {"id": secrets.token_hex(16), "op": op, "persona": args.get("persona"),
                "state": "running", "created": time.strftime(UTCNOW, time.gmtime()), "finished": None, "message": None,
                "steps": [{"name": name, "state": "pending", "output": []} for name in steps]}
@@ -2040,11 +2149,13 @@ class Jobs:
             job["results"] = [{"archive": name, "state": "pending"} for name in archives]
         with self._lock:
             self._jobs[job["id"]] = job
+            self._who[job["id"]] = (by, dict(owners or {}))
             while len(self._jobs) > MAX_JOBS:
                 oldest = next((k for k, v in self._jobs.items() if v["state"] != "running"), None)
                 if oldest is None:
                     break
                 del self._jobs[oldest]
+                del self._who[oldest]
         return job
 
     def set(self, target, **changes):
@@ -2057,16 +2168,20 @@ class Jobs:
             job = self._jobs.get(job_id)
             return json.loads(json.dumps(job)) if job else None
 
-    def latest(self, persona):
-        """The newest job for one persona, without step output, or None.
+    def who(self, job_id):
+        with self._lock:
+            return self._who.get(job_id)
+
+    def latest(self, persona, see=lambda _id: True):
+        """The newest job for one persona that the caller may see, without step output, or None.
 
         Jobs live in memory, so this is None after the agent restarts.
         """
         with self._lock:
-            for job in reversed(self._jobs.values()):
-                if job["persona"] == persona or persona in job.get("personas", ()):
-                    return {key: job[key] for key in ("id", "op", "state", "created", "finished", "message")}
-        return None
+            found = [{key: job[key] for key in ("id", "op", "state", "created", "finished", "message")}
+                     for job in reversed(self._jobs.values())
+                     if job["persona"] == persona or persona in job.get("personas", ())]
+        return next((job for job in found if see(job["id"])), None)
 
 
 # --------------------------------------------------------------------------
@@ -2347,6 +2462,143 @@ class Agent:
         self.jobs = Jobs()
         self._audit_lock = threading.Lock()
         self._forget_lock = threading.Lock()  # one backup removal at a time from this agent (#508)
+        # The record of owners, grants, moves and limits, read through the tool that writes it (#684).
+        self.owners = _load_script("haven_persona_owner", "persona-owner.py")
+        self.owners.STATE, self.owners.ROOT = str(cfg.owner_record), cfg.owner_uid
+
+    # Who may do what (ADR-0016, #686) ---------------------------------------
+
+    def record_of_owners(self):
+        """The record, or None before an owner of Haven is recorded. A damaged one counts as none."""
+        try:
+            return self.owners._state()
+        except Exception:
+            return None
+
+    def caller(self, peer_uid, identity):
+        """Root is told apart by the socket's peer credentials alone. Everyone else needs a statement."""
+        if peer_uid == self.cfg.cli_uid:
+            return Caller("cli", None)
+        found = identity and haven_statement.verify(identity, haven_statement.CONSOLE, self.cfg.statement_key)
+        if found:
+            return Caller(found[1], found[0])
+        tool = self.cfg.scripts / "persona-owner.py"
+        if self.record_of_owners() is None:
+            raise Refused("sign_in", "Haven does not know who you are, so it did nothing. No owner of Haven is "
+                                     f"recorded, or the record is damaged. On the host run: sudo {tool} assign NAME")
+        raise Refused("sign_in", "Haven could not tell who is asking, so it did nothing. Reload the page. If this "
+                                 f"stays, run on the host: sudo {tool} map, then sign in again.")
+
+    def may_see(self, caller, job_id):
+        """A standard user sees the jobs they started, and those on personas that were and still are theirs."""
+        found = self.jobs.who(job_id)
+        if caller.role != "user":
+            return True
+        if found is None:
+            return False
+        by, owners = found
+        return by == caller.user or bool(owners) and all(
+            owner == caller.user and (not os.path.lexists(self.cfg.declarations / f"{persona}.env")
+                                      or declared_owner(self.cfg, persona) == caller.user)
+            for persona, owner in owners.items())
+
+    def authorize(self, caller, op, args):
+        """Refuse, or return whether an admin is let through by the owner's grant."""
+        rule = RULES.get(op, (YES, None, None))[("cli", "admin", "user").index(caller.role)]
+        if rule is None:
+            raise Refused("forbidden", "Only the persona's owner can do that, in the console."
+                          if caller.role == "cli" else "Only an admin can do that.")
+        if caller.role == "cli":
+            return False
+        record = self.record_of_owners()
+        if caller.role == "user":
+            if op.startswith("matrix_") and caller.user not in ((record or {}).get("people") or {}):
+                raise Refused("forbidden", "An admin must link your own Matrix account first.")
+            if op in ("create_persona", "set_internet") and args["internet"] not in (True, False):
+                raise Refused("forbidden", "Choose Internet or Off. Only an admin can set the others.")
+            if args.get("remove_from_backups"):
+                raise Refused("forbidden", "Only an admin can remove a persona from the backups.")
+        # The marked Matrix account is the one the owner of Haven's personas obey: only they move the mark.
+        if op == "matrix_account_update" and args.get("owner") and (record or {}).get("first") != caller.user:
+            raise Refused("forbidden", "Only the owner of Haven can choose which account is theirs.")
+        if rule == YES:
+            return False
+        if op == "job":
+            if not self.may_see(caller, args["id"]):
+                raise Refused("not_found", "Unknown job id.")
+            return False
+        if "archive" in args or "archives" in args:
+            if any(archive_owner(self.cfg, name) != caller.user for name in args.get("archives") or [args["archive"]]):
+                raise Refused("not_found", "No such archive.")
+            return False
+        granted = False
+        names = args.get("personas") or ([args["persona"]] if "persona" in args and op != "create_persona" else [])
+        for persona in names:
+            owner = declared_owner(self.cfg, persona)
+            if owner == caller.user:
+                continue
+            if rule == GRANT and record and self.owners._grant(record, persona, owner, int(time.time())):
+                granted = True
+                continue
+            # A standard user cannot tell another person's persona from one that does not exist.
+            if caller.role == "user" or not os.path.lexists(self.cfg.declarations / f"{persona}.env"):
+                raise Refused("not_found", "No declaration for that persona.")
+            raise Refused("forbidden", "Only the persona's owner can do that."
+                          + (" An admin can while the owner's grant lasts." if rule == GRANT else ""))
+        return granted
+
+    def admit(self, caller, op, args):
+        """Under the apply lock: is the name free for this owner, and is there room for one more persona?"""
+        cfg = self.cfg
+        if op not in ("create_persona", "restore_persona"):
+            return
+        user = caller.role == "user"
+        creating = op == "create_persona"
+        archives = [] if creating else args.get("archives") or [args["archive"]]
+        # (persona name, the archive being restored or None)
+        for name, archive in [(args["persona"], None)] if creating else [
+                (ARCHIVE_NAME.fullmatch(a).group(1), a) for a in archives]:
+            # Stored keys and tokens follow the name, so a name must not bring another person's to this owner.
+            mine = archive_owner(cfg, archive) if archive else caller.user or (self.record_of_owners() or {}).get("first")
+            held = archives_of(cfg, name)
+            foreign = any(archive_owner(cfg, other) != mine for other in held)
+            stored = any(store_has(cfg, prefix + name, kind) for prefix in PERSONA_KEY_PREFIXES
+                         for kind in ("secret", "pending"))
+            taken = foreign or user and not held and stored if creating else foreign and (user or stored)
+            if taken:
+                raise Refused("exists", "That persona already has a declaration." if user else
+                              "Another person's archive holds that name.")
+        if user:
+            try:
+                most = self.owners._limit(caller.user)
+            except Exception:
+                raise Refused("failed", "The persona limit could not be read.") from None
+            owned = sum(1 for name in persona_names(cfg)
+                        if PERSONA_NAME.fullmatch(name) and declared_owner(cfg, name) == caller.user)
+            if owned + max(1, len(archives)) > most:
+                raise Refused("limit", f"You can have at most {most} personas. Archive or delete one first.")
+
+    def owner_change(self, caller, op, args):
+        """Grant or end admin access, or set a limit: persona-owner.py, under the apply lock handed down."""
+        lock = try_lock(self.cfg.lock_path)
+        if lock is None:
+            raise Refused("busy", "Another persona change is running. Try again later.")
+        try:
+            self.authorize(caller, op, args)
+            if op == "grant_access":
+                argv = ["grant", args["persona"], caller.user, str(args["hours"])]
+            elif op == "end_access":
+                argv = ["end", args["persona"]]
+            else:
+                argv = ["limit", args["user"], str(args["max_personas"])]
+            rc, _ = run(self.cfg, ["python3", "-IB", str(self.cfg.scripts / "persona-owner.py"), *argv],
+                        timeout=READ_TIMEOUT, pass_fds=(lock,),
+                        env={"PATH": CLEAN_PATH, "LC_ALL": "C", "HAVEN_APPLY_LOCK_FD": str(lock)})
+        finally:
+            os.close(lock)
+        if rc != 0:
+            raise Refused("failed", "The change could not be completed. On the host run persona-owner.py status.")
+        return {"done": True}
 
     # Audit: one JSON line per request, root-only, append-only, fail closed.
     def audit(self, record):
@@ -2365,29 +2617,39 @@ class Agent:
 
     def handle(self, peer_uid, raw):
         """Validate, audit and execute one request. Return the response dict."""
-        interface = "cli" if peer_uid == 0 else "web"
+        interface = "cli" if peer_uid == self.cfg.cli_uid else "web"
         record = {"time": time.strftime(UTCNOW, time.gmtime()), "interface": interface, "peer_uid": peer_uid,
                   "client": None, "op": None, "args": None, "result": None}
         if peer_uid not in self.cfg.allowed_uids:
             response = {"ok": False, "error": "forbidden", "message": "Caller not allowed."}
         else:
             try:
-                op, kind, args, client = parse_request(self.cfg, raw)
+                op, kind, args, client, identity = parse_request(self.cfg, raw)
                 # ADR-0009: audit lines hold account names and room IDs, never a group's name.
                 hidden = SECRET_FIELDS | ({"name", "confirm"} if op in MATRIX_GROUP_CHANGES else set())
                 record.update(op=op, args={k: v for k, v in args.items() if k not in hidden}, client=client)
+                caller = self.caller(peer_uid, identity)
+                record.update(user=caller.user, role=caller.role)
+                if self.authorize(caller, op, args):
+                    record["grant"] = True      # each use of a grant is on record
                 if kind == "read":
-                    response = {"ok": True, "result": self.read(op, args)}
+                    result = self.read(op, args, caller)
+                    self.authorize(caller, op, args)      # the persona may have changed while it was read
+                    response = {"ok": True, "result": result}
                 elif kind == "secret":
                     # Fail closed: the request is on record before any secret is read or changed.
                     record["result"] = "accepted"
                     self.audit(record)
-                    response = {"ok": True, "result": self.credential(op, args)}
+                    response = {"ok": True, "result": self.credential(op, args, caller)}
                 elif kind == "secrets":
                     # Fail closed, as for credentials. A pasted value is never in the record.
                     record["result"] = "accepted"
                     self.audit(record)
                     response = {"ok": True, "result": self.secrets_write(op, args)}
+                elif kind == "owner":
+                    record["result"] = "accepted"
+                    self.audit(record)
+                    response = {"ok": True, "result": self.owner_change(caller, op, args)}
                 elif kind == "backup":
                     # start_backup audits the accepted request before the unit is started.
                     return self.start_backup(record)
@@ -2399,7 +2661,7 @@ class Agent:
                     return self.start_doctor(op, args, record)
                 else:
                     # start_write audits the accepted request before the job starts.
-                    return self.start_write(op, args, record)
+                    return self.start_write(op, args, record, caller)
             except Refused as refused:
                 if record["op"] is None and refused.args[0] != "unknown_op":
                     record["op"] = "invalid"
@@ -2415,17 +2677,25 @@ class Agent:
             return {"ok": False, "error": "audit", "message": "The audit log could not be written."}
         return response
 
-    def read(self, op, args):
+    def read(self, op, args, caller):
+        def see(job_id):
+            return self.may_see(caller, job_id)
+
+        def own(name):
+            return declared_owner(self.cfg, name) == caller.user
+        keep = own if caller.role == "user" else None
         if op == "list":
-            personas = list_personas(self.cfg)
+            personas = list_personas(self.cfg, keep)
             for entry in personas:
                 if entry.get("persona") and "error" not in entry:
-                    entry["last_apply"] = self.jobs.latest(entry["persona"])
-            return {"personas": personas}
+                    entry["last_apply"] = self.jobs.latest(entry["persona"], see)
+            return {"personas": [p for p in personas if not keep or keep(p["persona"])]}
         if op == "status":
-            return dict(persona_summary(self.cfg, args["persona"]), last_apply=self.jobs.latest(args["persona"]))
+            return dict(persona_summary(self.cfg, args["persona"]),
+                        last_apply=self.jobs.latest(args["persona"], see))
         if op == "list_archives":
-            return {"archives": list_archives(self.cfg)}
+            return {"archives": [a for a in list_archives(self.cfg)
+                                 if not keep or archive_owner(self.cfg, a["archive"]) == caller.user]}
         if op == "catalog":
             return {"apps": list(reviewed_apps(self.cfg).values()),
                     "capabilities": list(reviewed_capabilities(self.cfg).values())}
@@ -2440,11 +2710,16 @@ class Agent:
         if op == "secrets_list":
             return self.secrets_list()
         if op == "matrix_profiles":
-            return matrix_profiles(self.cfg, args.get("persona"))
+            return matrix_profiles(self.cfg, args.get("persona"), keep)
         if op in ("matrix_status", "matrix_accounts", "matrix_devices", "matrix_groups"):
             return matrix_server_read(self.cfg, op, args.get("account"))
         if op == "matrix_cleanups":
-            return matrix_cleanups(self.cfg)
+            found = matrix_cleanups(self.cfg)
+            if keep:      # the rows name accounts only: keep those that a profile of their own persona has
+                mine = {row["account"] for item in matrix_profiles(self.cfg, keep=keep)["personas"]
+                        for row in item["profiles"]}
+                found["open"] = [row for row in found["open"] if row["name"] in mine]
+            return found
         if op == "secrets_check":
             return read_check(self.cfg)
         if op == "job":
@@ -2530,7 +2805,7 @@ class Agent:
             raise Refused("failed", "The change was refused. Nothing was changed.")
         return {"done": True}
 
-    def credential(self, op, args):
+    def credential(self, op, args, caller):
         """Reveal or reset FileBrowser's admin password. The value is only returned, never stored here."""
         if op in MATRIX_ACCOUNT_CHANGES:
             # Add or reset (#646): a generated password is in this response only; a typed one goes to the tool
@@ -2558,9 +2833,18 @@ class Agent:
         if current is None:
             raise Refused("not_found", "No declaration for that persona.")
         if op == "matrix_profile_code":
-            return self.matrix_code(persona, args["profile"], args.get("pair_again", False))
+            lock = try_lock(cfg.lock_path)      # held from the owner check to the code, so no move comes between
+            if lock is None:
+                raise Refused("busy", "Another persona change is running. Try again later.")
+            try:
+                self.authorize(caller, op, args)
+                return self.matrix_code(persona, args["profile"], args.get("pair_again", False), lock)
+            finally:
+                os.close(lock)
         if op == "app_credential_reveal":
-            return {"password": read_password_record(cfg, persona)}
+            password = read_password_record(cfg, persona)
+            self.authorize(caller, op, args)      # the name may have a new owner since the first check
+            return {"password": password}
         if "files" not in current[2]["apps"]:
             raise Refused("conflict", "FileBrowser is not enabled for this persona.")
         lock = try_lock(cfg.lock_path)
@@ -2568,6 +2852,7 @@ class Agent:
             raise Refused("busy", "Another persona change is running. Try again later.")
         directory = stage = None
         try:
+            self.authorize(caller, op, args)
             container = files_container(cfg, persona)
             directory = secrets_dir(cfg, persona, create=True)
             typed = op == "app_credential_set"
@@ -2603,15 +2888,17 @@ class Agent:
                 os.close(directory)
             os.close(lock)
 
-    def matrix_code(self, persona, profile, pair_again):
+    def matrix_code(self, persona, profile, pair_again, lock):
         """A new one-time code, returned in this response only. The tool takes the apply lock itself.
 
         A new code ends the current pairing, so a paired profile needs pair_again. "pinned" is the persona's
         own report, read just before the code: it guards against a mistaken press and is not security.
+        The tool verifies and uses the apply lock handed down.
         """
+        held = {"env": {"PATH": CLEAN_PATH, "LC_ALL": "C", "HAVEN_APPLY_LOCK_FD": str(lock)}, "pass_fds": (lock,)}
         if not pair_again:
             rc, out = run(self.cfg, matrix_argv(self.cfg, "persona-matrix.py", "list", persona),
-                          timeout=MATRIX_LIST_TIMEOUT)
+                          timeout=MATRIX_LIST_TIMEOUT, **held)
             answer = matrix_answer(out)
             rows = matrix_rows(answer) if rc == 0 and answer and answer.get("ok") is True else None
             if rows is None:
@@ -2619,7 +2906,7 @@ class Agent:
             if any(row["profile"] == profile and row["pinned"] for row in rows[0]):
                 raise Refused("already_paired", "Paired. No code is needed again. Use Pair again to replace the pairing.")
         rc, out = run(self.cfg, matrix_argv(self.cfg, "persona-matrix.py", "code", persona, profile, "--json-code"),
-                      timeout=SECRETS_TIMEOUT)
+                      timeout=SECRETS_TIMEOUT, **held)
         answer = matrix_answer(out)
         if rc != 0 or not answer or answer.get("ok") is not True:
             raise Refused(*matrix_error(rc, answer))
@@ -2629,19 +2916,30 @@ class Agent:
             raise Refused("failed", MATRIX_FAILED)
         return {"code": code, "expires_seconds": seconds}
 
-    def start_write(self, op, args, record):
+    def start_write(self, op, args, record, caller):
         lock = try_lock(self.cfg.lock_path)
         if lock is None:
             raise Refused("busy", "Another persona change is running. Try again later.")
         plan = None
         try:
-            plan = self.plan(op, args)
+            # Checked again under the lock, which a move also takes: the owner cannot change before the job ends.
+            self.authorize(caller, op, args)
+            self.admit(caller, op, args)
+            archives = args.get("archives") or ([args["archive"]] if "archive" in args else [])
+            owners = {ARCHIVE_NAME.fullmatch(a).group(1): archive_owner(self.cfg, a) for a in archives}
+            if not archives:
+                for name in args.get("personas") or ([args["persona"]] if "persona" in args else []):
+                    owners[name] = declared_owner(self.cfg, name)
+                if op == "create_persona":
+                    owners = {args["persona"]: caller.user}
+            plan = self.plan(op, args, caller)
             bulk = plan.get("bulk")
             by_archive, by_key = "archives" in args, op == "rotate_all_keys"
             job = self.jobs.create(op, dict(args, persona=plan.get("persona", args.get("persona"))),
                                    [name for name, _, _ in plan["steps"]],
                                    personas=[group["persona"] for group in bulk] if bulk and not by_archive and not by_key else None,
-                                   archives=[group["archive"] for group in bulk] if bulk and by_archive else None)
+                                   archives=[group["archive"] for group in bulk] if bulk and by_archive else None,
+                                   by=caller.user, owners=owners)
             if op in MATRIX_STEPS or op in MATRIX_ACCOUNT_CHANGES or op in MATRIX_GROUP_CHANGES:
                 self.jobs.set(job, matrix={key: args[key] for key in ("profile", "account", "confirm_account", "group")
                                            if key in args})
@@ -2794,9 +3092,17 @@ class Agent:
         except Exception:
             print("haven-admin-agent: could not write a job result to the audit log", file=sys.stderr, flush=True)
 
-    def plan(self, op, args):
+    def plan(self, op, args, caller=Caller("cli", None)):
         """Check preconditions under the lock and stage any new declaration."""
         cfg = self.cfg
+        if op == "accept_move":
+            persona = args["persona"]
+            move = ((self.record_of_owners() or {}).get("moves") or {}).get(persona)
+            if not move or move["from"] != caller.user:
+                raise Refused("conflict", "No move of that persona is proposed.")
+            argv = ["python3", "-IB", str(cfg.scripts / "persona-owner.py"), "accept-by", persona, caller.user]
+            return {"steps": [("move", argv + (["--restart"] if args.get("restart") else []), False)],
+                    "stage": None, "live": None, "inherit_lock": True, "timeout": MATRIX_JOB_TIMEOUT}
         if "personas" in args:
             return self.plan_bulk(op, args["personas"])
         if "archives" in args:
@@ -2872,10 +3178,12 @@ class Agent:
                 raise Refused("invalid_field", "Capabilities need the hermes app.")
         elif apps and "hermes" not in apps:
             capabilities = []
-        # #684: a persona keeps its owner. Until #686 names the creator, a new one is the owner of Haven's.
+        # #684: a persona keeps its owner. A new one is its creator's; from the command line, the owner of Haven's.
         tool, owner = cfg.scripts / "persona-owner.py", None
         if current is not None:
             owner = DECLARATION.fullmatch(current[0].decode("ascii")).group(5)
+        elif caller.user:
+            owner = caller.user
         elif tool.is_file():
             rc, out = run(cfg, ["python3", "-IB", str(tool), "first"], timeout=READ_TIMEOUT)
             if rc != 0:
@@ -3374,15 +3682,16 @@ class Handler(socketserver.BaseRequestHandler):
             raw = b""
             # Read at most one bounded request. handle() refuses a caller that
             # is not allowed before parsing anything it sent.
+            limit = MAX_REQUEST + MAX_IDENTITY
             try:
-                while len(raw) <= MAX_REQUEST and not raw.endswith(b"\n"):
-                    chunk = self.request.recv(MAX_REQUEST + 1 - len(raw))
+                while len(raw) <= limit and not raw.endswith(b"\n"):
+                    chunk = self.request.recv(limit + 1 - len(raw))
                     if not chunk:
                         break
                     raw += chunk
             except OSError:
                 return
-            if len(raw) > MAX_REQUEST:
+            if len(raw) > limit:
                 # Discard a bounded remainder so the refusal reaches the client.
                 try:
                     self.request.settimeout(1)
