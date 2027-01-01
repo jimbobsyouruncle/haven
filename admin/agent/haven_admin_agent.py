@@ -297,6 +297,9 @@ def _load_script(name, file):
 
 
 haven_statement = _load_script("haven_statement", "haven_statement.py")
+haven_log = _load_script("haven_log", "../kanidm/log.py")      # the record of sign-ins (#689)
+MAX_OPENED = 20
+OPENER = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 USER_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 Caller = collections.namedtuple("Caller", "role user")      # role: cli, admin or user
 
@@ -1294,6 +1297,40 @@ def archives_of(cfg, persona):
         return []
     return [name for name in names if (match := ARCHIVE_NAME.fullmatch(name)) and match.group(1) == persona
             and os.path.lexists(archived_declaration(cfg, name))]
+
+
+def grant_openings(cfg, persona, until):
+    """Which admins opened the persona on the grant that ends at `until`, newest first, from the auth
+    service's record (#686). None if that cannot be read. What the record holds is data, not trusted."""
+    if cfg.data_dir is None:
+        return None
+    folder, latest = cfg.data_dir / "events" / "auth", {}
+    try:
+        if not stat.S_ISDIR(os.lstat(folder).st_mode):
+            return None
+        # The current file first, so that a rotation between the two reads loses nothing.
+        for name in (haven_log._NAME, haven_log._OLD):
+            path = str(folder / name)
+            try:      # the reader takes a file it cannot open for an empty one, so that is found out here
+                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            except FileNotFoundError:
+                continue
+            try:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    return None
+            finally:
+                os.close(descriptor)
+            for record in haven_log._lines(path):
+                if (record.get("event"), record.get("persona"), record.get("grant_until")) != (
+                        "grant_opened", persona, str(until)):
+                    continue
+                who = record.get("account")
+                who = who if isinstance(who, str) and OPENER.fullmatch(who) else "unknown account"
+                latest[who] = max(haven_log._when(record), latest.get(who, 0))
+    except (OSError, OverflowError):
+        return None
+    return [{"account": who, "time": time.strftime(UTCNOW, time.gmtime(when))}
+            for who, when in sorted(latest.items(), key=lambda row: -row[1])[:MAX_OPENED]]
 
 
 def persona_names(cfg):
@@ -2687,6 +2724,8 @@ class Agent:
             grant = record and self.owners._grant(record, persona, owner, now)
             if grant:
                 found["grant_until"] = grant["until"]
+                if found["yours"]:      # the owner alone is shown who came in
+                    found["opened"] = grant_openings(self.cfg, persona, grant["until"])
             move = ((record or {}).get("moves") or {}).get(persona)
             if move and found["yours"] and move["from"] == caller.user:
                 found["move_to"] = move["name"]

@@ -72,6 +72,7 @@
 - def archived_declaration(cfg, archive)
 - def archive_owner(cfg, archive)
 - def archives_of(cfg, persona)
+- def grant_openings(cfg, persona, until)
 - def persona_names(cfg)
 - def list_personas(cfg, keep)
 - def backup_status(cfg, now)

@@ -70,8 +70,8 @@ or verified on a host yet.
     accepts a proposed move on the persona page (`POST /grant`, `/end-access`
     and `/accept-move`). Other admins get no app links, password forms or
     pairing for it, except passwords and links while a grant runs.
-  - Which admin opened a persona is not recorded yet, so the page does not
-    show it.
+  - While access is on, the owner sees which admins opened the persona. The
+    page says so when none has, or when the record cannot be read.
 - `GET` and `HEAD` for pages. `POST` only to `/create`, `/apps`,
   `/internet`, `/enable`, `/disable`, `/app-enable`, `/app-disable` and
   `/archive`, `/restore` (rehydrate an archive; no re-entry window, by the owner's decision), `/credential-reveal`, `/credential-reset`, `/credential-set` (typed password; a form on `GET /credential-set`, linked after an apply that leaves `files` enabled; these four need no re-entry window (#492) and answer with the password page, never a redirect), `/doctor` (a read job, with only the CSRF field), `/backup-run` (starts one backup; from its confirmation page, with only the CSRF and confirm fields), and `/encryption-enable`, `/encrypt` and `/remove-plaintext` (#490: each from its confirmation page with the typed phrase or persona name; no re-entry window, by the owner's decision on #492). Every

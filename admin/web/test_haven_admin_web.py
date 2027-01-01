@@ -4753,6 +4753,12 @@ class RoleTests(ConsoleTests):
         self.assertIn('action="/grant"', body)
         self.assertNotIn('action="/end-access"', body)
         self.assertNotIn("Opened by", body)
+        for opened, said in (([], "No admin has opened it yet."), (None, "could not be read"),
+                             ("x", "could not be read"), ([1], "could not be read")):
+            self.personas(owned("mine", grant_until=1798815600, opened=opened))
+            _, _, body = self.get("/persona?name=mine")
+            self.assertIn(said, body, opened)
+            self.assertEqual("No admin has opened it yet." in body, opened == [], opened)
         self.personas(owned("mine", grant_until=1798815600, opened=[{"account": HOSTILE, "time": "then"}]))
         _, _, body = self.get("/persona?name=mine")
         self.assertIn("You gave admins access until <strong>2027-01-01 15:00 UTC</strong>", body)

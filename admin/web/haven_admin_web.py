@@ -1072,10 +1072,18 @@ def utc(epoch):
 
 
 def opened_list(access):
-    """Which admins opened the persona on the running grant, once the auth service records it."""
+    """Which admins opened the persona on the running grant. A record that cannot be read never says nobody."""
+    if "opened" not in access:
+        return ""      # an agent from before this, still running during a deploy
+    found = access["opened"]
+    if found == []:
+        return "<p>No admin has opened it yet.</p>"
     rows = [f'<li><strong>{e(row.get("account"))}</strong> at {e(row.get("time"))}</li>'
-            for row in access.get("opened") or [] if isinstance(row, dict)]
-    return f'<p>Opened by:</p><ul class="notes">{"".join(rows)}</ul>' if rows else ""
+            for row in found if isinstance(row, dict)] if isinstance(found, list) else []
+    if not rows:
+        return ('<p class="hint warn">Who opened it could not be read. On the host run: '
+                "<code>sudo /opt/haven/scripts/kanidm.py events</code></p>")
+    return f'<p>Opened by, latest time each:</p><ul class="notes">{"".join(rows)}</ul>'
 
 
 def access_card(entry, csrf):

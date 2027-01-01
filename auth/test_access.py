@@ -56,6 +56,9 @@ def rows(owners, grant=None):
 class AccessCase(SignInCase):
     def setUp(self):
         super().setUp()
+        # A grant opens only once it is on record (#686).
+        self.config.events_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.config.events_dir)
         self.publish()
 
     def publish(self, owners=None, grant=None, **changes):

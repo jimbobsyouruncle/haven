@@ -36,7 +36,9 @@ of an unknown name. The writer is kanidm/log.py, mounted as haven_log.py.
 Who may open what (#685, ADR-0016): /verify answers for the requested hostname.
 Haven's own sites are for admins. A persona hostname opens for its owner, or for
 an admin while the owner's grant lasts (answered with X-Haven-Grant, so that
-Caddy closes what it opens). Owners and grants come from the map that root writes
+Caddy closes what it opens). That an admin used a grant is recorded first, once
+per session, persona and grant; if it cannot be, the grant opens nothing (#686).
+Owners and grants come from the map that root writes
 (scripts/persona-owner.py), read on every request. Any other hostname, or a map
 that cannot be used, opens nothing. The password login is the owner of Haven.
 
@@ -105,6 +107,7 @@ OUTAGE_SECONDS = 900
 CLOCK_SLACK = 2
 MAX_PENDING = 1024
 MAX_SESSIONS = 256
+MAX_GRANT_OPENINGS = 1024                # remembered, so that each is recorded once
 # Built from octets so no literal wildcard address is spelled out in tracked text.
 WILDCARD = ".".join(["0"] * 4)
 
@@ -341,6 +344,7 @@ class _Kanidm:
                 del self._rows[next(iter(self._rows))]
             self._rows[self._key(sid)] = {
                 # Only admins get a session until #687; _admin refuses everyone else.
+                "account": _who(claims).get("account"),
                 "user": claims["sub"], "role": "admin", "nonce": flow["nonce"], "refresh": refresh, "expires": expires,
                 "checked": started, "tried": started, "lock": threading.Lock()}
         return sid, expires, fresh, claims
@@ -350,6 +354,12 @@ class _Kanidm:
         with self._lock:
             row = self._rows.get(self._key(sid))
         return (row["user"], row["role"]) if row else (None, None)
+
+    def _account(self, sid):
+        """The name a session signed in with, or None."""
+        with self._lock:
+            row = self._rows.get(self._key(sid))
+        return row.get("account") if row else None
 
     def _drop(self, sid):
         with self._lock:
@@ -420,6 +430,32 @@ def _load_log():
 
 
 _LOG, _LOG_LOCK = _load_log(), threading.Lock()
+_OPENED = {}    # (record, session, persona, grant end) already recorded; under _LOG_LOCK
+
+
+def _record_opening(directory, session, fields):
+    """One record that an admin opened a persona on its owner's grant, which the owner is shown (#686).
+    False if it is not on record, and then it must not open."""
+    until = int(fields["grant_until"])
+    key = (directory, hashlib.sha256(session.encode("utf-8", "replace")).digest(), fields["persona"], until)
+    with _LOG_LOCK:
+        if key in _OPENED:
+            return True
+        try:
+            if _LOG is None:
+                raise OSError()
+            _LOG._write(directory, "grant_opened", "success", **fields)
+            # A short write raises nothing, so the line is read back.
+            last = _LOG._lines(os.path.join(directory, _LOG._NAME))[-1:]
+            if not last or any(last[0].get(name) != fields[name] for name in ("user_id", "persona", "grant_until")):
+                raise OSError()
+        except OSError:
+            return False
+        if len(_OPENED) >= MAX_GRANT_OPENINGS:
+            for old in [k for k in _OPENED if k[3] <= time.time()] or [next(iter(_OPENED))]:
+                del _OPENED[old]
+        _OPENED[key] = until
+    return True
 
 
 def _who(claims):
@@ -824,14 +860,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(name, value.replace("\r", "").replace("\n", ""))
         self.end_headers()
 
-    def _record(self, result, method, **fields):
-        """One line for a sign-in. Best effort: a full disk must not lock the owner out."""
+    def _address(self):
+        """The browser's address, or None."""
         # Caddy is the caller and appends the browser's address, so the last one is its own.
         forwarded = (self.headers.get("X-Forwarded-For") or "").split(",")[-1].strip()
         try:
-            address = str(ipaddress.ip_address(forwarded or self.client_address[0]))
+            return str(ipaddress.ip_address(forwarded or self.client_address[0]))
         except ValueError:
-            address = None
+            return None
+
+    def _record(self, result, method, **fields):
+        """One line for a sign-in. Best effort: a full disk must not lock the owner out."""
+        address = self._address()
         try:
             if _LOG is None:
                 raise OSError()
@@ -1171,6 +1211,17 @@ class Handler(BaseHTTPRequestHandler):
                     and self.headers.get("X-Forwarded-Uri") == "/" and not self._cookies("token")):
                 self._redirect("https://%s/oauth/oidc/login" % host)
                 return
+            if answer == "grant":
+                row = access[1][host]
+                account = self.kanidm._account(value) if self.kanidm else None
+                if not _record_opening(self.config.events_dir, value, {
+                        "persona": row["persona"], "grant_until": str(row["grant"]["until"]), "user_id": user,
+                        "account": account or user, "address": self._address()}):
+                    sys.stderr.write("auth: a grant was not used, because it could not be recorded\n")
+                    self._notice(503, "Not opened", "Haven records when an admin opens another person's persona. "
+                                 "It could not write that record, so it did not open it. Check the disk on the host, "
+                                 "then reload.")
+                    return
             self._send(200, "ok\n", [("X-Haven-Grant", "1")] if answer == "grant" else None)
             return
         # Rebuild what Caddy asked for, but only trust it if it is https on
