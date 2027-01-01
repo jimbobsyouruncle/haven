@@ -726,10 +726,10 @@ persona_restore() { # persona_restore <extra env...>; sets persona_restore_rc
       > "$TMPROOT/persona-restore.out" 2>&1 || persona_restore_rc=$?
 }
 persona_restore
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+# Arguments are passed to the child shell.
 assert "#561 full restore: the download excludes the persona trees" \
   bash -c 'grep -Fxq -- --exclude "$1" && grep -Fxq -- "/**/files/personas" "$1"' _ "$TMPROOT/persona-restore.args"
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+# Arguments are passed to the child shell.
 assert "#561 full restore: no persona data reaches the unencrypted restore directory" \
   bash -c '[[ ! -e "$1" ]] || { ! grep -rqF "$2" "$1" && [[ -z "$(find "$1" -path "*/files/personas" -print -quit)" ]]; }' _ "$WORK2/.restore-work" "$persona_restore_marker"
 assert "#561 full restore: it still reached the confirmation" grep -Fq 'Type RESTORE to proceed' "$TMPROOT/persona-restore.out"
@@ -737,7 +737,7 @@ persona_restore RESTORE_IGNORE_EXCLUDE=1
 assert "#561 full restore: a persona tree that arrives anyway stops the restore" test "$persona_restore_rc" -ne 0
 assert "#561 full restore: that stop is explained" grep -Fq 'unencrypted scratch storage' "$TMPROOT/persona-restore.out"
 assert "#561 full restore: and the downloaded copy is removed" test ! -e "$WORK2/.restore-work"
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+# Arguments are passed to the child shell.
 assert "#561 full restore: and nothing was confirmed" bash -c '! grep -Fq "Type RESTORE to proceed" "$1"' _ "$TMPROOT/persona-restore.out"
 
 # ---------------------------------------------------------------------------
@@ -891,7 +891,7 @@ assert "case s1: guard message NOT printed"  bash -c "! grep -q 'is inside' '$TM
 # phase that reads a credential: --upload-only, no phase flag, and --dry-run.
 for _phase_args in "--upload-only" "" "--dry-run"; do
   rm -rf "$STAGE"; mkdir -p "$STAGE"
-  # shellcheck disable=SC2086  # word-splitting the phase args is intended
+  # word-splitting the phase args is intended
   run_backup_env -u BACKUP_CONF_DIR -u HAVEN_BACKUP_CRED_DIR HOME="$STAGE_WORK" HAVEN_WORK_DIR="$STAGE_WORK" -- --non-interactive $_phase_args
   check "case s2: guard fires for '${_phase_args:-<none>}'" 1 "$RUN_RC"
   assert "case s2: guard message for '${_phase_args:-<none>}'" \
@@ -1480,13 +1480,13 @@ assert "The Canvas settings-encryption key record is staged" cmp -s \
   "$PERSONA_FIXTURE_ROOT/.secrets/canvas-settings-key" "$STAGE/files/personas/alpha/.secrets/canvas-settings-key"
 assert "The staged Canvas key record and state are private" test \
   "$(stat -c %a "$STAGE/files/personas/alpha/.secrets/canvas-settings-key" "$STAGE/files/personas/alpha/canvas/.openhands/agent-server-key" | tr '\n' ' ')" = '600 600 '
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+# Arguments are passed to the child shell.
 assert "No Canvas key value appears in the run output" bash -c '! grep -Fq -e "$1" -e synthetic-agent-key "$2"' _ "$canvas_settings_key" "$TMPROOT/out"
 assert "Persona secrets capture does not mark the run incomplete" grep -Eq '^persona_capture +: complete' "$STAGE/MANIFEST.txt"
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+# Arguments are passed to the child shell.
 assert "Persona secrets stay out of the run output" bash -c '! grep -Fq synthetic-secret-value "$1"' _ "$TMPROOT/out"
 assert "Retired personas without storage are skipped" test ! -e "$STAGE/files/personas/retired"
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+# Arguments are passed to the child shell.
 assert "Canvas key is omitted from output" bash -c '! grep -Fq -- "$1" "$2"' _ "$fixture_key" "$TMPROOT/out"
 
 # A persona child that the provisioner would reject is never staged silently.
@@ -1509,12 +1509,12 @@ check "Unlocked encrypted persona is captured" 0 "$RUN_RC"
 assert "#561: with encrypted staging the persona marker is captured (control)" grep -rqF -- "$persona_marker561" "$STAGE/files/personas/alpha"
 assert "#561: backup.sh reuses the prepared staging directory" test "$(stat -c %i "$STAGE")" = "$staged_inode_before"
 assert "#561: the reused staging directory started empty" test ! -e "$STAGE/stale-from-an-earlier-run"
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+# Arguments are passed to the child shell.
 assert "#561: no quick_check copy is left beside or inside staging" \
   bash -c '[[ ! -e "$1.qcheck" && ! -e "$1/.qcheck" ]]' _ "$STAGE"
 assert "Unlocked encrypted persona files are readable in the snapshot" cmp -s \
   "$PERSONA_FIXTURE_ROOT/projects/shared.txt" "$STAGE/files/personas/alpha/projects/shared.txt"
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+# Arguments are passed to the child shell.
 assert "Snapshot holds no persona-keys directory or key files (host scripts are code)" bash -c '! find "$1" \( -type d -name persona-keys -o -path "*/persona-keys/*" -o -name "*.key" \) -print | grep -q .' _ "$STAGE"
 for locked_state in locked error; do
   printf 'alpha=%s\n' "$locked_state" > "$PERSONA_STATE_FILE"
@@ -1535,14 +1535,14 @@ for staging_word in unencrypted locked unverified absent; do
   printf 'stale\n' > "$STAGE/stale-from-an-earlier-run"
   run_backup_env "${canvas_args[@]}" -- --non-interactive --stage-only
   check "#561 staging $staging_word: encrypted persona makes the run incomplete" 3 "$RUN_RC"
-  # shellcheck disable=SC2016 # Arguments are passed to the child shell.
+  # Arguments are passed to the child shell.
   assert "#561 staging $staging_word: the persona is never written to staging" \
     bash -c '[[ ! -e "$1/files/personas/alpha" ]] && ! grep -rqF -- "$2" "$1"' _ "$STAGE" "$persona_marker561"
   assert "#561 staging $staging_word: a fixed reason is recorded" grep -qx "reason=persona_staging_$staging_word" "$STAGE/STATUS"
-  # shellcheck disable=SC2016 # Arguments are passed to the child shell.
+  # Arguments are passed to the child shell.
   assert "#561 staging $staging_word: manifest and event name the skip" \
     bash -c 'grep -Eq "^persona_skipped +: alpha:unstaged " "$1/MANIFEST.txt" && grep -Eq "event=persona_capture status=incomplete .*skipped=alpha:unstaged" "$2"' _ "$STAGE" "$LOG"
-  # shellcheck disable=SC2016 # Arguments are passed to the child shell.
+  # Arguments are passed to the child shell.
   assert "#561 staging $staging_word: the rest of the capture still ran" \
     bash -c '[[ -f "$1/MANIFEST.txt" && -f "$1/env/persona-identities" ]]' _ "$STAGE"
   assert "#561 staging $staging_word: stale data from an earlier run is gone" test ! -e "$STAGE/stale-from-an-earlier-run"
@@ -1557,7 +1557,7 @@ for staging_word in locked unverified; do
   run_backup_env BACKUP_CONF_DIR="$CONF" HAVEN_WORK_DIR="$STAGE_WORK" BACKUP_CONTROL_RUN_DIR="$CONTROL_DRY" -- --non-interactive --upload-only
   check "#561 upload with $staging_word staging is refused" 1 "$RUN_RC"
   assert "#561 upload with $staging_word staging: the reason is fixed" grep -Fq 'reason=staging_locked' "$TMPROOT/out"
-  # shellcheck disable=SC2016 # Arguments are passed to the child shell.
+  # Arguments are passed to the child shell.
   assert "#561 upload with $staging_word staging: nothing was uploaded and the data was kept" \
     bash -c '! grep -q "event=backup_success\|event=backup_incomplete" "$1" && [[ -d "$2" ]]' _ "$LOG" "$STAGE"
 done
@@ -1675,7 +1675,7 @@ done
 run_backup_env "${stack_args[@]}" HAVEN_ENV_FILE="$STACK_LAYOUT" -- --non-interactive --stage-only
 check "#560 s1: a separate stack file is captured, run complete" 0 "$RUN_RC"
 assert "#560 s1: env/stack.env is staged with the stack settings" cmp -s "$STACK_FILE" "$STAGE/env/stack.env"
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+# Arguments are passed to the child shell.
 assert "#560 s1: staged stack.env is a 0600 regular file" \
   bash -c '[[ -f "$1" && ! -L "$1" && "$(stat -c %a "$1")" == 600 ]]' _ "$STAGE/env/stack.env"
 assert "#560 s1: the layout file is still staged as env/.env" cmp -s "$STACK_LAYOUT" "$STAGE/env/.env"
@@ -1717,7 +1717,7 @@ check "#560 s1: a declared persona with data and a reservation is complete" 0 "$
 assert "#560 s1: the declaration is staged under env/personas" cmp -s "$ETC_FAKE/personas/alpha.env" "$STAGE/env/personas/alpha.env"
 assert "#560 s1: the staged declaration is private" test "$(stat -c %a "$STAGE/env/personas/alpha.env")" = 600
 assert "#560 s1: manifest counts the declarations" grep -Eq '^persona_declarations: complete \(1\)$' "$STAGE/MANIFEST.txt"
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+# Arguments are passed to the child shell.
 assert "#560 s1: nothing from persona-keys is staged or named" \
   bash -c 'cd "$1" && ! grep -rqF -- "$2" env files databases && [[ -z "$(find env files databases \( -name "*.key" -o -name persona-keys \) | head -n1)" ]]' _ "$STAGE" "$KEY_MARK"
 assert "#560 s1: the key marker is absent from output and log" no_secret_anywhere "$KEY_MARK"
@@ -1733,7 +1733,7 @@ done
 : > "$SQLITE_LOG"
 run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
 check "#629: a run beside Matrix data is complete" 0 "$RUN_RC"
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+# Arguments are passed to the child shell.
 assert "#629: nothing of Matrix is staged or named" \
   bash -c 'cd "$1" && ! grep -rqaF -- "$2" env files databases && [[ -z "$(find env files databases -path "*matrix*" -print -quit)" ]]' _ "$STAGE" "$MATRIX_MARK"
 assert "#629: no Matrix database is opened" sqlite_log_lacks matrix-server
@@ -1745,7 +1745,7 @@ run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
 check "#560 s1: a symlinked declaration makes the run incomplete" 3 "$RUN_RC"
 assert "#560 s1: the symlinked declaration is not staged" test ! -e "$STAGE/env/personas/evil.env"
 assert "#560 s1: fixed reason persona_declarations_incomplete" status_has_reason persona_declarations_incomplete
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+# Arguments are passed to the child shell.
 assert "#560 s1: the repository password is not staged" bash -c 'cd "$1" && ! grep -rqF -- "test-password" env files databases' _ "$STAGE"
 rm -f "$ETC_FAKE/personas/evil.env"
 
@@ -1797,7 +1797,7 @@ run_backup_env "${decl_args[@]}" -- --non-interactive --stage-only
 check "#560 s2: a corrupt persona database makes the run incomplete" 3 "$RUN_RC"
 assert "#560 s2: reason db_quick_check_failed" status_has_reason db_quick_check_failed
 assert "#560 s2: event names a count and scope, never a path" grep -Eq 'event=db_quick_check_failed scope=state count=1' "$LOG"
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+# Arguments are passed to the child shell.
 assert "#560 s2: the database name is not logged" bash -c '! grep -q "broken" "$1" "$2"' _ "$LOG" "$STAGE/STATUS"
 assert "#560 s2: the staged WAL of a healthy persona database is left as captured" test -f "$STAGE/files/personas/alpha/persona/state.db-wal"
 rm -f "$PERSONA_FIXTURE_ROOT/notes/broken.db"
@@ -1842,7 +1842,7 @@ run_stack_restore
 assert "#560 restore: the staged stack file is saved as .restored-<stamp>" cmp -s "$SR/staged/env/stack.env" "$SR/etc/stack.env.restored-20260101-000000"
 assert "#560 restore: the saved copy is 0600" test "$(stat -c %a "$SR/etc/stack.env.restored-20260101-000000")" = 600
 assert "#560 restore: the live stack file is untouched" grep -qx 'LIVE=unchanged' "$SR/etc/stack.env"
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
+# Arguments are passed to the child shell.
 assert "#560 restore: the secret is not printed" bash -c '! grep -qF -- "$2" "$1"' _ "$TMPROOT/out" "$STACK_SECRET"
 printf 'SECOND=attempt\n' > "$SR/staged/env/stack.env"
 run_stack_restore
@@ -1990,7 +1990,7 @@ ln -s "$OWN/elsewhere/secret-guard.py" "$OH/profiles/sl/agent-hooks/secret-guard
 own_restore() {  # own_restore <env K=V...>
   : > "$OWN_LOG"
   OWN_RC=0
-  # shellcheck disable=SC2016 # $1 expands in the child shell, not here.
+  # $1 expands in the child shell, not here.
   env PATH="$OWN_STUB:$PATH" OWN_LOG="$OWN_LOG" HAVEN_DATA_DIR="$OD" "$@" \
     bash -c 'set -Eeuo pipefail
       warn() { echo "WARN $*"; }; ok() { echo "OK $*"; }

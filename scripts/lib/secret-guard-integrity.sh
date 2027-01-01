@@ -139,7 +139,7 @@ _sg_layer() {
 
   # One exec for all metadata. The script is fixed text; the paths are
   # positional arguments. Each path prints exactly one line.
-  # shellcheck disable=SC2016 # expanded by the container's sh, not here
+  # expanded by the container's sh, not here
   if ! meta="$(_sg_exec /bin/sh -c 'for p in "$@"; do
         if [ -L "$p" ]; then echo symlink
         elif [ ! -e "$p" ]; then echo missing
@@ -180,7 +180,7 @@ _sg_layer() {
   local -a hdst=("$SECRET_GUARD_IMAGE_PATH" /etc/hermes/config.yaml /etc/hermes/.env)
   # #602: the root-owned list of capabilities built into the image, if any.
   local selected
-  # shellcheck disable=SC2016 # expanded by the container's sh, not here
+  # expanded by the container's sh, not here
   if ! selected="$(_sg_exec /bin/sh -c 'if [ -e "$1" ]; then cat -- "$1"; fi' sh \
       /opt/haven/capabilities/selected 2>/dev/null)"; then
     printf 'unverified - layer_unreadable\n'
@@ -264,7 +264,7 @@ secret_guard_integrity() {
   _sg_layer "$app" "$owner"
 
   _sg_profile default
-  # shellcheck disable=SC2016 # expanded by the container's sh, not here
+  # expanded by the container's sh, not here
   if ! names="$(_sg_exec /bin/sh -c 'r="$1"
       if [ -L "$r" ] || { [ -e "$r" ] && [ ! -d "$r" ]; }; then exit 3; fi
       [ -d "$r" ] || exit 0
