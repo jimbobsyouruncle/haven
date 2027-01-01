@@ -475,7 +475,7 @@ https://status.{$TLS_DOMAIN} {
 		import auth
 		#@on
 		import drop_haven_headers
-	import secure_headers
+		import secure_headers
 		@status_page path / /status /status/
 		redir @status_page https://admin.{$TLS_DOMAIN}/status 302
 		@status_open path /status/healthz /status/health-summary /status/api
