@@ -1056,6 +1056,10 @@ kanidm_deploy_gate() {  # APP_DIR
   # #683: the auth service always mounts this. Made here so Docker never creates it.
   if (( ! ${NO_START:-0} )) && [[ $EUID == 0 ]]; then
     install -d -m 0755 "$(kanidm_state_dir)/signin"
+    # #689: where the auth service records sign-ins. A failure costs the record, never the deploy.
+    if tls_is_on && tls_auth_is_on; then
+      python3 -IB "$1/scripts/kanidm.py" prepare-events || warn "Sign-ins to Haven will not be recorded."
+    fi
   fi
   kanidm_enabled || return 0
   local prepared

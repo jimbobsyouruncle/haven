@@ -69,6 +69,7 @@
 - auth/requirements-test.txt
 - auth/requirements.txt
 - auth/test_auth.py - Offline tests for the forward-auth login service.
+- auth/test_events.py - What the auth service records about sign-ins (#689). Offline.
 - auth/test_oidc.py - Offline tests for the sign-in through Kanidm (#683).
 ## backup
 
@@ -236,6 +237,7 @@
 ## kanidm
 
 - kanidm/docker-compose.kanidm.yml - The Kanidm login server (ADR-0016, #681) as a Compose overlay, passed by
+- kanidm/log.py - Haven's record of sign-ins and account changes (#689): one JSON line per event.
 ## kanidm/branding
 
 - kanidm/branding/apps.svg

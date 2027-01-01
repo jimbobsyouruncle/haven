@@ -29,6 +29,10 @@ the role is read again from Kanidm at least once a minute while it is used.
 Kanidm's tokens never leave this process. Removing the secret
 (kanidm.py sign-in off) brings the password login back.
 
+Every sign-in that succeeds, fails or is refused is recorded (#689) with the
+account and the client address, never a password, code, token or the typed text
+of an unknown name. The writer is kanidm/log.py, mounted as haven_log.py.
+
 Always unauthenticated: GET /healthz.
 """
 
@@ -37,6 +41,8 @@ import hashlib
 import hmac
 import html
 import http.client
+import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -156,9 +162,10 @@ _BROKEN = ("Sign-in through Kanidm is on, but its settings cannot be read. "
 class _Refused(Exception):
     """Kanidm, or what it sent, says no. The message is fixed text."""
 
-    def __init__(self, status=0):
+    def __init__(self, status=0, claims=None):
         super().__init__("refused")
         self.status = status
+        self.claims = claims        # of a verified token that is not allowed in
 
 
 class _Unreachable(Exception):
@@ -289,7 +296,7 @@ class _Kanidm:
         if (claims.get("azp", CLIENT_ID) != CLIENT_ID or not isinstance(claims.get("sub"), str)
                 or not isinstance(groups, list) or ADMIN_GROUP not in groups
                 or not hmac.compare_digest(str(claims.get("nonce", "")).encode(), nonce.encode())):
-            raise _Refused()
+            raise _Refused(claims=claims)
         return claims
 
     def _finish(self, signin, flow, code):
@@ -314,7 +321,7 @@ class _Kanidm:
             self._rows[self._key(sid)] = {
                 "user": claims["sub"], "nonce": flow["nonce"], "refresh": refresh, "expires": expires,
                 "checked": started, "tried": started, "lock": threading.Lock()}
-        return sid, expires, fresh
+        return sid, expires, fresh, claims
 
     def _drop(self, sid):
         with self._lock:
@@ -368,6 +375,33 @@ def _check_signin(config):
     except _Unreachable:
         pass
     return 1
+
+
+def _load_log():
+    """The event writer shared with the Kanidm filter, or None: a missing one never stops a sign-in."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, "haven_log.py"), os.path.join(here, os.pardir, "kanidm", "log.py")):
+        spec = importlib.util.spec_from_file_location("haven_log", path)
+        module = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(module)
+        except OSError:
+            continue
+        return module
+    return None
+
+
+_LOG, _LOG_LOCK = _load_log(), threading.Lock()
+
+
+def _who(claims):
+    """Account and permanent ID from a verified ID token."""
+    if not claims:
+        return {}
+    name = str(claims.get("preferred_username", "")).partition("@")[0]
+    user = str(claims.get("sub", ""))
+    return {"account": name if re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name) else None,
+            "user_id": user if re.fullmatch(r"[0-9a-f-]{36}", user) else None}
 
 
 def _positive_int(raw, default):
@@ -425,6 +459,7 @@ class Config:
             environ.get("HAVEN_AUTH_ADMIN_IDLE"), DEFAULT_ADMIN_IDLE
         )
         self.signin_dir = environ.get("HAVEN_AUTH_SIGNIN_DIR") or DEFAULT_SIGNIN_DIR
+        self.events_dir = environ.get("HAVEN_AUTH_EVENTS_DIR") or "/events"
         self.admin_host = "admin." + self.tls_domain
         self.admin_key = hmac.new(
             self.cookie_secret, ADMIN_KEY_LABEL, hashlib.sha256
@@ -677,6 +712,23 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(name, value.replace("\r", "").replace("\n", ""))
         self.end_headers()
 
+    def _record(self, result, method, **fields):
+        """One line for a sign-in. Best effort: a full disk must not lock the owner out."""
+        # Caddy is the caller and appends the browser's address, so the last one is its own.
+        forwarded = (self.headers.get("X-Forwarded-For") or "").split(",")[-1].strip()
+        try:
+            address = str(ipaddress.ip_address(forwarded or self.client_address[0]))
+        except ValueError:
+            address = None
+        try:
+            if _LOG is None:
+                raise OSError()
+            with _LOG_LOCK:
+                _LOG._write(self.config.events_dir, "haven_sign_in", result, method=method,
+                            address=address, **fields)
+        except OSError:
+            sys.stderr.write("auth: a sign-in could not be recorded\n")
+
     def _cookies(self, wanted):
         found = []
         for header in self.headers.get_all("Cookie") or ():
@@ -753,13 +805,16 @@ class Handler(BaseHTTPRequestHandler):
                          "in this browser.", again)
             return
         try:
-            sid, expires, fresh = self.kanidm._finish(signin, flow, code)
-        except _Refused:
+            sid, expires, fresh, claims = self.kanidm._finish(signin, flow, code)
+        except _Refused as refused:
+            self._record("refused", "kanidm", **_who(refused.claims))
             self._notice(403, "Sign-in refused", "Only Haven admins can sign in.", again)
             return
         except _Unreachable:
+            self._record("failure", "kanidm", reason="Kanidm did not answer")
             self._notice(503, "Sign-in is not available", "Kanidm did not answer. Try again in a moment.", again)
             return
+        self._record("success", "kanidm", **_who(claims))
         old = self._session_cookie()
         if old is not None:
             self.kanidm._drop(old)
@@ -962,8 +1017,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(429, _ERROR_PAGE)
             return
         if not _check_password(self.config, password):
+            self._record("failure", "password-confirm", account=self.config.user)
             self._send(401, _ERROR_PAGE)
             return
+        self._record("success", "password-confirm", account=self.config.user)
         self.fresh.mark(value, session_exp)
         self._redirect(target)
 
@@ -1019,9 +1076,13 @@ class Handler(BaseHTTPRequestHandler):
             # A malformed stored hash must still cost a bcrypt check.
             bcrypt.checkpw(password.encode("utf-8", "replace"), _DUMMY_HASH)
             password_ok = False
+        # The typed name is recorded only when it is the configured one.
+        account = self.config.user if user_ok else "unknown account"
         if not (user_ok and password_ok):
+            self._record("failure", "password", account=account)
             self._send(401, _ERROR_PAGE)
             return
+        self._record("success", "password", account=account)
 
         exp = int(time.time()) + self.config.cookie_max_age
         cookie = self._session_header(sign_expiry(self.config.cookie_secret, exp), self.config.cookie_max_age)

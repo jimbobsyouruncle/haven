@@ -9,10 +9,12 @@
     sudo ./scripts/kanidm.py sign-in on          Haven signs you in through Kanidm (#683)
     sudo ./scripts/kanidm.py sign-in off         back to the old password; works with Kanidm down
     sudo ./scripts/kanidm.py disable             turn it off, keep the data
+    sudo ./scripts/kanidm.py events [COUNT]      recent sign-ins and account changes (#689)
 
 install.sh runs `prepare`: it writes the config, renews the certificate for the
-hop from Caddy when it has less than a year left, and prints a config hash and
-the CA certificate (public).
+hop from Caddy when it has less than a year left, copies in the log filter
+(kanidm/log.py) with a Python to run it, and prints a config hash and the CA
+certificate (public). With the Haven sign-in on it also runs `prepare-events`.
 
 Secrets (the recovered idm_admin password, the API token, setup links, the
 sign-in client secret) are never printed, logged, or put in arguments or the
@@ -30,6 +32,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -92,6 +95,90 @@ def _recorded_domain():
 
 def _enabled():
     return os.path.isfile(os.path.join(STATE, 'enabled'))
+
+
+def _log():
+    """kanidm/log.py: the event files (#689), and the filter the container runs."""
+    spec = importlib.util.spec_from_file_location('haven_log', os.path.join(APP, 'kanidm', 'log.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _events_directory(config, name):
+    """$HAVEN_DATA_DIR/events/<writer>, open to that writer and root only."""
+    base = os.path.join(config['data'], 'events')
+    owner = 0 if name == 'admin' else int(config['base']) + (UID if name == 'kanidm' else AUTH_UID)
+    for path, user, mode in ((base, 0, 0o711), (os.path.join(base, name), owner, 0o700)):
+        if os.path.islink(path):
+            raise Refused(f'{path} is a symlink')
+        os.makedirs(path, exist_ok=True)
+        _own(path, user, user, mode)
+    return os.path.join(base, name)
+
+
+def _record(event, result, **fields):
+    """One line for an account change. It never stops the change itself."""
+    actor = 'root'
+    sudo = os.environ.get('SUDO_USER', '')
+    if re.fullmatch(r'[a-z_][a-z0-9_.-]{0,31}', sudo) and sudo != 'root':
+        actor = 'root (sudo by %s)' % sudo
+    try:
+        _log()._write(_events_directory(_settings(), 'admin'), event, result, actor=actor, **fields)
+    except Exception as error:      # the type only
+        print(f'kanidm: warning: {event} was not recorded: {type(error).__name__}', file=sys.stderr)
+
+
+@contextlib.contextmanager
+def _recorded(event, **fields):
+    """Records how the block ended. What it adds to `fields` is recorded too."""
+    try:
+        yield fields
+    except BaseException:
+        _record(event, 'failure', **fields)
+        raise
+    _record(event, 'success', **fields)
+
+
+def _runtime(directory, base):
+    """A Python for the log filter, copied from the image the auth service is built from: Kanidm's has none.
+
+    Returns what identifies it and the filter, so that a change recreates the container.
+    """
+    pin = re.search(r'^FROM (python:[\w.-]+@sha256:[0-9a-f]{64})$', _read(os.path.join(APP, 'auth', 'Dockerfile')), re.M)
+    source = _read(os.path.join(APP, 'kanidm', 'log.py'))
+    if not pin or not source:
+        raise Refused('the Python image for the log filter is not pinned, or kanidm/log.py is missing')
+    runtime, owner = os.path.join(directory, 'runtime'), int(base)
+    if os.path.islink(runtime):
+        raise Refused(f'{runtime} is a symlink')
+    marker = os.path.join(runtime, '.image')
+    if _read(marker) != pin[1] + '\n':
+        new = runtime + '.new'
+        shutil.rmtree(new, ignore_errors=True)
+        os.mkdir(new)
+        _own(new, owner, owner, 0o755)
+        copy = ('umask 022; mkdir /out/bin /out/lib; cp /lib/ld-musl-*.so.1 /out/lib/ld-musl.so.1; '
+                'cp /usr/local/lib/libpython3*.so.1.0 /out/lib/; cp /usr/local/bin/python3 /out/bin/python3; '
+                'cp -R /usr/local/lib/python3.[0-9]* /out/lib/')
+        try:
+            copied = _seam('HAVEN_KANIDM_NO_COPY', '') or not _run(
+                ['docker', 'run', '--rm', '--network', 'none', '--cap-drop', 'ALL', '--security-opt',
+                 'no-new-privileges', '-v', new + ':/out:z', pin[1], 'sh', '-euc', copy]).returncode
+        except Refused:
+            copied = False
+        if copied:
+            _put(os.path.join(new, '.image'), pin[1] + '\n', 0, 0o644)
+            shutil.rmtree(runtime, ignore_errors=True)
+            os.rename(new, runtime)
+        else:
+            shutil.rmtree(new, ignore_errors=True)
+            if not _read(marker):
+                raise Refused('could not copy the Python for the log filter')
+            # Leaving Kanidm out of the deploy would be worse than an older Python.
+            print('kanidm: warning: kept the earlier Python for the log filter', file=sys.stderr)
+    _put(os.path.join(runtime, 'log.py'), source, 0, 0o644)
+    return _read(marker) + source
 
 
 def _settings():
@@ -209,8 +296,11 @@ def prepare():
         _issue_certificate(directory, host, uid)
     _put(os.path.join(directory, 'config', 'server.toml'), _server_toml(host), uid, 0o640)
     _publish(directory, config['base'])
+    _events_directory(config, 'kanidm')
+    filtered = _runtime(directory, config['base'])
     ca = _read(os.path.join(directory, 'ca.pem'))
-    digest = hashlib.sha256((_server_toml(host) + _read(os.path.join(directory, 'config', 'chain.pem'))).encode())
+    digest = hashlib.sha256((_server_toml(host) + _read(os.path.join(directory, 'config', 'chain.pem'))
+                             + filtered).encode())
     return digest.hexdigest(), base64.b64encode(ssl.PEM_cert_to_DER_cert(ca)).decode()
 
 
@@ -377,19 +467,33 @@ class Kanidm:
     def create_admin(self, token, name):
         groups = self._groups_of(token, name)
         if groups is None:
-            self.api.call('POST', '/v1/person', token, {'attrs': {'name': [name], 'displayname': [name]}})
-        elif USERS in groups:
-            raise Refused(f'{name} is a standard user; this command does not promote anyone')
-        self.api.call('POST', f'/v1/group/{ADMINS}/_attr/member', token, [name])
+            with _recorded('account_created', account=name) as made:
+                self.api.call('POST', '/v1/person', token, {'attrs': {'name': [name], 'displayname': [name]}})
+                made['user_id'] = self._user_id(token, name)
+        if ADMINS not in (groups or ()):
+            with _recorded('role_changed', account=name, user_id=self._user_id(token, name), role=ADMINS):
+                if USERS in (groups or ()):
+                    raise Refused(f'{name} is a standard user; this command does not promote anyone')
+                self.api.call('POST', f'/v1/group/{ADMINS}/_attr/member', token, [name])
+        else:
+            self.api.call('POST', f'/v1/group/{ADMINS}/_attr/member', token, [name])
+
+    def _user_id(self, token, name):
+        with contextlib.suppress(Refused, AttributeError, KeyError, IndexError, TypeError):
+            return self.api.call('GET', f'/v1/person/{name}', token)['attrs']['uuid'][0]
+        return None
 
     def setup_link(self, token, name, terminal):
         """Only for members of a Haven group, so the two-factor policy always applies."""
-        if not {ADMINS, USERS} & (self._groups_of(token, name) or set()):
-            raise Refused(f'{name} is not a Haven person')
-        made = self.api.call('GET', f'/v1/person/{name}/_credential/_update_intent/{LINK_SECONDS}', token)
-        terminal.write(f'\nSetup link for {name}, valid for 1 hour and shown only now:\n\n'
-                       f'  https://id.{self.domain}/ui/reset?token={made["token"]}\n\n')
-        terminal.flush()
+        # A name Kanidm does not know is recorded as unknown: it may be a password typed by mistake.
+        user = self._user_id(token, name)
+        with _recorded('setup_link_made', account=name if user else 'unknown account', user_id=user):
+            if not {ADMINS, USERS} & (self._groups_of(token, name) or set()):
+                raise Refused(f'{name} is not a Haven person')
+            made = self.api.call('GET', f'/v1/person/{name}/_credential/_update_intent/{LINK_SECONDS}', token)
+            terminal.write(f'\nSetup link for {name}, valid for 1 hour and shown only now:\n\n'
+                           f'  https://id.{self.domain}/ui/reset?token={made["token"]}\n\n')
+            terminal.flush()
 
 
 @contextlib.contextmanager
@@ -509,26 +613,50 @@ def _sign_in_on():
 
 
 def _person(action, name):
+    event = 'account_created' if action == 'create-admin' else 'setup_link_made'
     if not NAME.fullmatch(name) or RESERVED.fullmatch(name):
+        _record(event, 'failure', account='unknown account')    # never the typed text
         raise Refused('a name is lowercase letters, digits, - or _, and not a built-in one')
     with _lock([TOOL_LOCK], 'another kanidm command is running'), open(TTY, 'w') as terminal:
-        kanidm = _connect()
-        kanidm.api.wait(10)
-        token = kanidm.setup()
-        _refresh_client(kanidm)
+        try:
+            kanidm = _connect()
+            kanidm.api.wait(10)
+            token = kanidm.setup()
+            _refresh_client(kanidm)
+        except BaseException:
+            _record(event, 'failure', account='unknown account')    # the name was never checked
+            raise
         if action == 'create-admin':
             kanidm.create_admin(token, name)
         kanidm.setup_link(token, name, terminal)
 
 
+def _show_events(count):
+    if not re.fullmatch(r'[1-9][0-9]{0,5}', count):
+        raise Refused('COUNT is a number')
+    log = _log()
+    base = os.path.join(_settings()['data'], 'events')
+    for record in log._events(base)[-int(count):]:
+        print(json.dumps(record, ensure_ascii=True))    # escaped: nothing can drive the terminal
+
+
 def main(argv):
     os.umask(0o077)
-    commands = {'enable': _enable, 'disable': _disable, 'status': _status}
     try:
         if not TEST and os.geteuid() != 0:
             raise Refused('run as root')
-        if len(argv) == 1 and argv[0] in commands:
-            commands[argv[0]]()
+        if argv == ['enable']:
+            with _recorded('kanidm_enabled'):
+                _enable()
+        elif argv == ['disable']:
+            with _recorded('kanidm_disabled'):
+                _disable()
+        elif argv == ['status']:
+            _status()
+        elif argv == ['events'] or (len(argv) == 2 and argv[0] == 'events'):
+            _show_events(argv[1] if len(argv) == 2 else '50')
+        elif argv == ['prepare-events']:
+            _events_directory(_settings(), 'auth')
         elif argv == ['setup']:
             with _lock([TOOL_LOCK], 'another kanidm command is running'):
                 kanidm = _connect()
@@ -537,16 +665,18 @@ def main(argv):
                 _refresh_client(kanidm)
             print('Kanidm matches this version of Haven.')
         elif argv == ['sign-in', 'on']:
-            _sign_in_on()
+            with _recorded('sign_in_switched', method='kanidm'):
+                _sign_in_on()
         elif argv == ['sign-in', 'off']:
-            _sign_in_off()
+            with _recorded('sign_in_switched', method='password'):
+                _sign_in_off()
             print('Haven asks for its old password again.')
         elif argv == ['prepare']:
             print(*prepare())
         elif len(argv) == 2 and argv[0] in ('create-admin', 'setup-link'):
             _person(*argv)
         else:
-            raise Refused('usage: kanidm.py enable|disable|status|setup|sign-in on|off|create-admin NAME|setup-link NAME')
+            raise Refused('usage: kanidm.py enable|disable|status|setup|sign-in on|off|create-admin NAME|setup-link NAME|events')
     except Refused as error:
         print(f'kanidm: {error}', file=sys.stderr)
         return 1
