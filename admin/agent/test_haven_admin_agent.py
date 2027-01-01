@@ -595,6 +595,24 @@ class AgentTests(unittest.TestCase):
         self.assertIn(("disable_persona", "succeeded"), ops)
         self.assertIn(("enable_persona", "succeeded"), ops)
 
+    def test_a_persona_keeps_its_owner_and_a_new_one_gets_the_owner_of_haven(self):
+        # #684: every change rewrites the declaration, and none may drop or invent an owner.
+        owner = "11111111-0000-4000-8000-000000000000"
+        declared = "PERSONA_ID=assistant\nPERSONA_APPS=hermes\nPERSONA_INTERNET=false\n"
+        for line in (f"PERSONA_OWNER={owner}\n", "PERSONA_OWNER=malformed\n"):
+            live = self.declare("assistant", declared + line, mode=0o600)
+            self.assertEqual(self.wait_job(self.call(op="disable_persona", persona="assistant")["result"]["job"])["state"],
+                             "succeeded")
+            self.assertEqual(live.read_text(), declared.replace("=hermes", "=") + line)
+        tool = self.scripts / "persona-owner.py"
+        tool.write_text(f"print('{owner}')\n")
+        self.wait_job(self.call(op="create_persona", persona="research", apps=["hermes"], internet=False)["result"]["job"])
+        self.assertTrue((self.decl / "research.env").read_text().endswith(f"PERSONA_OWNER={owner}\n"))
+        tool.write_text("raise SystemExit(2)\n")
+        self.assertEqual(self.call(op="create_persona", persona="other", apps=["hermes"], internet=False)["error"],
+                         "failed")
+        self.assertFalse((self.decl / "other.env").exists())
+
     def test_failed_disable_leaves_persona_enabled(self):
         original = "PERSONA_ID=assistant\nPERSONA_APPS=hermes\nPERSONA_INTERNET=true\n"
         live = self.declare("assistant", original)

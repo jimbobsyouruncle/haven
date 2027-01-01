@@ -78,7 +78,8 @@ def load(name, folder=FOLDER):
         if text is None:
             return None
         rec = json.loads(text)
-        if not (set(rec) == FIELDS and rec['version'] == 1 and rec['files'] in ('read', 'unread', 'none')
+        if not (set(rec) - {'uploader'} == FIELDS and MA.NAME.fullmatch(rec.get('uploader', 'x'))
+                and rec['version'] == 1 and rec['files'] in ('read', 'unread', 'none')
                 and MA.HS.PERSONA_NAME.fullmatch(rec['persona']) and MA.HS.PROFILE_NAME.fullmatch(rec['profile'])
                 and (rec['room'] is None or MA.ROOM.fullmatch(rec['room']))
                 and all(re.fullmatch(MEDIA_ID, item) for item in rec['listed'])
@@ -94,6 +95,20 @@ def load(name, folder=FOLDER):
 def store(name, rec, folder=FOLDER):
     os.makedirs(folder, mode=0o700, exist_ok=True)
     MA.save(os.path.join(folder, name + '.json'), json.dumps(rec) + '\n')
+
+
+def _uploader(rec):
+    """Keep whose uploads may go with the account, while the persona's owner can still be read (#684)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'persona-owner.py')
+    if not os.path.exists(path):
+        return
+    owners = importlib.util.spec_from_file_location('haven_persona_owner', path)
+    module = importlib.util.module_from_spec(owners)
+    owners.loader.exec_module(module)
+    with contextlib.suppress(Exception):      # unknown: only the marked owner's and the account's own go
+        account = module._pin(rec['persona'], None, Refused)
+        if account:      # None: the account marked as the owner's
+            rec['uploader'] = account
 
 
 def blank(row):
@@ -195,6 +210,8 @@ def queue(server, name, files=None, lock=None):
         if rec is None:      # what an archive kept, if it did; there "confirmed" was about the lock
             rec = dict(load(name, HELD) or blank(row), confirmed=False, error=None)
         rec['room'] = row.get('room', rec['room'])
+        if 'archive' not in row:      # a live persona of that name may be another one
+            _uploader(rec)
         if files is not None:
             domain = server.facts().get('name')
             if not domain:
@@ -222,7 +239,7 @@ def delete_listed(admin, name, rec):
     owner = admin.owner()
     if owner is None:
         raise Refused('owner_not_set')      # keep the list: nobody can be refused for good yet
-    allowed = {admin.server.user_id(owner), admin.server.user_id(name)}
+    allowed = {admin.server.user_id(rec.get('uploader', owner)), admin.server.user_id(name)}
     domain = MA.segment(admin.server.facts()['name'])
     done = 0
     try:
@@ -395,6 +412,7 @@ def hold(server, archive, data):
                 continue
             rec = load(name, HELD) or blank(row)
             rec['room'] = row.get('room', rec['room'])
+            _uploader(rec)
             home = data + '/persona' + ('' if row['profile'] == 'default' else '/profiles/' + row['profile'])
             merge(rec, read_list(home + '/platforms/matrix/haven/files.txt', persona, domain) if domain else None)
             unread += rec['files'] == 'unread'

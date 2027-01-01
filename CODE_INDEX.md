@@ -59,7 +59,7 @@
 - def parse_request(cfg, raw)
 - def declarations_dir(cfg, persona)
 - def read_declaration(cfg, persona)
-- def stage_declaration(cfg, persona, apps, internet, mode, capabilities)
+- def stage_declaration(cfg, persona, apps, internet, mode, capabilities, owner)
 - def run(cfg, argv, stdin_path, timeout, env, pass_fds, stdin_data)
 - def list_archives(cfg)
 - def secrets_dir(cfg, persona, create)
@@ -1625,9 +1625,7 @@
 
 ## scripts/persona-matrix.py
 - def load(name, path)
-- def scalar(text)
 - def model_block(config)
-- def elsewhere(url)
 - def model_setup(persona, profile)
 - def model_word(persona, profile)
 - def below(base, *parts)
@@ -1642,7 +1640,6 @@
   - def hermes(persona, profile)
   - def files(persona, profile, action, **more)
   - def new_code(persona, profile)
-- def restarting(action)
 - class Connect()
   - def entries(persona)
   - def entry(persona, profile)
@@ -1665,6 +1662,8 @@
 - def parse(argv)
 - def run(args, tool)
 - def main(argv, server, host)
+
+## scripts/persona-owner.py
 
 ## scripts/persona-reconcile.sh
 - trusted()

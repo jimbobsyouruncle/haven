@@ -298,4 +298,7 @@ fi
 rm -- "$target/.archiving"
 sync -f -- "$target"
 step "archived in $target"
+# #684: the map of who owns each persona hostname.
+[[ ! -f "$script_dir/persona-owner.py" ]] || python3 -IB "$script_dir/persona-owner.py" map ||
+  printf 'WARNING: the persona owner map could not be written; it was removed.\n' >&2
 printf 'Backups still hold its data until their retention expires. See persona-apps/GUIDE.md to restore it or to remove it from backups.\n'

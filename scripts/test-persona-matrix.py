@@ -27,6 +27,10 @@ C = load('matrix_cleanup_tests', 'test-matrix-cleanup.py')      # first: it sets
 T, W = C.T, C.W
 LOCK = W + '.apply.lock'
 os.environ['HAVEN_PERSONA_APPLY_LOCK'] = LOCK
+# The owner record of #684: none here, and declarations trusted as this user's.
+os.environ.setdefault('HAVEN_OWNER_TEST', '1')
+os.environ.setdefault('HAVEN_OWNER_STATE', W + '/owners.json')
+os.umask(0o022)      # the owner tool refuses a declarations folder others can write
 pm = load('persona_matrix', 'persona-matrix.py')
 
 OWNER = '@alice:example.test'

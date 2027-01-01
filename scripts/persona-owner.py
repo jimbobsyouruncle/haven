@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""Every persona's owner, as root on the host (ADR-0016, #684).
+
+    sudo ./scripts/persona-owner.py assign NAME       give every persona without an owner to the
+                                                      owner of Haven, NAME in Kanidm; asks first
+    sudo ./scripts/persona-owner.py status
+    sudo ./scripts/persona-owner.py link NAME ACCOUNT      a person's own Matrix account
+    sudo ./scripts/persona-owner.py move PERSONA NAME      propose; nothing changes yet
+    sudo ./scripts/persona-owner.py accept PERSONA CURRENT_OWNER [--restart]
+    sudo ./scripts/persona-owner.py cancel PERSONA
+
+The persona scripts use `map`, doctor uses `check` and the agent uses `first`.
+
+The owner is a PERSONA_OWNER line with Kanidm's permanent user ID in the
+persona's root-owned declaration. A missing or malformed one means nobody.
+<state> holds the owner of Haven, other people's Matrix accounts and proposed
+moves (root, 0600). <map> says for each persona hostname who owns it; the auth
+service may only read it (#685).
+"""
+import contextlib
+import fcntl
+import importlib.util
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TEST = os.environ.get('HAVEN_OWNER_TEST') == '1'
+STATE = (TEST and os.environ.get('HAVEN_OWNER_STATE')) or '/etc/haven/owners/state.json'
+MAP = (TEST and os.environ.get('HAVEN_OWNER_MAP')) or '/etc/haven/access/map.json'
+TTY = (TEST and os.environ.get('HAVEN_OWNER_TTY')) or '/dev/tty'
+DECLARATIONS = os.environ.get('HAVEN_PERSONA_DECLARATIONS') or '/etc/haven/personas'
+ROOT = os.geteuid() if TEST else 0
+AUTH_GID = 10002                        # the auth container's group (#683)
+GRANT_SECONDS = 24 * 3600
+UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+PERSONA = re.compile(r'[a-z][a-z0-9-]{0,25}')
+ACCOUNT = re.compile(r'[a-z][a-z0-9._-]{0,31}')
+ARCHIVE = re.compile(r'([a-z][a-z0-9-]{0,25})-[0-9]{8}T[0-9]{6}Z')
+OWNER_LINE = re.compile(rb'(?m)^PERSONA_OWNER=(.*)$')
+
+
+_Refused = type('_Refused', (Exception,), {})      # a fixed message, never a value
+
+
+def _load_module(name, file):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, file))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _read(path, limit):
+    """A small regular file that only root can change, following no link; None if there is none."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as handle:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != ROOT or info.st_mode & 0o022
+                or info.st_nlink != 1 or info.st_size > limit):
+            raise ValueError('not a root-controlled file')
+        return handle.read(limit)
+
+
+def _write(path, data, mode, uid, gid):
+    handle, temporary = tempfile.mkstemp(prefix='.new.', suffix='.tmp', dir=os.path.dirname(path))
+    try:
+        with os.fdopen(handle, 'wb') as out:
+            if os.geteuid() == 0:
+                os.fchown(out.fileno(), uid, gid)
+            os.fchmod(out.fileno(), mode)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(temporary)
+    folder = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+
+
+def _state():
+    """The record, or None before the owner of Haven is recorded. A damaged one refuses."""
+    try:
+        text = _read(STATE, 256 * 1024)
+        if text is None:
+            return None
+        data = json.loads(text)
+        people, moves = data['people'], data['moves']
+        if not (set(data) == {'version', 'first', 'people', 'moves', 'grants'} and data['version'] == 1
+                and UUID.fullmatch(data['first']) and isinstance(data['grants'], dict)
+                and all(UUID.fullmatch(who) and ACCOUNT.fullmatch(account) for who, account in people.items())
+                and all(PERSONA.fullmatch(name) and set(move) == {'from', 'to', 'name'}
+                        and UUID.fullmatch(move['from']) and UUID.fullmatch(move['to'])
+                        and ACCOUNT.fullmatch(move['name']) for name, move in moves.items())):
+            raise ValueError
+        return data
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        raise _Refused(f'{STATE} cannot be read safely') from None
+
+
+def _save(data):
+    os.makedirs(os.path.dirname(STATE), mode=0o700, exist_ok=True)
+    _write(STATE, (json.dumps(data, sort_keys=True) + '\n').encode(), 0o600, 0, 0)
+
+
+def _owner(path):
+    """The owner in one declaration: its ID, None without the line, False if unreadable or malformed."""
+    try:
+        data = _read(path, 4096)
+    except (OSError, ValueError):
+        return False
+    found = OWNER_LINE.findall(data or b'')
+    if not found:
+        return None if data is not None else False
+    text = found[0].decode('ascii', 'replace')
+    return text if len(found) == 1 and UUID.fullmatch(text) else False
+
+
+def _set_owner(path, owner):
+    info = os.lstat(path)
+    data = _read(path, 4096)
+    lines = [line for line in data.splitlines() if not line.startswith(b'PERSONA_OWNER=')]
+    text = b'\n'.join(lines + [b'PERSONA_OWNER=' + owner.encode()]) + b'\n'
+    if len(text) > 1024:      # the admin agent reads no more
+        raise _Refused(f'{path} would become too long')
+    # The temporary name never ends in .env, so nothing takes it for a declaration.
+    _write(path, text, stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid)
+
+
+def _live():
+    """{persona: path} of the declared personas."""
+    try:
+        info = os.lstat(DECLARATIONS)
+        names = os.listdir(DECLARATIONS)
+    except FileNotFoundError:
+        return {}
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != ROOT or info.st_mode & 0o022:
+        raise _Refused(f'{DECLARATIONS} must be a root-controlled directory')
+    return {name[:-4]: os.path.join(DECLARATIONS, name) for name in sorted(names)
+            if name.endswith('.env') and PERSONA.fullmatch(name[:-4])}
+
+
+def _settings():
+    kanidm = _load_module('haven_kanidm', 'kanidm.py')
+    try:
+        return kanidm._settings()
+    except kanidm.Refused as error:
+        raise _Refused(str(error)) from None
+
+
+def _archived():
+    """{archive name: its declaration}. Only root writes below the archive directory."""
+    top = os.path.join(_settings()['data'], 'persona-archive')
+    try:
+        names = os.listdir(top)
+    except FileNotFoundError:
+        return {}
+    found = {}
+    for name in sorted(names):
+        match, folder = ARCHIVE.fullmatch(name), os.path.join(top, name)
+        if not match:
+            continue
+        info = os.lstat(folder)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != ROOT or info.st_mode & 0o077:
+            raise _Refused(f'{folder} must be a root-only directory')
+        path = os.path.join(folder, match[1] + '.env')
+        if any(os.path.lexists(os.path.join(folder, mark)) for mark in ('.archiving', '.restoring')):
+            raise _Refused(f'{folder} is unfinished. Finish that archive or restore first')
+        if os.path.lexists(path):
+            found[name] = path
+    return found
+
+
+def _person(name):
+    """(permanent ID, Haven groups) of a Kanidm account, over its internal API."""
+    kanidm = _load_module('haven_kanidm', 'kanidm.py')
+    if not kanidm.NAME.fullmatch(name) or kanidm.RESERVED.fullmatch(name):
+        raise _Refused('a name is lowercase letters, digits, - or _, and not a built-in one')
+    try:
+        with kanidm._lock([kanidm.TOOL_LOCK], 'another kanidm command is running'):
+            tool = kanidm._connect()
+            tool.api.wait(10)
+            token = (tool.store.get(*kanidm.RECORD) or {}).get('value')
+            if not token:
+                raise _Refused('no Kanidm token yet. Run: sudo ./scripts/kanidm.py setup')
+            entry = tool.api.call('GET', f'/v1/person/{name}', token)
+    except kanidm.Refused as error:
+        raise _Refused(str(error)) from None
+    if entry is None:
+        raise _Refused(f'Kanidm has no person {name}')
+    attrs = entry.get('attrs', {})
+    uid = (attrs.get('uuid') or [''])[0]
+    if attrs.get('name') != [name] or not UUID.fullmatch(uid):
+        raise _Refused('Kanidm did not give a usable account')
+    groups = {group.split('@')[0] for group in attrs.get('memberof', [])}
+    return uid, groups & {kanidm.ADMINS, kanidm.USERS}
+
+
+def _confirm(question, word):
+    try:
+        with open(TTY, encoding='utf-8') as terminal:
+            print(f'{question}\nType {word} to go on: ', end='', file=sys.stderr, flush=True)
+            if terminal.readline().strip() == word:
+                return
+    except OSError:
+        raise _Refused('run this in a terminal') from None
+    raise _Refused('not confirmed. Nothing was changed')
+
+
+def _routes():
+    """The hostname labels of every reviewed persona app, whether or not a persona runs it."""
+    check = _load_module('haven_persona_app_check', 'persona-app-check.py')
+    apps = [path.name for path in check.APPS_DIR.iterdir() if (path / 'route').exists()]
+    return sorted(route[0] for route in check.routes(apps, '100').values())
+
+
+def _grant(data, persona, owner, now):
+    """The end of a running grant its owner made, of 24 hours at most. Anything else is no grant. (#686
+    makes grants.)"""
+    row = data['grants'].get(persona) if data else None
+    if (owner and isinstance(row, dict) and set(row) == {'by', 'from', 'until'} and row['by'] == owner
+            and type(row['from']) is int and type(row['until']) is int
+            and row['from'] <= now < row['until'] <= row['from'] + GRANT_SECONDS):
+        return {'until': row['until']}
+    return None
+
+
+def _write_map():
+    """Write the map anew. If that fails there is no map, which refuses everything, never an old one."""
+    folder = os.path.dirname(MAP)
+    os.makedirs(folder, exist_ok=True)
+    lock = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            config = _settings()
+            group = int(config['base']) + AUTH_GID
+            # Only root and the login service's group enter. `install -d` repairs an existing folder too.
+            owned = ['-o', '0', '-g', str(group)] if os.geteuid() == 0 else []
+            subprocess.run(['install', '-d', *owned, '-m', '0750', folder], check=True, capture_output=True)
+            domain, hosts = config['domain'], {}
+            data, now, labels = _state(), int(time.time()), _routes()
+            for persona, path in _live().items() if domain else ():
+                owner = _owner(path) or None
+                row = {'persona': persona, 'owner': owner}
+                grant = _grant(data, persona, owner, now)
+                if grant:
+                    row['grant'] = grant
+                hosts.update({f'{persona}-{label}.{domain}': row for label in labels})
+            text = json.dumps({'version': 1, 'hosts': hosts}, sort_keys=True) + '\n'
+            _write(MAP, text.encode(), 0o640, 0, group)
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(MAP)
+            raise
+    finally:
+        os.close(lock)
+
+
+@contextlib.contextmanager
+def _apply_lock():
+    """One persona change at a time, as the admin agent and deploy take it."""
+    secrets = _load_module('haven_secrets', 'haven-secrets.py')
+    try:
+        with secrets.apply_lock():
+            yield
+    except secrets.Busy:
+        raise _Refused('another persona change is running. Try again when it ends') from None
+
+
+def _pin(persona, marked, refused):
+    """The Matrix account the persona obeys: its owner's. `marked` is the account marked as the owner's in
+    matrix-admin.py, which stays the one of the owner of Haven."""
+    try:
+        data = _state()
+    except _Refused:
+        raise refused('record_unreadable') from None
+    owner = _owner(os.path.join(DECLARATIONS, persona + '.env')) if persona in _live() else None
+    if data is None and owner is None:
+        return marked      # no owners yet: one account for all of Haven, as before
+    if data is None or not owner:
+        raise refused('no_owner')
+    if owner == data['first']:
+        return marked
+    account = data['people'].get(owner)
+    if not account or account == marked:
+        raise refused('no_linked_account')
+    return account
+
+
+def _linked():
+    data = _state()
+    return set(data['people'].values()) if data else set()
+
+
+def _everything():
+    """[(label, path, owner)] of every live and archived persona."""
+    rows = [(f'persona {name}', path) for name, path in _live().items()]
+    rows += [(f'archive {name}', path) for name, path in _archived().items()]
+    return [(label, path, _owner(path)) for label, path in rows]
+
+
+def _required():
+    data = _state()
+    if data is None:
+        raise _Refused('personas have no owners yet. Run: sudo ./scripts/persona-owner.py assign NAME')
+    return data
+
+
+def _declared(persona):
+    path = _live().get(persona)
+    if not path:
+        raise _Refused('no declared persona has that name')
+    owner = _owner(path)
+    if not owner:
+        raise _Refused('that persona has no readable owner. An admin cannot take it over with a move')
+    return path, owner
+
+
+def _assign(name):
+    uid, groups = _person(name)
+    if 'haven_admins' not in groups:
+        raise _Refused(f'{name} is not a Haven admin')
+
+    def look():
+        data = _state()
+        if data and data['first'] != uid:
+            raise _Refused('another person is recorded as the owner of Haven. Nothing was changed')
+        rows = _everything()
+        return data, [row for row in rows if row[2] is None], [row for row in rows if row[2] is False]
+
+    data, todo, broken = look()
+    for label, _path, _none in broken:
+        print(f'{label}: its owner line is malformed or unreadable. Left as it is.')
+    if todo or data is None:
+        personas = [row[0] for row in todo if row[0].startswith('persona ')]
+        print(f'Person: {name} (user ID {uid})\nPersonas to give them: {len(personas)}\n'
+              f'Archives to give them: {len(todo) - len(personas)}')
+        for label, _path, _none in todo:
+            print(f'  {label}')
+        sys.stdout.flush()
+        _confirm(f'{name} becomes the owner of Haven and of these.', name)
+        with _apply_lock():
+            data, now, _broken = look()
+            if now != todo:
+                raise _Refused('the personas changed meanwhile. Run the command again')
+            for _label, path, _none in todo:
+                _set_owner(path, uid)
+            if data is None:
+                _save({'version': 1, 'first': uid, 'people': {}, 'moves': {}, 'grants': {}})
+        print('Done. No persona was restarted and no Matrix pairing changed.')
+    else:
+        print('Every persona and archive already has an owner. Nothing changed.')
+    _write_map()
+
+
+def _status():
+    data = _state()
+    print(f'owner of Haven: {data["first"] if data else "not assigned yet"}')
+    for label, _path, owner in _everything():
+        print(f'{label}: {owner or ("no owner" if owner is None else "MALFORMED owner")}')
+    for who, account in sorted(data['people'].items()) if data else ():
+        print(f'Matrix account of {who}: {account}')
+    for persona, move in sorted(data['moves'].items()) if data else ():
+        print(f'proposed move of {persona} to {move["name"]}: waiting for its owner')
+
+
+def _check():
+    """For doctor: 0 all have an owner, 1 names those that do not, 3 not assigned yet."""
+    rows = _everything()
+    if _state() is None and all(owner is None for _label, _path, owner in rows):
+        return 3
+    bad = [label for label, _path, owner in rows if not owner]
+    if _state() is None:
+        bad.append('the record of the owner of Haven')
+    print(', '.join(bad))
+    return 1 if bad else 0
+
+
+def _link(name, account):
+    uid, groups = _person(name)
+    if not groups:
+        raise _Refused(f'{name} is not a Haven person')
+    admin = _load_module('haven_matrix_admin', 'matrix-admin.py')
+    with _apply_lock():
+        data = _required()
+        if uid == data['first']:
+            raise _Refused('the owner of Haven uses the account marked as theirs under Accounts')
+        if data['people'].get(uid) == account:
+            print('Already linked.')
+            return
+        if uid in data['people']:
+            raise _Refused('they already have an account. Changing it needs their acceptance (#687)')
+        try:
+            accounts = admin.Accounts(admin.Server())
+            accounts.target(account, change=False)
+            if account in (accounts.owner(), *data['people'].values()):
+                raise _Refused('that account is another person\'s')
+        except admin.Refused as error:
+            raise _Refused(f'Matrix refused that account: {error}') from None
+        data['people'][uid] = account
+        _save(data)
+    print(f'{account} is now the Matrix account of {name}.')
+
+
+def _move(persona, name):
+    uid, groups = _person(name)
+    if not groups:
+        raise _Refused(f'{name} is not a Haven person')
+    with _apply_lock():
+        data = _required()
+        _path, owner = _declared(persona)
+        if uid == owner:
+            raise _Refused(f'{name} already owns it')
+        data['moves'][persona] = {'from': owner, 'to': uid, 'name': name}
+        _save(data)
+    print(f'Proposed. Nothing has changed. Only its current owner may agree, with:\n'
+          f'  sudo ./scripts/persona-owner.py accept {persona} THEIR_NAME --restart')
+
+
+def _release_matrix(persona, restart):
+    """End the persona's Matrix pairings (persona-matrix.py). Without an account record there are none."""
+    if not os.path.lexists(os.path.join(_load_module('haven_matrix_record', 'matrix_record.py').STATE,
+                                        'profiles.json')):
+        return
+    matrix = _load_module('haven_persona_matrix', 'persona-matrix.py')
+    try:
+        matrix.Connect(matrix.MA.Server(), matrix.Host())._release(persona, restart)
+    except (matrix.Refused, matrix.HS.Busy, matrix.HS.Refusal) as error:
+        hint = ' (add --restart)' if str(error) == 'restart_needed' else ''
+        raise _Refused(f'the Matrix pairing could not be ended: {error}{hint}. The owner is unchanged') from None
+
+
+def _accept(persona, current, restart):
+    uid, _groups = _person(current)
+
+    def look():
+        data = _required()
+        move = data['moves'].get(persona)
+        path, owner = _declared(persona)
+        if not move or move['from'] != owner:
+            raise _Refused('no move of that persona is proposed')
+        if uid != owner:
+            raise _Refused(f'{current} does not own that persona. Only its owner can accept')
+        return data, move, path
+
+    _data, move, _path = look()
+    target, groups = _person(move['name'])
+    if target != move['to'] or not groups:
+        raise _Refused('the new owner\'s account changed. Propose the move again')
+    _confirm(f'{current} gives {persona}, with its chats and files, to {move["name"]}. Only go on if '
+             f'{current} agrees. This ends its Matrix pairing.', persona)
+    with _apply_lock():
+        data, now, path = look()
+        if now != move:
+            raise _Refused('the proposed move changed. Run the command again')
+        _release_matrix(persona, restart)
+        _set_owner(path, move['to'])
+        del data['moves'][persona]
+        data['grants'].pop(persona, None)
+        _save(data)
+    _write_map()
+    print(f'{persona} now belongs to {move["name"]}. Connecting Matrix again needs their account and a new code.')
+
+
+def _cancel(persona):
+    with _apply_lock():
+        data = _required()
+        if not data['moves'].pop(persona, None):
+            raise _Refused('no move of that persona is proposed')
+        _save(data)
+    print('Cancelled.')
+
+
+def _main(argv):
+    os.umask(0o077)
+    commands = {'assign': (_assign, 1), 'status': (_status, 0), 'check': (_check, 0), 'link': (_link, 2),
+                'move': (_move, 2), 'accept': (_accept, 2), 'cancel': (_cancel, 1), 'map': (_write_map, 0),
+                'first': (lambda: print((_state() or {}).get('first', '')), 0)}
+    restart = argv[:1] == ['accept'] and argv[-1] == '--restart'
+    words = argv[1:-1] if restart else argv[1:]
+    try:
+        if os.geteuid() != ROOT:
+            raise _Refused('run as root')
+        if not argv or argv[0] not in commands or len(words) != commands[argv[0]][1]:
+            raise _Refused('usage: persona-owner.py assign NAME | status | link NAME ACCOUNT | move PERSONA NAME '
+                           '| accept PERSONA CURRENT_OWNER [--restart] | cancel PERSONA')
+        if argv[0] == 'accept':
+            words = [*words, restart]
+        return commands[argv[0]][0](*words) or 0
+    except _Refused as error:
+        print(f'persona-owner: {error}', file=sys.stderr)
+    except KeyboardInterrupt:
+        print('persona-owner: interrupted', file=sys.stderr)
+    except Exception as error:  # noqa: BLE001 - the type only: a message could quote a secret
+        print(f'persona-owner: failed: {type(error).__name__}', file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(_main(sys.argv[1:]))
