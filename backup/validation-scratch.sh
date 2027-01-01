@@ -13,7 +13,6 @@
 #   calls the helper itself. Anything else gets no scratch directory: there is
 #   no plaintext or persistent-cache fallback.
 # ---------------------------------------------------------------------------
-# shellcheck disable=SC2034 # The constants are read by the scripts that source this.
 
 VALIDATION_DIR=/var/lib/haven-backup/.validation
 VALIDATION_CONTROL_DIR=/run/haven-backup-control
@@ -30,6 +29,10 @@ VALIDATION_RECORD="${VALIDATION_CONTROL_DIR}/validation"
 VALIDATION_ENCRYPTED=no
 VALIDATION_ERASED=no
 _VS_MANUAL=0
+
+# What a caller records about this run's scratch directory: yes or no.
+_vs_encrypted() { printf '%s' "$VALIDATION_ENCRYPTED"; }
+_vs_erased() { printf '%s' "$VALIDATION_ERASED"; }
 
 _vs_may_prepare() { (( EUID == 0 )) || [[ "${HAVEN_PERSONA_ENCRYPTION_TEST:-}" == 1 ]]; }
 
@@ -69,13 +72,13 @@ _vs_open() {
 _vs_close() {
   (( _VS_MANUAL )) || return 0
   _VS_MANUAL=0
-  local rc=0 kind="" run="" enc="" erased=""
+  local rc=0 kind="" erased=""
   unset TMPDIR SQLITE_TMPDIR
   "$_VS_HELPER" destroy-scratch manual >&2 || rc=$?
   # 75: another run owns it, so there was nothing of ours to erase.
   (( rc != 75 )) || return 0
   if (( rc == 0 )); then
-    read -r kind run enc erased <<< "$(_vs_read "${VALIDATION_RECORD}.last")" || true
+    read -r kind _ _ erased <<< "$(_vs_read "${VALIDATION_RECORD}.last")" || true
     [[ "$kind" != manual || "$erased" != yes ]] || VALIDATION_ERASED=yes
   fi
   return "$rc"
@@ -83,8 +86,8 @@ _vs_close() {
 
 # True when nothing is mounted at or below <dir>.
 _vs_no_mount_under() {
-  local dir="$1" a b c d point rest
-  while read -r a b c d point rest; do
+  local dir="$1" point rest
+  while read -r _ _ _ _ point rest; do
     printf -v point '%b' "$point"
     [[ "$point" != "$dir" && "$point" != "$dir"/* ]] || return 1
   done < /proc/self/mountinfo

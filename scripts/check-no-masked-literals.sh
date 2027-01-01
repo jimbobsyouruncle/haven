@@ -153,7 +153,7 @@ esac
 
 # Exclusions for the scan. The baseline file must never be scanned, so a
 # token-shaped string in a baseline comment cannot be reported as a finding.
-EXCLUDES=":!*.md :!docs/*"
+EXCLUDES=(":!*.md" ":!docs/*")
 ROOT_ABS="$(cd "$ROOT" && pwd)"
 if [ -n "$BASELINE_FILE" ]; then
   if [ -e "$BASELINE_FILE" ]; then
@@ -164,13 +164,13 @@ if [ -n "$BASELINE_FILE" ]; then
   fi
   case "$BL_ABS" in
     "$ROOT_ABS"/*)
-      EXCLUDES="$EXCLUDES :!${BL_ABS#"$ROOT_ABS/"}"
+      EXCLUDES+=(":!${BL_ABS#"$ROOT_ABS/"}")
       ;;
   esac
 fi
 # Also exclude the conventional location even when the resolved path differs,
 # so a shadowed copy cannot be scanned by accident.
-EXCLUDES="$EXCLUDES :!$DEFAULT_BASELINE_REL"
+EXCLUDES+=(":!$DEFAULT_BASELINE_REL")
 
 # Build the bracket characters at runtime so no bracketed token literal is
 # written into this file; the token set above stays a plain alternation.
@@ -181,8 +181,7 @@ CB="$(printf '\x5d')"
 TOK_RE="\\${OB}(${MASK_TOKENS})\\${CB}"
 
 # Collect candidate lines from tracked files, skipping binary content.
-# shellcheck disable=SC2086
-CANDIDATES="$(git -C "$ROOT" grep -n -I -E "$TOK_RE" -- . $EXCLUDES 2>/dev/null || true)"
+CANDIDATES="$(git -C "$ROOT" grep -n -I -E "$TOK_RE" -- . "${EXCLUDES[@]}" 2>/dev/null || true)"
 
 FINDINGS=""
 awk_rc=3
