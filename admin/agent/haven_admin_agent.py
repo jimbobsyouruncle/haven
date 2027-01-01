@@ -50,6 +50,7 @@ MAX_APPS = 16
 MAX_BULK = 20
 MAX_JOBS = 64
 MAX_CONNECTIONS = 16
+LIST_WORKERS = 4           # personas `list` checks side by side; the Pi has four cores and other work (#713)
 MAX_OUTPUT_BYTES = 64 * 1024
 MAX_OUTPUT_LINES = 200
 # doctor.sh prints one line per check, so its parsed report gets a larger bound.
@@ -268,7 +269,11 @@ IDENTITY = re.compile(
     r" apps=[a-z][a-z0-9,-]*(?: internet=(?:true|false|lan|tailscale))? data_dir=/\S+"
 )
 ROUTE_LINE = re.compile(r"([a-z][a-z0-9-]{0,15}) ([a-z][a-z0-9-]{0,62}) \d+ \S+ \d+")
-CONTAINER_LINE = re.compile(r"([a-z0-9][a-z0-9_.-]{0,62})\t([a-z]{1,16})")
+CONTAINER_SERVICE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,62}")
+CONTAINER_STATE = re.compile(r"[a-z]{1,16}")
+# One line a container. The labels come out as JSON strings, so no label can start a line of its own.
+CONTAINER_FORMAT = ('{{json (.Label "com.docker.compose.project")}}\t'
+                    '{{json (.Label "com.docker.compose.service")}}\t{{.State}}')
 
 # Best-effort masking of secret-shaped values in script output. The output is
 # still returned only to the owner and never written to the audit log.
@@ -724,6 +729,8 @@ ENCRYPTION_WRITES = frozenset({"enable_persona_encryption", "encrypt_persona", "
 # op -> (kind, allowed fields, required fields)
 OPERATIONS = {
     "list": ("read", frozenset(), frozenset()),
+    # The names of `list` alone, for the console's menu (#713). It starts no program.
+    "list_names": ("read", frozenset(), frozenset()),
     "catalog": ("read", frozenset(), frozenset()),
     "status": ("read", frozenset({"persona"}), frozenset({"persona"})),
     "job": ("read", frozenset({"id"}), frozenset({"id"})),
@@ -837,7 +844,7 @@ YES, OWN, OWNER, GRANT = "yes", "own", "owner", "grant"
 _EVERYONE, _PERSONA, _ADMIN = (YES, YES, YES), (YES, YES, OWN), (YES, YES, None)
 _PASSWORD = (YES, GRANT, OWNER)
 RULES = {
-    "list": _PERSONA, "catalog": _EVERYONE, "status": _PERSONA, "job": _PERSONA, "list_archives": _PERSONA,
+    "list": _PERSONA, "list_names": _PERSONA, "catalog": _EVERYONE, "status": _PERSONA, "job": _PERSONA, "list_archives": _PERSONA,
     "create_persona": _PERSONA, "restore_persona": _PERSONA, "set_apps": _PERSONA, "set_internet": _PERSONA,
     "enable_persona": _PERSONA, "disable_persona": _PERSONA, "archive_persona": _PERSONA, "delete_persona": _PERSONA,
     "app_credential_reveal": _PASSWORD, "app_credential_set": _PASSWORD, "app_credential_reset": _PASSWORD,
@@ -1226,11 +1233,42 @@ def backup_coverage(cfg, persona, declaration_mtime):
     return "covered" if fields.get("status") == "complete" else "incomplete"
 
 
-def persona_summary(cfg, persona):
+def declared(cfg, persona):
+    """The parsed declaration of a persona that has one."""
     found = read_declaration(cfg, persona)
     if found is None:
         raise Refused("not_found", "No declaration for that persona.")
-    _, _, parsed = found
+    return found[2]
+
+
+def container_states(cfg, only=None):
+    """{persona: {compose service: state}} from one read-only `docker ps`, the query doctor.sh makes, or
+    None if it failed. A container counts for a persona only when its project label is exactly that
+    persona's. `only` asks Docker for one persona's containers."""
+    label = "label=com.docker.compose.project" + (f"=haven-persona-{only}" if only else "")
+    rc, out = run(cfg, cfg.docker + ["ps", "--all", "--filter", label, "--format", CONTAINER_FORMAT],
+                  timeout=READ_TIMEOUT)
+    if rc != 0:
+        return None
+    found = {}
+    for line in out.decode(errors="replace").split("\n"):      # JSON leaves other line separators as they are
+        fields = line.strip().split("\t")
+        if len(fields) != 3:
+            continue
+        try:
+            project, service = json.loads(fields[0]), json.loads(fields[1])
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(project, str) and project.startswith("haven-persona-") and isinstance(service, str) \
+                and CONTAINER_SERVICE.fullmatch(service) and CONTAINER_STATE.fullmatch(fields[2]):
+            found.setdefault(project[len("haven-persona-"):], {})[service] = fields[2]
+    return found
+
+
+def persona_summary(cfg, persona, containers=None):
+    """One persona in full. `containers()` gives what one `docker ps` found for all of them (`list`);
+    without it this persona asks for its own."""
+    parsed = declared(cfg, persona)
     path = declarations_dir(cfg, persona)
     summary = dict(parsed, enabled=bool(parsed["apps"]), identity="disabled",
                    routes=[], containers=None, backup="unknown")
@@ -1251,16 +1289,9 @@ def persona_summary(cfg, persona):
                                                   "host": f"{persona}-{route.group(2)}"})
         else:
             summary["identity"] = "failed"
-    # Read-only container state, the same query doctor.sh makes.
-    rc, out = run(cfg, cfg.docker + [
-        "ps", "--all", "--filter", f"label=com.docker.compose.project=haven-persona-{persona}",
-        "--format", '{{.Label "com.docker.compose.service"}}\t{{.State}}'], timeout=READ_TIMEOUT)
-    if rc == 0:
-        summary["containers"] = {}
-        for line in out.decode(errors="replace").splitlines():
-            container = CONTAINER_LINE.fullmatch(line.strip())
-            if container:
-                summary["containers"][container.group(1)] = container.group(2)
+    states = containers() if containers else container_states(cfg, persona)
+    if states is not None:
+        summary["containers"] = states.get(persona, {})
     try:
         summary["backup"] = backup_coverage(cfg, persona, os.stat(path).st_mtime)
     except OSError:
@@ -1337,20 +1368,43 @@ def persona_names(cfg):
     return sorted(entry[:-4] for entry in os.listdir(declarations_dir(cfg)) if entry.endswith(".env"))
 
 
-def list_personas(cfg, keep=None):
+def listed_names(cfg, keep=None):
+    """The declared names that `list` and `list_names` answer about."""
     names = persona_names(cfg)
     if keep:      # a standard user's own: filtered before anything is read about the others
         names = [name for name in names if PERSONA_NAME.fullmatch(name) and keep(name)]
-    personas = []
-    for name in names:
-        if not PERSONA_NAME.fullmatch(name) or name in RESERVED_PERSONAS:
-            personas.append({"persona": None, "error": "invalid declaration name"})
-            continue
-        try:
-            personas.append(persona_summary(cfg, name))
-        except Refused as refused:
-            personas.append({"persona": name, "error": refused.args[1]})
-    return personas
+    return names
+
+
+def listed_entry(name, read):
+    """`read(name)` as one entry of a list. A refusal is that persona's entry and no other's."""
+    if not PERSONA_NAME.fullmatch(name) or name in RESERVED_PERSONAS:
+        return {"persona": None, "error": "invalid declaration name"}
+    try:
+        return read(name)
+    except Refused as refused:
+        return {"persona": name, "error": refused.args[1]}
+
+
+def list_personas(cfg, keep=None):
+    """Every persona in full: one `docker ps` for all, then each one's own checks, a few side by side."""
+    names = listed_names(cfg, keep)
+    if not names:
+        return []
+    states = container_states(cfg)
+
+    def full(name):
+        return persona_summary(cfg, name, lambda: states)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
+        return list(pool.map(lambda name: listed_entry(name, full), names))
+
+
+def list_names(cfg, keep=None):
+    """The names `list` would answer with, read from the declarations alone. No program is started."""
+    def named(name):
+        declared(cfg, name)
+        return {"persona": name}
+    return [listed_entry(name, named) for name in listed_names(cfg, keep)]
 
 
 # Backup state: the same event lines doctor.sh reads from BACKUP_LOG, with
@@ -2742,13 +2796,17 @@ class Agent:
         web = caller.role != "cli"
         viewer = {"viewer": {"role": caller.role}} if web else {}
         access = self.seen_by(caller) if web and op in ("list", "status") else None
-        if op == "list":
-            personas = list_personas(self.cfg, keep)
+        if op in ("list", "list_names"):
+            personas = (list_personas if op == "list" else list_names)(self.cfg, keep)
             for entry in personas:
                 if entry.get("persona") and "error" not in entry:
-                    entry["last_apply"] = self.jobs.latest(entry["persona"], see)
-                    if access:
-                        entry["access"] = access(entry["persona"])
+                    if op == "list":
+                        entry["last_apply"] = self.jobs.latest(entry["persona"], see)
+                        if access:
+                            entry["access"] = access(entry["persona"])
+                    elif web:      # the menu and the pairing buttons need no more than whose it is
+                        entry["access"] = {"yours": own(entry["persona"])}
+            # Asked again: a persona may have changed hands while it was read.
             return dict(viewer, personas=[p for p in personas if not keep or keep(p["persona"])])
         if op == "status":
             return dict(persona_summary(self.cfg, args["persona"]),

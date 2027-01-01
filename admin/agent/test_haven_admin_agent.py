@@ -67,9 +67,16 @@ case "$1" in
 esac
 """
 
+# One "hermes" container for the persona asked about, or for each declared one.
 FAKE_DOCKER = """#!/bin/sh
-{ for a in "$@"; do printf '%s ' "$a"; done; printf '\\n'; } >> "$(dirname "$0")/docker.log"
-printf 'hermes\\trunning\\n'
+here="$(dirname "$0")"
+all="$*"
+{ for a in "$@"; do printf '%s ' "$a"; done; printf '\\n'; } >> "$here/docker.log"
+case "$all" in
+  *=haven-persona-*) names="${all#*=haven-persona-}"; names="${names%% *}" ;;
+  *) names="$(ls "$here/personas" | sed -n 's/[.]env$//p')" ;;
+esac
+for name in $names; do printf '"haven-persona-%s"\\t"hermes"\\trunning\\n' "$name"; done
 """
 
 # Synthetic doctor output in doctor.sh's plain (non-TTY) format. The secret-shaped
@@ -4338,7 +4345,7 @@ class RoleTests(AgentTests):
     # the target, an admin who does, its owner as a standard user, another standard user.
     # o allowed, f "forbidden", n "not found".
     TABLE = {
-        "list": ({}, "ooooo"), "catalog": ({}, "ooooo"), "status": ({"persona": BOBS}, "oooon"),
+        "list": ({}, "ooooo"), "list_names": ({}, "ooooo"), "catalog": ({}, "ooooo"), "status": ({"persona": BOBS}, "oooon"),
         "job": ({"id": None}, "oooon"), "list_archives": ({}, "ooooo"),
         "create_persona": ({"persona": "fresh", "apps": ["hermes"], "internet": True}, "ooooo"),
         "restore_persona": ({"archive": OLD_BOB}, "oooon"),
@@ -4758,6 +4765,178 @@ class RoleTests(AgentTests):
         written = self.cfg.audit_log.read_text() + json.dumps(list(self.server.agent.jobs._jobs.values()))
         for part in (identity, identity.split(".")[0], identity.split(".")[1]):
             self.assertNotIn(part, written)
+
+
+# One `docker ps` answers for every persona (#713). The fake knows both the old question, one persona's
+# containers by service, and the new one with the project label, so `ListTests` states what `list` answered
+# before as well as now.
+LIST_CONTAINERS = [("haven-persona-alpha", "hermes", "running"), ("haven-persona-alpha", "files", "exited"),
+                   ("haven-persona-alpha-b", "hermes", "paused"), ("haven-persona-beta", "hermes", "exited"),
+                   ("haven-persona-broken", "hermes", "running"), ("haven-persona-slow", "files", "restarting"),
+                   ("haven-persona-ghost", "hermes", "running"), ("elsewhere", "hermes", "running")]
+LIST_DOCKER = """#!/usr/bin/env python3
+import json, os, sys
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "docker.log"), "a") as log:
+    log.write(" ".join(sys.argv[1:]).replace(chr(10), " ") + chr(10))
+label = sys.argv[sys.argv.index("--filter") + 1].split("=", 2)
+for project, service, state in %r:
+    if len(label) == 3 and project != label[2]:
+        continue
+    if "json" in sys.argv[-1]:
+        print(json.dumps(project), json.dumps(service), state, sep=chr(9))
+    else:
+        print(service, state, sep=chr(9))
+""" % (LIST_CONTAINERS,)
+LIST_PROVISION = """#!/bin/sh
+here="$(dirname "$0")"
+id="$(sed -n '1s/^PERSONA_ID=//p')"
+echo "$id" >> "$here/checks.log"
+[ "$id" = broken ] && exit 3
+[ "$id" = slow ] && exec sleep 60
+echo "persona=$id uid=901 gid=901 apps=hermes,files internet=true data_dir=/srv/haven"
+"""
+
+
+class ListTests(AgentTests):
+    """#713: `list` answers as it did with one `docker ps` and checks side by side; `list_names` starts
+    no program."""
+
+    vars().update({n: None for n in dir(AgentTests) if n.startswith("test_")})
+
+    # name: (owner, apps)
+    PERSONAS = {"alpha": (BOB, "hermes,files"), "alpha-b": (CAROL, "hermes"), "bare": (BOB, "hermes"),
+                "beta": (OWNER, ""), "broken": (BOB, "hermes"), "loose": (BOB, "hermes"),
+                "slow": (OWNER, "hermes")}
+
+    def setUp(self):
+        super().setUp()
+        for path, text in ((self.root / "docker", LIST_DOCKER),
+                           (self.scripts / "provision-persona.sh", LIST_PROVISION)):
+            path.write_text(text)
+            path.chmod(0o755)
+        for name, (owner, apps) in self.PERSONAS.items():
+            self.declare(name, f"PERSONA_ID={name}\nPERSONA_APPS={apps}\nPERSONA_INTERNET=true\n"
+                         f"PERSONA_OWNER={owner}\n", mode=0o600)
+        (self.decl / "loose.env").chmod(0o666)       # not trusted: an error entry, and nobody's
+
+    def entry(self, name, identity, containers):
+        apps = [a for a in self.PERSONAS[name][1].split(",") if a]
+        routes = [{"app": a, "host": f"{name}-{a}"} for a in ("hermes", "files")] if identity == "verified" else []
+        return {"persona": name, "apps": apps, "internet": True, "network": "internet", "capabilities": [],
+                "enabled": bool(apps), "identity": identity, "routes": routes, "containers": containers,
+                "backup": "unknown", "last_apply": None}
+
+    def expected(self):
+        return [self.entry("alpha", "verified", {"hermes": "running", "files": "exited"}),
+                self.entry("alpha-b", "verified", {"hermes": "paused"}),
+                self.entry("bare", "verified", {}),
+                self.entry("beta", "disabled", {"hermes": "exited"}),
+                self.entry("broken", "failed", {"hermes": "running"}),
+                {"persona": "loose", "error": "The declaration must be a root-controlled regular file."},
+                self.entry("slow", "failed", {"files": "restarting"})]
+
+    def callers(self):
+        """(label, ask, role shown, names seen, owner ID) for root on the command line and each web role."""
+        everyone = sorted(self.PERSONAS)
+
+        def cli(**request):
+            with mock.patch.object(self.cfg, "cli_uid", os.getuid()):
+                return self.send(request)
+        return [("cli", cli, None, everyone, None),
+                ("admin", lambda **r: self.as_user(ADMIN, "admin", **r), "admin", everyone, ADMIN),
+                ("owner", self.call, "admin", everyone, OWNER),
+                ("user", lambda **r: self.as_user(BOB, **r), "user", ["alpha", "bare", "broken"], BOB),
+                ("other user", lambda **r: self.as_user(CAROL, **r), "user", ["alpha-b"], CAROL)]
+
+    def whose(self, name, user):
+        return name != "loose" and self.PERSONAS[name][0] == user
+
+    def test_the_full_list_answers_as_before_for_every_role(self):
+        with mock.patch.object(agent, "READ_TIMEOUT", 3):
+            for label, ask, role, names, user in self.callers():
+                with self.subTest(caller=label):
+                    want = [e for e in self.expected() if e["persona"] in names]
+                    if role:
+                        want = [e if "error" in e else dict(e, access={"yours": self.whose(e["persona"], user)})
+                                for e in want]
+                    result = ask(op="list")["result"]
+                    self.assertEqual(result, dict({"viewer": {"role": role}} if role else {}, personas=want))
+
+    def test_a_full_list_asks_docker_once(self):
+        with mock.patch.object(agent, "READ_TIMEOUT", 3):
+            self.assertTrue(self.call(op="list")["ok"])
+        self.assertEqual(len(self.calls(self.root / "docker.log")), 1)
+        # Each enabled, readable persona is still checked itself.
+        self.assertEqual(sorted(self.calls(self.scripts / "checks.log")),
+                         ["alpha", "alpha-b", "bare", "broken", "slow"])
+
+    def test_a_failed_docker_ps_is_unknown_for_every_persona(self):
+        (self.root / "docker").write_text("#!/bin/sh\nexit 1\n")
+        with mock.patch.object(agent, "READ_TIMEOUT", 3):
+            rows = self.call(op="list")["result"]["personas"]
+        self.assertEqual({row["containers"] for row in rows if "error" not in row}, {None})
+
+    def test_the_names_are_the_lists_names_and_start_no_program(self):
+        asked = self.callers()
+        identities = {user: self.statement(user, role) for _, _, role, _, user in asked if role}
+        with mock.patch.object(agent, "run", side_effect=AssertionError("a program was started")):
+            for label, ask, role, names, user in asked:
+                with self.subTest(caller=label):
+                    if role:
+                        result = self.send({"op": "list_names", "identity": identities[user]})["result"]
+                    else:
+                        result = ask(op="list_names")["result"]
+                    want = []
+                    for name in names:
+                        if name == "loose":
+                            want.append({"persona": name,
+                                         "error": "The declaration must be a root-controlled regular file."})
+                        else:
+                            want.append(dict({"persona": name},
+                                             **({"access": {"yours": self.whose(name, user)}} if role else {})))
+                    self.assertEqual(result, dict({"viewer": {"role": role}} if role else {}, personas=want))
+        self.assertEqual(self.calls(self.root / "docker.log") + self.calls(self.scripts / "checks.log"), [])
+        self.assertEqual(self.audit_lines()[-1]["op"], "list_names")
+
+    def test_a_missing_declarations_folder_fails_and_is_not_empty(self):
+        os.rename(self.decl, self.root / "away")
+        for op in ("list", "list_names"):
+            self.assertEqual(self.call(op=op)["error"], "not_found")
+
+    def test_checks_run_side_by_side_and_no_more_than_the_limit(self):
+        for number in range(agent.LIST_WORKERS * 2 + len(self.PERSONAS) % 2):     # an even count in all
+            self.declare(f"more{number}", f"PERSONA_ID=more{number}\nPERSONA_APPS=\n")
+        lock, met, running, most = threading.Lock(), threading.Barrier(2, timeout=10), [0], [0]
+
+        def summary(cfg, name, containers=None):
+            with lock:
+                running[0] += 1
+                most[0] = max(most[0], running[0])
+            met.wait()          # returns only when a second persona is being checked at the same time
+            with lock:
+                running[0] -= 1
+            return {"persona": name}
+        with mock.patch.object(agent, "persona_summary", summary):
+            names = [row["persona"] for row in agent.list_personas(self.cfg)]
+        self.assertEqual(names, agent.persona_names(self.cfg))
+        self.assertTrue(2 <= most[0] <= agent.LIST_WORKERS, most[0])
+
+    def test_a_container_counts_only_for_the_persona_its_project_label_names(self):
+        def line(project, service="hermes", state="running"):
+            return f"{json.dumps(project)}\t{json.dumps(service)}\t{state}"
+        odd = [line("haven-persona-a"), line("haven-persona-a-b", "files"), line("haven-persona-a ", "x1"),
+               line("xhaven-persona-a", "x2"), line("", "x3"), line("haven-persona-a", ""),
+               # A label cannot start a line, or a field, of its own.
+               line("elsewhere", 'x\n"haven-persona-a"\t"forged"\trunning'),
+               line("haven-persona-a-b\thermes", "x4"), line("haven-persona-a", "x\u0085y"),
+               '"haven-persona-a"\t"x5"', 'null\t"x6"\trunning', '["haven-persona-a"]\t"x7"\trunning',
+               "WARNING: something else on stderr", line("haven-persona-a", "x8", "Up 2 days")]
+        with mock.patch.object(agent, "run", return_value=(0, "\n".join(odd).encode())):
+            found = agent.container_states(self.cfg)
+        self.assertEqual(found.get("a"), {"hermes": "running"})
+        self.assertEqual(found.get("a-b"), {"files": "running"})
+        self.assertNotIn("forged", json.dumps(found))
+
 
 
 if __name__ == "__main__":
