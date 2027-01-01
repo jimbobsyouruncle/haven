@@ -1436,6 +1436,7 @@ def sidebar(personas, active, selected):
         + item("matrix", "/matrix", "Matrix", "chat")
         + item("hub", "/hub", "Hub", "shared")
         + item("system", "/system", "System health", "health")
+        + item("signout", "/auth/admin-signout", "Sign out", "lock")   # auth service (#683)
         + "</ul></nav>")
 
 

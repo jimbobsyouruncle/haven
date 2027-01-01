@@ -11,9 +11,9 @@ It is inert by default: nothing in this directory publishes a port or
 changes any existing service. Wiring it into compose and the Caddyfile is a
 separate change.
 
-Python 3 standard library plus `bcrypt`, pinned exactly to `bcrypt==4.2.1`
-in `auth/Dockerfile`. The same pin appears once on the test side, in
-`auth/requirements-test.txt`.
+Python 3 standard library plus the packages in `requirements.txt`, pinned by hash:
+`bcrypt`, and PyJWT with cryptography to check Kanidm's ID token. The `bcrypt`
+pin appears once more on the test side, in `auth/requirements-test.txt`.
 
 ## Endpoints
 
@@ -43,6 +43,7 @@ Names only. No value belongs in a tracked file.
 | `HAVEN_AUTH_RATE_LIMIT` | no | Login attempts per source IP, default 5. |
 | `HAVEN_AUTH_RATE_WINDOW` | no | Window in seconds, default 60. |
 | `HAVEN_AUTH_REAUTH_WINDOW` | no | Seconds a password re-entry stays fresh, default 300. |
+| `HAVEN_AUTH_SIGNIN_DIR` | no | Where the Kanidm sign-in files are, default `/signin` (mounted read-only). |
 | `HAVEN_AUTH_ADMIN_MAX_AGE` | no | Admin session absolute lifetime in seconds, default 28800 (8 h). |
 | `HAVEN_AUTH_ADMIN_IDLE` | no | Admin session idle limit in seconds, default 1800 (30 min). |
 | `PORT` | no | Default 8080. |
@@ -51,6 +52,22 @@ Names only. No value belongs in a tracked file.
 Start-up is fail-closed: if any required variable is empty or whitespace the
 process exits non-zero and names the variable it is missing. There is no
 default credential and no development bypass.
+
+## Sign-in through Kanidm (#683)
+
+On while `signin/client` exists, which only `sudo scripts/kanidm.py sign-in on` writes
+([the login server guide](../docs/haven/kanidm-login.md#sign-in-to-haven-through-kanidm)). The service then:
+
+- sends `/auth/login` to Kanidm (authorization code with PKCE S256, `state`, `nonce`, and a `__Host-` cookie tying the
+  callback to the browser), and takes it back at `GET /auth/oidc/callback`;
+- verifies the ID token's ES256 signature, issuer, audience, expiry and nonce, and opens a session only for a member of
+  `haven_admins`;
+- keeps the session and Kanidm's refresh token in memory, keyed by a hash of the random ID in `haven_auth`, and refreshes
+  it at least once a minute while used;
+- sends `/auth/reauth` to Kanidm with `max_age=0` and accepts only an `auth_time` from after the request;
+- answers every password `POST` with 403.
+
+`GET`/`POST /auth/logout` ends a session. A request with two `haven_auth` cookies is refused in either mode.
 
 ## Password re-entry (#411)
 

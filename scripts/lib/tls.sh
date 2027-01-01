@@ -1053,6 +1053,10 @@ kanidm_record_release() {  # APP_DIR
 kanidm_deploy_gate() {  # APP_DIR
   HAVEN_KANIDM_ACTIVE=0
   export HAVEN_KANIDM_CONFIG_HASH="" HAVEN_KANIDM_CA=""
+  # #683: the auth service always mounts this. Made here so Docker never creates it.
+  if (( ! ${NO_START:-0} )) && [[ $EUID == 0 ]]; then
+    install -d -m 0755 "$(kanidm_state_dir)/signin"
+  fi
   kanidm_enabled || return 0
   local prepared
   if tls_is_on && tls_auth_is_on && [[ "${TLS_VALIDATION:-dns}" == dns ]]; then
@@ -1070,5 +1074,8 @@ kanidm_deploy_gate() {  # APP_DIR
   fi
   warn "Kanidm is enabled but left out of this deploy (needs root, HTTPS by DNS and AUTH_ENABLED=on)."
   warn "Check: sudo ./scripts/kanidm.py status, then run ./install.sh again."
+  if [[ -f "$(kanidm_state_dir)/signin/client" ]]; then
+    warn "Nobody can sign in to Haven until Kanidm is back. Old password: sudo ./scripts/kanidm.py sign-in off"
+  fi
   event "kanidm_left_out"
 }

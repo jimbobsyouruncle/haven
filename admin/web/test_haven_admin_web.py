@@ -2314,7 +2314,7 @@ class ConsoleTests(unittest.TestCase):
                 self.assertNotIn("<button", body)
                 self.assertNotRegex(body, r"(?i)turn off|disable encryption|remove the marker</a>|href=\"/[a-z-]*(tune2fs|otp)")
                 for link in re.findall(r'href="(/[^"]*)"', body):
-                    self.assertRegex(link, r"^/($|static/|encryption|encrypt\?|remove-plaintext\?|persona\?|status|personas|create|archives|hub|system|secrets|matrix)")
+                    self.assertRegex(link, r"^/($|static/|encryption|encrypt\?|remove-plaintext\?|persona\?|status|personas|create|archives|hub|system|secrets|matrix|auth/admin-signout$)")
         self.assertEqual(self.writes(), [])
 
     def test_encryption_page_marker_states(self):
