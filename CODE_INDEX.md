@@ -1500,6 +1500,7 @@
 - def archived_plain(archive)
 - def targets(data)
 - def sweep(data, out)
+- def check(data, out)
 - def main(argv)
 
 ## scripts/persona-firewall.py

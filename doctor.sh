@@ -1869,6 +1869,17 @@ if (( ${#PERSONA_FILES[@]} )); then
     esac
   fi
 
+  # #695: the file browser has no password. An earlier release kept a readable
+  # copy of one; only names are looked at, never what a file holds.
+  if (( EUID == 0 )) && [[ -f "$SCRIPT_DIR/scripts/persona-files-account.py" ]]; then
+    if PF_OUT="$(python3 -IB "$SCRIPT_DIR/scripts/persona-files-account.py" check "$HAVEN_DATA_DIR" 2>/dev/null)"; then
+      pass "No readable file browser password is stored"
+    else
+      fail "Old file browser passwords: ${PF_OUT:-the check did not run}" \
+           "Reconcile the personas: sudo ${SCRIPT_DIR}/scripts/persona-reconcile.sh"
+    fi
+  fi
+
   # ADR-0011: encryption state per declared persona. Only fixed state words are
   # printed, never key material. The root key tool does the reading; without
   # root the state is not checked. Without the host marker every persona is

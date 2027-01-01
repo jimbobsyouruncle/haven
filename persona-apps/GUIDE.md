@@ -447,6 +447,12 @@ browser stays stopped, the other apps start, and running the launcher again
 repeats it. It needs the sign-in's public key,
 `/etc/haven/statement/files.pub`, which the auth service writes.
 
+Disabled personas and archives never start, so `scripts/persona-reconcile.sh`,
+which every deploy runs, cleans them too. Unencrypted archives are cleaned then;
+encrypted ones when they are restored. A locked persona or a file browser still
+running from before makes the reconcile report a failure; run it again once that
+is fixed. `sudo ./doctor.sh` fails while a readable copy is left.
+
 The console's **Set**, **Reset** and **Reveal password** for this app no longer
 serve any purpose and are being removed.
 

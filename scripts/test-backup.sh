@@ -1406,7 +1406,7 @@ printf 'companion\n' > "$PERSONA_FIXTURE_ROOT/notes/app.txt"
 ln -s "$CONF/repo-password" "$PERSONA_FIXTURE_ROOT/projects/outside-link"
 # Root-only app secrets (#428) are captured and do not mark the run incomplete.
 mkdir -m 0700 "$PERSONA_FIXTURE_ROOT/.secrets"
-printf 'synthetic-secret-value\n' > "$PERSONA_FIXTURE_ROOT/.secrets/files-admin-password"
+printf 'synthetic-old-files-password\n' > "$PERSONA_FIXTURE_ROOT/.secrets/files-admin-password"
 chmod 600 "$PERSONA_FIXTURE_ROOT/.secrets/files-admin-password"
 printf 'synthetic: config\n' > "$PERSONA_FIXTURE_ROOT/.secrets/files-config.yaml"
 chmod 400 "$PERSONA_FIXTURE_ROOT/.secrets/files-config.yaml"
@@ -1490,9 +1490,11 @@ assert "Declared persona companion app state is staged" cmp -s \
   "$PERSONA_FIXTURE_ROOT/notes/app.txt" "$STAGE/files/personas/alpha/notes/app.txt"
 assert "Persona symlinks cannot capture backup credentials" test ! -L "$STAGE/files/personas/alpha/projects/outside-link"
 assert "Staged persona trees are private" test "$(stat -c %a "$STAGE/files/personas/alpha/notes/app.txt")" = 600
-assert "Persona root-only secrets are staged" cmp -s \
-  "$PERSONA_FIXTURE_ROOT/.secrets/files-admin-password" "$STAGE/files/personas/alpha/.secrets/files-admin-password"
-assert "Staged persona secrets are private" test "$(stat -c %a "$STAGE/files/personas/alpha/.secrets" "$STAGE/files/personas/alpha/.secrets/files-admin-password" | tr '\n' ' ')" = '700 600 '
+# #695: old file browser password copies stay out of every new capture.
+assert "No file browser password record is staged" test ! -e "$STAGE/files/personas/alpha/.secrets/files-admin-password"
+assert "No rendered file browser config is staged" test ! -e "$STAGE/files/personas/alpha/.secrets/files-config.yaml"
+assert "No file browser password value is staged" bash -c '! grep -rFq synthetic-old-files-password "$1"' _ "$STAGE/files"
+assert "Staged persona secrets are private" test "$(stat -c %a "$STAGE/files/personas/alpha/.secrets")" = 700
 assert "Persona Canvas state is staged (SQLite WAL included)" test -f "$STAGE/files/personas/alpha/canvas/.openhands/state.sqlite-wal"
 assert "Persona Canvas keeps its own Agent Server key in the staged directory" cmp -s \
   "$PERSONA_FIXTURE_ROOT/canvas/.openhands/agent-server-key" "$STAGE/files/personas/alpha/canvas/.openhands/agent-server-key"
@@ -1504,7 +1506,7 @@ assert "The staged Canvas key record and state are private" test \
 assert "No Canvas key value appears in the run output" bash -c '! grep -Fq -e "$1" -e synthetic-agent-key "$2"' _ "$canvas_settings_key" "$TMPROOT/out"
 assert "Persona secrets capture does not mark the run incomplete" grep -Eq '^persona_capture +: complete' "$STAGE/MANIFEST.txt"
 # Arguments are passed to the child shell.
-assert "Persona secrets stay out of the run output" bash -c '! grep -Fq synthetic-secret-value "$1"' _ "$TMPROOT/out"
+assert "Persona secrets stay out of the run output" bash -c '! grep -Fq synthetic-old-files-password "$1"' _ "$TMPROOT/out"
 assert "Retired personas without storage are skipped" test ! -e "$STAGE/files/personas/retired"
 # Arguments are passed to the child shell.
 assert "Canvas key is omitted from output" bash -c '! grep -Fq -- "$1" "$2"' _ "$fixture_key" "$TMPROOT/out"

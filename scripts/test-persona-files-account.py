@@ -157,11 +157,26 @@ class AccountTest(unittest.TestCase):
         for state in (live, made['none'], os.path.join(self.data, 'alpha_data.plaintext')):
             self.assertEqual(self.secrets_of(state), ['canvas-env'], state)
         self.assertIn('files-admin-password', self.secrets_of(made['archived']))
-        self.assertTrue(any('restored' in line for line in lines))
         self.assertNotIn(OLD, ' '.join(lines))
         runs = len(self.docker.runs())
         self.assertTrue(account.sweep(self.data, lines.append))
         self.assertEqual(len(self.docker.runs()), runs, 'a second sweep has nothing to do')
+
+    def test_sweep_leaves_a_running_file_browser_alone(self):
+        state = self.state('alpha')
+        self.docker.up = {'alpha': 'c0ffee'}
+        lines = []
+        self.assertFalse(account.sweep(self.data, lines.append))
+        self.assertIn('files-admin-password', self.secrets_of(state))
+        self.assertFalse([call for call in self.docker.calls if call[0] in ('stop', 'run')])
+
+    def test_check_names_what_still_holds_a_copy_and_reads_no_content(self):
+        self.state('alpha')
+        lines = []
+        self.assertFalse(account.check(self.data, lines.append))
+        self.assertEqual(lines, ['alpha: a readable file browser password is still stored'])
+        self.assertTrue(account.sweep(self.data, lines.append))
+        self.assertTrue(account.check(self.data, lines.append))
 
     def test_sweep_reports_what_it_could_not_clean(self):
         self.state('alpha')

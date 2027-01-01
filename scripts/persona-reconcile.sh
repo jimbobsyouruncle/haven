@@ -54,6 +54,15 @@ for file in "$declarations"/*.env; do
   fi
 done
 
+# #695: disabled personas and archives have no start to remove an old file
+# browser password, so every reconcile looks for one. It holds the apply lock.
+# shellcheck source=scripts/lib/haven-env.sh
+source "$script_dir/lib/haven-env.sh"
+if [[ -n "${HAVEN_DATA_DIR:-}" && -d "$HAVEN_DATA_DIR" ]]; then
+  python3 -IB "$script_dir/persona-files-account.py" sweep "$HAVEN_DATA_DIR" ||
+    failed+=('old-file-browser-passwords')
+fi
+
 # #684: the map of who owns each persona hostname.
 [[ ! -f "$script_dir/persona-owner.py" ]] || python3 -IB "$script_dir/persona-owner.py" map ||
   printf 'WARNING: the persona owner map could not be written; it was removed.\n' >&2

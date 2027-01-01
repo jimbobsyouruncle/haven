@@ -13,6 +13,8 @@ way is simply run again.
                        copy or no files container is running.
   clean DATA PERSONA   for one persona that has a readable copy (restore).
   sweep DATA           every persona and every unencrypted archive that has one.
+                       A running files app is left alone: its start does it.
+  check DATA           name every persona or archive that still has one.
 
 Run as root. The password goes to FileBrowser on standard input and nowhere else.
 Nothing this prints holds a password, and FileBrowser's output is discarded.
@@ -223,10 +225,13 @@ def sweep(data, out=print):
         seen.add(state)
         try:
             if not live and not archived_plain(os.path.dirname(state)):
-                out(f'{label}: encrypted or unfinished archive; it is cleaned when it is restored')
-                continue
+                continue        # encrypted or unfinished: it is cleaned when it is restored
             if live and os.path.isdir(state) and locked(persona, state):
                 out(f'{label}: locked; unlock it and run this again')
+                good = False
+                continue
+            if live and any(copies(path) for path in [state, *siblings(data, persona)]) and running(persona):
+                out(f'{label}: its file browser is running; start the persona again to clean it')
                 good = False
                 continue
             if handle(data, persona, state, live):
@@ -237,13 +242,35 @@ def sweep(data, out=print):
     return good
 
 
+def check(data, out=print):
+    """Name what still holds a readable copy. Only names are read, never contents."""
+    good, seen = True, set()
+    for label, persona, state, live in targets(data):
+        if state in seen:
+            continue
+        seen.add(state)
+        try:
+            if not live and not archived_plain(os.path.dirname(state)):
+                continue
+            if any(copies(path) for path in [state, *(siblings(data, persona) if live else [])]):
+                out(f'{label}: a readable file browser password is still stored')
+                good = False
+        except (Failed, OSError) as error:
+            out(f'{label}: could not be checked: {error if isinstance(error, Failed) else type(error).__name__}')
+            good = False
+    return good
+
+
 def main(argv):
     if os.geteuid() != 0:
         raise Failed('run as root')
     command, args = (argv[0] if argv else ''), argv[1:]
-    if command not in ('start', 'clean', 'sweep') or len(args) != (1 if command == 'sweep' else 2):
-        raise Failed('usage: persona-files-account.py {start|clean} DATA PERSONA | sweep DATA')
+    one = command in ('sweep', 'check')
+    if command not in ('start', 'clean', 'sweep', 'check') or len(args) != (1 if one else 2):
+        raise Failed('usage: persona-files-account.py {start|clean} DATA PERSONA | {sweep|check} DATA')
     data = os.path.abspath(args[0])
+    if command == 'check':
+        return 0 if check(data) else 1
     # The provisioner's lock, so no directory is moved or staged into meanwhile.
     # Shared: the Hermes import holds it shared while it calls the launcher (#583).
     lock = os.open(data, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
