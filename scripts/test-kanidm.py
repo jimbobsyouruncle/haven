@@ -543,7 +543,10 @@ def restore_refusals():
         return plain(method, path, token, body)
 
     fake.call, fake.wait = call, lambda *_: None
-    recovered = lambda argv: subprocess.CompletedProcess(argv, 0, '{"output": "RECOVERED-PW"}', '')   # noqa: E731
+
+    def recovered(argv):
+        return subprocess.CompletedProcess(argv, 0, '{"output": "RECOVERED-PW"}', '')
+
     U.K._run, U.K._connect = working, lambda: U.K.Kanidm('haven.test', store, fake, recovered)
     put(database, 'DATABASE')
     os.makedirs(U.K.SIGNIN, exist_ok=True)
@@ -930,7 +933,14 @@ def signing_in(directory, secret):
     api = K.Api('id.haven.test', directory + '/ca.pem')
     api.wait()
     docker('build', '-q', '-t', AUTH_IMAGE, APP + '/auth')
-    result = docker('run', '--rm', '--network', 'none', '-v', APP + '/auth:/t:ro,z', '-w', '/t', AUTH_IMAGE,
+    keys = W + '/test-keys'            # throwaway keys for the tests: the image has no openssl command
+    os.makedirs(keys)
+    for name in ('kanidm', 'other'):
+        K._openssl('ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', f'{keys}/{name}.pem')
+        K._own(f'{keys}/{name}.pem', 0, K.AUTH_UID, 0o640)
+    K._own(keys, 0, K.AUTH_UID, 0o750)
+    result = docker('run', '--rm', '--network', 'none', '-v', APP + '/auth:/t:ro,z', '-v', keys + ':/keys:ro,z',
+                    '-e', 'HAVEN_TEST_KEYS=/keys', '-w', '/t', AUTH_IMAGE,
                     'python3', '-B', '-m', 'unittest', 'test_oidc', good=False)
     check('the sign-in tests, signatures included, pass inside the image',
           result.returncode == 0 and 'skipped' not in result.stderr)

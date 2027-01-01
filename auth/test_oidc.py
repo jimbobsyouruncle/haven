@@ -9,12 +9,16 @@ in against a real Kanidm.
 
 import base64
 import contextlib
+import functools
 import hashlib
+import hmac
 import io
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -26,37 +30,71 @@ from test_auth import DOMAIN, PASSWORD, ROOT, SECRET, USER, ServerCase
 
 try:
     import jwt
-    from cryptography.hazmat.primitives.asymmetric import ec
+    signs = jwt.algorithms.has_crypto
 except ImportError:
-    jwt = None
+    jwt, signs = None, False
 
 ISSUER = "https://id.%s/oauth2/openid/haven" % DOMAIN
-CLIENT_SECRET = "dummy-client-secret-not-real"
 APEX = "https://" + DOMAIN
 ADMIN = "admin." + DOMAIN
 
 
+@functools.lru_cache(maxsize=None)
+def signing_key(name):
+    """A throwaway P-256 key, which ES256 needs, made by openssl and never stored here.
+
+    The auth image has no openssl command, so test-kanidm.py --real makes the keys
+    and mounts them at HAVEN_TEST_KEYS.
+    """
+    directory = os.environ.get("HAVEN_TEST_KEYS")
+    if directory:
+        return Path(directory, name + ".pem").read_text()
+    return subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout"],
+                          check=True, capture_output=True, text=True).stdout
+
+
+def b64(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def assembled(header, claims, key=None):
+    """A token no library should make: unsigned, or signed with a shared key."""
+    text = b64(json.dumps(header).encode()) + "." + b64(json.dumps(claims).encode())
+    return text + "." + (b64(hmac.new(key, text.encode(), hashlib.sha256).digest()) if key else "")
+
+
+def write_private(path, text):
+    """How the fixture hands the service a file: readable by its owner alone."""
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as handle:
+        handle.write(text)
+
+
 class FakeKanidm:
     def __init__(self):
+        self.client_secret = secrets.token_urlsafe(32)
         self.people = {"ann": ["haven_admins"], "bob": ["haven_users"], "eve": []}
         self.disabled, self.codes, self.refresh, self.issued = set(), {}, {}, []
         self.down, self.extra, self.counter = False, {}, 0
-        if jwt:
-            self.key = ec.generate_private_key(ec.SECP256R1())
-            public = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(self.key.public_key()))
+        if signs:
+            es256 = jwt.get_algorithm_by_name("ES256")
+            public = json.loads(es256.to_jwk(es256.prepare_key(signing_key("kanidm")).public_key()))
             self.jwks = {"keys": [dict(public, kid="one", alg="ES256", use="sig")]}
         else:
             self.jwks = {"keys": []}
 
-    def token(self, person, nonce, auth_time, **changes):
+    def claims(self, person, nonce, auth_time, **changes):
         now = int(time.time())
         claims = {"iss": ISSUER, "aud": "haven", "azp": "haven", "sub": "uuid-" + person, "iat": now,
                   "exp": now + 900, "nonce": nonce, "auth_time": auth_time, "groups": self.people[person]}
         claims.update(self.extra)
         claims.update(changes)
-        if not jwt:
+        return claims
+
+    def token(self, person, nonce, auth_time, **changes):
+        claims = self.claims(person, nonce, auth_time, **changes)
+        if not signs:
             return json.dumps(claims)
-        return jwt.encode(claims, self.key, algorithm="ES256", headers={"kid": "one"})
+        return jwt.encode(claims, signing_key("kanidm"), algorithm="ES256", headers={"kid": "one"})
 
     def authorize(self, location, person, auth_time=None):
         """What Kanidm does in the browser: the callback's code and state."""
@@ -79,7 +117,7 @@ class FakeKanidm:
             raise app._Unreachable()
         if path.endswith("public_key.jwk"):
             return self.jwks
-        if signin["secret"] != CLIENT_SECRET:
+        if signin["secret"] != self.client_secret:
             raise app._Refused(401)
         if form["grant_type"] == "authorization_code":
             person, query, auth_time = self.codes.pop(form["code"], (None, None, None))
@@ -104,7 +142,7 @@ class SignInCase(ServerCase):
         self.server.RequestHandlerClass.kanidm = self.kanidm
         self.fake = FakeKanidm()
         patches = [mock.patch.object(app, "_call", self.fake.call)]
-        if not jwt:
+        if not signs:
             patches.append(mock.patch.object(app, "_signed_claims", lambda keys, token, issuer: json.loads(token)))
         self.errors = io.StringIO()
         patches.append(contextlib.redirect_stderr(self.errors))
@@ -113,11 +151,12 @@ class SignInCase(ServerCase):
             self.addCleanup(patch.__exit__, None, None, None)
         self.switch(True)
 
-    def switch(self, on, secret=CLIENT_SECRET):
-        for name, text in (("client", secret), ("ca.pem", "dummy-ca")):
+    def switch(self, on, client_secret=None):
+        secret_now = self.fake.client_secret if client_secret is None else client_secret
+        for name, text in (("client", secret_now), ("ca.pem", "dummy-ca")):
             path = Path(self.directory, name)
             if on:
-                path.write_text(text + "\n")
+                write_private(path, text + "\n")
             else:
                 path.unlink(missing_ok=True)
 
@@ -319,7 +358,7 @@ class SignInTests(SignInCase):
         self.switch(True)
         self.assertEqual(self.check(password), 302)
         # On but unreadable: nobody, and still no password.
-        self.switch(True, secret="")
+        self.switch(True, client_secret="")
         self.assertEqual((self.check(password), self.post(USER, PASSWORD)[0]), (302, 403))
         status, _, body = self.get("/auth/login")
         self.assertEqual(status, 503)
@@ -349,7 +388,7 @@ class SignInTests(SignInCase):
         seen.append(str(self.get("/verify", cookie)[1:]))
         browser_saw = "".join(seen)
         logged = self.errors.getvalue()
-        for secret in self.fake.issued + [CLIENT_SECRET]:
+        for secret in self.fake.issued + [self.fake.client_secret]:
             self.assertNotIn(secret, browser_saw + logged)
         self.assertIn("GET /auth/oidc/callback", logged)
         for secret in (code, state, cookie.partition("=")[2]):
@@ -357,7 +396,7 @@ class SignInTests(SignInCase):
 
     def test_check_for_the_switch(self):
         self.assertEqual(app._check_signin(self.config), 0)
-        self.switch(True, secret="wrong")
+        self.switch(True, client_secret="wrong")
         self.assertEqual(app._check_signin(self.config), 1)
         self.switch(True)
         self.fake.down = True
@@ -366,26 +405,29 @@ class SignInTests(SignInCase):
         self.assertEqual(app._check_signin(self.config), 1)
 
 
-@unittest.skipUnless(jwt, "PyJWT and cryptography are in the image")
+@unittest.skipUnless(signs, "PyJWT and cryptography are in the image")
 class SignatureTests(SignInCase):
     def refused(self, token, nonce="n"):
         with self.assertRaises(app._Refused):
-            self.kanidm._admin({"secret": CLIENT_SECRET}, token, nonce)
+            self.kanidm._admin({"secret": self.fake.client_secret}, token, nonce)
 
     def test_signature_algorithm_issuer_audience_expiry(self):
         now = int(time.time())
-        self.kanidm._admin({"secret": CLIENT_SECRET}, self.fake.token("ann", "n", now), "n")
         good = self.fake.token("ann", "n", now)
-        head, payload, signature = good.split(".")
-        claims = jwt.decode(good, options={"verify_signature": False})
-        other = ec.generate_private_key(ec.SECP256R1())
+        self.kanidm._admin({"secret": self.fake.client_secret}, good, "n")
+        head, _, signature = good.split(".")
+        # Right in every claim, so each token below is refused for what it forges.
+        claims = self.fake.claims("ann", "n", now)
+        header = {"typ": "JWT", "kid": "one"}
+        shared = secrets.token_bytes(32)
+        symmetric = assembled(dict(header, alg="HS256"), claims, shared)
+        jwt.decode(symmetric, shared, algorithms=["HS256"], audience="haven")     # well formed
         forged = {
-            "another key": jwt.encode(claims, other, algorithm="ES256", headers={"kid": "one"}),
-            "unknown key": jwt.encode(claims, self.fake.key, algorithm="ES256", headers={"kid": "two"}),
-            "no signature": jwt.encode(claims, None, algorithm="none", headers={"kid": "one"}),
-            "shared secret": jwt.encode(claims, "k" * 32, algorithm="HS256", headers={"kid": "one"}),
-            "changed claims": "%s.%s.%s" % (head, base64.urlsafe_b64encode(
-                json.dumps(dict(claims, sub="uuid-eve")).encode()).decode().rstrip("="), signature),
+            "another key": jwt.encode(claims, signing_key("other"), algorithm="ES256", headers={"kid": "one"}),
+            "unknown key": jwt.encode(claims, signing_key("kanidm"), algorithm="ES256", headers={"kid": "two"}),
+            "no signature": assembled(dict(header, alg="none"), claims),
+            "shared key": symmetric,
+            "changed claims": ".".join((head, b64(json.dumps(dict(claims, sub="uuid-eve")).encode()), signature)),
             "issuer": self.fake.token("ann", "n", now, iss=ISSUER + "x"),
             "audience": self.fake.token("ann", "n", now, aud="haven_webui"),
             "expired": self.fake.token("ann", "n", now, exp=now - 60),

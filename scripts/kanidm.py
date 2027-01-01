@@ -170,7 +170,7 @@ def _publish(directory, base):
     if os.path.islink(SIGNIN):
         raise Refused(f'{SIGNIN} is a symlink')
     os.makedirs(SIGNIN, exist_ok=True)
-    _own(SIGNIN, 0, 0, 0o755)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+    _own(SIGNIN, 0, 0, 0o755)
     _put(os.path.join(SIGNIN, 'ca.pem'), _read(os.path.join(directory, 'ca.pem')), 0, 0o644)
     if _signed_in_through_kanidm():
         _own(os.path.join(SIGNIN, 'client'), 0, int(base) + AUTH_UID, 0o640)
