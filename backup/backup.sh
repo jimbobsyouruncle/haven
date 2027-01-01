@@ -1939,10 +1939,25 @@ if command -v git >/dev/null 2>&1 && [[ -d "${HAVEN_APP_DIR}/.git" ]]; then
   [[ -s "${HOST_DIR}/uncommitted.patch" ]] || rm -f "${HOST_DIR}/uncommitted.patch"
 fi
 
+# PRETTY_NAME from an os-release file, read as text and never executed. A
+# missing, unreadable or oversized file, or no value, gives "unknown".
+os_pretty_name() {  # FILE
+  local line value=""
+  if [[ -f "$1" && -r "$1" ]] && (( $(stat -L -c %s -- "$1") <= 65536 )); then
+    while read -r line || [[ -n "$line" ]]; do
+      [[ "$line" != PRETTY_NAME=* ]] || value="${line#PRETTY_NAME=}"
+    done < "$1"
+  fi
+  case "$value" in
+    \"*\") value="$(printf '%s\n' "${value:1:-1}" | sed 's/\\\([$"\\`]\)/\1/g')" ;;
+    \'*\') value="${value:1:-1}" ;;
+  esac
+  printf '%s\n' "${value:-unknown}"
+}
+
 {
   printf 'hostname=%s\n'       "$(hostname -s 2>/dev/null)"
-  # shellcheck source=/dev/null
-  printf 'os=%s\n'             "$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-unknown}")"
+  printf 'os=%s\n'             "$(os_pretty_name /etc/os-release)"
   printf 'kernel=%s\n'         "$(uname -r 2>/dev/null)"
   printf 'arch=%s\n'           "$(uname -m 2>/dev/null)"
   printf 'total_ram_mb=%s\n'   "$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)"

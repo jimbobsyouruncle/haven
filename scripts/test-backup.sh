@@ -859,6 +859,28 @@ assert "case r: NO docker command was called in external mode" bash -c "[[ ! -s 
 assert "case r: CONSISTENCY is paused from the runtime file" bash -c "grep -qx 'consistency=paused' '$STAGE/STATUS'"
 assert "case r: host facts copied into staging/host" bash -c "[[ -f '$STAGE/host/platform-docker.txt' ]]"
 assert "case r: docker version came from the helper file" bash -c "grep -qx 'docker=27.0.0' '$STAGE/host/platform.txt'"
+# os= is read from os-release as text, and matches what sourcing it gave.
+eval "$(sed -n '/^os_pretty_name() {/,/^}/p' "$BACKUP")"
+OS_FIX="$TMPROOT/os-release"
+os_case() {  # DESCRIPTION EXPECTED FILE-CONTENT
+  printf '%s\n' "$3" > "$OS_FIX"
+  assert "case r: os-release $1" test "$(os_pretty_name "$OS_FIX")" = "$2"
+}
+os_case "double-quoted" 'Debian GNU/Linux 13 (trixie)' $'NAME=x\nPRETTY_NAME="Debian GNU/Linux 13 (trixie)"\nID=debian'
+os_case "single-quoted" "Fixture \$HOME OS" "PRETTY_NAME='Fixture \$HOME OS'"
+os_case "unquoted" 'Fixture' 'PRETTY_NAME=Fixture'
+cat > "$OS_FIX.escaped" <<'EOF'
+PRETTY_NAME="a \"b\" \$c \\d \`e\`"
+EOF
+os_case "escapes" "a \"b\" \$c \\d \`e\`" "$(cat "$OS_FIX.escaped")"
+os_case "is never executed" "\$(touch $TMPROOT/os-ran)" "PRETTY_NAME=\"\$(touch $TMPROOT/os-ran)\""
+assert "case r: os-release ran nothing" test ! -e "$TMPROOT/os-ran"
+os_case "without PRETTY_NAME" unknown 'NAME=x'
+os_case "with an empty value" unknown 'PRETTY_NAME=""'
+os_case "oversized" unknown $'PRETTY_NAME=x\n'"$(head -c 70000 /dev/zero | tr '\0' '#')"
+assert "case r: os-release missing" test "$(os_pretty_name "$TMPROOT/none")" = unknown
+assert "case r: platform.txt names this host's os" grep -qxF \
+  "os=$(os_pretty_name /etc/os-release)" "$STAGE/host/platform.txt"
 : > "$CONTROL_RUN/paused"
 run_backup_env BACKUP_CONF_DIR="$EMPTYCONF" HAVEN_WORK_DIR="$STAGE_WORK" BACKUP_CONTAINER_CONTROL=external BACKUP_CONTROL_RUN_DIR="$CONTROL_RUN" -- --non-interactive --stage-only
 check "case r: external backup with an empty pause record succeeds" 0 "$RUN_RC"

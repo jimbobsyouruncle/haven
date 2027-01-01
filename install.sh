@@ -2093,9 +2093,9 @@ fi
 # The Matrix overlay (#629). Without it `--remove-orphans` below removes the
 # Matrix container and the proxy leaves its network. Its image is pinned by
 # digest, so the pull never moves it.
-if (( HAVEN_MATRIX_ACTIVE )); then
+if matrix_active; then
   COMPOSE+=(-f "$APP_DIR/matrix/docker-compose.matrix.yml")
-  export HAVEN_MATRIX_CONFIG_HASH
+  matrix_export_config_hash
 fi
 # The Kanidm overlay (#681), pinned by digest. Without it the orphan is removed.
 if (( HAVEN_KANIDM_ACTIVE )); then
@@ -2219,11 +2219,12 @@ fi
 #     then drops the rules of the removed bridge.
 # Best effort: a failure warns and never fails the deploy.
 retire_legacy_openhands() {
-  local sandboxes
-  sandboxes="$(docker ps -q --filter name=oh-agent-server 2>/dev/null)" || sandboxes=""
-  if [[ -n "$sandboxes" ]]; then
-    # shellcheck disable=SC2086 # one container id per word
-    if docker stop $sandboxes >/dev/null 2>&1; then
+  local listed
+  local -a sandboxes=()
+  listed="$(docker ps -q --filter name=oh-agent-server 2>/dev/null)" || listed=""
+  [[ -z "$listed" ]] || mapfile -t sandboxes <<< "$listed"
+  if (( ${#sandboxes[@]} )); then
+    if docker stop "${sandboxes[@]}" >/dev/null 2>&1; then
       ok "Stopped the retired OpenHands sandbox container(s); they are kept, not removed."
       event "legacy_sandboxes_stopped"
     else

@@ -71,8 +71,8 @@ _matrix_status_flag() {  # off|on|left_out
 # For install.sh: Matrix is included only while enabled, served over HTTPS by
 # DNS and its encrypted directory is open. Anything else leaves it out and the
 # rest of Haven is deployed as usual. Uses tls_is_on, warn and event.
-# The two results are read by install.sh, which has written ENV_FILE by now.
-# shellcheck disable=SC2034
+# install.sh, which has written ENV_FILE by now, reads the two results through
+# matrix_active and matrix_export_config_hash.
 matrix_deploy_gate() {  # APP_DIR
   HAVEN_MATRIX_ACTIVE=0
   HAVEN_MATRIX_CONFIG_HASH=""
@@ -89,6 +89,12 @@ matrix_deploy_gate() {  # APP_DIR
   warn "Check: sudo ./scripts/matrix-server.sh status, then run ./install.sh again."
   event "matrix_left_out"
 }
+
+# Whether matrix_deploy_gate included Matrix in this deploy.
+matrix_active() { (( HAVEN_MATRIX_ACTIVE )); }
+
+# The one gate result Compose reads, from the environment.
+matrix_export_config_hash() { export HAVEN_MATRIX_CONFIG_HASH; }
 
 # For doctor.sh: one line while off. Read-only: nothing here creates, unlocks or
 # starts anything. Uses pass, warn, fail, info and env_get.
