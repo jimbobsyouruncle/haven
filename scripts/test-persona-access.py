@@ -60,7 +60,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
         if length:
             self.rfile.read(length)
         ticking = 'idle' not in self.path
-        if self.headers.get('Upgrade'):
+        if self.headers.get('Upgrade') and not self.path.startswith('/stream'):     # /stream* never switches
             self.send_response(101)
             self.send_header('Upgrade', 'websocket')
             self.send_header('Connection', 'Upgrade')
@@ -242,7 +242,7 @@ class Through(unittest.TestCase):
         finally:
             link.close()
 
-    def lasts(self, cookie, path, headers=None):
+    def lasts(self, cookie, path, headers=None, expect=None):
         """Seconds until an open stream or socket on bob's app is closed, up to twice the limit."""
         link = socket.create_connection(('127.0.0.1', self.port), timeout=LIMIT * 2)
         self.addCleanup(link.close)
@@ -260,7 +260,7 @@ class Through(unittest.TestCase):
             pass
         except OSError:
             pass
-        self.assertIn(b' 101 ' if headers else b' 200 ', got.split(b'\r\n')[0] + b' ')
+        self.assertIn(expect or (b' 101 ' if headers else b' 200 '), got.split(b'\r\n')[0] + b' ')
         return time.monotonic() - started
 
     def test_each_hostname_for_each_person(self):
@@ -346,6 +346,15 @@ class Through(unittest.TestCase):
                 self.assertLess(self.lasts(admin, path, headers), LIMIT + 1.5)
             with self.subTest(path=path, who='owner'):
                 self.assertGreaterEqual(self.lasts(owner, path, headers), LIMIT * 2 - 0.5)
+        # A stream asked for as if it were a socket: the app answers it without switching, so it
+        # would have no limit. The admin gets the status only; the owner gets the stream.
+        for name, headers in (('no Connection', {'Upgrade': 'websocket'}), ('another protocol', {
+                'Connection': 'Upgrade', 'Upgrade': 'h2c'}), ('a socket', SOCKET)):
+            with self.subTest(disguise=name):
+                headers = dict(headers, **{'Sec-Fetch-Site': 'same-origin'})
+                status, _, body = self.ask('bob-hermes.' + DOMAIN, admin, path='/stream', headers=headers)
+                self.assertEqual((status, body), (200, b''))
+                self.assertGreaterEqual(self.lasts(owner, '/stream', headers, b' 200 '), LIMIT * 2 - 0.5)
         # Ended: the next request is refused, so nothing can be opened again.
         self.publish()
         self.assertEqual(self.ask('bob-hermes.' + DOMAIN, admin)[0], 404)

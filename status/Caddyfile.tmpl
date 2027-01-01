@@ -160,6 +160,12 @@
 		reverse_proxy @grant_socket {args[0]} {
 			import persona_headers
 			stream_timeout 4m
+			# stream_timeout ends only a switched connection, so an answer that did
+			# not switch keeps its status and loses its body: no stream without a limit.
+			@unswitched status 2xx 3xx 4xx 5xx
+			handle_response @unswitched {
+				respond "" {rp.status_code}
+			}
 		}
 		@grant header X-Haven-Grant 1
 		reverse_proxy @grant 127.0.0.1:8011 {
