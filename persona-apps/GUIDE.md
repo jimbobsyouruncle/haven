@@ -449,15 +449,24 @@ repeats it. It needs the sign-in's public key,
 
 Disabled personas and archives never start, so `scripts/persona-reconcile.sh`,
 which every deploy runs, cleans them too. Unencrypted archives are cleaned then;
-encrypted ones when they are restored. A locked persona or a file browser still
-running from before makes the reconcile report a failure; run it again once that
-is fixed. `sudo ./doctor.sh` fails while a readable copy is left.
+encrypted ones when they are restored. A locked persona does not fail a deploy:
+it is reported, cannot be opened, and is cleaned by the next start or deploy
+after its unlock, and `sudo ./doctor.sh` warns until then. Any other persona that
+could not be cleaned fails the reconcile, and doctor fails while a readable copy
+is left. A file browser that is paused (the nightly backup) or restarting is not
+touched: run the step again afterwards, or stop that container first.
+
+If the sign-in's key is missing, `persona-hermes.sh` starts the other apps and
+then exits with status 1, so a deploy reports a failure.
 
 The console's **Set**, **Reset** and **Reveal password** for this app no longer
 serve any purpose and are being removed.
 
 The first deploy of this release also runs `scripts/persona-routes.sh` once, so
-that Caddy uses the file browser's own rule.
+that Caddy uses the file browser's own rule. That script checks that every
+persona route, signed out, redirects to the Haven login. If one does not, the
+new route files stay in place, the script names the address and the deploy
+reports a failure. Fix that route and deploy again.
 
 **Going back to an earlier release** leaves the random password in place, so
 nothing is printed and no default works, and leaves the new route files, which

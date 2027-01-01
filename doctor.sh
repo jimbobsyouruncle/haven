@@ -1871,13 +1871,17 @@ if (( ${#PERSONA_FILES[@]} )); then
 
   # #695: the file browser has no password. An earlier release kept a readable
   # copy of one; only names are looked at, never what a file holds.
-  if (( EUID == 0 )) && [[ -f "$SCRIPT_DIR/scripts/persona-files-account.py" ]]; then
-    if PF_OUT="$(python3 -IB "$SCRIPT_DIR/scripts/persona-files-account.py" check "$HAVEN_DATA_DIR" 2>/dev/null)"; then
-      pass "No readable file browser password is stored"
-    else
-      fail "Old file browser passwords: ${PF_OUT:-the check did not run}" \
-           "Reconcile the personas: sudo ${SCRIPT_DIR}/scripts/persona-reconcile.sh"
-    fi
+  if { (( EUID == 0 )) || [[ "${HAVEN_PERSONA_FILES_TEST:-}" == 1 ]]; } &&
+     [[ -f "$SCRIPT_DIR/scripts/persona-files-account.py" ]]; then
+    PF_RC=0
+    PF_OUT="$(python3 -IB "$SCRIPT_DIR/scripts/persona-files-account.py" check "$HAVEN_DATA_DIR" 2>/dev/null)" || PF_RC=$?
+    case "$PF_RC" in
+      0) pass "No readable file browser password is stored" ;;
+      3) warn "Old file browser passwords: ${PF_OUT}" \
+              "Unlock the persona, then start it or run: sudo ${SCRIPT_DIR}/scripts/persona-reconcile.sh" ;;
+      *) fail "Old file browser passwords: ${PF_OUT:-the check did not run}" \
+              "Reconcile the personas: sudo ${SCRIPT_DIR}/scripts/persona-reconcile.sh" ;;
+    esac
   fi
 
   # #695: a file browser checks the Haven sign-in with this public key. Without it

@@ -13,8 +13,14 @@ way is simply run again.
                        copy or no files container is running.
   clean DATA PERSONA   for one persona that has a readable copy (restore).
   sweep DATA           every persona and every unencrypted archive that has one.
-                       A running files app is left alone: its start does it.
-  check DATA           name every persona or archive that still has one.
+                       A running files app is left alone: its start does it. A
+                       locked persona is only reported: it cannot be opened, so
+                       it is cleaned after its unlock.
+  check DATA           name every persona or archive that still has one. Exit 3
+                       when the only thing to report is a locked persona.
+
+A paused (the nightly backup) or restarting files container counts as live and
+nothing is changed. No lock keeps a backup and a reconcile apart.
 
 Run as root. The password goes to FileBrowser on standard input and nowhere else.
 Nothing this prints holds a password, and FileBrowser's output is discarded.
@@ -26,6 +32,7 @@ import secrets
 import stat
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.join(HERE, '..', 'persona-apps', 'files')
@@ -33,9 +40,13 @@ DOCKER = ['docker', '--host', 'unix:///var/run/docker.sock']
 PERSONA = re.compile(r'[a-z][a-z0-9-]{0,25}')
 ARCHIVE = re.compile(r'([a-z][a-z0-9-]{0,25})-[0-9]{8}T[0-9]{6}Z')
 IMAGE = re.compile(r'^\s*image:\s*(\S+@sha256:[0-9a-f]{64})\s*$', re.M)
-# The record, the rendered configuration, and staging files a crash left behind.
+# The record and the rendered configuration, and staging files a crash left behind.
+# The provisioner (DATA lock) and the console's password change (apply lock) stage
+# under `.new.` too. A start by hand holds no apply lock, so only a staging file
+# too old to belong to a running change is counted.
 COPIES = ('files-admin-password', 'files-config.yaml')
-STAGED = '.new.'
+STAGED, STALE = '.new.', 3600
+LIVE = ('running', 'paused', 'restarting')
 TIMEOUT = 180
 
 
@@ -63,7 +74,10 @@ def copies(state):
         if private is None:
             return []
         try:
-            return sorted(name for name in os.listdir(private) if name in COPIES or name.startswith(STAGED))
+            def left_behind(name):
+                return name.startswith(STAGED) and time.time() - os.stat(
+                    name, dir_fd=private, follow_symlinks=False).st_mtime > STALE
+            return sorted(name for name in os.listdir(private) if name in COPIES or left_behind(name))
         finally:
             os.close(private)
     finally:
@@ -118,13 +132,28 @@ def docker(args, **kwargs):
 
 
 def running(persona):
-    """IDs of the persona's running files container."""
-    done = docker(['ps', '--quiet', '--filter', f'label=com.docker.compose.project=haven-persona-{persona}',
-                   '--filter', 'label=com.docker.compose.service=files', '--filter', 'status=running'],
+    """(ID, state) of the persona's files containers that may have the database open."""
+    states = [part for state in LIVE for part in ('--filter', f'status={state}')]
+    done = docker(['ps', '--all', '--format', '{{.ID}} {{.State}}',
+                   '--filter', f'label=com.docker.compose.project=haven-persona-{persona}',
+                   '--filter', 'label=com.docker.compose.service=files', *states],
                   stdout=subprocess.PIPE)
     if done.returncode != 0:
         raise Failed('could not list containers')
-    return done.stdout.decode('ascii', 'replace').split()
+    return [tuple(line.split()) for line in done.stdout.decode('ascii', 'replace').splitlines()]
+
+
+def stop(persona):
+    """Stop the running files container. A paused or restarting one is left alone, with an error."""
+    found = running(persona)
+    if any(state != 'running' for _, state in found):
+        raise Failed(f'persona {persona}: its file browser is paused or restarting (a backup pauses it); '
+                     'nothing was changed. Try again, or stop that container first')
+    for container, _ in found:
+        if docker(['stop', container]).returncode != 0:
+            raise Failed(f'persona {persona}: could not stop its file browser')
+    if found and running(persona):
+        raise Failed(f'persona {persona}: its file browser did not stay stopped; nothing was changed')
 
 
 def set_account(state, persona, uid, gid):
@@ -180,9 +209,7 @@ def handle(data, persona, state, live, always=False):
         os.close(storage)
         uid, gid = identity(data, persona)
         if live:
-            for container in running(persona):
-                if docker(['stop', container]).returncode != 0:
-                    raise Failed(f'persona {persona}: could not stop its file browser')
+            stop(persona)
         set_account(state, persona, uid, gid)
     for path in [state, *others]:
         remove_copies(path)
@@ -222,7 +249,7 @@ def targets(data):
 
 
 def sweep(data, out=print):
-    """Clean all that can be read now. False when something with a copy could not be cleaned."""
+    """Clean all that can be read now. False when something readable with a copy could not be cleaned."""
     good, seen = True, set()
     for label, persona, state, live in targets(data):
         if state in seen:
@@ -232,8 +259,7 @@ def sweep(data, out=print):
             if not live and not archived_plain(os.path.dirname(state)):
                 continue        # encrypted or unfinished: it is cleaned when it is restored
             if live and os.path.isdir(state) and locked(persona, state):
-                out(f'{label}: locked; unlock it and run this again')
-                good = False
+                out(f'{label}: locked; it is cleaned by the next start or deploy after its unlock')
                 continue
             if live and any(copies(path) for path in [state, *siblings(data, persona)]) and running(persona):
                 out(f'{label}: its file browser is running; start the persona again to clean it')
@@ -248,8 +274,8 @@ def sweep(data, out=print):
 
 
 def check(data, out=print):
-    """Name what still holds a readable copy. Only names are read, never contents."""
-    good, seen = True, set()
+    """0, 1 for a readable copy or a failed check, 3 for only locked ones. Reads names, never contents."""
+    result, seen = 0, set()
     for label, persona, state, live in targets(data):
         if state in seen:
             continue
@@ -258,16 +284,16 @@ def check(data, out=print):
             if not live and not archived_plain(os.path.dirname(state)):
                 continue
             if live and os.path.isdir(state) and locked(persona, state):
-                out(f'{label}: locked, so it could not be checked')
-                good = False
+                out(f'{label}: locked, not checked; it is cleaned by the next start or deploy after its unlock')
+                result = result or 3
                 continue
             if any(copies(path) for path in [state, *(siblings(data, persona) if live else [])]):
                 out(f'{label}: a readable file browser password is still stored')
-                good = False
-        except (Failed, OSError) as error:
+                result = 1
+        except (Failed, OSError, subprocess.SubprocessError) as error:
             out(f'{label}: could not be checked: {error if isinstance(error, Failed) else type(error).__name__}')
-            good = False
-    return good
+            result = 1
+    return result
 
 
 def main(argv):
@@ -279,7 +305,7 @@ def main(argv):
         raise Failed('usage: persona-files-account.py {start|clean} DATA PERSONA | {sweep|check} DATA')
     data = os.path.abspath(args[0])
     if command == 'check':
-        return 0 if check(data) else 1
+        return check(data)
     # The provisioner's lock, so no directory is moved or staged into meanwhile.
     # Shared: the Hermes import holds it shared while it calls the launcher (#583).
     lock = os.open(data, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)

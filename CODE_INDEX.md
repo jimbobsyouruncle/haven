@@ -1494,6 +1494,7 @@
 - def image()
 - def docker(args, **kwargs)
 - def running(persona)
+- def stop(persona)
 - def set_account(state, persona, uid, gid)
 - def handle(data, persona, state, live, always)
 - def locked(persona, state)

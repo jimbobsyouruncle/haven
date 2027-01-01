@@ -4,6 +4,7 @@ import importlib.util
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -17,13 +18,15 @@ OLD = 'synthetic-old-password-000000000'
 class FakeDocker:
     def __init__(self):
         self.calls, self.inputs, self.up, self.code, self.hang = [], [], {}, 0, False
+        self.state, self.stops = 'running', True
 
     def __call__(self, args, **kwargs):
         self.calls.append(args)
         if args[0] == 'ps':
-            persona = args[3].rsplit('haven-persona-', 1)[1]
-            return subprocess.CompletedProcess(args, 0, self.up.get(persona, '').encode())
-        if args[0] == 'stop':
+            persona = next(a for a in args if 'haven-persona-' in a).rsplit('haven-persona-', 1)[1]
+            shown = f'status={self.state}' in args and persona in self.up
+            return subprocess.CompletedProcess(args, 0, f'{self.up[persona]} {self.state}\n'.encode() if shown else b'')
+        if args[0] == 'stop' and self.stops:
             self.up = {p: c for p, c in self.up.items() if c != args[1]}
         if args[0] == 'run':
             if self.hang:
@@ -57,6 +60,8 @@ class AccountTest(unittest.TestCase):
             for name in ('files-admin-password', 'files-config.yaml', '.new.crash', 'canvas-env'):
                 with open(os.path.join(state, '.secrets', name), 'w') as handle:
                     handle.write(OLD)
+            hours_ago = time.time() - 2 * account.STALE
+            os.utime(os.path.join(state, '.secrets', '.new.crash'), (hours_ago, hours_ago))
         return state
 
     def secrets_of(self, state):
@@ -140,12 +145,48 @@ class AccountTest(unittest.TestCase):
         for path in (state, os.path.join(self.data, 'alpha_data.plaintext')):
             self.assertIn('files-admin-password', self.secrets_of(path))
 
-    def test_check_does_not_call_a_locked_persona_clean(self):
-        self.state(record=False)
-        account.locked = lambda persona, state: True
+    def test_a_locked_persona_is_reported_not_failed_and_cleaned_once_unlocked(self):
+        state = self.state('alpha')
+        account.locked = lambda persona, path: True
         lines = []
-        self.assertFalse(account.check(self.data, lines.append))
-        self.assertEqual(lines, ['alpha: locked, so it could not be checked'])
+        self.assertTrue(account.sweep(self.data, lines.append))
+        self.assertEqual(account.check(self.data, lines.append), 3)
+        self.assertTrue(all('after its unlock' in line for line in lines), lines)
+        self.assertEqual(self.docker.runs(), [])
+        self.assertIn('files-admin-password', self.secrets_of(state))
+        account.locked = lambda persona, path: False
+        # The launcher's step, which it runs before the app starts.
+        account.handle(self.data, 'alpha', state, True, always=not account.running('alpha'))
+        self.assertEqual(len(self.docker.runs()), 1)
+        self.assertEqual(self.secrets_of(state), ['canvas-env'])
+
+    def test_a_paused_or_restarting_file_browser_is_live_and_nothing_changes(self):
+        state = self.state('alpha')
+        before = self.secrets_of(state)
+        self.docker.up = {'alpha': 'c0ffee'}
+        for self.docker.state in ('paused', 'restarting'):
+            with self.subTest(state=self.docker.state):
+                self.assertTrue(account.running('alpha'))
+                with self.assertRaises(account.Failed):
+                    account.handle(self.data, 'alpha', state, True, always=not account.running('alpha'))
+                self.assertFalse(account.sweep(self.data, [].append))
+                self.assertEqual(self.secrets_of(state), before)
+        self.assertFalse([call for call in self.docker.calls if call[0] in ('stop', 'run', 'rm')])
+
+    def test_a_file_browser_that_does_not_stay_stopped_is_left_alone(self):
+        state = self.state('alpha')
+        self.docker.up, self.docker.stops = {'alpha': 'c0ffee'}, False
+        with self.assertRaises(account.Failed):
+            account.handle(self.data, 'alpha', state, True)
+        self.assertEqual(self.docker.runs(), [])
+        self.assertIn('files-admin-password', self.secrets_of(state))
+
+    def test_a_staging_file_of_a_change_still_running_is_left(self):
+        state = self.state('alpha')
+        with open(os.path.join(state, '.secrets', '.new.fresh'), 'w') as handle:
+            handle.write(OLD)
+        self.assertTrue(account.sweep(self.data, [].append))
+        self.assertEqual(self.secrets_of(state), ['.new.fresh', 'canvas-env'])
 
     def test_a_running_file_browser_is_stopped_first(self):
         self.docker.up = {'alpha': 'c0ffee'}
@@ -219,10 +260,10 @@ class AccountTest(unittest.TestCase):
     def test_check_names_what_still_holds_a_copy_and_reads_no_content(self):
         self.state('alpha')
         lines = []
-        self.assertFalse(account.check(self.data, lines.append))
+        self.assertEqual(account.check(self.data, lines.append), 1)
         self.assertEqual(lines, ['alpha: a readable file browser password is still stored'])
         self.assertTrue(account.sweep(self.data, lines.append))
-        self.assertTrue(account.check(self.data, lines.append))
+        self.assertEqual(account.check(self.data, lines.append), 0)
 
     def test_sweep_reports_what_it_could_not_clean(self):
         self.state('alpha')
@@ -230,7 +271,7 @@ class AccountTest(unittest.TestCase):
         account.locked = lambda persona, state: persona == 'alpha'
         self.docker.code = 1
         lines = []
-        self.assertFalse(account.sweep(self.data, lines.append))
+        self.assertFalse(account.sweep(self.data, lines.append))       # beta failed; alpha is only locked
         self.assertTrue(any(line.startswith('alpha: locked') for line in lines))
         self.assertTrue(any(line.startswith('beta: NOT cleaned') for line in lines))
 
