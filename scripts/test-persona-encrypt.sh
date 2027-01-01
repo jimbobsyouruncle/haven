@@ -16,7 +16,7 @@ for tool in mkfs.ext4 mount lsattr; do
 done
 scripts="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [[ "${HAVEN_ENCRYPT_TEST_NS:-}" != 1 ]]; then
-  # shellcheck disable=SC2016 # Expanded by the child shell.
+  # Expanded by the child shell.
   exec unshare --mount env HAVEN_ENCRYPT_TEST_NS=1 bash -c \
     'mount --make-rprivate / && mount -t tmpfs tmpfs /run && exec bash "$0"' "${BASH_SOURCE[0]}"
 fi

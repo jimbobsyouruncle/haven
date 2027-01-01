@@ -709,7 +709,6 @@ check_r3() {
 
 # The responder may report the peer as 1.2.3.4, [::ffff:1.2.3.4] or ::ffff:1.2.3.4. Print the
 # plain address; anything that is not a valid IPv4 or IPv6 address fails with no output.
-# shellcheck disable=SC2329
 norm_ip() {
   python3 -I -c '
 import ipaddress, sys

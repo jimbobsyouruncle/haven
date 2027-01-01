@@ -213,7 +213,6 @@ fi
 # ---------------------------------------------------------------------------
 printf '  %s[2/9]%s System information...\n' "$C_INF" "$C_RST"
 sec "2. HOST SYSTEM"
-# shellcheck disable=SC2016
 run "OS"                  bash -c '. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-unknown}"'
 run "Kernel / arch"       uname -a
 run "Model"               bash -c 'cat /proc/device-tree/model 2>/dev/null || echo "not a Raspberry Pi / unknown"'
@@ -494,7 +493,6 @@ sub "GPU pod reachability"
   unset POD_NAME
 } 2>&1 | redact >> "$OUTFILE"
 
-# shellcheck disable=SC2016
 run "Local service probes" bash -c '
   printf "ollama     : "; curl -fsS --max-time 5 http://127.0.0.1:11434/api/tags >/dev/null 2>&1 && echo "responding" || echo "NOT RESPONDING"
   printf "open-webui : "; curl -fsS --max-time 5 http://127.0.0.1:3000/health >/dev/null 2>&1 && echo "responding" || echo "NOT RESPONDING"
