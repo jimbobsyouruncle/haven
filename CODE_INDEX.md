@@ -483,6 +483,7 @@
 - rsync_classify()
 - need_persona_lib()
 - check_staged_databases()
+- os_pretty_name()
 - dry_run_report()
 - upload_backup()
 
@@ -1162,6 +1163,8 @@
 - matrix_domain_conflict()
 - matrix_data_dir()
 - matrix_deploy_gate()
+- matrix_active()
+- matrix_export_config_hash()
 - matrix_doctor()
 
 ## scripts/lib/persona-reservations.sh

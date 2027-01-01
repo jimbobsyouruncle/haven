@@ -130,8 +130,7 @@ http://:8010 {
 	respond "another port"
 }
 EOF
-# shellcheck disable=SC2016 # Match the literal Caddy environment placeholder.
-sed -n -e '/^http:\/\/:8009 {$/,/^}$/p' -e '/^https:\/\/\*\.{$TLS_DOMAIN} {$/,/^}$/p' "$scratch/rendered" >> "$scratch/proxy.caddy"
+sed -n -e '/^http:\/\/:8009 {$/,/^}$/p' -e "/^https:\/\/\*\.{\$TLS_DOMAIN} {\$/,/^}\$/p" "$scratch/rendered" >> "$scratch/proxy.caddy"
 mkdir "$scratch/routes"
 # A route file saved before #337 keeps working beside the generic form.
 printf 'import persona_files test %s\nimport persona_app test web %s 8000\n' \

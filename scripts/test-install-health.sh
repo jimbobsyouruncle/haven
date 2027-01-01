@@ -1094,6 +1094,39 @@ if grep -qE '^(rm|container rm)( |$)' <<< "$DOCKER_RET"; then
 else
   ok "no container is removed, only stopped"
 fi
+# The stop itself, over stubs: what docker is given and what is said.
+RS="$WORK/retire-stub"; mkdir -p "$RS"
+cat > "$RS/docker" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  ps) printf '%s' "$PS_OUT"; exit "$PS_RC" ;;
+  stop) shift; printf 'stop %s:%s\n' "$#" "$*" >> "$CALLS"; exit "$STOP_RC" ;;
+esac
+exit 1
+EOF
+for said_by in ok warn event; do
+  cat > "$RS/$said_by" <<'EOF'
+#!/usr/bin/env bash
+printf '%s %s\n' "${0##*/}" "$*" >> "$CALLS"
+EOF
+done
+chmod +x "$RS"/*
+retire() {  # PS-OUTPUT PS-EXIT STOP-EXIT -> calls and lines, joined with ";"
+  : > "$WORK/retire.calls"
+  PATH="$RS:$PATH" CALLS="$WORK/retire.calls" PS_OUT="$1" PS_RC="$2" STOP_RC="$3" bash -c "set -euo pipefail
+$(sed -n '/^retire_legacy_openhands() {/,/^}/p' "$REPO/install.sh")
+retire_legacy_openhands || true
+echo deployed >> \"\$CALLS\""
+  tr '\n' ';' < "$WORK/retire.calls"
+}
+check "every listed sandbox is one argument of one stop" \
+  "stop 2:aaa bbb;ok Stopped the retired OpenHands sandbox container(s); they are kept, not removed.;event legacy_sandboxes_stopped;deployed;" \
+  "$(retire $'aaa\nbbb\n' 0 0)"
+check "no sandbox: nothing is stopped or said" "deployed;" "$(retire "" 0 0)"
+check "a failed docker ps stops nothing" "deployed;" "$(retire $'aaa\n' 1 0)"
+check "a failed stop warns and the deploy goes on" \
+  "stop 1:aaa;warn Could not stop every retired OpenHands sandbox. Check: docker ps --filter name=oh-agent-server;event legacy_sandboxes_stop_failed;deployed;" \
+  "$(retire $'aaa\n' 0 1)"
 have_line "the retired haven-coder network is looked up" "network inspect haven-coder"
 have_line "the empty haven-coder network is removed" "network rm haven-coder"
 NETRM_RET="$(grep -E '^network rm ' <<< "$DOCKER_RET" || true)"

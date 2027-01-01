@@ -229,9 +229,8 @@ check "Canvas has its own hostname and address in the first persona" \
   grep -qx 'import persona_app delta canvas 10.231.120.117 8000' "$routes/delta.caddy"
 check "the second persona's Canvas is a different address and hostname" \
   test "$(cat "$routes/epsilon.caddy")" = 'import persona_app epsilon canvas 10.231.120.133 8000'
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
 check "neither persona's route file names the other" \
-  bash -c '! grep -q epsilon "$1" && ! grep -q delta "$2"' _ "$routes/delta.caddy" "$routes/epsilon.caddy"
+  bash -c "! grep -q epsilon \"\$1\" && ! grep -q delta \"\$2\"" _ "$routes/delta.caddy" "$routes/epsilon.caddy"
 check "the Canvas route is checked signed out for each persona" \
   grep -qx 'https://delta-canvas.fixture.test/: redirects to Haven login when signed out' "$scratch/out"
 check "the second persona's Canvas route is also checked signed out" \
@@ -241,9 +240,8 @@ if "${run[@]}" epsilon > "$scratch/out" 2>&1; then check "an open Canvas route f
 check "the open Canvas route is named" \
   grep -q 'https://epsilon-canvas.fixture.test/: did not redirect to Haven login (got 200)' "$scratch/out"
 rm "$scratch/route-open"
-# shellcheck disable=SC2016 # Arguments are passed to the child shell.
 check "the route file holds no secret or key line" \
-  bash -c '! grep -Eqi "key|secret|authorization|OH_" "$1" "$2"' _ "$routes/delta.caddy" "$routes/epsilon.caddy"
+  bash -c "! grep -Eqi \"key|secret|authorization|OH_\" \"\$1\" \"\$2\"" _ "$routes/delta.caddy" "$routes/epsilon.caddy"
 rm "$scratch/personas/delta.env" "$scratch/personas/epsilon.env" "$routes/delta.caddy" "$routes/epsilon.caddy"
 
 # An app route that fails the reviewed checker writes nothing for that persona.
