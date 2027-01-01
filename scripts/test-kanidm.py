@@ -526,7 +526,38 @@ def restore_refusals():
         check(f'{name} puts the old database back and starts the server',
               refused_it and open(database).read() == 'DATABASE' and calls[-2:] == ['stop', 'start']
               and not os.path.exists(W + '/data/kanidm/data/restore'))
-    U.K._run = real_run
+
+    # A restore brings back the backup's client secret, so the auth service needs it at once (#683).
+    def working(argv, **options):
+        if argv[0] != 'docker' or argv[1] != 'run':
+            return run(argv, **options)
+        return subprocess.CompletedProcess(argv, 0, 'Restore Success', '')
+
+    fake, store, asked = fake_api(), new_store(), []
+    plain, real_connect, client = fake.call, U.K._connect, U.K.SIGNIN + '/client'
+
+    def call(method, path, token, body=None):
+        if path.endswith('/_basic_secret'):
+            asked.append(path)
+            return 'RESTORED-SECRET'
+        return plain(method, path, token, body)
+
+    fake.call, fake.wait = call, lambda *_: None
+    recovered = lambda argv: subprocess.CompletedProcess(argv, 0, '{"output": "RECOVERED-PW"}', '')   # noqa: E731
+    U.K._run, U.K._connect = working, lambda: U.K.Kanidm('haven.test', store, fake, recovered)
+    put(database, 'DATABASE')
+    os.makedirs(U.K.SIGNIN, exist_ok=True)
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+        U.restore(good)
+        check('a restore with sign-in off leaves it off', not asked and not os.path.exists(client))
+        put(client, 'SECRET-FROM-BEFORE')
+        U.restore(good)
+    check('a restore with sign-in on hands the auth service the restored client secret, and shows it nowhere',
+          open(client).read() == 'RESTORED-SECRET\n' and os.stat(client).st_mode & 0o777 == 0o640
+          and 'RESTORED-SECRET' not in said.getvalue())
+    os.remove(client)
+    U.K._run, U.K._connect = real_run, real_connect
 
 
 def planted_links():

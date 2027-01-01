@@ -189,9 +189,6 @@ sudo /opt/haven/scripts/kanidm-upkeep.py restore /run/haven-login-restore/PATH_F
 sudo rm -rf /run/haven-login-restore
 ```
 
-After a restore with Kanidm sign-in on, run `sudo /opt/haven/scripts/kanidm.py setup` to hand the auth service the
-restored client secret.
-
 On a new Pi: restore Haven, run `sudo /opt/haven/scripts/kanidm.py enable` with the same `TLS_DOMAIN`, then restore as
 above. Recovery of one account does not need a restore: see [Recovery](#recovery).
 

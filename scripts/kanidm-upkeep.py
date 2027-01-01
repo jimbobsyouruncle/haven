@@ -292,6 +292,7 @@ def restore(path):
         kanidm = K._connect()
         kanidm.api.wait()
         kanidm.setup()              # replaces the service token if the backup does not know it
+        K._refresh_client(kanidm)   # and the auth service gets the backup's client secret (#683)
     print('Restored. The database from before is kept in ' + previous)
 
 
