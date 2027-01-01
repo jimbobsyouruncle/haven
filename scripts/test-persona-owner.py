@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import tempfile
 import time
 import unittest
@@ -38,16 +39,16 @@ ARCHIVE = 'old-20260101T000000Z'
 class Base(P.Base):
     def setUp(self):
         super().setUp()
+        os.umask(0o022)      # main() leaves a stricter one behind
         shutil.rmtree(OWN, ignore_errors=True)
         os.makedirs(OWN + '/access')
         shutil.rmtree(W + '/personas', ignore_errors=True)
         for persona in ('research', 'writer'):
             self.declare(persona)
-        os.chmod(W + '/personas', 0o755)
         self.archived = W + '/data/persona-archive/%s/old.env' % ARCHIVE
         shutil.rmtree(W + '/data/persona-archive', ignore_errors=True)
+        os.makedirs(os.path.dirname(self.archived), mode=0o700)
         self.declare('old', path=self.archived, apps='')
-        os.chmod(os.path.dirname(self.archived), 0o700)
         self.domain = 'example.test'
         self.word = None
         self.stub.users['bob-chat'] = {'admin': False}
@@ -183,7 +184,7 @@ class Assign(Base):
         self.ok('assign', 'alice')
         self.assertEqual(self.read(W + '/elsewhere'), kept)
         self.assertEqual(self.owner('check')[0], 1)
-        os.chmod(OW.STATE, 0o666)
+        os.chmod(OW.STATE, os.stat(OW.STATE).st_mode | stat.S_IWGRP)      # others could change it
         self.assertEqual(self.owner('check')[0], 2)
         self.assertEqual(self.error('add', 'writer', 'default', 'writer', '--restart'), 'record_unreadable')
         self.assertEqual(self.owner('map')[0], 2)
