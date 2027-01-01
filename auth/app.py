@@ -52,7 +52,7 @@ signed with a key made at start-up that never leaves this process; the public ke
 is written for the root agent (scripts/haven_statement.py checks it).
 
 The file browser (#695): on <persona>-files.<TLS_DOMAIN> /verify also answers
-with X-Haven-Files, an ES256 token naming the person and that one persona, so
+with X-Haven-Files, an ES384 token naming the person and that one persona, so
 the file browser has no password of its own. Its key is a second one, never the
 console's, kept beside the public keys (files.key, readable by this service and
 root) because a running file browser reads the public half (files.pub) only
@@ -690,7 +690,7 @@ def _files_signer(directory):
         try:
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
-            key = ec.generate_private_key(ec.SECP256R1())
+            key = ec.generate_private_key(ec.SECP384R1())
             write(path, key.private_bytes(pem, serialization.PrivateFormat.PKCS8,
                                           serialization.NoEncryption()), 0o600)
         else:
@@ -699,7 +699,7 @@ def _files_signer(directory):
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
                     raise ValueError()
                 key = serialization.load_pem_private_key(handle.read(4096), None)
-            if not (isinstance(key, ec.EllipticCurvePrivateKey) and isinstance(key.curve, ec.SECP256R1)):
+            if not (isinstance(key, ec.EllipticCurvePrivateKey) and isinstance(key.curve, ec.SECP384R1)):
                 raise ValueError()
         write(public, key.public_key().public_bytes(
             pem, serialization.PublicFormat.SubjectPublicKeyInfo), 0o644)
@@ -711,11 +711,11 @@ def _files_signer(directory):
         except OSError:
             pass
         return None
-    return lambda data: key.sign(data, ec.ECDSA(hashes.SHA256()))
+    return lambda data: key.sign(data, ec.ECDSA(hashes.SHA384()))
 
 
-def _es256(der):
-    """A DER ECDSA P-256 signature as the 64 bytes that a JWT carries: r, then s."""
+def _es384(der):
+    """A DER ECDSA P-384 signature as the 96 bytes that a JWT carries: r, then s."""
     if der[0] != 0x30 or der[1] != len(der) - 2:
         raise ValueError("not a signature")
     parts, at = b"", 2
@@ -723,17 +723,17 @@ def _es256(der):
         if der[at] != 0x02:
             raise ValueError("not a signature")
         end = at + 2 + der[at + 1]
-        parts += int.from_bytes(der[at + 2:end], "big").to_bytes(32, "big")
+        parts += int.from_bytes(der[at + 2:end], "big").to_bytes(48, "big")
         at = end
     return parts
 
 
 def _files_statement(sign, persona, user, now):
-    """An ES256 JWT for one persona's file browser. Never logged."""
-    parts = [{"alg": "ES256", "typ": "JWT"},
+    """An ES384 JWT for one persona's file browser. Never logged."""
+    parts = [{"alg": "ES384", "typ": "JWT"},
              {"sub": user, "groups": ["files-" + persona], "iat": now, "exp": now + STATEMENT_SECONDS}]
     text = ".".join(_b64(json.dumps(part, sort_keys=True, separators=(",", ":")).encode()) for part in parts)
-    return text + "." + _b64(_es256(sign(text.encode())))
+    return text + "." + _b64(_es384(sign(text.encode())))
 
 
 def _positive_int(raw, default):

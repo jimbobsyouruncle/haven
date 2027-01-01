@@ -354,13 +354,13 @@ class OpenSSLFilesKey:
         self.directory = directory
         self.private = os.path.join(directory, name + ".pem")
         self.public = os.path.join(directory, name + ".pub")
-        subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+        subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384",
                         "-out", self.private], check=True, capture_output=True)
         subprocess.run(["openssl", "pkey", "-in", self.private, "-pubout", "-out", self.public], check=True,
                        capture_output=True)
 
     def __call__(self, data):
-        return subprocess.run(["openssl", "dgst", "-sha256", "-sign", self.private], input=data, check=True,
+        return subprocess.run(["openssl", "dgst", "-sha384", "-sign", self.private], input=data, check=True,
                               capture_output=True).stdout
 
     def claims(self, statement):
@@ -368,18 +368,18 @@ class OpenSSLFilesKey:
         head, body, signature = statement.split(".")
         raw = base64.urlsafe_b64decode(signature + "==")
         parts = b""
-        for number in (raw[:32], raw[32:]):
+        for number in (raw[:48], raw[48:]):
             number = number.lstrip(b"\0") or b"\0"
             number = (b"\0" if number[0] & 0x80 else b"") + number
             parts += bytes((2, len(number))) + number
         path = os.path.join(self.directory, "signature")
         with open(path, "wb") as out:
             out.write(bytes((0x30, len(parts))) + parts)
-        checked = subprocess.run(["openssl", "dgst", "-sha256", "-verify", self.public, "-signature", path],
+        checked = subprocess.run(["openssl", "dgst", "-sha384", "-verify", self.public, "-signature", path],
                                  input=(head + "." + body).encode(), capture_output=True, check=False)
-        if checked.returncode or len(raw) != 64:
+        if checked.returncode or len(raw) != 96:
             return None
-        assert json.loads(base64.urlsafe_b64decode(head + "==")) == {"alg": "ES256", "typ": "JWT"}
+        assert json.loads(base64.urlsafe_b64decode(head + "==")) == {"alg": "ES384", "typ": "JWT"}
         return json.loads(base64.urlsafe_b64decode(body + "=="))
 
 
@@ -458,10 +458,10 @@ class FileBrowserStatements(AccessCase):
 
     def test_only_a_der_signature_is_converted(self):
         short = bytes((0x30, 6, 2, 1, 1, 2, 1, 2))
-        self.assertEqual(app._es256(short), (1).to_bytes(32, "big") + (2).to_bytes(32, "big"))
+        self.assertEqual(app._es384(short), (1).to_bytes(48, "big") + (2).to_bytes(48, "big"))
         for wrong in (b"", b"\x31\x00", bytes((0x30, 6, 3, 1, 1, 2, 1, 2))):
             with self.subTest(wrong=wrong), self.assertRaises((ValueError, IndexError)):
-                app._es256(wrong)
+                app._es384(wrong)
 
 
 try:
