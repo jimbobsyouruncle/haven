@@ -248,6 +248,9 @@
 - kanidm/branding/manifest.webmanifest
 - kanidm/branding/override.css
 - kanidm/branding/person.svg
+- kanidm/branding/tile-administration.svg
+- kanidm/branding/tile-hub.svg
+- kanidm/branding/tile-open-webui.svg
 ## matrix
 
 - matrix/docker-compose.matrix.yml - The private Matrix server (ADR-0015, #629) as a Compose overlay, passed by
