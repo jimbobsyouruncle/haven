@@ -210,9 +210,8 @@ fi
 wildcard_block() {  # FILE -> the https://*.{$TLS_DOMAIN} site
   awk '/^https:\/\/\*\.\{\$TLS_DOMAIN\} \{/{f=1} f{print} f&&/^\}$/{exit}' "$1"
 }
-# shellcheck disable=SC2016  # {$TLS_DOMAIN} is a literal Caddy placeholder
 admin_route_expected="$(printf '%s\n' \
-  '		@haven_admin host admin.{$TLS_DOMAIN}' \
+  "		@haven_admin host admin.{\$TLS_DOMAIN}" \
   '		handle @haven_admin {' \
   '			@admin_auth path /auth/admin-*' \
   '			handle @admin_auth {' \

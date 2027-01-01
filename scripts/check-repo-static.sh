@@ -11,7 +11,9 @@
 #   bash scripts/check-repo-static.sh all
 #
 # Checks (run from the repository root; they read tracked files only):
-#   shell-syntax        bash -n over every tracked *.sh
+#   shell-syntax        bash -n over every tracked *.sh; no comment that switches
+#                       a ShellCheck finding off, in any file the ShellCheck job
+#                       lints (#706)
 #   python-syntax       py_compile over every tracked *.py
 #   proxy-allowlist     sensitive status/Caddyfile routes keep trusted_only;
 #                       the friendly aliases exist and redirect
@@ -62,6 +64,49 @@ check_shell_syntax() {
   while IFS= read -r f; do
     bash -n "$f" || fail=1
   done < <(git ls-files '*.sh')
+  check_shellcheck_exceptions || fail=1
+  return "$fail"
+}
+
+# A comment that switches a ShellCheck finding off, or hides a sourced file from
+# it. Written so that it does not match its own text.
+EXCEPTION_PATTERN="#[[:space:]]*shellcheck[[:space:]](.*[[:space:]])?(disable=|source=[\"']?/dev/null)"
+
+# The file names and first lines that the ShellCheck job in sast-checks.yml lints.
+is_shell_file() {
+  [[ -f "$1" ]] || return 1
+  case "$1" in
+    *.sh|*.bash|*.ksh|*.zsh|*.shlib|*bashrc|*profile|*.bash_*|*zshrc|*zlogin|*zlogout|*zsenv) return 0 ;;
+  esac
+  [[ "${1##*/}" != *.* ]] && grep -aEq '^#! */[^ ]*/(env *)?[abk]*sh' < <(head -n1 -- "$1")
+}
+
+check_shellcheck_exceptions() {
+  local fail=0 seen=0 f rc m='#' w=shellcheck sample
+  # Prove the pattern first: one that matched nothing would pass every tree.
+  for sample in "$m $w disable=SC2086" "$m$w disable=SC2086,SC2016" \
+      "  $m   $w"$'\t'"disable=all" "true  $m $w disable=SC2034 $m reason" \
+      "$m $w source=lib.sh disable=SC1090" "$m $w source=/dev/null" \
+      ". x  $m $w source=\"/dev/null\""; do
+    if ! grep -Eq -- "$EXCEPTION_PATTERN" <<< "$sample"; then
+      echo "::error::The ShellCheck exception pattern misses: ${sample}"
+      fail=1
+    fi
+  done
+  while IFS= read -r -d '' f; do
+    is_shell_file "$f" || continue
+    seen=1
+    rc=0
+    grep -aHnE -- "$EXCEPTION_PATTERN" "$f" || rc=$?
+    # 1 is "no match"; a match or a read error fails.
+    if (( rc != 1 )); then fail=1; fi
+  done < <(git ls-files -z)
+  if (( ! seen )); then
+    echo "::error::No tracked shell file was found to check for ShellCheck exceptions."
+    fail=1
+  elif (( fail )); then
+    echo "::error::Fix the code so ShellCheck does not flag it, instead of switching the finding off."
+  fi
   return "$fail"
 }
 
