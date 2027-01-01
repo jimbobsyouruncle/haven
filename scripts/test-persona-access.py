@@ -28,7 +28,7 @@ try:
     import app
     import haven_statement
     from test_auth import DOMAIN, OWNER as ALICE, base_env, write_map
-    from test_access import BOB, CAROL, OpenSSLKey, rows
+    from test_access import BOB, CAROL, OpenSSLFilesKey, OpenSSLKey, rows
 except ImportError as error:
     if error.name != 'bcrypt':
         raise
@@ -68,14 +68,15 @@ class Stub(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(b'half')
             return
-        if self.headers.get('Upgrade') and not self.path.startswith('/stream'):     # /stream* never switches
+        streams = self.path.startswith(('/stream', '/api/events'))
+        if self.headers.get('Upgrade') and not streams:     # these never switch
             self.send_response(101)
             self.send_header('Upgrade', 'websocket')
             self.send_header('Connection', 'Upgrade')
             self.end_headers()
             return self.hold(ticking)
         self.send_response(200)
-        if self.path.startswith('/stream'):
+        if streams:
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Connection', 'close')
             self.end_headers()
@@ -83,6 +84,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
             return self.hold(ticking)
         body = json.dumps({'role': self.server.role, 'headers': dict(self.headers)}).encode()
         self.send_header('Content-Length', str(len(body)))
+        self.send_header('Set-Cookie', 'app_session=made-up; Path=/')
         self.end_headers()
         if self.command != 'HEAD':
             self.wfile.write(body)
@@ -180,6 +182,8 @@ class Running(unittest.TestCase):
         cls.handler.log_message = lambda *args: None
         cls.key = OpenSSLKey(cls.work)
         cls.handler.signer = cls.key
+        cls.files_key = OpenSSLFilesKey(cls.work)
+        cls.handler.files_signer = staticmethod(cls.files_key)
         ports = {'auth': cls.auth.server_address[1], 'caddy': free_port(), 'hop': free_port(), 'dead': free_port()}
         for role in ('app', 'console', 'webui', 'status'):
             stub = serve(http.server.ThreadingHTTPServer(('127.0.0.1', 0), Stub))
@@ -194,7 +198,7 @@ class Running(unittest.TestCase):
         with open(cls.work + '/routes/personas.caddy', 'w') as handle:
             for persona in ('alice', 'bob'):
                 handle.write('import persona_app %s hermes 127.0.0.1 %d\n' % (persona, ports['app']))
-                handle.write('import persona_app %s files 127.0.0.1 %d\n' % (persona, ports['app']))
+                handle.write('import persona_files_signed %s files 127.0.0.1 %d\n' % (persona, ports['app']))
             handle.write('import persona_app bob canvas 127.0.0.1 %d\n' % ports['dead'])
         config_file = cls.work + '/Caddyfile'
         with open(config_file, 'w') as handle:
@@ -330,6 +334,11 @@ class FailedProxy(Running):
             self.addClassCleanup(again.server_close)
             self.addClassCleanup(again.shutdown)
         for path in ('/drop', '/drop-midway'):
+            with self.subTest(files=path):
+                Stub.seen.clear()
+                self.failures('bob-files.' + DOMAIN, owner, path)
+                seen.append(Stub.seen[-1][2]['X-Haven-Files'])
+        for path in ('/drop', '/drop-midway'):
             with self.subTest(app=path):
                 theirs = self.failures('bob-hermes.' + DOMAIN, owner + '; kept=1', path)
                 granted = self.failures('bob-hermes.' + DOMAIN, admin + '; kept=1', path)
@@ -340,7 +349,7 @@ class FailedProxy(Running):
         time.sleep(0.5)
         with open(self.work + '/caddy.log') as handle:
             text = handle.read()
-        for secret in ['X-Haven-Identity', admin.partition('=')[2], owner.partition('=')[2], session, 'kept=1', *seen]:
+        for secret in ['X-Haven-Identity', 'X-Haven-Files', admin.partition('=')[2], owner.partition('=')[2], session, 'kept=1', *seen]:
             self.assertNotIn(secret, text)
 
 
@@ -475,7 +484,7 @@ class Through(Running):
     def test_the_hop_keeps_the_request_and_dead_apps(self):
         admin, owner = self.person(CAROL), self.person(BOB)
         self.publish(grant={'bob': int(time.time()) + 600})
-        host = 'bob-files.' + DOMAIN
+        host = 'bob-hermes.' + DOMAIN
         for cookie in (admin, owner):
             status, _, body = self.ask(host, cookie + '; kept=1', path='/a?b=c')
             got = {name.lower(): value for name, value in json.loads(body)['headers'].items()}
@@ -485,6 +494,61 @@ class Through(Running):
             self.assertNotIn('x-haven-upstream', got)
             status, answer, _ = self.ask('bob-canvas.' + DOMAIN, cookie, headers=OPENING)
             self.assertEqual((status, answer['location']), (302, 'https://hub.%s/' % DOMAIN))
+
+    def test_the_file_browser_gets_the_statement_and_nothing_else_that_signs_in(self):
+        admin, owner = self.person(CAROL), self.person(BOB)
+        self.publish(grant={'bob': int(time.time()) + 600})
+        host = 'bob-files.' + DOMAIN
+        for cookie, who in ((owner, BOB), (admin, CAROL)):
+            status, answer, body = self.ask(
+                host, cookie + '; kept=1', path='/a?jwt=stolen&b=c&auth=stolen',
+                headers={'Authorization': 'Bearer stolen', 'X-Haven-Files': 'forged'})
+            got = {name.lower(): value for name, value in json.loads(body)['headers'].items()}
+            self.assertEqual(status, 200)
+            self.assertEqual(self.files_key.claims(got['x-haven-files'])['sub'], who)
+            for name in ('cookie', 'authorization', 'x-haven-grant', 'x-haven-upstream'):
+                self.assertNotIn(name, got)
+            self.assertNotIn('set-cookie', answer)
+            self.assertEqual(Stub.seen[-1][1], '/a?b=c')
+
+    def test_no_other_service_is_sent_a_file_browser_statement(self):
+        admin = self.person(CAROL)
+        session = self.handler.admin.issue(admin.partition('=')[2], int(time.time()) + 60)
+        for host, who, path in (('bob-hermes.' + DOMAIN, self.person(BOB), '/x'), (DOMAIN, admin, '/'),
+                                (DOMAIN, admin, '/ollama/x'), ('status.' + DOMAIN, admin, '/status/api'),
+                                ('admin.' + DOMAIN, admin + '; __Host-haven_admin=' + session, '/x')):
+            with self.subTest(host=host, path=path):
+                status, _, body = self.ask(host, who, path=path, headers={'X-Haven-Files': 'forged'})
+                self.assertEqual(status, 200)
+                got = {name.lower() for name in json.loads(body)['headers']}
+                self.assertNotIn('x-haven-files', got)
+
+    def test_old_share_links_open_nothing(self):
+        owner, host = self.person(BOB), 'bob-files.' + DOMAIN
+        for path in ('/public/share', '/public/share/abc/x', '/Public/Share/abc', '/public/share%2Fabc',
+                     '/public/api/resources?hash=abc', '/public/api/share/info?hash=abc',
+                     '/public/api/resources/download?path=/&hash=abc', '/x/../public/share/abc'):
+            with self.subTest(path=path):
+                Stub.seen.clear()
+                self.assertEqual(self.ask(host, owner, path=path)[0], 403)
+                self.assertEqual(Stub.seen, [])
+        # What the file browser's own pages use.
+        for path in ('/public/static/x.js', '/public/api/users?username=self',
+                     '/public/api/settings/user-defaults', '/api/resources?hash=abc'):
+            with self.subTest(path=path):
+                self.assertEqual(self.ask(host, owner, path=path)[0], 200)
+
+    def test_the_event_stream_has_a_limit_even_for_the_owner(self):
+        link = self.connect('bob-files.' + DOMAIN, self.person(BOB), path='/api/events')
+        self.addCleanup(link.close)
+        started = time.monotonic()
+        reply = link.getresponse()
+        self.assertEqual(reply.status, 200)
+        try:
+            reply.read()
+        except (http.client.HTTPException, OSError):
+            pass
+        self.assertLess(time.monotonic() - started, LIMIT + 1.5)
 
     def test_a_move_and_a_lost_map_apply_to_the_next_request(self):
         cookie, host = self.person(BOB), 'bob-hermes.' + DOMAIN

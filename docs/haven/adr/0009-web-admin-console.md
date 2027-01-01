@@ -246,6 +246,10 @@ replayed: the owner repeats it once the window is open.
 
 ### App credentials: reveal and reset
 
+**Superseded on 2027-01-01** by [ADR-0016](0016-multi-user-login.md#amendment-2027-01-01--the-file-browser-has-no-password)
+([#695](https://github.com/jimbobsyouruncle/haven/issues/695)): the file browser has no password, so the three operations below are
+removed. The text stays until they are, and as the record of what ran.
+
 Amendment of 2026-12-20 (owner decisions on #352, 2026-12-19 and 2026-12-20).
 The owner confirmed the transport below at the pre-PR security stop on
 2026-12-20 and accepted the limit of the agent's freshness check. No signed
