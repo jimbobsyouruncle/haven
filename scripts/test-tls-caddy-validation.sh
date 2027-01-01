@@ -275,12 +275,14 @@ fi
 # --- A DNS render with a host caddy and no docker is a SKIP, never a pass --
 # A bare host caddy cannot be given the DNS-01 token; there is no mount to add.
 # The skip keeps the existing "[skip] Caddyfile validation" prefix and rc 3.
-# shellcheck disable=SC2317,SC2329  # invoked indirectly, through the validator
-caddy() { : > "$WORK/dns_host_caddy.called"; return 0; }
-export -f caddy
+mkdir -p "$WORK/host-caddy"
+cat > "$WORK/host-caddy/caddy" <<'EOF'
+#!/bin/sh
+: > "${0%/*}/../dns_host_caddy.called"
+EOF
+chmod +x "$WORK/host-caddy/caddy"
 dns_host_rc=0
-dns_host_out="$(PATH="$EMPTY_BIN" tls_validate_caddyfile "$CADDYFILE" 2>&1)" || dns_host_rc=$?
-unset -f caddy
+dns_host_out="$(PATH="$WORK/host-caddy:$EMPTY_BIN" tls_validate_caddyfile "$CADDYFILE" 2>&1)" || dns_host_rc=$?
 if (( dns_host_rc == 3 )) && [[ "$dns_host_out" == *"[skip] Caddyfile validation"* ]] \
    && [[ "$dns_host_out" == *"DNS-01 token"* ]]; then
   pass "dns render + host caddy + no docker: skip warning naming the token limitation, rc 3"
@@ -298,7 +300,6 @@ fi
 # the assertions prove the sentinel value is absent from the output.
 assert_token_failure() {  # LABEL FILE EXPECT_SUBSTRING
   local label="$1" token_path="$2" want="$3" rc=0 out
-  # shellcheck disable=SC2030  # scoped to the probed subshell on purpose
   out="$( (
     export HAVEN_TLS_TOKEN_FILE="$token_path"
     docker() {
@@ -450,7 +451,6 @@ run_order_case() {  # TLS_ENABLED TLS_VALIDATION CADDYFILE
   # WORK is exported so the exported docker stub can reach the same log file
   # from inside the child shell; the token path goes with it, because the DNS
   # path now requires the file to exist before any container starts.
-  # shellcheck disable=SC2031  # the value is re-passed explicitly below
   WORK="$WORK" HAVEN_TLS_TOKEN_FILE="$HAVEN_TLS_TOKEN_FILE" \
     PATH="$EMPTY_BIN" bash -c '
     source "$1/lib/haven-env.sh" >/dev/null 2>&1

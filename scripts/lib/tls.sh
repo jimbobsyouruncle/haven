@@ -1056,7 +1056,6 @@ kanidm_webui_password() {
 # DNS and behind the login build (which has the auth service). Anything else
 # leaves it out. Uses tls_is_on, tls_auth_is_on, warn and event. The results are
 # read by tls.sh (route) and install.sh (overlay).
-# shellcheck disable=SC2034
 kanidm_deploy_gate() {  # APP_DIR
   HAVEN_KANIDM_ACTIVE=0
   export HAVEN_KANIDM_CONFIG_HASH="" HAVEN_KANIDM_CA="" HAVEN_WEBUI_SSO_HASH=""
