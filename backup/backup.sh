@@ -1463,6 +1463,16 @@ if [[ -e "$owner_record" || -L "$owner_record" ]] &&
        install -m 0600 -- "$owner_record" "$STAGING_DIR/env/persona-owners.json"; }; then
   mark_incomplete "persona_owners_incomplete"
 fi
+# #687: beside it, the persona limits an admin set and whose sign-in an admin reset.
+local owner_extra owner_file
+for owner_extra in limits resets; do
+  owner_file="${owner_record%/*}/${owner_extra}.json"
+  if [[ -e "$owner_file" || -L "$owner_file" ]] &&
+     ! { [[ -f "$owner_file" && ! -L "$owner_file" ]] &&
+         install -m 0600 -- "$owner_file" "$STAGING_DIR/env/persona-${owner_extra}.json"; }; then
+    mark_incomplete "persona_owners_incomplete"
+  fi
+done
 
 # Persona declarations (/etc/haven/personas/*.env) are staged under env/personas
 # and nothing else under /etc/haven is read: above all not persona-keys/ (ADR-0011).

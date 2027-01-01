@@ -760,6 +760,22 @@ assert "case l: STATUS is complete"            bash -c "grep -qx 'status=complet
 assert "case l: STATUS has a consistency word" bash -c "grep -qE '^consistency=(paused|online|cold)$' '$STAGE/STATUS'"
 assert "case l: stage-only loaded no credentials" bash -c "! grep -q 'No credentials' '$TMPROOT/out'"
 
+# Case l3: the owner record and the two files beside it are staged, private (#684, #687).
+rm -rf "$STAGE"; mkdir -p "$TMPROOT/owners"
+for name in state limits resets; do printf '{"file": "%s"}\n' "$name" > "$TMPROOT/owners/$name.json"; done
+run_backup_env BACKUP_CONF_DIR="$EMPTYCONF" HAVEN_WORK_DIR="$STAGE_WORK" BACKUP_NO_PAUSE=1 \
+  HAVEN_OWNER_TEST=1 HAVEN_OWNER_STATE="$TMPROOT/owners/state.json" -- --non-interactive --stage-only
+check "case l3: exit code" 0 "$RUN_RC"
+for pair in state:owners limits:limits resets:resets; do
+  assert "case l3: ${pair%:*}.json is staged" cmp -s "$TMPROOT/owners/${pair%:*}.json" "$STAGE/env/persona-${pair#*:}.json"
+  assert "case l3: ${pair%:*}.json is private" test "$(stat -c %a "$STAGE/env/persona-${pair#*:}.json")" = 600
+done
+rm -rf "$STAGE"; rm "$TMPROOT/owners/limits.json"; ln -s state.json "$TMPROOT/owners/limits.json"
+run_backup_env BACKUP_CONF_DIR="$EMPTYCONF" HAVEN_WORK_DIR="$STAGE_WORK" BACKUP_NO_PAUSE=1 \
+  HAVEN_OWNER_TEST=1 HAVEN_OWNER_STATE="$TMPROOT/owners/state.json" -- --non-interactive --stage-only
+check "case l3: a linked limits file makes the run incomplete" 3 "$RUN_RC"
+assert "case l3: and it is not followed" test ! -e "$STAGE/env/persona-limits.json"
+
 # Case m: --stage-only with an uncapturable db leaves the run INCOMPLETE: STATUS
 # says incomplete with a fixed reason code, and the exit is 3 (never 1).
 rm -rf "$REPO/hermes_data" "$STAGE"; mkdir -p "$REPO/hermes_data"

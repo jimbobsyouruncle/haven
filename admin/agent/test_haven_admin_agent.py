@@ -234,6 +234,8 @@ for name in names:
         break
 else:
     answer = '{"ok": true}'
+if '"sample": true' in answer:      # a made-up password, built here so that no test writes one to a file
+    answer = json.dumps(dict(json.loads(answer), password="P" * 24))
 print(answer)
 sys.exit(0 if '"ok": true' in answer else 1)
 """
@@ -4231,6 +4233,233 @@ class UnitTests(unittest.TestCase):
                 agent.prepare(cfg)
 
 
+# haven-users.py and, in UsersTests, persona-owner.py (#687): record argv, the environment's names and the
+# lock handed down, then answer with <tool>-<command>.out.
+FAKE_USERS = """import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+tool = os.path.basename(__file__)[:-3]
+words = sys.argv[3:] if sys.argv[1] == "--by" else sys.argv[1:]
+fd = os.environ.get("HAVEN_APPLY_LOCK_FD", "none")
+with open(os.path.join(here, "users.log"), "a") as log:
+    log.write(json.dumps({"tool": tool, "argv": sys.argv[1:], "env": dict(os.environ),
+                          "lock": os.readlink("/proc/self/fd/" + fd) if fd != "none" else None}) + "\\n")
+path = os.path.join(here, tool + "-" + words[0] + ".out")
+answer = open(path).read() if os.path.exists(path) else '{"ok": true}'
+if '"sample": true' in answer:      # a made-up setup link, built here so that no test writes one to a file
+    answer = json.dumps(dict(json.loads(answer), link="https://id.example.test/ui/reset?token=" + "LINK-CANARY-123"))
+print(answer)
+sys.exit(1 if '"ok": false' in answer or answer.startswith("persona-owner: ") else 0)
+"""
+
+LINK = "https://id.example.test/ui/reset?token=LINK-CANARY-123"
+SECRET_PASSWORD = "P" * 24
+
+
+class UsersTests(AgentTests):
+    """#687: the Users operations run the root tools with fixed argv, and keep what they show once."""
+
+    vars().update({n: None for n in dir(AgentTests) if n.startswith("test_")})
+
+    def setUp(self):
+        super().setUp()
+        for name in ("haven-users.py", "persona-owner.py"):
+            (self.scripts / name).write_text(FAKE_USERS)
+        (self.scripts / "matrix-admin.py").write_text(FAKE_MATRIX)
+        self.answer("haven-users-invite", user=BOB, name="bob", sample=True, matrix=None)
+        self.answer("haven-users-reset", user=BOB, name="bob", sample=True)
+        self.answer("haven-users-list", people=[self.person(BOB, "bob", role="user")], assigned=True)
+        self.answer("matrix-admin-accounts", accounts=[])
+        self.answer("matrix-admin-account-add", name="bob", sample=True)
+
+    def answer(self, what, ok=True, **more):
+        (self.scripts / f"{what}.out").write_text(json.dumps(dict(more, ok=ok)))
+
+    def person(self, user, name, **more):
+        return dict({"user": user, "name": name, "role": "admin", "disabled": False, "ready": True,
+                     "owner_of_haven": False, "owns": 0, "limit": 3, "matrix": None}, **more)
+
+    def ran(self, log="users.log"):
+        return [json.loads(line) for line in self.calls(self.scripts / log)]
+
+    def commands(self):
+        """haven-users.py commands, without `--by ID`."""
+        return [call["argv"][2:] for call in self.ran() if call["tool"] == "haven-users"]
+
+    def persona(self, name, owner, apps="hermes,files"):
+        self.declare(name, f"PERSONA_ID={name}\nPERSONA_APPS={apps}\nPERSONA_INTERNET=true\nPERSONA_OWNER={owner}\n",
+                     mode=0o600)
+
+    def nothing_kept(self, *secrets_):
+        """Not in the audit log, a job, an argument or the environment."""
+        kept = "".join(self.calls(self.cfg.audit_log)) + json.dumps(list(self.server.agent.jobs._jobs.values()))
+        kept += "".join(self.calls(self.scripts / "users.log"))
+        kept += "".join(json.dumps(call["argv"] + call["env"]) for call in self.ran("matrix.log"))
+        for secret in secrets_:
+            self.assertNotIn(secret, kept)
+
+    def test_standard_users_are_refused_every_operation_and_nothing_runs(self):
+        requests = [{"op": "users"}, {"op": "user_invite", "person": "eve", "role": "admin"},
+                    {"op": "user_reset", "user": BOB}, {"op": "user_role", "user": BOB, "role": "admin"},
+                    {"op": "user_disable", "user": BOB}, {"op": "user_enable", "user": BOB},
+                    {"op": "user_remove", "user": BOB, "typed": "bob"},
+                    {"op": "user_link_matrix", "user": BOB, "account": "sam"},
+                    {"op": "set_persona_limit", "user": BOB, "max_personas": 9}]
+        for request in requests:
+            with self.subTest(op=request["op"]):
+                self.assertEqual(self.as_user(BOB, **request)["error"], "forbidden")
+        self.assertEqual((self.calls(self.scripts / "users.log"), self.calls(self.scripts / "matrix.log")), ([], []))
+
+    def test_bad_requests_run_nothing(self):
+        for request in ({"op": "user_invite", "person": "admin", "role": "admin"},
+                        {"op": "user_invite", "person": "haven_x", "role": "admin"},
+                        {"op": "user_invite", "person": "Bob", "role": "admin"},
+                        {"op": "user_invite", "person": "-x", "role": "admin"},
+                        {"op": "user_invite", "person": "bob", "role": "root"},
+                        {"op": "user_invite", "person": "bob", "role": "user", "matrix": "yes"},
+                        {"op": "user_reset", "user": "bob"}, {"op": "user_disable", "user": "--by"},
+                        {"op": "user_link_matrix", "user": BOB, "account": "@sam:x"}):
+            with self.subTest(request=request):
+                self.assertEqual(self.call(**request)["error"], "invalid_field")
+        self.assertEqual(self.calls(self.scripts / "users.log"), [])
+
+    def test_the_page_lists_people_and_only_unlinked_accounts_of_people(self):
+        self.answer("haven-users-list", assigned=True, people=[
+            self.person(OWNER, "ann", owner_of_haven=True), self.person(BOB, "b\u202eob", role="x", matrix="taken"),
+            {"user": "not-an-id", "name": "junk"}])
+        account = {"display_name": "", "user_id": "", "persona": None, "profile": None}
+        self.answer("matrix-admin-accounts", accounts=[
+            dict(account, name=name, kind=kind, state=state) for name, kind, state in (
+                ("free", "person", "active"), ("taken", "person", "active"), ("mine", "owner", "active"),
+                ("research", "persona", "active"), ("gone", "person", "removed"))])
+        found = self.call(op="users")["result"]
+        self.assertEqual([(p["name"], p["role"]) for p in found["people"]], [("ann", "admin"), ("bob", "none")])
+        self.assertEqual(found["matrix"], {"on": True, "state": "ok", "accounts": ["free"]})
+        self.assertEqual(self.ran()[0]["argv"], ["--by", OWNER, "list"])
+
+    def test_nothing_can_be_changed_while_the_login_server_cannot_be_used(self):
+        for code in ("password_login", "not_answering", "kanidm_off"):
+            with self.subTest(code=code):
+                for what in ("list", "ready", "invite", "reset", "disable"):
+                    self.answer(f"haven-users-{what}", ok=False, error=code)
+                found = self.call(op="users")["result"]
+                self.assertEqual((found["state"], found["people"], found["message"]),
+                                 ("unavailable", [], agent.USER_ERRORS[code]))
+                for request in ({"op": "user_invite", "person": "bob", "role": "user", "matrix": True},
+                                {"op": "user_reset", "user": BOB}, {"op": "user_disable", "user": BOB},
+                                {"op": "set_persona_limit", "user": BOB, "max_personas": 5}):
+                    response = self.call(**request)
+                    self.assertEqual((response["ok"], response["message"]), (False, agent.USER_ERRORS[code]), request)
+        self.assertEqual({call["tool"] for call in self.ran()}, {"haven-users"})
+        self.assertNotIn("account-add", [call["argv"][0] for call in self.ran("matrix.log")])
+
+    def test_invite_returns_the_link_once_and_keeps_it_nowhere(self):
+        response = self.call(op="user_invite", person="bob", role="user")
+        self.assertEqual(response["result"], {"name": "bob", "link": LINK})
+        call = self.ran()[0]
+        self.assertEqual((call["argv"], call["lock"]),
+                         (["--by", OWNER, "invite", "bob", "user"], str(self.cfg.lock_path)))
+        self.nothing_kept("LINK-CANARY")
+        record = self.audit_lines()[-1]
+        self.assertEqual((record["op"], record["result"], record["args"]),
+                         ("user_invite", "ok", {"person": "bob", "role": "user"}))
+        self.assertEqual(self.call(op="user_reset", user=BOB)["result"], {"name": "bob", "link": LINK})
+        self.nothing_kept("LINK-CANARY")
+
+    def test_invite_with_a_matrix_account_makes_it_and_links_it_to_that_person(self):
+        result = self.call(op="user_invite", person="bob", role="user", matrix=True)["result"]
+        self.assertEqual(result["matrix"], {"account": "bob", "made": True, "linked": True,
+                                            "password": SECRET_PASSWORD})
+        self.assertIn(["account-add", "bob", "--display-name=bob"], [c["argv"] for c in self.ran("matrix.log")])
+        link = self.ran()[-1]
+        self.assertEqual((link["tool"], link["argv"], link["lock"]),
+                         ("persona-owner", ["link", "bob", "bob"], str(self.cfg.lock_path)))
+        self.nothing_kept(SECRET_PASSWORD, "LINK-CANARY")
+
+    def test_an_account_that_was_not_made_is_never_linked(self):
+        for code, words in (("name_taken", "exists already, so nothing was linked"),
+                            ("reserved_name", "was not made"), ("timeout", "may have been made")):
+            with self.subTest(code=code):
+                self.answer("matrix-admin-account-add", ok=False, error=code)
+                result = self.call(op="user_invite", person="bob", role="user", matrix=True)["result"]
+                self.assertEqual((result["link"], result["matrix"]["made"], result["matrix"]["linked"],
+                                  result["matrix"]["account"]), (LINK, False, False, None))
+                self.assertIn(words, result["matrix"]["message"])
+        self.assertNotIn("persona-owner", [call["tool"] for call in self.ran()])
+
+    def test_a_link_that_failed_still_shows_the_password_and_says_what_is_left(self):
+        (self.scripts / "persona-owner-link.out").write_text("persona-owner: that account is another person's")
+        result = self.call(op="user_invite", person="bob", role="user", matrix=True)["result"]["matrix"]
+        self.assertEqual((result["made"], result["linked"], result["password"]), (True, False, SECRET_PASSWORD))
+        self.assertIn("made but not linked: that account is another person's", result["message"])
+        # Run again once the account is linked: nothing is made or linked a second time.
+        self.answer("haven-users-invite", user=BOB, name="bob", sample=True, matrix="bob")
+        before = len(self.calls(self.scripts / "matrix.log"))
+        again = self.call(op="user_invite", person="bob", role="user", matrix=True)["result"]["matrix"]
+        self.assertEqual((again["made"], again["linked"]), (False, True))
+        self.assertEqual([c["argv"][0] for c in self.ran("matrix.log")[before:]], ["accounts"])
+
+    def test_matrix_that_is_off_or_owners_not_assigned_stop_the_invite_before_anything(self):
+        self.answer("matrix-admin-accounts", ok=False, error="matrix_off")
+        self.assertIn("nothing was done", self.call(op="user_invite", person="bob", role="user",
+                                                    matrix=True)["message"])
+        self.answer("matrix-admin-accounts", accounts=[])
+        self.cfg.owner_record.unlink()
+        self.assertFalse(self.call(op="user_invite", person="bob", role="user", matrix=True)["ok"])
+        self.assertEqual(self.calls(self.scripts / "users.log"), [])
+
+    def test_changes_run_the_tool_under_the_lock_and_say_why_not(self):
+        self.assertEqual(self.call(op="user_role", user=BOB, role="admin")["result"], {"done": True})
+        self.assertEqual(self.call(op="user_enable", user=BOB)["result"], {"done": True})
+        self.assertEqual(self.call(op="user_remove", user=BOB, typed="bob")["result"], {"done": True})
+        self.assertEqual(self.commands(), [["role", BOB, "admin"], ["enable", BOB], ["remove", BOB, "bob"]])
+        self.assertTrue(all(call["lock"] == str(self.cfg.lock_path) for call in self.ran()))
+        for code in ("last_admin", "owns", "owner_of_haven", "not_admin"):
+            self.answer("haven-users-remove", ok=False, error=code)
+            response = self.call(op="user_remove", user=BOB, typed="bob")
+            self.assertEqual((response["message"], self.audit_lines()[-1]["result"]),
+                             (agent.USER_ERRORS[code], response["error"]))
+        self.answer("haven-users-remove", ok=False, error="something else")
+        self.assertEqual(self.call(op="user_remove", user=BOB, typed="bob")["message"], agent.USER_ERRORS["internal"])
+
+    def test_disabling_restarts_the_apps_of_their_personas_only(self):
+        self.persona("bobs", BOB)
+        self.persona("idle", BOB, apps="")
+        self.persona("theirs", OWNER)
+        result = self.call(op="user_disable", user=BOB)["result"]
+        job = self.wait_job(result["job"])
+        self.assertEqual((job["state"], [step["name"] for step in job["steps"]]),
+                         ("succeeded", ["restart bobs hermes", "restart bobs files"]))
+        restarted = [line for line in self.calls() if line.startswith("persona-hermes.sh")]
+        self.assertEqual(len(restarted), 2, restarted)
+        self.assertIn(["disable", BOB], self.commands())
+
+    def test_disabling_someone_without_running_apps_needs_no_job(self):
+        self.persona("theirs", OWNER)
+        self.assertEqual(self.call(op="user_disable", user=BOB)["result"], {"done": True})
+        self.answer("haven-users-disable", ok=False, error="last_admin")
+        self.persona("bobs", BOB)
+        self.assertFalse(self.call(op="user_disable", user=BOB)["ok"])
+        self.assertEqual(self.calls(), [])
+
+    def test_linking_takes_the_name_from_the_login_server_and_shows_why_it_was_refused(self):
+        self.assertEqual(self.call(op="user_link_matrix", user=BOB, account="sam")["result"], {"done": True})
+        self.assertEqual(self.ran()[-1]["argv"], ["link", "bob", "sam"])
+        (self.scripts / "persona-owner-link.out").write_text("persona-owner: that account is another person's")
+        response = self.call(op="user_link_matrix", user=BOB, account="sam")
+        self.assertEqual(response["message"], "Nothing was linked: that account is another person's.")
+        self.assertEqual(self.call(op="user_link_matrix", user=CAROL, account="sam")["message"],
+                         agent.USER_ERRORS["unknown_person"])
+
+    def test_a_change_waits_for_no_other_change(self):
+        lock = agent.try_lock(self.cfg.lock_path)
+        try:
+            for request in ({"op": "user_invite", "person": "bob", "role": "user"}, {"op": "user_disable", "user": BOB}):
+                self.assertEqual(self.call(**request)["error"], "busy")
+        finally:
+            os.close(lock)
+        self.assertEqual(self.calls(self.scripts / "users.log"), [])
+
+
 class CapabilityTests(AgentTests):
     """#604: the agent serves the catalog, accepts only its ids and keeps a saved selection."""
 
@@ -4306,6 +4535,7 @@ class RoleTests(AgentTests):
 
     def setUp(self):
         super().setUp()
+        (self.scripts / "haven-users.py").write_text(FAKE_USERS)
         (self.scripts / "persona-owner.py").write_text(OWNER_TOOL.format(
             state=str(self.cfg.owner_record), map=str(self.root / "access/map.json"), declarations=str(self.decl),
             real=str(HERE.parents[1] / "scripts/persona-owner.py"), lock=str(self.cfg.lock_path),
@@ -4375,7 +4605,8 @@ class RoleTests(AgentTests):
         "cloudflare_rotate", "rotate_all_keys", "matrix_status", "matrix_accounts", "matrix_devices",
         "matrix_account_create", "matrix_password_reset", "matrix_account_update", "matrix_device_remove",
         "matrix_account_remove", "matrix_restart", "matrix_groups", "matrix_group_create", "matrix_group_members",
-        "matrix_group_delete")
+        "matrix_group_delete", "users", "user_invite", "user_reset", "user_role", "user_disable", "user_enable",
+        "user_remove", "user_link_matrix")
 
     def table(self):
         return dict(self.TABLE, **{op: ({"persona": BOBS}, "oooff") for op in self.ADMIN_ONLY})
