@@ -180,8 +180,11 @@ case "${1:-}" in
 esac
 exit 0
 EOF
-# shellcheck disable=SC2016  # $* must expand inside the generated stub, not here
-printf '#!/usr/bin/env bash\nprintf "docker %%s\\n" "$*" >> "$EVENTS"\nexit 0\n' > "$STUBS/docker"
+cat > "$STUBS/docker" <<'EOF'
+#!/usr/bin/env bash
+printf "docker %s\n" "$*" >> "$EVENTS"
+exit 0
+EOF
 cat > "$STUBS/sshd" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "${SSHD_T_OUT:-}"
@@ -549,8 +552,10 @@ else
 fi
 
 # The manifest records PATHS ONLY and holds no sentinel.
-# shellcheck disable=SC2012  # the manifest name has no spaces; ls glob is fine
-manifest="$(ls "$R2/var/log/haven/"bootstrap-*.manifest 2>/dev/null | head -1)"
+manifest="" # the first manifest in glob order, empty when there is none
+for found in "$R2/var/log/haven/"bootstrap-*.manifest; do
+  if [[ -e "$found" || -L "$found" ]]; then manifest="$found"; break; fi
+done
 if [[ -n "$manifest" ]]; then
   ok "a migration manifest was written"
   check "manifest mode is 0600" "600" "$(stat -c '%a' "$manifest")"
@@ -638,8 +643,11 @@ else
   ok "the second --from run did not die at the stop step"
 fi
 # Restore the real docker stub for the remaining cases.
-# shellcheck disable=SC2016  # $* must expand inside the generated stub, not here
-printf '#!/usr/bin/env bash\nprintf "docker %%s\\n" "$*" >> "$EVENTS"\nexit 0\n' > "$STUBS/docker"
+cat > "$STUBS/docker" <<'EOF'
+#!/usr/bin/env bash
+printf "docker %s\n" "$*" >> "$EVENTS"
+exit 0
+EOF
 chmod +x "$STUBS/docker"
 
 # ---------------------------------------------------------------------------
@@ -670,8 +678,10 @@ check "the old child agent-workspace is gone" "no" \
   "$([[ -e "$R8/var/lib/haven/agent-workspace" ]] && echo yes || echo no)"
 check "the child agent-repos was relocated to the sibling" "yes" \
   "$([[ -f "$R8/var/lib/haven-repos/REPO" ]] && echo yes || echo no)"
-# shellcheck disable=SC2012  # the manifest name has no spaces; ls glob is fine
-manifest8="$(ls "$R8/var/log/haven/"bootstrap-*.manifest 2>/dev/null | head -1)"
+manifest8="" # the first manifest in glob order, empty when there is none
+for found in "$R8/var/log/haven/"bootstrap-*.manifest; do
+  if [[ -e "$found" || -L "$found" ]]; then manifest8="$found"; break; fi
+done
 if [[ -n "$manifest8" ]] && grep -q -- 'agent-workspace ->' "$manifest8"; then
   ok "the repair move is recorded in the manifest"
 else
@@ -1055,12 +1065,19 @@ cp "$REPO/scripts/setup-agent-workspace.sh" "$INST_APP/scripts/"
 cp "$REPO/scripts/lib/git-reason.sh" "$INST_APP/scripts/lib/"
 
 for d in docker git jq curl openssl sqlite3 rsync tailscale; do
-  # shellcheck disable=SC2016  # $0 must expand inside the generated stub, not here
-  printf '#!/usr/bin/env bash\nprintf "%%s stub\\n" "$0"\nexit 0\n' > "$INST_BIN/$d"
+  cat > "$INST_BIN/$d" <<'EOF'
+#!/usr/bin/env bash
+printf "%s stub\n" "$0"
+exit 0
+EOF
 done
 # `id` must answer without a real account, and setfacl/chown are no-ops.
-# shellcheck disable=SC2016  # $@ must expand inside the generated stub, not here
-printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "-u" ]]; then printf "1000\\n"; exit 0; fi\nif [[ "${1:-}" == "-g" ]]; then printf "1000\\n"; exit 0; fi\nexec /usr/bin/id "$@"\n' > "$INST_BIN/id"
+cat > "$INST_BIN/id" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-u" ]]; then printf "1000\n"; exit 0; fi
+if [[ "${1:-}" == "-g" ]]; then printf "1000\n"; exit 0; fi
+exec /usr/bin/id "$@"
+EOF
 printf '#!/usr/bin/env bash\nexit 0\n' > "$INST_BIN/chown"
 # getent must resolve the backup account's group BY NAME: install.sh resolves
 # BACKUP_GROUP_GID for the status container and refuses to run without it.
@@ -1305,12 +1322,10 @@ else
 fi
 env_file_count="$(printf '%s\n' "$doctor_compose_cmd" | grep -o -- '--env-file' | wc -l | tr -d ' ')"
 check "doctor.sh COMPOSE_CMD passes exactly two --env-file values" "2" "$env_file_count"
-# shellcheck disable=SC2016  # the ${...} names are matched literally, not expanded
 have "doctor.sh COMPOSE_CMD passes the layout env file" "$doctor_compose_cmd" \
-  '--env-file ${HAVEN_ENV_FILE}'
-# shellcheck disable=SC2016  # the ${...} name is matched literally, not expanded
+  "--env-file \${HAVEN_ENV_FILE}"
 have "doctor.sh COMPOSE_CMD passes the stack env file" "$doctor_compose_cmd" \
-  '--env-file ${ENV_FILE}'
+  "--env-file \${ENV_FILE}"
 if printf '%s\n' "$doctor_compose_cmd" | grep -E -- '--env-file [^$]' >/dev/null; then
   bad "doctor.sh COMPOSE_CMD has a hardcoded --env-file path"
 else

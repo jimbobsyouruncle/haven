@@ -161,8 +161,11 @@ chmod 644 "$LAYOUT"
 # --- stubs -------------------------------------------------------------------
 for d in docker git jq openssl sqlite3 rsync tailscale hostname \
          loginctl setfacl apt-get restic; do
-  # shellcheck disable=SC2016  # $0 must expand inside the generated stub
-  printf '#!/usr/bin/env bash\nprintf "%%s stub\\n" "$0"\nexit 0\n' > "$BIN/$d"
+  cat > "$BIN/$d" <<'EOF'
+#!/usr/bin/env bash
+printf "%s stub\n" "$0"
+exit 0
+EOF
 done
 # sudo records its argv and swallows the call. install.sh does use sudo
 # elsewhere, so the assertions below look only at unit/polkit/systemctl argv.
@@ -174,8 +177,12 @@ printf '%s\n' "$*" >> "${SUDO_ARGV_LOG:-/dev/null}"
 exit 0
 EOF
 # `id` answers without a real account; chown is a no-op.
-# shellcheck disable=SC2016  # $@ must expand inside the generated stub
-printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "-u" ]]; then printf "1000\\n"; exit 0; fi\nif [[ "${1:-}" == "-g" ]]; then printf "1000\\n"; exit 0; fi\nexec /usr/bin/id "$@"\n' > "$BIN/id"
+cat > "$BIN/id" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-u" ]]; then printf "1000\n"; exit 0; fi
+if [[ "${1:-}" == "-g" ]]; then printf "1000\n"; exit 0; fi
+exec /usr/bin/id "$@"
+EOF
 printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN/chown"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN/sleep"
 # getent, groupadd and useradd work on a scratch passwd/group/shadow set in
@@ -270,8 +277,12 @@ EOF
 chmod +x "$BIN"/*
 
 # Root variant: only `id` differs, so it must win on PATH ahead of $BIN.
-# shellcheck disable=SC2016  # $@ must expand inside the generated stub
-printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "-u" ]]; then printf "0\\n"; exit 0; fi\nif [[ "${1:-}" == "-g" ]]; then printf "1000\\n"; exit 0; fi\nexec /usr/bin/id "$@"\n' > "$BIN_ROOT/id"
+cat > "$BIN_ROOT/id" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-u" ]]; then printf "0\n"; exit 0; fi
+if [[ "${1:-}" == "-g" ]]; then printf "1000\n"; exit 0; fi
+exec /usr/bin/id "$@"
+EOF
 chmod +x "$BIN_ROOT/id"
 # stat -c '%u %g %a' is how install.sh checks the admin agent directories. CI
 # cannot create root-owned files, so the root variant reports owner and group 0
@@ -1170,8 +1181,7 @@ printf 'haven-admin 172.28.250.3/28\n' > "$NET_STATE/members"; : > "$NET_STATE/r
 verify_run; rc=$?
 if (( rc == 0 )) && ! grep -q '^network connect' "$NET_STATE/calls"; then ok "(l) a member that is not running is left alone"
 else bad "(l) stopped member rc=$rc"; fi
-# shellcheck disable=SC2016  # the patterns are literal text to find in install.sh
-if grep -qE 'admin_network_verify "\$APP_DIR' "$REPO/install.sh" \
+if grep -qE "admin_network_verify \"\\\$APP_DIR" "$REPO/install.sh" \
    && awk '/"\$\{COMPOSE\[@\]\}" up "\$\{UP_ARGS/{u=NR} /admin_network_verify "\$APP_DIR/{v=NR} END{exit !(u && v && u<v)}' "$REPO/install.sh"; then
   ok "(l) install.sh runs the post-up check after compose up and dies on failure"
 else bad "(l) install.sh lacks the post-up check"; fi

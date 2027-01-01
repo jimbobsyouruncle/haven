@@ -120,20 +120,27 @@ write_layout() { # mode [extra KEY=VALUE lines...]
 # --- stubs -------------------------------------------------------------------
 for d in docker git jq openssl sqlite3 rsync tailscale hostname nproc \
          loginctl setfacl apt-get sudo restic; do
-  # shellcheck disable=SC2016  # $0 must expand inside the generated stub
-  printf '#!/usr/bin/env bash\nprintf "%%s stub\\n" "$0"\nexit 0\n' > "$BIN/$d"
+  cat > "$BIN/$d" <<'EOF'
+#!/usr/bin/env bash
+printf "%s stub\n" "$0"
+exit 0
+EOF
 done
 # id: the uid/gid the fixture reports. ID_STUB_UID=0 makes install.sh take its
 # root-only code paths (STEP 7's ownership repair) without needing root.
-# shellcheck disable=SC2016  # $@ must expand inside the generated stub
-printf '%s\n' '#!/usr/bin/env bash' \
-  'if [[ "${1:-}" == "-u" ]]; then printf "%s\\n" "${ID_STUB_UID:-1000}"; exit 0; fi' \
-  'if [[ "${1:-}" == "-g" ]]; then printf "1000\\n"; exit 0; fi' \
-  'exec /usr/bin/id "$@"' > "$BIN/id"
+cat > "$BIN/id" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-u" ]]; then printf "%s\\n" "${ID_STUB_UID:-1000}"; exit 0; fi
+if [[ "${1:-}" == "-g" ]]; then printf "1000\\n"; exit 0; fi
+exec /usr/bin/id "$@"
+EOF
 # chown: record the argv and do nothing. CI is not root, and the point of the
 # STEP 7 case is the MODE the installer sets, not a real ownership change.
-# shellcheck disable=SC2016  # $* must expand inside the generated stub
-printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "${CHOWN_LOG:-/dev/null}"\nexit 0\n' > "$BIN/chown"
+cat > "$BIN/chown" <<'EOF'
+#!/usr/bin/env bash
+printf "%s\n" "$*" >> "${CHOWN_LOG:-/dev/null}"
+exit 0
+EOF
 printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN/sleep"
 # getent: resolves the docker group AND the backup account's group BY NAME, so a
 # case can prove the installer looks the backup gid up rather than reusing 999.

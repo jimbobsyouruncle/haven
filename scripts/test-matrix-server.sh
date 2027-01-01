@@ -51,8 +51,10 @@ if [[ "$1" == exec && "$2" == -i ]]; then
   [[ ! -e "$FAKE/register-fails" ]]
 fi
 S
-# shellcheck disable=SC2016 # The stubs expand their own variables.
-printf '#!/usr/bin/env bash\nprintf "H\\nfs 0 0 %%s\\n" "$(cat "$FAKE/free" 2>/dev/null || echo 99999999)"\n' > "$W/bin/df"
+cat > "$W/bin/df" <<'EOF'
+#!/usr/bin/env bash
+printf "H\nfs 0 0 %s\n" "$(cat "$FAKE/free" 2>/dev/null || echo 99999999)"
+EOF
 chmod +x "$W/bin/"*
 
 env_file() {  # ENABLED VALIDATION DOMAIN
@@ -235,14 +237,12 @@ check "flag: disabled is off" test "$(flag yes dns on)" = 'off|A=1 B=2 HAVEN_MAT
 check "  and the env file stays 0600" test "$(stat -c %a "$W/stack.env")" = 600
 : > "$W/state/enabled"
 line() { grep -n -m1 -- "$1" "$REPO/install.sh" | cut -d: -f1; }
-# shellcheck disable=SC2016 # literal text of install.sh and the Compose files
 check "flag: set after the env file is written, before Compose reads it" test \
-  "$(line '^mv -f "$TMP_ENV" "$ENV_FILE"')" -lt "$(line '^matrix_deploy_gate ')" -a \
+  "$(line "^mv -f \"\$TMP_ENV\" \"\$ENV_FILE\"")" -lt "$(line '^matrix_deploy_gate ')" -a \
   "$(line '^matrix_deploy_gate ')" -lt "$(line '^COMPOSE=(')"
 for file in docker-compose.yml docker-compose.yml.tmpl; do
-  # shellcheck disable=SC2016
   check "flag: $file gives it to status" test "$(sed -n '/^  status:/,/^  [a-z-]*:$/p' "$REPO/$file" |
-    grep -c '^      HAVEN_MATRIX_STATUS: ${HAVEN_MATRIX_STATUS:-}$')" = 1
+    grep -c "^      HAVEN_MATRIX_STATUS: \${HAVEN_MATRIX_STATUS:-}\$")" = 1
 done
 
 check "install.sh adds the overlay only when included" test \
@@ -259,8 +259,10 @@ exit 0
 S
 chmod +x "$W/bin/systemctl"
 pinned="$(sed -n 's/^    image: //p' "$REPO/matrix/docker-compose.matrix.yml")"
-# shellcheck disable=SC2016
-printf '#!/usr/bin/env bash\necho "$(cat "%s/fake/health") %s 0"\n' "$W" "$pinned" > "$W/bin/docker"
+cat > "$W/bin/docker" <<EOF
+#!/usr/bin/env bash
+echo "\$(cat "$W/fake/health") $pinned 0"
+EOF
 doctor() { HAVEN_DATA_DIR="$W/data" matrix_doctor "$REPO" > "$W/out" 2>&1; }
 echo healthy > "$W/fake/health"; : > "$D/synapse/homeserver.db"
 rm "$W/state/enabled"
@@ -286,16 +288,29 @@ rm "$W/state/enabled"; doctor; check "doctor: and while off" said 'Matrix accoun
 
 # --- the cleanup retry timer (#631): install.sh's function against fakes -------
 mkdir -p "$W/units"
-# shellcheck disable=SC2329 # the stubs are called by the function under test
+# The stubs are programs first on PATH, for the function under test alone.
+mkdir -p "$W/timer-bin"
+cat > "$W/timer-bin/id" <<'EOF'
+#!/usr/bin/env bash
+echo 0
+EOF
+cat > "$W/timer-bin/install" <<'EOF'
+#!/usr/bin/env bash
+exec /usr/bin/install "$@"
+EOF
+cat > "$W/timer-bin/systemctl" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$W/units/calls"
+EOF
+cat > "$W/timer-bin/event" <<'EOF'
+#!/usr/bin/env bash
+EOF
+chmod +x "$W/timer-bin/"*
 timer() {
   ( eval "$(sed -n '/^install_matrix_cleanup_timer() {/,/^}/p' "$REPO/install.sh")"
-    # shellcheck disable=SC2034
-    APP_DIR="$REPO" HAVEN_SYSTEMD_UNIT_DIR="$W/units"
-    id() { echo 0; }
-    install() { /usr/bin/install "$@"; }      # a stub of that name is on PATH here
-    systemctl() { echo "$*" >> "$W/units/calls"; }
-    event() { :; }
-    install_matrix_cleanup_timer ) > "$W/out" 2>&1
+    unset -f event
+    PATH="$W/timer-bin:$PATH"
+    APP_DIR="$REPO" HAVEN_SYSTEMD_UNIT_DIR="$W/units" install_matrix_cleanup_timer ) > "$W/out" 2>&1
 }
 rm "$W/state/enabled"; timer
 check "cleanup timer: nothing while Matrix was never on" test -z "$(ls -A "$W/units")"

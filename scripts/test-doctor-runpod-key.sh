@@ -560,8 +560,7 @@ awk '
 ' "$APPD/doctor.sh" > "$BASELINE"
 chmod +x "$BASELINE"
 # The literal text is the point: this is a grep PATTERN, not an expansion.
-# shellcheck disable=SC2016
-if ! grep -qF 'RUNPOD_KEY="$(env_get RUNPOD_API_KEY)"' "$BASELINE"; then
+if ! grep -qF "RUNPOD_KEY=\"\$(env_get RUNPOD_API_KEY)\"" "$BASELINE"; then
   pass "baseline built: the API-key block was removed"
 else
   fail "could not build the baseline: the API-key block is still present"
