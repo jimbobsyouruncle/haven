@@ -456,9 +456,20 @@ is fixed. `sudo ./doctor.sh` fails while a readable copy is left.
 The console's **Set**, **Reset** and **Reveal password** for this app no longer
 serve any purpose and are being removed.
 
+The first deploy of this release also runs `scripts/persona-routes.sh` once, so
+that Caddy uses the file browser's own rule.
+
 **Going back to an earlier release** leaves the random password in place, so
-nothing is printed and no default works. Reset the password in that release's
-console, then disable and enable the persona.
+nothing is printed and no default works, and leaves the new route files, which
+pass no password sign-in on. After the older release has deployed, for each
+persona with a file browser:
+
+1. On the host, run `sudo ./scripts/persona-routes.sh` from that release.
+2. Reset the password in its console, then disable and enable the persona.
+
+Do step 1 before going back further than the release that added
+`persona_files_signed`: Caddy cannot load a route that names a rule it does not
+have.
 
 ### 4. Turn internet access off or on
 

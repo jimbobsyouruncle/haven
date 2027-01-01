@@ -1880,6 +1880,18 @@ if (( ${#PERSONA_FILES[@]} )); then
     fi
   fi
 
+  # #695: a file browser checks the Haven sign-in with this public key. Without it
+  # the launcher leaves that app stopped; it never asks for a password instead.
+  if grep -qsE '^PERSONA_APPS=(.*,)?files(,|$)' "${PERSONA_FILES[@]}"; then
+    PF_KEY="${HAVEN_FILES_KEY_FILE:-/etc/haven/statement/files.pub}"
+    if [[ -f "$PF_KEY" && ! -L "$PF_KEY" && "$(head -n 1 -- "$PF_KEY" 2>/dev/null)" == '-----BEGIN PUBLIC KEY-----' ]]; then
+      pass "The file browsers have the key of the Haven sign-in"
+    else
+      fail "File browsers stay closed: the key of the Haven sign-in (${PF_KEY}) is missing or unusable" \
+           "Deploy again so the auth service writes it; check: docker logs haven-auth"
+    fi
+  fi
+
   # ADR-0011: encryption state per declared persona. Only fixed state words are
   # printed, never key material. The root key tool does the reading; without
   # root the state is not checked. Without the host marker every persona is

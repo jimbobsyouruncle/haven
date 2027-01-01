@@ -86,7 +86,7 @@ def remove_copies(state):
 
 
 def siblings(data, persona):
-    """Copies persona-encrypt.sh may have left beside the data directory."""
+    """Copies an unfinished encryption may have left beside the data directory."""
     return [os.path.join(data, f'{persona}_data.{kind}') for kind in ('plaintext', 'encrypting')]
 
 
@@ -171,6 +171,11 @@ def handle(data, persona, state, live, always=False):
     if storage is None:
         if always:
             raise Failed(f'persona {persona} has no files storage yet')
+        # No database here to give a new password. One in a leftover copy of the
+        # directory would keep the old one, so nothing is removed.
+        if any(os.path.isdir(os.path.join(path, 'files')) for path in others):
+            raise Failed(f'persona {persona}: its file browser data is only in a leftover copy; '
+                         'finish the encryption first')
     else:
         os.close(storage)
         uid, gid = identity(data, persona)
@@ -251,6 +256,10 @@ def check(data, out=print):
         seen.add(state)
         try:
             if not live and not archived_plain(os.path.dirname(state)):
+                continue
+            if live and os.path.isdir(state) and locked(persona, state):
+                out(f'{label}: locked, so it could not be checked')
+                good = False
                 continue
             if any(copies(path) for path in [state, *(siblings(data, persona) if live else [])]):
                 out(f'{label}: a readable file browser password is still stored')

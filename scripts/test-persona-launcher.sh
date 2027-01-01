@@ -394,6 +394,29 @@ if "$root/scripts/persona-reconcile.sh" > "$scratch/out" 2>&1; then check "a gro
 check "a group-writable declaration is named" grep -q 'persona gamma: declaration must be a root-controlled regular file' "$scratch/out"
 chmod 0644 "$decl/gamma.env"
 check "root-controlled declarations reconcile" "$root/scripts/persona-reconcile.sh"
+# #695: a route file from an earlier release is rewritten by the deploy, once.
+printf '#!/usr/bin/env bash\necho routes >> "$(dirname "$0")/calls.log"\nexit "$(cat "$(dirname "$0")/routes-rc" 2>/dev/null || echo 0)"\n' \
+  > "$root/scripts/persona-routes.sh"
+chmod +x "$root/scripts/persona-routes.sh"
+mkdir -p "$scratch/data/caddy/persona-files"
+printf 'HAVEN_DATA_DIR=%s\n' "$scratch/data" > "$scratch/stack.env"
+printf 'import persona_files_signed alpha files 10.231.0.2 8080\nimport persona_app alpha notes 10.231.0.3 80\n' \
+  > "$scratch/data/caddy/persona-files/alpha.caddy"
+: > "$log"
+check "current routes are left alone" env HAVEN_ENV_FILE="$scratch/stack.env" "$root/scripts/persona-reconcile.sh"
+check "current routes are not rewritten" test "$(calls '^routes$')" = 0
+for old in 'import persona_app alpha files 10.231.0.2 8080' 'import persona_files alpha 10.231.0.2'; do
+  printf '%s\n' "$old" > "$scratch/data/caddy/persona-files/alpha.caddy"
+  : > "$log"
+  check "a deploy rewrites an old file browser route ($old)" \
+    env HAVEN_ENV_FILE="$scratch/stack.env" "$root/scripts/persona-reconcile.sh"
+  check "the routes script ran once" test "$(calls '^routes$')" = 1
+done
+echo 1 > "$root/scripts/routes-rc"
+if env HAVEN_ENV_FILE="$scratch/stack.env" "$root/scripts/persona-reconcile.sh" > /dev/null 2>&1; then
+  check "a route that cannot be rewritten fails the deploy" false
+fi
+rm "$root/scripts/routes-rc" "$scratch/data/caddy/persona-files/alpha.caddy"
 # A console change holding the shared apply lock makes deployment wait.
 exec {held}>/run/haven-persona-apply.lock
 flock -x "$held"

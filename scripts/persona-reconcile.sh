@@ -63,6 +63,13 @@ if [[ -n "${HAVEN_DATA_DIR:-}" && -d "$HAVEN_DATA_DIR" ]]; then
     failed+=('old-file-browser-passwords')
 fi
 
+# #695: Caddy learns the file browser's own rule from its route file, which only
+# persona-routes.sh writes. A route from an earlier release opens nothing now.
+if grep -rqsE --include='*.caddy' '^import persona_(app [a-z0-9-]+ files|files) ' \
+    "${HAVEN_DATA_DIR:-/nonexistent}/caddy/persona-files"; then
+  "$script_dir/persona-routes.sh" || failed+=('persona-routes')
+fi
+
 # #684: the map of who owns each persona hostname.
 [[ ! -f "$script_dir/persona-owner.py" ]] || python3 -IB "$script_dir/persona-owner.py" map ||
   printf 'WARNING: the persona owner map could not be written; it was removed.\n' >&2

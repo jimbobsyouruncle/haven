@@ -101,6 +101,52 @@ class AccountTest(unittest.TestCase):
         account.handle(self.data, 'alpha', state, True)
         self.assertEqual(self.secrets_of(state), ['canvas-env'])
 
+    def test_a_run_stopped_part_way_through_removing_is_finished_by_the_next(self):
+        state = self.state()
+        unlink, done = os.unlink, []
+
+        def interrupted(name, **kwargs):
+            if done:
+                raise KeyboardInterrupt()
+            done.append(name)
+            unlink(name, **kwargs)
+        account.os.unlink = interrupted
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                account.handle(self.data, 'alpha', state, True)
+        finally:
+            account.os.unlink = unlink
+        self.assertTrue(account.copies(state))
+        self.assertTrue(account.handle(self.data, 'alpha', state, True))
+        self.assertEqual(self.secrets_of(state), ['canvas-env'])
+        self.assertEqual(self.docker.calls[-2][:2], ['rm', '--force'])     # a container left behind
+
+    def test_user_files_and_the_database_are_never_removed(self):
+        state = self.state()
+        for name in ('projects/files-admin-password', 'files/database.sqlite', 'files/files-config.yaml'):
+            with open(os.path.join(state, name), 'w') as handle:
+                handle.write('made up')
+        self.assertTrue(account.sweep(self.data, [].append))
+        account.handle(self.data, 'alpha', state, True, always=True)
+        self.assertEqual(os.listdir(os.path.join(state, 'projects')), ['files-admin-password'])
+        self.assertEqual(sorted(os.listdir(os.path.join(state, 'files'))), ['database.sqlite', 'files-config.yaml'])
+
+    def test_a_password_in_a_leftover_directory_only_is_not_thrown_away(self):
+        state = self.state(files=False)
+        aside = self.state(where=os.path.join(self.data, 'tmp'))
+        os.rename(aside, os.path.join(self.data, 'alpha_data.plaintext'))
+        with self.assertRaises(account.Failed):
+            account.handle(self.data, 'alpha', state, True)
+        for path in (state, os.path.join(self.data, 'alpha_data.plaintext')):
+            self.assertIn('files-admin-password', self.secrets_of(path))
+
+    def test_check_does_not_call_a_locked_persona_clean(self):
+        self.state(record=False)
+        account.locked = lambda persona, state: True
+        lines = []
+        self.assertFalse(account.check(self.data, lines.append))
+        self.assertEqual(lines, ['alpha: locked, so it could not be checked'])
+
     def test_a_running_file_browser_is_stopped_first(self):
         self.docker.up = {'alpha': 'c0ffee'}
         account.handle(self.data, 'alpha', self.state(), True)

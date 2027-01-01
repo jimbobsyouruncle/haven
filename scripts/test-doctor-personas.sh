@@ -692,6 +692,16 @@ OWNER_RC=1 OWNER_OUT='persona alpha' run_doctor owner-bad "$DECL"; hs_has owner-
 OWNER_RC=2 run_doctor owner-unread "$DECL"; hs_has owner-unread "Persona owners could not be read"
 unset HAVEN_OWNER_TEST OWNER_OUT OWNER_RC
 
+# #695: a declared file browser needs the sign-in's public key; nothing else does.
+export HAVEN_FILES_KEY_FILE="$WORK/files.pub"
+declare_alpha '' '4 hours ago'
+run_doctor key-unused "$DECL"; hs_lacks key-unused "key of the Haven sign-in"
+sed -i 's/^PERSONA_APPS=.*/PERSONA_APPS=hermes,files/' "$DECL/alpha.env"
+run_doctor key-missing "$DECL"; hs_has key-missing "File browsers stay closed: the key of the Haven sign-in"
+printf -- '-----BEGIN PUBLIC KEY-----\nsynthetic\n-----END PUBLIC KEY-----\n' > "$HAVEN_FILES_KEY_FILE"
+run_doctor key-there "$DECL"; hs_has key-there "The file browsers have the key of the Haven sign-in"
+unset HAVEN_FILES_KEY_FILE
+
 echo "---"
 if (( FAILURES != 0 )); then
   echo "FAILURES: ${FAILURES}" >&2
