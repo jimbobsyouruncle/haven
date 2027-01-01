@@ -409,6 +409,8 @@ run_reset() {
     "HAVEN_STACK_ENV_FILE=${FX}/env/stack.env"
     "HAVEN_APP_DIR=${FX}/app"
     "HAVEN_DATA_DIR=${FX}/data"
+    # Never the real /etc/haven/kanidm.
+    "HAVEN_KANIDM_TEST=1" "HAVEN_KANIDM_STATE=${FX}/kanidm"
   )
   set +e
   if [[ -n "$pw" ]]; then
@@ -445,6 +447,8 @@ run_reset_tty() {
     "HAVEN_STACK_ENV_FILE=${FX}/env/stack.env"
     "HAVEN_APP_DIR=${FX}/app"
     "HAVEN_DATA_DIR=${FX}/data"
+    # Never the real /etc/haven/kanidm.
+    "HAVEN_KANIDM_TEST=1" "HAVEN_KANIDM_STATE=${FX}/kanidm"
   )
   set +e
   timeout "${TTY_TIMEOUT:-25}" env "${run_env[@]}" \
@@ -525,6 +529,7 @@ check "exit status is 0" "0" "$RUN_RC"
 check "auth leg applied" "yes" "$(grep -q 'auth gate  *applied' "${LOGS}/happy.out" && echo yes || echo no)"
 check "no retired Hermes surface is reported" "no" "$(grep -qi hermes "${LOGS}/happy.out" && echo yes || echo no)"
 check "webui leg applied" "yes" "$(grep -q 'Open WebUI admin  *applied' "${LOGS}/happy.out" && echo yes || echo no)"
+check "no note while Open WebUI takes its password" "no" "$(grep -q 'its password is not in use' "${LOGS}/happy.out" && echo yes || echo no)"
 
 # --- env file: only the hash line changed, byte for byte -------------------
 grep -v -E '^[[:space:]]*HAVEN_AUTH_HASH=' "${FX}/stack.before" > "${WORK}/before-rest.txt"
@@ -583,6 +588,15 @@ check "compose does not pass the retired Hermes overlay" "no" \
 # The retired OpenHands overlay (ADR-0012) is no longer part of the file set.
 check "compose does not pass the retired OpenHands overlay" "no" \
   "$(if [[ "$compose_line" == *"openhands/docker-compose.openhands.yml"* ]]; then echo yes; else echo no; fi)"
+
+# --- #693: Open WebUI signing in through Kanidm -----------------------------
+fresh_fixture kanidm
+mkdir -p "${FX}/kanidm/signin"
+: > "${FX}/kanidm/signin/webui"
+run_reset kanidm "$PASSWORD"
+check "it says Open WebUI does not use the password" "yes" \
+  "$(grep -q 'its password is not in use' "${LOGS}/kanidm.out" && grep -q 'sign-in off' "${LOGS}/kanidm.out" && echo yes || echo no)"
+FX="${WORK}/fx-happy"
 
 # --- the password itself is nowhere ---------------------------------------
 check "the password is not in stdout or stderr" "none" \

@@ -31,8 +31,9 @@ Kanidm's Applications page shows three tiles to members of `haven_admins`, and n
 | **Administration** | `https://admin.<TLS_DOMAIN>/` |
 
 With [Kanidm sign-in](#sign-in-to-haven-through-kanidm) on, a tile opens Haven without its old password.
-Each tile is a registered client. Hub is the `haven` client that Haven signs in with. The other two are only links:
-Haven never reads their secrets.
+Each tile is a registered client. Hub is the `haven` client that Haven signs in with, and Open WebUI the
+`haven_webui` client that [Open WebUI signs in with](#sign-in-to-open-webui-through-kanidm). Administration is only a
+link: Haven never reads its secret.
 
 A deploy does not change what Kanidm has registered. After an update, apply it once. This prints no setup link:
 
@@ -57,8 +58,9 @@ and the next request uses the password. Both stay as set through a reboot and a 
 
 While it is on:
 
-- No Haven page asks for the old password, and sessions made with it stop working. Open WebUI, Hermes and File Browser
-  keep their own logins.
+- No Haven page asks for the old password, and sessions made with it stop working. Hermes and File Browser keep their
+  own logins, and so does Open WebUI until you
+  [switch it too](#sign-in-to-open-webui-through-kanidm).
 - **Only members of `haven_admins` get in.** Everyone else is refused. A persona's apps also need you to be its
   [owner](../../persona-apps/GUIDE.md#who-may-open-what).
 - A session lasts up to 24 hours. Kanidm is asked about it again at least once a minute while it is used, so a disabled
@@ -71,6 +73,56 @@ While it is on:
 - A deploy that recreates the auth service ends all Haven sessions. Sign in again.
 
 A browser that sends two Haven cookies is refused. Clear the cookies for `<TLS_DOMAIN>` and sign in again.
+
+## Sign in to Open WebUI through Kanidm
+
+Opening Open WebUI then signs you in with your Kanidm account. There is no second password, and your existing account,
+with its chats and admin role, is the one you get. It is for `haven_admins` only. A deploy changes nothing: you turn it
+on, after [Haven's own sign-in](#sign-in-to-haven-through-kanidm) is on.
+
+```bash
+sudo /opt/haven/scripts/kanidm.py set-email YOURNAME      # asks for the email of your Open WebUI account
+sudo /opt/haven/scripts/kanidm.py open-webui on YOURNAME
+```
+
+`open-webui on` links your account to Kanidm's permanent ID for you, then restarts Open WebUI. It never links accounts
+by email at sign-in, so nobody else can claim yours. It refuses, and the password stays on, unless:
+
+- exactly one Open WebUI account has your email, and it is an admin;
+- Open WebUI gives new accounts no access (**Default User Role** is `pending`) and **Enable New Sign Ups** is off;
+- its **WebUI URL** is empty or `https://<TLS_DOMAIN>`, and it can reach `https://id.<TLS_DOMAIN>`.
+
+After the restart it checks what is really in use. If Open WebUI still takes a password, it is put back as it was.
+
+The first time, Kanidm asks you to allow Open WebUI to see your email. Open a new private window to try it.
+
+While it is on:
+
+- The old Open WebUI password is refused, and so is sign-up with a password.
+- Opening `https://<TLS_DOMAIN>/` goes straight to Kanidm. After a failed sign-in, Open WebUI's page may still show a
+  password form. It refuses every password; use **Continue with Haven**.
+- Signing out in Open WebUI takes you to Haven's sign-out page. To change person, sign out of Haven **and of Kanidm**.
+  A new Haven sign-in or a sign-out removes Open WebUI's token from the browser, so the next person does not see your chats.
+- Another admin gets their own, empty Open WebUI account the first time they sign in. Their chats are private only as
+  far as Open WebUI keeps them private: admins there can read everyone's.
+- Only `kanidm.py set-email` can change an email. People cannot change their own in Kanidm.
+- Open WebUI writes no access log, because it would hold sign-in codes.
+
+**The way back:**
+
+```bash
+sudo /opt/haven/scripts/kanidm.py sign-in off       # Haven and Open WebUI take their passwords again
+sudo /opt/haven/scripts/kanidm.py sign-in on        # both use Kanidm again
+sudo /opt/haven/scripts/kanidm.py open-webui off    # only Open WebUI goes back, for good
+sudo /opt/haven/scripts/kanidm.py status            # "Open WebUI sign-in: Kanidm" or "its own password"
+```
+
+`sign-in off` removes the settings and restarts Open WebUI. If Docker does not answer it says so, and the password
+works after `sudo docker restart open-webui`. `disable` also brings the password back, and so does a deploy without
+Kanidm or a return to an earlier Haven release. Chats and accounts are never deleted. The only change to Open WebUI's
+database is the sign-in ID on your own account, and an earlier release ignores it.
+
+If you have forgotten the old password, `./scripts/reset-passwords.sh` sets a new one.
 
 ## Dead ends go to the hub
 
@@ -115,7 +167,8 @@ A new setup link for yourself, without signing in:
 sudo /opt/haven/scripts/kanidm.py setup-link YOURNAME
 ```
 
-Kanidm must be running. The command repeats the setup first (groups, two-factor rule, the tiles and their
+Kanidm must be running. After a restore, run `setup` once: it also gives Haven and Open WebUI their current client
+secrets. The command repeats the setup first (groups, two-factor rule, the tiles and their
 registrations, API token), so it also repairs those. `setup` does only that.
 
 ## Status and off
@@ -139,8 +192,8 @@ One JSON line per event, oldest first, with the time in UTC. It works while Kani
 | `sign_in` | A sign-in at Kanidm succeeded or failed. A name Kanidm does not know is `unknown account`: the typed text is not kept, because it may be a password | `kanidm` |
 | `haven_sign_in` | A sign-in to Haven succeeded or failed (`auth`), with either login, or Kanidm refused it to someone who is not an admin (`kanidm`) | `auth`, `kanidm` |
 | `sign_in_settings_opened` | Someone opened an account's passkeys, password and code settings, by setup link or signed in | `kanidm` |
-| `account_created`, `role_changed`, `setup_link_made` | `kanidm.py` did it, or tried and failed | `admin` |
-| `kanidm_enabled`, `kanidm_disabled`, `sign_in_switched`, `login_database_restored` | The root commands | `admin` |
+| `account_created`, `role_changed`, `setup_link_made`, `email_set`, `open_webui_linked` | `kanidm.py` did it, or tried and failed. No email is recorded | `admin` |
+| `kanidm_enabled`, `kanidm_disabled`, `sign_in_switched`, `open_webui_switched`, `login_database_restored` | The root commands | `admin` |
 
 Each line carries what is known: `account`, `user_id` (Kanidm's permanent ID), `actor` and the client `address`.
 `actor` on a root command is `root`, with the account that used `sudo`. `idm_admin` signing in is `kanidm.py` itself.

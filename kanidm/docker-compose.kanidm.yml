@@ -71,7 +71,11 @@ services:
         bind:
           create_host_path: false
     networks:
-      default: {}
+      # #693: an app that signs in through Kanidm (Open WebUI) reaches it here,
+      # through Caddy and with its public certificate, never on kanidm-net.
+      default:
+        aliases:
+          - id.${TLS_DOMAIN:?TLS_DOMAIN must be set - run ./install.sh}
       kanidm-net:
         ipv4_address: 172.28.252.3
 

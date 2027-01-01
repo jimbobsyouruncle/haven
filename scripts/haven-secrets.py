@@ -182,8 +182,9 @@ SECRET_NAME = re.compile(r'openrouter-(management|(persona|canvas)-[a-z][a-z0-9-
                          r'cloudflare-(management|target|dns|r2)')
 # Root tools' own credentials: a record kind apart, so listing, health, the timer and every rotation
 # never see them. matrix-admin is the Matrix server's admin account (ADR-0015, scripts/matrix-admin.py);
-# kanidm-admin is the login server's service token (ADR-0016, scripts/kanidm.py).
-SERVICE_NAME = re.compile(r'matrix-admin|kanidm-admin')
+# kanidm-admin is the login server's service token and open-webui-oidc Open WebUI's sign-in
+# secret (ADR-0016, scripts/kanidm.py).
+SERVICE_NAME = re.compile(r'matrix-admin|kanidm-admin|open-webui-oidc')
 # A named Hermes profile is persona/profiles/<name>, with its own .env that wins over the default one.
 PROFILE_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 MAX_PROFILES = 50

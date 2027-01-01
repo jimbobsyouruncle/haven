@@ -1130,6 +1130,9 @@
 - class Kanidm()
   - def setup()
   - def create_admin(token, name)
+  - def set_email(token, name, email)
+  - def webui_account(token, name)
+  - def webui_switch_on(base)
   - def setup_link(token, name, terminal)
 - def main(argv)
 
@@ -1258,6 +1261,7 @@
 - kanidm_refuse_domain_change()
 - kanidm_refuse_release_skip()
 - kanidm_record_release()
+- kanidm_webui_password()
 - kanidm_deploy_gate()
 - persona_access_gate()
 
