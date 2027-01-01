@@ -2,4 +2,4 @@
 # the service compares against a real bcrypt hash.
 #
 # Keep this pin identical to the one in auth/Dockerfile.
-bcrypt==4.2.1
+bcrypt==5.1.0
