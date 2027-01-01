@@ -3,6 +3,13 @@
    built-in admin account can change that, so the pages show ours instead. */
 .kanidm_logo + h2, .kanidm_logo + h3 { visibility: hidden; font-size: 0 }
 .kanidm_logo + h2::after, .kanidm_logo + h3::after { content: "Haven Identity"; visibility: visible; font-size: 1.75rem }
+/* The same name in the top bar after signing in. */
+.navbar-brand > .ps-2 { visibility: hidden; font-size: 0 }
+.navbar-brand > .ps-2::after { content: "Haven Identity"; visibility: visible; font-size: 1.25rem }
 /* "Kanidm domain: <display name>" on the setup page, and "Powered by Kanidm". */
 main > .text-center > h3 + p + p:last-child { display: none }
 body > footer.footer { display: none }
+/* The tiles on the Applications page, by client name (scripts/kanidm.py). Any other client keeps the plain icon. */
+.oauth2-img#haven { content: url(/pkg/img/tile-hub.svg) }
+.oauth2-img#haven_webui { content: url(/pkg/img/tile-open-webui.svg) }
+.oauth2-img#haven_console { content: url(/pkg/img/tile-administration.svg) }

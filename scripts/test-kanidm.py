@@ -1478,8 +1478,8 @@ def flows(directory, ca):
     made = api.call('GET', '/v1/person/bob/_credential/_update_intent/600', token)
     BOB.append(enrol('bob', made['token'], K.USERS))
 
-    def applinks(name):
-        """What this person's Applications page lists, after a password and one-time code sign-in."""
+    def sign_in(name):
+        """A session from a password and a one-time code."""
         headers = {}
         for step in ({'init2': {'username': name, 'issue': 'token', 'privileged': False}}, {'begin': 'passwordmfa'},
                      {'cred': {'totp': totp(passwords[name])}},
@@ -1488,7 +1488,11 @@ def flows(directory, ca):
             assert status == 200, status
             if session:
                 headers['X-KANIDM-AUTH-SESSION-ID'] = session
-        listed = api.call('GET', '/v1/self/_applinks', answer['state']['success'])
+        return answer['state']['success']
+
+    def applinks(name):
+        """What this person's Applications page lists."""
+        listed = api.call('GET', '/v1/self/_applinks', sign_in(name))
         return {link['Oauth2']['name']: (link['Oauth2']['display_name'], link['Oauth2']['redirect_url'])
                 for link in listed}
 
@@ -1509,8 +1513,8 @@ def flows(directory, ca):
 
     def branding(address, link):
         """Haven's name and pictures, never Kanidm's."""
-        def body(path):
-            return subprocess.run(['curl', '-skf', '--compressed', '--resolve', f'id.haven.test:443:{address}',
+        def body(path, *more):
+            return subprocess.run(['curl', '-skf', *more, '--compressed', '--resolve', f'id.haven.test:443:{address}',
                                    'https://id.haven.test' + path], capture_output=True, check=False).stdout
 
         ours = {}
@@ -1535,6 +1539,15 @@ def flows(directory, ca):
         setup = body('/ui/reset?token=' + link).decode()
         check('and on the setup page', re.search(r'<div class="text-center">\s*<h3>[^<]*</h3>\s*<p>.*?</p>\s*'
                                                  r'<p><strong>Kanidm domain:</strong>[^<]*</p>\s*</div>', setup, re.S))
+        # override.css gives each tile its picture by the client's name, which is the picture's id.
+        apps = body('/ui/apps', '-H', 'Authorization: Bearer ' + sign_in('ann')).decode()
+        check('and in the top bar after signing in',
+              re.search(r'<a class="navbar-brand[^>]*>\s*<img[^>]*>\s*<div class="ps-2">Kanidm id\.haven\.test</div>\s*</a>', apps))
+        style = body('/pkg/override.css').decode()
+        drawn = dict(re.findall(r'\.oauth2-img#(\w+) \{ content: url\((\S+?)\) \}', style))
+        check('every tile has its own picture', set(drawn) == set(TILES) and len(set(drawn.values())) == len(TILES)
+              and all(ours.get(body(path)) == path.rsplit('/', 1)[1] for path in drawn.values())
+              and all(re.search(rf'class="oauth2-img"[^>]*\sid="{name}"', apps) for name in TILES))
 
     print('--- Caddy')
     rendered = render('on dns auth kanidm', ca=ca)
