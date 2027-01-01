@@ -1045,6 +1045,13 @@ kanidm_record_release() {  # APP_DIR
     warn "Kanidm did not answer. Check: sudo ./scripts/kanidm.py status"
 }
 
+# #693: without Kanidm in the deploy, Open WebUI asks for its own password again.
+kanidm_webui_password() {
+  (( ! ${NO_START:-0} )) || return 0
+  [[ $EUID == 0 || "${HAVEN_KANIDM_TEST:-}" == 1 ]] || return 0
+  rm -f -- "$(kanidm_state_dir)/webui/env" "$(kanidm_state_dir)/signin/webui"
+}
+
 # For install.sh: Kanidm is included only while enabled, served over HTTPS by
 # DNS and behind the login build (which has the auth service). Anything else
 # leaves it out. Uses tls_is_on, tls_auth_is_on, warn and event. The results are
@@ -1052,16 +1059,18 @@ kanidm_record_release() {  # APP_DIR
 # shellcheck disable=SC2034
 kanidm_deploy_gate() {  # APP_DIR
   HAVEN_KANIDM_ACTIVE=0
-  export HAVEN_KANIDM_CONFIG_HASH="" HAVEN_KANIDM_CA=""
+  export HAVEN_KANIDM_CONFIG_HASH="" HAVEN_KANIDM_CA="" HAVEN_WEBUI_SSO_HASH=""
   # #683: the auth service always mounts this. Made here so Docker never creates it.
   if (( ! ${NO_START:-0} )) && [[ $EUID == 0 ]]; then
     install -d -m 0755 "$(kanidm_state_dir)/signin"
+    # #693: and Open WebUI this, which its container reads as the mapped root.
+    install -d -g "${USERNS_BASE_VALUE:-0}" -m 0750 "$(kanidm_state_dir)/webui"
     # #689: where the auth service records sign-ins. A failure costs the record, never the deploy.
     if tls_is_on && tls_auth_is_on; then
       python3 -IB "$1/scripts/kanidm.py" prepare-events || warn "Sign-ins to Haven will not be recorded."
     fi
   fi
-  kanidm_enabled || return 0
+  kanidm_enabled || { kanidm_webui_password; return 0; }
   local prepared
   if tls_is_on && tls_auth_is_on && [[ "${TLS_VALIDATION:-dns}" == dns ]]; then
     # #682: a changed image is backed up with the old one first. A failure stops the deploy.
@@ -1073,9 +1082,13 @@ kanidm_deploy_gate() {  # APP_DIR
      prepared="$(python3 -IB "$1/scripts/kanidm.py" prepare)"; then
     read -r HAVEN_KANIDM_CONFIG_HASH HAVEN_KANIDM_CA <<< "$prepared"
     HAVEN_KANIDM_ACTIVE=1
+    local sso
+    sso="$(kanidm_state_dir)/webui/env"
+    [[ ! -r "$sso" ]] || HAVEN_WEBUI_SSO_HASH="$(sha256sum "$sso" | cut -c1-64)"
     event "kanidm_included"
     return 0
   fi
+  kanidm_webui_password
   warn "Kanidm is enabled but left out of this deploy (needs root, HTTPS by DNS and AUTH_ENABLED=on)."
   warn "Check: sudo ./scripts/kanidm.py status, then run ./install.sh again."
   if [[ -f "$(kanidm_state_dir)/signin/client" ]]; then

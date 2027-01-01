@@ -134,6 +134,12 @@ def fake_api():
             fake.entries[(kind, name)].update(body['attrs'])
         elif tail == '_attr/credential_type_minimum':
             fake.entries[(kind, name)]['credential_type_minimum'] = body
+        elif tail == '_attr/oauth2_rs_origin':
+            origins = fake.entries[(kind, name)].setdefault('oauth2_rs_origin', [])
+            if method == 'DELETE':
+                origins[:] = [value for value in origins if value not in body]
+            else:
+                origins.extend(value for value in body if value not in origins)
         elif tail == '_attr/member':
             for member in body:
                 person = fake.entries.get(('person', member))
@@ -177,14 +183,28 @@ def offline():
               fake.entries[('group', group)]['credential_type_minimum'] == ['mfa'])
     scoped = [path for _, path, _, _ in fake.log if '_scopemap/' in path]
     check('only admins can sign in to Haven', scoped and all(path.endswith(K.ADMINS) for path in scoped))
+    # A host from #690 has Open WebUI's client as a link-only tile.
+    fake.entries[('oauth2', 'haven_webui')]['oauth2_rs_origin'] = [K.NO_CALLBACK]
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        kanidm.setup()
+        kanidm.setup()
+    check('the link-only client becomes the one Open WebUI signs in with, and stays so',
+          fake.entries[('oauth2', 'haven_webui')]['oauth2_rs_origin'] == ['https://haven.test/oauth/oidc/callback']
+          and len(tiles(fake.entries)) == 3)
+    webui_calls = [(m, p_, body) for m, p_, body, _ in fake.log if p_.startswith('/v1/oauth2/haven_webui')]
+    check('Open WebUI gets the email and an admin role claim for admins only',
+          ('POST', '/v1/oauth2/haven_webui/_scopemap/haven_admins', ['openid', 'email', 'profile']) in webui_calls
+          and ('POST', '/v1/oauth2/haven_webui/_claimmap/haven_role/haven_admins', ['admin']) in webui_calls
+          and not any(K.USERS in p_ for _, p_, _ in webui_calls))
     check('the client uses a strict redirect and PKCE is never turned off',
           any(body == ['https://haven.test/auth/oidc/callback'] for _, _, body, _ in fake.log)
           and not any('disable_pkce' in path and method != 'DELETE' for method, path, _, _ in fake.log))
     check('three tiles, the existing client updated to the hub', tiles(fake.entries) == TILES)
-    check('a link tile has no redirect a service answers', {
-        (path.split('/')[3], body[0]) for _, path, body, _ in fake.log if path.endswith('_attr/oauth2_rs_origin')}
+    check('the link tile has no redirect a service answers', {
+        (path.split('/')[3], body[0]) for method, path, body, _ in fake.log
+        if method == 'POST' and path.endswith('_attr/oauth2_rs_origin')}
         == {('haven', 'https://haven.test/auth/oidc/callback'), ('haven_console', K.NO_CALLBACK),
-            ('haven_webui', K.NO_CALLBACK)})
+            ('haven_webui', 'https://haven.test/oauth/oidc/callback')})
     check('no client secret is read', not any('secret' in path for _, path, _, _ in fake.log))
     check('the link is on the terminal only', 'token=LINK-TOKEN' in terminal.getvalue() and not out.getvalue())
     seen = json.dumps(argvs)
@@ -217,7 +237,12 @@ def offline_render():
     without = W + '/Caddyfile.tmpl'
     with open(without, 'w') as out:
         out.write(stripped)
-    check('the template has its three Kanidm parts', found == 3)
+    check('the template has its four Kanidm parts', found == 4)
+    apex = lambda text: text[text.index('\nhttps://{$TLS_DOMAIN} {'):text.index('\nhttps://status.{$TLS_DOMAIN} {')]  # noqa: E731
+    own = re.search(r'\thandle /auth \{\n(.*?)\n\t\}\n', apex(render('on dns auth kanidm')), re.S)
+    check("Open WebUI's own /auth page, where its sign-in ends, reaches it behind the Haven login",
+          bool(own) and 'import trusted_only' in own[1] and 'import auth' in own[1]
+          and 'reverse_proxy open-webui:8080' in own[1] and 'handle /auth {' not in render('on dns auth'))
     for variants in ('off', 'on', 'on dns', 'on dns auth', 'on dns auth matrix matrixroute'):
         check(f'off: the Caddyfile is unchanged byte for byte ({variants})',
               render(variants) == render(variants, without))
@@ -227,7 +252,8 @@ def offline_render():
           and 'import auth' not in block and 'forward_auth' not in block)
     check('Kanidm keeps no logs, which would hold setup links',
           'driver: "none"' in open(APP + '/kanidm/docker-compose.kanidm.yml').read())
-    check('Caddy redacts the link from what it logs', 'replace token REDACTED' in render('on dns auth kanidm'))
+    check('Caddy redacts links, codes and return addresses from what it logs', all(
+        f'replace {key} REDACTED' in render('on dns auth kanidm') for key in ('token', 'code', 'state', 'next')))
     check('the pictures are Haven\'s own', '/srv/kanidm-branding' in block and block.index('@kanidm_brand')
           < block.index('reverse_proxy'))
     check('admin APIs are not reachable', 'path /v1 /v1/* /scim /scim/*' in block)
@@ -255,7 +281,13 @@ def offline_render():
     for name, text in (('domain', 'haven.test\n'), ('enabled', '')):
         with open(f'{W}/state/{name}', 'w') as out:
             out.write(text)
+    for path in (W + '/state/webui/env', W + '/state/signin/webui'):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w') as out:
+            out.write('X=1\n')
     result = sh(gate + 'kanidm_deploy_gate .; tls_variants', TLS_ENABLED='yes', AUTH_ENABLED='off')
+    check('and Open WebUI then asks for its own password again',
+          not os.path.exists(W + '/state/webui/env') and not os.path.exists(W + '/state/signin/webui'))
     check('without the login build it is left out', result.stdout == 'warn\nwarn\nkanidm_left_out\non dns\n')
     check('the route needs the login build', 'kanidm' not in sh(gate + 'tls_variants', TLS_ENABLED='yes',
                                                                 HAVEN_KANIDM_ACTIVE='1').stdout)
@@ -365,6 +397,203 @@ def owner():
           and not os.path.exists(W + '/state/enabled') and os.path.isdir(W + '/data/kanidm/data')
           and ['docker', 'rm', '-f', 'haven-kanidm'] in docker_calls)
     check('an unknown command is refused', command('nonsense')[0] == 1)
+
+
+def open_webui():
+    """`set-email`, `open-webui on|off` and what sign-in and deploys do to it (#693), with both stubbed."""
+    shutil.rmtree(W + '/state', ignore_errors=True)
+    shutil.rmtree(W + '/data/events', ignore_errors=True)
+    real_run, fake, calls, store = K._run, fake_api(), [], new_store()
+    fake.wait = lambda *_: None
+    email, secret = 'owner.private@example.test', 'WEBUI-CLIENT-SECRET-0123456789'
+    ann = uid('ann')
+    found = {'webui_auth': True, 'matches': [{'id': 'OWUI-1', 'role': 'admin'}], 'holders': [], 'linked': 1,
+             'default_role': 'pending', 'signup': False, 'url': None}
+    good = {'providers': ['oidc'], 'signup': False, 'password': 403,
+            'login': 'https://id.haven.test/ui/oauth2?client_id=haven_webui&code_challenge_method=S256'}
+    state = {'found': dict(found), 'now': dict(good), 'reached': True, 'linked': True, 'mounts': '/app /haven-sso',
+             'docker': True}
+    asked, plain, members = [], fake.call, {}
+
+    def call(method, path, token, body=None):
+        if path.endswith('/_basic_secret'):
+            return secret if 'haven_webui' in path else 'CLIENT-SECRET'
+        if path == '/v1/group/idm_people_self_mail_write':
+            return {'attrs': dict(members)}
+        return plain(method, path, token, body)
+
+    def run(argv, **options):
+        if argv[0] != 'docker':
+            return real_run(argv, **options)
+        if not state['docker']:
+            raise K.Refused('docker is down')
+        calls.append(argv)
+        out = '{"output": "RECOVERED-PW"}' if 'recover-account' in argv else ''
+        if argv[1] == 'inspect':
+            out = state['mounts']
+        if argv[1:4] == ['exec', '-i', 'open-webui']:
+            request = json.loads(options['input'])
+            asked.append(request)
+            action = request['action']
+            if action == 'effective' and state['now'] == 'interrupted':
+                raise KeyboardInterrupt
+            answer = {'look': state['found'], 'reach': {'reached': state['reached']},
+                      'link': {'linked': state['linked']}, 'effective': state['now']}[action]
+            out = 'a log line\nHAVEN ' + json.dumps(answer)
+        return subprocess.CompletedProcess(argv, 0, out, '')
+
+    fake.call, K._run, K.TTY = call, run, W + '/tty'
+    K._connect = lambda: K.Kanidm('haven.test', store, fake, run)
+    K._store = lambda: store
+    for directory in (K.SIGNIN, W + '/data'):
+        os.makedirs(directory, exist_ok=True)
+    put(W + '/state/domain', 'haven.test\n')
+    put(W + '/state/enabled', '')
+    put(W + '/env', 'TLS_ENABLED=yes\nTLS_DOMAIN=haven.test\nAUTH_ENABLED=on\n')
+    K.prepare()
+    said = io.StringIO()
+
+    def command(*argv, typed=''):
+        with open(W + '/tty', 'w') as out:
+            out.write(typed)
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            return K.main(list(argv))
+
+    env, marker, linked = K.WEBUI_DIR + '/env', K.SIGNIN + '/webui', K.WEBUI_LINKED
+    off = lambda: not os.path.exists(env) and not os.path.exists(marker)     # noqa: E731
+    untouched = lambda: off() and not os.path.exists(linked) and not any(    # noqa: E731
+        request['action'] == 'link' for request in asked) and ['docker', 'restart', 'open-webui'] not in calls
+
+    kanidm = K._connect()
+    with contextlib.redirect_stdout(said):
+        kanidm.create_admin(kanidm.setup(), 'ann')
+    check('it needs Haven to sign in through Kanidm first', command('open-webui', 'on', 'ann') == 1 and untouched())
+    put(K.SIGNIN + '/client', 'CLIENT-SECRET\n')
+    check('a person without an email is refused', command('open-webui', 'on', 'ann') == 1 and untouched())
+    check('a wrong address is refused', command('set-email', 'ann', typed='not an address\n') == 1
+          and command('set-email', 'ann', typed="a'$(id)@example.test\n") == 1
+          and 'mail' not in fake.entries[('person', 'ann')])
+    check('the tool sets a person\'s email, typed and never an argument',
+          command('set-email', 'ann', typed=email.upper() + '\n') == 0
+          and fake.entries[('person', 'ann')]['mail'] == [email])
+    check('only for a Haven admin', command('set-email', 'bob', typed=email + '\n') == 1)
+
+    for what, key, value in (
+            ('no account has the email', 'matches', []),
+            ('several accounts have it', 'matches', found['matches'] * 2),
+            ('the account is not an admin', 'matches', [{'id': 'OWUI-1', 'role': 'user'}]),
+            ('another account is already that sign-in', 'holders', ['OWUI-2']),
+            ('new accounts would get access', 'default_role', 'user'),
+            ('sign-up is on', 'signup', True),
+            ('another WebUI URL is stored', 'url', 'http://pi:3000'),
+            ('accounts are off', 'webui_auth', False)):
+        state['found'] = {**found, key: value}
+        check(f'refused, and nothing is changed, when {what}',
+              command('open-webui', 'on', 'ann') == 1 and untouched())
+    state['found'] = dict(found)
+    for what, key, value, back in (('Open WebUI cannot reach Kanidm', 'reached', False, True),
+                                   ('the new version is not deployed', 'mounts', '/app', '/app /haven-sso')):
+        state[key] = value
+        check(f'refused, and nothing is changed, when {what}',
+              command('open-webui', 'on', 'ann') == 1 and untouched())
+        state[key] = back
+    members['member'] = ['ann@id.haven.test']
+    check('refused while people can change their own email', command('open-webui', 'on', 'ann') == 1 and untouched())
+    members.clear()
+
+    for what, now in (('Open WebUI still accepts a password', {**good, 'password': 400}),
+                      ('the settings did not take', {**good, 'providers': []}),
+                      ('the command is interrupted', 'interrupted')):
+        state['now'] = now
+        del calls[:]
+        with contextlib.suppress(KeyboardInterrupt):
+            command('open-webui', 'on', 'ann')
+        check(f'the password stays in use when {what}', off() and not os.path.exists(linked)
+              and calls.count(['docker', 'restart', 'open-webui']) == 2)
+    state['now'] = dict(good)
+
+    del asked[:]
+    check('open-webui on links the one account to Kanidm\'s permanent ID', command('open-webui', 'on', 'ann') == 0
+          and {'action': 'link', 'id': 'OWUI-1', 'sub': ann} in asked and os.path.exists(linked))
+    settings = dict(line.split('=', 1) for line in open(env).read().splitlines())
+    check('the settings never link by email, refuse passwords and keep PKCE',
+          (settings['OAUTH_MERGE_ACCOUNTS_BY_EMAIL'], settings['ENABLE_PASSWORD_AUTH'],
+           settings['OAUTH_CODE_CHALLENGE_METHOD'], settings['ENABLE_OAUTH_ID_TOKEN_COOKIE'],
+           settings['DEFAULT_USER_ROLE'], settings['ENABLE_OAUTH_PERSISTENT_CONFIG'],
+           settings['OAUTH_ALLOWED_ROLES'], settings['UVICORN_ACCESS_LOG'])
+          == ('false', 'false', 'S256', 'false', 'pending', 'false', 'admin', 'false'))
+    check('a shell reads the settings as written', sh(
+        'set -a; . "$F"; printf "%s|%s|%s" "$OAUTH_SCOPES" "$OAUTH_CLIENT_SECRET" "$AUDIT_UVICORN_LOGGER_NAMES"',
+        F=env).stdout == f'openid email profile|{secret}|')
+    check('they are for root and the container only, and the secret is in the store',
+          os.stat(env).st_mode & 0o777 == 0o640 and os.stat(K.WEBUI_DIR).st_mode & 0o777 == 0o750
+          and store.records[K.WEBUI_RECORD]['value'] == secret and os.path.exists(marker))
+    events = ''.join(open(os.path.join(root, name)).read()
+                     for root, _, names in os.walk(W + '/data/events') for name in names)
+    check('no secret or email is printed, recorded or put in a command line',
+          'open_webui_linked' in events and not any(
+              value in text for value in (secret, email, email.upper(), 'RECOVERED-PW')
+              for text in (said.getvalue(), events, json.dumps(calls))))
+    check('status shows it', command('status') == 0 and 'Open WebUI sign-in: Kanidm' in said.getvalue())
+
+    del calls[:]
+    check('sign-in off gives Open WebUI its password back and restarts it', command('sign-in', 'off') == 0 and off()
+          and os.path.exists(linked) and ['docker', 'restart', 'open-webui'] in calls)
+    K.prepare()
+    check('a deploy keeps it so', off())
+    stubbed = run
+    K._run = lambda argv, **options: (subprocess.CompletedProcess(argv, 0, '', '')
+                                      if 'check-sign-in' in argv else stubbed(argv, **options))
+    K.Kanidm._an_admin_can_sign_in, real_can = lambda _: True, K.Kanidm._an_admin_can_sign_in
+    check('sign-in on takes it away again', command('sign-in', 'on') == 0 and os.path.exists(env))
+    command('sign-in', 'off')
+    state['found'] = {**found, 'signup': True}
+    check('unless its stored settings no longer allow that',
+          command('sign-in', 'on') == 1 and off() and os.path.exists(K.SIGNIN + '/client'))
+    command('sign-in', 'off')
+    state['found'] = {**found, 'linked': 0}
+    check('or no account is linked any more', command('sign-in', 'on') == 1 and off())
+    state['found'] = dict(found)
+    command('sign-in', 'on')
+    os.remove(env)
+    K.prepare()
+    check('a deploy restores the settings of a host that has it on', os.path.exists(env) and os.path.exists(marker))
+    state['docker'] = False
+    check('sign-in off works without Docker, and says what is left', command('sign-in', 'off') == 0 and off()
+          and 'sudo docker restart open-webui' in said.getvalue())
+    state['docker'] = True
+    command('sign-in', 'on')
+    check('open-webui off returns to its password, and stays off',
+          command('open-webui', 'off') == 0 and off() and not os.path.exists(linked)
+          and command('sign-in', 'on') == 0 and off())
+    K.Kanidm._an_admin_can_sign_in = real_can
+
+    command('open-webui', 'on', 'ann')
+    check('disable gives the password back', command('disable') == 0 and off())
+    K._run = real_run
+
+
+def compose_command():
+    """The command Compose gives Open WebUI: its own start, with the Kanidm settings only when there are any."""
+    text = render('on dns auth', 'docker-compose.yml.tmpl')
+    found = re.search(r'command: (\["bash", "-c", .*\])\n', text)
+    check('the login build mounts the settings read-only into Open WebUI, and no other render does',
+          bool(found) and 'target: /haven-sso\n        read_only: true' in text
+          and all('haven-sso' not in render(v, 'docker-compose.yml.tmpl') for v in ('off', 'on', 'on dns')))
+    work = W + '/start'
+    os.makedirs(work, exist_ok=True)
+    put(work + '/start.sh', 'echo "started ${ENABLE_PASSWORD_AUTH:-as-today}"\n')
+    script = json.loads(found[1])[2].replace('/haven-sso', work + '/sso')
+
+    def start():
+        return subprocess.run(['bash', '-c', script], cwd=work, capture_output=True, text=True, check=False,
+                              env={'PATH': os.environ['PATH']}).stdout
+
+    os.makedirs(work + '/sso', exist_ok=True)
+    before = start()
+    put(work + '/sso/env', 'ENABLE_PASSWORD_AUTH=false\n')
+    check('without a settings file Open WebUI starts as today, with one it gets them',
+          (before, start()) == ('started as-today\n', 'started false\n'))
 
 
 def account_records():
@@ -1370,12 +1599,15 @@ def merged():
     with open(env, 'w') as out:
         out.write(f'HAVEN_DATA_DIR={W}/data\nHAVEN_LOG_DIR={W}\nBACKUP_LOG={W}/b.log\nLOCAL_DOMAIN=haven.test\n'
                   'DOCKER_GID=999\nBACKUP_GROUP_GID=1000\nSTATUS_UID=1000\nHAVEN_TLS_TOKEN_FILE=/dev/null\n'
-                  f'HAVEN_POST_DEPLOY_VERIFY_LOG={W}/v.log\n')
+                  f'HAVEN_POST_DEPLOY_VERIFY_LOG={W}/v.log\nTLS_DOMAIN=haven.test\n')
     result = docker('compose', '--env-file', env, '--project-directory', APP, '-f', base,
                     '-f', APP + '/kanidm/docker-compose.kanidm.yml', 'config', '--format', 'json')
     services = json.loads(result.stdout)['services']
     members = sorted(name for name, service in services.items() if 'kanidm-net' in service.get('networks', {}))
     check('only Caddy and the auth service share Kanidm\'s network', members == ['auth', 'kanidm', 'proxy'])
+    check('Open WebUI finds the public Kanidm name at Caddy, on its own network',
+          services['proxy']['networks']['default']['aliases'] == ['id.haven.test']
+          and list(services['open-webui']['networks']) == ['default'])
     mounts = {mount['target']: mount for mount in services['proxy']['volumes']}
     check('Caddy reads the branding folder, and keeps its own mounts', {'/etc/caddy/Caddyfile', '/data'} <= set(mounts)
           and mounts['/srv/kanidm-branding'].get('read_only') and os.path.isdir(mounts['/srv/kanidm-branding']['source']))
@@ -1629,6 +1861,8 @@ if __name__ == '__main__':
             offline()
             owner()
             account_records()
+            compose_command()
+            open_webui()
             log_lines()
             log_files()
             relay()

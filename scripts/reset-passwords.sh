@@ -561,6 +561,12 @@ main() {
   say "== Summary =="
   summary_line "auth gate" "$AUTH_STATE" "$AUTH_DETAIL"
   summary_line "Open WebUI admin" "$WEBUI_STATE" "$WEBUI_DETAIL"
+  # #693: the marker kanidm.py writes while Open WebUI refuses passwords.
+  if [[ -f "$(kanidm_state_dir)/signin/webui" ]]; then
+    say ""
+    note "Open WebUI signs in through Kanidm, so its password is not in use."
+    note "It works again after: sudo ./scripts/kanidm.py sign-in off"
+  fi
 
   if (( GENERATE )); then
     say ""

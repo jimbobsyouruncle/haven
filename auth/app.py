@@ -979,11 +979,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._record("success", "kanidm", **_who(claims))
         old = self._session_cookie()
+        same = False
         if old is not None:
+            same = self.kanidm._person(old)[0] == claims["sub"]     # the console's fresh sign-in
             self.kanidm._drop(old)
         if fresh:
             self.fresh.mark(sid, expires)
-        self._redirect(flow["target"], [("Set-Cookie", self._session_header(sid, self.config.cookie_max_age))])
+        headers = [("Set-Cookie", self._session_header(sid, self.config.cookie_max_age))]
+        if not same and self._webui_sign_in():
+            headers += self._forget_webui()
+        self._redirect(flow["target"], headers)
 
     def _logout(self):
         """POST /auth/logout: end this Haven session."""
@@ -998,7 +1003,19 @@ class Handler(BaseHTTPRequestHandler):
         if admin_value is not None:
             self.admin.revoke(admin_value)
             headers.append(("Set-Cookie", self._admin_cookie_header("", 0)))
+        if self._webui_sign_in():
+            headers += self._forget_webui()
         self._redirect(self.targets.default + "auth/logout?done=1", headers)
+
+    def _webui_sign_in(self):
+        """#693: Open WebUI signs in through Kanidm. kanidm.py writes this marker."""
+        return os.path.isfile(os.path.join(self.config.signin_dir, "webui"))
+
+    def _forget_webui(self):
+        """Open WebUI keeps its own token in the browser: drop it, so nobody is handed another person's chats."""
+        cleared = [("Set-Cookie", "%s=; Path=/; Secure; Max-Age=0" % name)
+                   for name in ("token", "oauth_session_id", "oauth_id_token")]
+        return cleared + [("Clear-Site-Data", '"storage"')]
 
     def _on_admin_host(self):
         host = (self.headers.get("Host") or "").strip().lower().rstrip(".")
@@ -1147,6 +1164,12 @@ class Handler(BaseHTTPRequestHandler):
             answer = _decide(access, self.config.tls_domain, role, user, host, time.time())
             if answer is None:
                 self._refuse(host)
+                return
+            # #693: opening Open WebUI signs in with no form. Its database holds settings that would
+            # keep its own page from doing that, so the first page is sent on from here.
+            if (host == self.config.tls_domain and self._webui_sign_in() and self._page_request()
+                    and self.headers.get("X-Forwarded-Uri") == "/" and not self._cookies("token")):
+                self._redirect("https://%s/oauth/oidc/login" % host)
                 return
             self._send(200, "ok\n", [("X-Haven-Grant", "1")] if answer == "grant" else None)
             return
