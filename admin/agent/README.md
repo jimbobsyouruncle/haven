@@ -60,6 +60,9 @@ is refused on the web.
 
 - Root on the command line may run everything except `grant_access` and
   `accept_move`.
+- For the console, `list` and `catalog` also say the caller's role (`viewer`),
+  and `list` and `status` say for each persona whether it is theirs, when a
+  running grant ends, and a move waiting for them (`access`).
 - For a standard user, another person's persona, archive or job answers
   `not_found`, as one that does not exist does. A taken name is refused.
 - The owner is checked again under the apply lock, which a move also takes.

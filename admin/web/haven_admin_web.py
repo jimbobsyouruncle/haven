@@ -16,6 +16,7 @@ token matching the console's __Host- cookie, and every field is checked
 against the agent's own rules before anything reaches the agent. The agent
 checks them again. Python standard library only.
 """
+import base64
 import collections
 import datetime
 import hmac
@@ -147,6 +148,10 @@ FORMS = {
     "/matrix-group-create": ("matrix_group_create", frozenset({"csrf", "name", "admin", "member"})),
     "/matrix-group-member": ("matrix_group_members", frozenset({"csrf", "group", "add", "remove"})),
     "/matrix-group-delete": ("matrix_group_delete", frozenset({"csrf", "group", "typed"})),
+    # ADR-0016 (#686), the persona's owner only. "typed" is the persona name again.
+    "/grant": ("grant_access", frozenset({"csrf", "persona", "hours"})),
+    "/end-access": ("end_access", frozenset({"csrf", "persona"})),
+    "/accept-move": ("accept_move", frozenset({"csrf", "persona", "typed", "restart"})),
 }
 # The agent's name rules for Matrix (#632).
 MATRIX_PATHS = ("/matrix-connect", "/matrix-disconnect", "/matrix-remove", "/matrix-code")
@@ -287,7 +292,7 @@ DELETE_EFFECT = {
 ENCRYPTION_PATHS = ("/encryption-enable", "/encrypt", "/remove-plaintext")
 ENCRYPTION_OPS = ("enable_persona_encryption", "encrypt_persona", "remove_persona_plaintext")
 # Their jobs have no app links: turn-on has no persona, and remove-plaintext starts nothing.
-NO_APP_LINK_OPS = ("enable_persona_encryption", "remove_persona_plaintext") + SECRET_JOB_OPS
+NO_APP_LINK_OPS = ("enable_persona_encryption", "remove_persona_plaintext", "accept_move") + SECRET_JOB_OPS
 ENABLE_PHRASE = "encrypt new personas"
 ENCRYPTION_ISSUE = "https://github.com/jimbobsyouruncle/haven/issues/389"
 ENCRYPTION_STATES = ("encrypted", "unencrypted", "locked", "inconsistent", "none")
@@ -300,6 +305,7 @@ TYPED_PASSWORD = re.compile(r"[A-Za-z0-9_-]{24,64}")
 PASSWORD_RULE = "24 to 64 letters, digits, hyphens or underscores"
 APPLY_OPS = ("create_persona", "set_apps", "set_internet", "disable_persona", "enable_persona")
 STEP_LABELS = {
+    "move": "Move to the new owner",
     "provision": "Provision identity and storage",
     "reconcile": "Start apps and apply the internet setting",
     "routes": "Write routes and reload Caddy",
@@ -390,9 +396,10 @@ STATUS_TILE = ("Status", "/status", "Health and diagnostics.")
 class AgentError(Exception):
     """The agent could not be reached or refused the request."""
 
-    def __init__(self, message, status=502):
+    def __init__(self, message, status=502, code=None):
         super().__init__(message)
         self.status = status
+        self.code = code
 
 
 class FormError(Exception):
@@ -425,8 +432,47 @@ def call_agent(path, request, timeout=AGENT_TIMEOUT):
         raise AgentError("The admin agent sent an invalid response.")
     if not response.get("ok"):
         message = response.get("message")
-        raise AgentError(message if isinstance(message, str) else "The admin agent refused the request.", 409)
+        raise AgentError(message if isinstance(message, str) else "The admin agent refused the request.", 409,
+                         response.get("error"))
     return response.get("result")
+
+
+# Who is looking at this request (#686): set anew for each one. It chooses what is shown, never what is
+# allowed: the agent judges every operation, and the auth service every app.
+VIEWER = threading.local()
+
+
+def is_admin():
+    return getattr(VIEWER, "role", "admin") == "admin"
+
+
+def claimed_role(statements):
+    """The role in the auth service's statement, unchecked: Caddy alone sets that header. It stands only
+    while the agent has not answered; the agent's answer replaces it."""
+    try:
+        claims = statements[0].split(".")[0]
+        role = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["role"]
+        return role if len(statements) == 1 and role in ("admin", "user") else None
+    except (IndexError, ValueError, TypeError, KeyError, RecursionError):
+        return None
+
+
+def closed(entry):
+    """True when the agent says another person owns the persona and no grant of theirs is running."""
+    access = entry.get("access")
+    return isinstance(access, dict) and access.get("yours") is False and not access.get("grant_until")
+
+
+# Every page and form, for everyone or for admins only. A path in neither does not exist (404).
+ADMIN_PAGES = ("/", "/status", "/system", "/backup-run", "/deploy-log", "/encryption", "/secrets", "/rotate-all",
+               "/matrix/group", "/matrix/group-delete", "/matrix/account", "/matrix/account-remove") + ENCRYPTION_PATHS
+USER_PAGES = ("/healthz", "/job", "/archives", "/restore", "/delete", "/delete-archive", "/matrix",
+              "/matrix/connect", "/matrix/disconnect", "/matrix/remove", "/matrix/code", "/credential-set", "/bulk",
+              "/archives-bulk", "/persona", "/create", "/hub", "/personas") + CONFIRM
+ADMIN_POSTS = ("/diagnostic", "/doctor", "/backup-run") + ENCRYPTION_PATHS + SECRET_PATHS + MATRIX_ADMIN_PATHS
+USER_POSTS = ("/create", "/apps", "/internet", "/enable", "/disable", "/app-enable", "/app-disable", "/archive",
+              "/restore", "/delete", "/delete-archive", "/grant", "/end-access",
+              "/accept-move") + CREDENTIAL_PATHS + MATRIX_PATHS + BULK_PATHS + ARCHIVE_BULK_PATHS
 
 
 class Catalog(dict):
@@ -821,6 +867,15 @@ def build_request(path, fields, catalog, current=None):
         if not TYPED_PASSWORD.fullmatch(typed):
             raise FormError(f"Use {PASSWORD_RULE}.")
         request["password"] = typed
+    if "hours" in allowed:
+        hours = one(fields, "hours")
+        if not re.fullmatch(r"[1-9]|1[0-9]|2[0-4]", hours):
+            raise FormError("Choose a whole number of hours from 1 to 24.")
+        request["hours"] = int(hours)
+    if path == "/accept-move" and fields.get("restart"):
+        if fields["restart"] != ["yes"]:
+            raise FormError("The form has an unexpected field.")
+        request["restart"] = True
     if "typed" in allowed:
         # Never echo what was typed.
         typed = one(fields, "typed")
@@ -835,7 +890,7 @@ def build_request(path, fields, catalog, current=None):
         else:
             if typed != request["persona"]:
                 what = {"/encrypt": "encrypt it", "/remove-plaintext": "remove its plaintext copy",
-                        "/delete": "delete it"}.get(path, "archive it")
+                        "/delete": "delete it", "/accept-move": "move it"}.get(path, "archive it")
                 raise FormError(f"The name you typed does not match. Type the persona's name exactly to {what}.")
             request["confirm"] = request["persona"]
     backups_flag(fields, request, allowed)
@@ -980,6 +1035,10 @@ def app_tiles(entry, domain):
             continue
         routed.add(app)
         state = containers.get(app, "unknown")
+        if closed(entry):
+            tiles.append(f'<li class="tile"><strong>{e(app)}</strong><span class="meta">{e(route["host"])}.{e(domain)}'
+                         '</span><span class="meta">only its owner can open it</span></li>')
+            continue
         tiles.append(
             f'<li class="tile" data-probe="{e(link)}"><a href="{e(link)}" target="_blank" rel="noopener noreferrer">'
             f'<strong>{e(app)}</strong><span class="host">{e(route["host"])}.{e(domain)}</span></a>'
@@ -1008,13 +1067,62 @@ def matrix_card(entry):
             f'<p><a class="button" href="{e(link)}">Connect to Matrix</a></p></section>')
 
 
+def utc(epoch):
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(epoch))
+
+
+def opened_list(access):
+    """Which admins opened the persona on the running grant, once the auth service records it."""
+    rows = [f'<li><strong>{e(row.get("account"))}</strong> at {e(row.get("time"))}</li>'
+            for row in access.get("opened") or [] if isinstance(row, dict)]
+    return f'<p>Opened by:</p><ul class="notes">{"".join(rows)}</ul>' if rows else ""
+
+
+def access_card(entry, csrf):
+    """ADR-0016: the owner lets admins in, ends it and accepts a move. Anyone else is told who may do what.
+    The agent decides each; without its word on who owns the persona there is nothing here."""
+    access, name = entry.get("access"), entry.get("persona")
+    if not csrf or not isinstance(access, dict) or not PERSONA_NAME.fullmatch(str(name)):
+        return ""
+    until = access.get("grant_until")
+    until = utc(until) if type(until) is int and 0 < until < 2**33 else None
+    head = '<section class="card" aria-labelledby="p-access"><h2 id="p-access">Who can open it</h2>'
+    if access.get("yours") is not True:
+        given = (f"<p>Its owner has given admins access until <strong>{e(until)}</strong>.</p>" if until else
+                 "<p>To open them, ask its owner to give admins access from this page. A FileBrowser password is "
+                 "closed to you until then.</p>")
+        return (f"{head}<p><strong>Only the owner can open this persona's apps</strong>, and only the owner can "
+                f"pair a phone with it. You can still manage it.</p>{given}</section>")
+    fields = hidden("csrf", csrf) + hidden("persona", name)
+    form = (f'<form method="post" action="/grant" class="panel">{fields}<label for="hours">Hours (1 to 24)</label>'
+            '<input id="hours" name="hours" type="number" min="1" max="24" value="1" required>'
+            '<button type="submit">Give admins access</button></form>')
+    if until:
+        form = (f"<p>{badge('access on', 'warn')} You gave admins access until <strong>{e(until)}</strong>.</p>"
+                f'{opened_list(access)}<form method="post" action="/end-access" class="panel">{fields}'
+                '<button type="submit">End access now</button></form>')
+    move = ""
+    if access.get("move_to"):
+        restart = restart_box(name) if "hermes" in (entry.get("apps") or []) else ""
+        move = (f'<div class="callout warn"><p><strong>An admin proposed moving {e(name)} to '
+                f'{e(access["move_to"])}.</strong> Nothing changes unless you accept. If you accept, it belongs to '
+                "them, with its chats and files. <strong>This ends its Matrix pairing.</strong></p></div>"
+                f'<form method="post" action="/accept-move" class="panel">{fields}'
+                f'<label for="typed-move">Type {e(name)} to accept the move</label>'
+                '<input id="typed-move" name="typed" required maxlength="26" autocomplete="off" autocapitalize="none" '
+                f'spellcheck="false" pattern="{e(name)}">{restart}'
+                f'<button type="submit" class="danger">Give {e(name)} to {e(access["move_to"])}</button></form>')
+    return (f"{head}<p>You own this persona. Admins can manage it, but cannot open its apps without your "
+            f"permission. It ends by itself and is never renewed.</p>{form}{move}</section>")
+
+
 def persona_body(entry, domain, catalog=None, csrf=None):
     """One persona's app tiles, notes and change forms (the persona page body)."""
     tiles, routed = app_tiles(entry, domain)
     enabled = capability_names(entry, catalog)
     notes = [f'<li><strong>{e(app)}</strong>: no browser route. It runs in the background for this persona.</li>'
              for app in entry.get("apps") or [] if app not in routed]
-    if "files" in (entry.get("apps") or []):
+    if "files" in (entry.get("apps") or []) and not closed(entry):
         notes.append("<li><strong>files</strong>: sign in as <code>admin</code>. Show or reset its password "
                      "below, after you confirm your own password. FileBrowser puts the password back to the "
                      "recorded one when it restarts, so changing it inside FileBrowser does not last.</li>")
@@ -1025,7 +1133,8 @@ def persona_body(entry, domain, catalog=None, csrf=None):
     elif entry.get("identity") != "verified":
         notes.append(f'<li>Identity check: {e(entry.get("identity"))}. Routes are listed only for a verified identity.</li>')
     return (
-            '<section class="card" aria-labelledby="p-apps"><h2 id="p-apps">Apps</h2>'
+            access_card(entry, csrf)
+            + '<section class="card" aria-labelledby="p-apps"><h2 id="p-apps">Apps</h2>'
             + (f'<ul class="tiles">{"".join(tiles)}</ul>' if tiles else "")
             + (f'<ul class="notes">{"".join(notes)}</ul>' if notes else "")
             + '</section>'
@@ -1123,7 +1232,8 @@ def archive_panel(name, running=False):
 def delete_panel(name):
     """The persona page's entry to delete it, beside Archive (#410). The page it opens asks for the name."""
     return (f'<div class="panel"><p><strong>Delete {e(name)}</strong>: remove its data permanently. An enabled '
-            'persona is disabled first. This cannot be undone from the Pi. The next page offers to remove it from backups too.</p>'
+            'persona is disabled first. This cannot be undone from the Pi.'
+            + (" The next page offers to remove it from backups too." if is_admin() else "") + '</p>'
             f'{danger_link("/delete", name, "Delete persona")}</div>')
 
 
@@ -1191,10 +1301,13 @@ def render_credential(domain, persona, password, reset, config_ok, nav=()):
 
 def net_radios(current):
     """The four radio buttons, one checked. A persona has exactly one network setting."""
-    return "".join(
+    radios = "".join(
         f'<label class="check"><input type="radio" name="internet" value="{word}"'
         f'{" checked" if word == current else ""}> {label}</label>'
-        for word, (_, label) in NETWORKS.items())
+        for word, (_, label) in NETWORKS.items() if is_admin() or word in ("on", "off"))
+    if not is_admin() and current not in ("on", "off"):
+        radios += f'<p class="hint">An admin set "{NETWORKS[current][1]}". Only an admin can set it again.</p>'
+    return radios
 
 
 def edit_forms(entry, catalog, csrf):
@@ -1227,11 +1340,15 @@ def edit_forms(entry, catalog, csrf):
             f'Same-persona traffic and its browser routes work in every setting.</p>{warn}'
             '<button type="submit">Change network</button></form>'
             + app_actions(name, apps, catalog, csrf)
-            + (credential_forms(name, csrf) if "files" in apps else "")
+            + (credential_forms(name, csrf) if "files" in apps and not closed(entry) else "")
             + '</div>'
             + danger_zone(
                 f'<div class="panel"><p><strong>Disable {e(name)}</strong>: stop all its apps. Its data is kept.</p>'
                 f'{danger_link("/disable", name, "Disable persona")}</div>' + archive_panel(name, True), name))
+
+
+def backup_option():
+    return BACKUP_OPTION if is_admin() else '<p class="hint">Only an admin can remove it from the backups.</p>'
 
 
 def render_confirm(domain, path, persona, app, csrf, nav=(), enabled=False):
@@ -1294,7 +1411,7 @@ def render_delete_confirm(domain, persona, enabled, csrf, nav=(), state=None):
         f'<form method="post" action="/delete" class="card">{fields}'
         '<label for="typed">Type the persona name to confirm</label>'
         '<input id="typed" name="typed" required maxlength="26" autocomplete="off" autocapitalize="none" '
-        f'spellcheck="false" pattern="{e(persona)}">{BACKUP_OPTION}'
+        f'spellcheck="false" pattern="{e(persona)}">{backup_option()}'
         f'<p><button type="submit" class="danger">Delete {e(persona)}</button> <a href="{e(persona_href(persona))}">Cancel</a></p></form>'),
         heading="Confirm", active="persona", personas=nav, selected=persona)
 
@@ -1310,7 +1427,7 @@ def render_delete_archive_confirm(domain, archive, encrypted, csrf, nav=()):
         f'<form method="post" action="/delete-archive" class="card">{fields}'
         '<label for="typed">Type the archive name to confirm</label>'
         f'<input id="typed" name="typed" required maxlength="40" autocomplete="off" autocapitalize="none" '
-        f'spellcheck="false" pattern="{e(archive)}">{BACKUP_OPTION}'
+        f'spellcheck="false" pattern="{e(archive)}">{backup_option()}'
         f'<p><button type="submit" class="danger">Delete {e(archive)}</button> <a href="/archives">Cancel</a></p></form>'),
         heading="Confirm", active="archives", personas=nav)
 
@@ -1426,16 +1543,16 @@ def sidebar(personas, active, selected):
         f'<div class="side-head"><a class="brand" href="/"><span>Haven</span></a>'
         f'<a class="nav-close" href="#content" data-nav-close>{icon("close")}<span class="sr">Close menu</span></a></div>'
         '<ul class="nav-list">'
-        + item("status", "/status", "Status", "dashboard")
+        + (item("status", "/status", "Status", "dashboard") if is_admin() else "")
         + item("personas", "/personas", "Personas", "personas")
         + (f'<li><ul class="nav-sub" aria-label="Personas">{subs}</ul></li>' if subs else "")
         + item("create", "/create", "Create persona", "create")
         + item("archives", "/archives", "Archived personas", "archive")
-        + item("encryption", "/encryption", "Encryption", "lock")
-        + item("secrets", "/secrets", "Secrets", "key")
+        + (item("encryption", "/encryption", "Encryption", "lock")
+           + item("secrets", "/secrets", "Secrets", "key") if is_admin() else "")
         + item("matrix", "/matrix", "Matrix", "chat")
         + item("hub", "/hub", "Hub", "shared")
-        + item("system", "/system", "System health", "health")
+        + (item("system", "/system", "System health", "health") if is_admin() else "")
         + item("signout", "/auth/admin-signout", "Sign out", "lock")   # auth service (#683)
         + "</ul></nav>")
 
@@ -1606,7 +1723,7 @@ def render_archive_bulk(domain, action, kept, notes, csrf, nav=(), error=None, w
         f"{DELETE_EFFECT[None]}{MATRIX_ON_DELETE}{DELETE_CAVEATS}"
         "<p>The batch runs as one job, one archive after another. The whole batch is refused unless every "
         "name matches. An archive that fails does not stop the others.</p></div>"
-        f'<form method="post" action="/bulk-delete-archives" class="panel">{fields}{"".join(inputs)}{BACKUP_OPTION}'
+        f'<form method="post" action="/bulk-delete-archives" class="panel">{fields}{"".join(inputs)}{backup_option()}'
         f'<p><button type="submit" class="danger">{e(f"Delete {count}")}</button> <a href="/archives">Cancel</a></p></form>')
     return page(domain, "Haven admin: confirm", "".join(parts), heading="Confirm", active="archives", personas=nav)
 
@@ -1844,7 +1961,7 @@ def render_bulk(domain, action, kept, notes, csrf, nav=(), error=None, wrong=())
                 f"{DELETE_EFFECT[None]}{MATRIX_ON_DELETE}{DELETE_CAVEATS}"
                 "<p>The batch runs as one job, one persona after another. The whole batch is refused unless every "
                 "name matches. A persona that fails does not stop the others.</p>"
-                f'<form method="post" action="/bulk-delete" class="panel">{fields}{"".join(inputs)}{BACKUP_OPTION}'
+                f'<form method="post" action="/bulk-delete" class="panel">{fields}{"".join(inputs)}{backup_option()}'
                 f'<p><button type="submit">{e(f"Delete {count}")}</button> <a href="/personas">Cancel</a></p></form>')
             return page(domain, "Haven admin: confirm", "".join(parts), heading="Confirm", active="personas", personas=nav)
         running = [entry["persona"] for entry in kept if entry.get("enabled")]
@@ -1921,6 +2038,13 @@ def hub_persona(entry, domain):
     return f'<section aria-labelledby="hub-{e(name)}"><h3 id="hub-{e(name)}">{link}</h3>{body}</section>'
 
 
+def shared_section(domain):
+    if not is_admin():
+        return ""
+    return ('<section aria-labelledby="hub-shared"><h2 id="hub-shared">Shared services</h2>\n'
+            f'{shared_links(domain)}\n</section>\n')
+
+
 def render_hub(domain, personas, error=None):
     """GET /hub: the shared services and each persona's apps. Names come only from the agent's validated list."""
     names = persona_names(personas)
@@ -1928,10 +2052,7 @@ def render_hub(domain, personas, error=None):
     mine = ("".join(hub_persona(p, domain) for p in good) if good else
             '<p class="empty">No personas yet. <a href="/create">Create persona</a>.</p>')
     return page(domain, "Haven admin: hub", f"""{banner_html(error)}
-<section aria-labelledby="hub-shared"><h2 id="hub-shared">Shared services</h2>
-{shared_links(domain)}
-</section>
-<section aria-labelledby="hub-personas"><h2 id="hub-personas">Personas</h2>
+{shared_section(domain)}<section aria-labelledby="hub-personas"><h2 id="hub-personas">Personas</h2>
 {mine}
 </section>""", heading="Hub", active="hub", personas=names)
 
@@ -2139,13 +2260,16 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         else:
             parts.append('<p>The archive was left in place. Fix the cause and rehydrate it again: the restore '
                          'resumes where it stopped.</p>')
+    elif job.get("op") == "accept_move" and state in ("succeeded", "failed"):
+        parts.append(f"<p>{e(persona)} has its new owner. Its Matrix pairing has ended.</p>" if state == "succeeded" else
+                     "<p>Open the persona page to see who owns it, then try again.</p>")
     elif state == "succeeded" and job.get("op") == "disable_persona" and not bulk:
         parts.append(f'<p>{e(persona)} is disabled. Its data is kept. Re-enable it from the console.</p>')
     elif state == "succeeded" and isinstance(entry, dict) and job.get("op") not in NO_APP_LINK_OPS and not bulk:
         tiles, _ = app_tiles(entry, domain)
         if not entry.get("internet") and internet_note(entry.get("apps") or []):
             parts.append(internet_note(entry.get("apps") or []))
-        if "files" in (entry.get("apps") or []) and job.get("op") in APPLY_OPS and persona:
+        if "files" in (entry.get("apps") or []) and job.get("op") in APPLY_OPS and persona and not closed(entry):
             parts.append('<p><strong>FileBrowser:</strong> choose its admin password now. '
                          f'{password_link(persona)}</p>')
         parts.append(f'<h3>Open {e(persona)}</h3>' + (f'<ul class="tiles">{"".join(tiles)}</ul>' if tiles else
@@ -2158,7 +2282,7 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         back, label = "/create", "Back to Create persona"  # a failed create has no persona page yet
     if job.get("op") == "restore_persona":
         back, label = "/archives", "Back to the console"
-    if deleted and not persona:
+    if deleted and not persona or job.get("op") == "accept_move" and state == "succeeded":
         back, label = "/personas", "Back to the console"
     if bulk and job.get("archives"):
         back, label = "/archives", "Back to Archived personas"
@@ -2258,6 +2382,8 @@ def matrix_actions(row):
 def matrix_row(persona, row):
     words, tone, _ = MATRIX_STATES[row["state"]]
     actions = matrix_actions(row)
+    if persona in getattr(VIEWER, "others", ()):
+        actions = [a for a in actions if a[0] != "code"]      # pairing is the owner's alone
     chat, pairing = "", ""
     if row["state"] == "connected":
         chat = badge(row["chat"] or "unknown", "ok" if row["chat"] == "syncing" else "warn")
@@ -2265,7 +2391,8 @@ def matrix_row(persona, row):
                    else badge("not paired", "warn"))
         if row["no_key"]:      # the persona's own report; "unknown" says nothing
             chat += (" " + badge("no model key", "warn") + ' <span class="hint">Its chats fail. '
-                     + ("Give the persona a key on the Secrets page." if row["profile"] == "default" else
+                     + (("Give the persona a key on the Secrets page." if is_admin() else "Ask an admin for a key.")
+                        if row["profile"] == "default" else
                         "Disconnect, then Connect again, to give it the persona's OpenRouter key.") + "</span>")
     buttons = " ".join(
         f'<a class="button{" danger" if action == "remove" else ""}" href="{e(matrix_link(action, persona, row["profile"]))}">'
@@ -2563,8 +2690,9 @@ def _render_matrix_password(domain, account, password, nav=()):
 
 
 def render_matrix(domain, view, phone, error=None, nav=(), admin=""):
-    """GET /matrix: every persona's Hermes profiles, the accounts, the server and the phone's QR code."""
-    state, server, user = phone
+    """GET /matrix: every persona's Hermes profiles, the accounts, the server and the phone's QR code.
+    `phone` is None for a standard user: the server and accounts are an admin's."""
+    state, server, user = phone or ("ok", "", "")
     parts = [banner_html(error)]
     if state != "ok":
         parts.append(f'<p class="banner" role="alert">{e(MATRIX_OFF[state])}</p>')
@@ -2593,7 +2721,7 @@ def render_matrix(domain, view, phone, error=None, nav=(), admin=""):
     parts.append('<p class="hint">"Chat" and "Paired" are what the persona itself reports.</p>'
                  '<div class="callout warn"><p>Profiles of one persona can read each other\'s chats and Matrix keys: they '
                  "share its files. Use another persona to keep secrets apart.</p></div></section>")
-    parts.append(admin + render_phone(state, server, user))
+    parts.append(admin + render_phone(state, server, user) if phone else "")
     return page(domain, "Haven admin: Matrix", "".join(parts), heading="Matrix", active="matrix", personas=nav)
 
 
@@ -2654,6 +2782,10 @@ def matrix_steps():
 
 def render_matrix_code(domain, persona, row, csrf, once, nav=(), error=None):
     """GET /matrix/code: the steps and the button. It shows no code."""
+    if persona in getattr(VIEWER, "others", ()):
+        return page(domain, "Haven admin: Matrix", (
+            f"<p>Only the owner of {e(persona)} can pair a phone with it.</p>"
+            '<p><a href="/matrix">Back to Matrix</a></p>'), heading="Matrix", active="matrix", personas=nav)
     fields = (hidden("csrf", csrf) + hidden("persona", persona) + hidden("profile", row["profile"])
               + hidden("once", once))
     if row["pinned"]:
@@ -3784,6 +3916,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """
         if not super().parse_request():
             return False
+        self.listing = None     # this request's one `list` answer
+        VIEWER.role = claimed_role(self.headers.get_all("X-Haven-Identity") or [])
+        VIEWER.others = frozenset()
         peer = self.client_address[0]
         pinned = self.server.proxy_addr
         if pinned is not None and peer == pinned:
@@ -3819,6 +3954,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def agent(self, request):
+        """One agent call. `list` is slow, so one answer serves the whole request. Its answer and the
+        catalog's say who is looking (#686)."""
+        if request == {"op": "list"} and self.listing is not None:
+            if isinstance(self.listing, AgentError):
+                raise self.listing
+            return self.listing
+        try:
+            result = self.send_agent(request)
+        except AgentError as failure:
+            if failure.code == "sign_in":
+                VIEWER.role = None      # the agent judged the statement and refused it
+            if request == {"op": "list"}:
+                self.listing = failure
+            raise
+        if request["op"] in ("list", "catalog") and isinstance(result, dict):
+            viewer = result.get("viewer")
+            if isinstance(viewer, dict) and viewer.get("role") in ("admin", "user"):
+                VIEWER.role = viewer["role"]
+        if request == {"op": "list"}:
+            self.listing = result
+            rows = result.get("personas") if isinstance(result, dict) else None
+            VIEWER.others = frozenset(
+                str(p.get("persona")) for p in rows if isinstance(p, dict) and isinstance(p.get("access"), dict)
+                and p["access"].get("yours") is False) if isinstance(rows, list) else frozenset()
+        return result
+
+    def send_agent(self, request):
         """Call the agent with the browser address Caddy forwarded, for its audit log, and with the auth
         service's statement of who is signed in (#686). The statement is this request's alone: it is read
         here, handed to the agent and kept nowhere. The agent checks it; the console does not.
@@ -3902,7 +4064,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def create_page(self, error=None, status=200, preselect=None):
         personas, error = self.read_list(error)
         catalog, error = self.read_catalog(error) if (not error or personas) else (None, error)
-        on = self.encryption_on()
+        on = VIEWER.role == "user" or self.encryption_on()      # a user cannot ask; the agent still refuses
         return self.html(status, lambda token: render_create(self.server.domain, personas, error, catalog, token,
                                                              preselect, on))
 
@@ -4323,6 +4485,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except AgentError as failure:
                 failed.append(str(failure))
 
+        if not is_admin():
+            read("matrix_profiles")
+            view = matrix_view(found.get("matrix_profiles")) if "matrix_profiles" in found else None
+            error = error or (failed[0] if failed else None)
+            return self.html(status, lambda token: render_matrix(self.server.domain, view, None, error, nav))
         others = [threading.Thread(target=read, args=(op,)) for op in ("matrix_profiles", "matrix_status")]
         for thread in others:
             thread.start()
@@ -4500,12 +4667,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.matrix_page("The admin agent sent an invalid response.", 502)
         return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
 
+    def admin_only(self, error=None):
+        """The refusal page for a page or form that is not this person's."""
+        if VIEWER.role == "user":
+            text = "<p>Only an admin can open this page.</p>"
+        else:
+            status = e(url(self.server.domain, "status.", "/"))
+            text = (f'{banner_html(error)}<p>Haven could not confirm that you are an admin, so this page is closed. '
+                    f'The status of the host is also at <a href="{status}">status.{e(self.server.domain)}</a>.</p>')
+        nav = self.nav_names()
+        return self.respond(403, page(self.server.domain, "Haven admin: not allowed",
+                                      f'{text}<p><a href="/personas">Go to Personas</a></p>', heading="Not allowed",
+                                      active="", personas=nav), "text/html; charset=utf-8")
+
+    def ask_role(self, op):
+        """Ask the agent who is looking; its refusal, if any, is returned."""
+        try:
+            self.agent({"op": op})
+        except AgentError as failure:
+            return str(failure)
+        return None
+
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
-        if parsed.path == "/healthz":
-            return self.respond(200, "ok\n")
         if parsed.path.startswith("/static/"):
             return self.static(parsed.path)
+        if parsed.path not in ADMIN_PAGES + USER_PAGES:
+            return self.respond(404, "Not found.\n")
+        if parsed.path == "/healthz":
+            return self.respond(200, "ok\n")
+        # "/" with a query is an old bookmark of a persona, not the Status page.
+        if parsed.path in ADMIN_PAGES and not (parsed.path == "/" and parsed.query):
+            error = self.ask_role("list")
+            if not is_admin():
+                if parsed.path == "/" and VIEWER.role == "user":
+                    return self.respond(303, "Moved.\n", extra=[("Location", "/personas")])
+                return self.admin_only(error)
         if parsed.path == "/job":
             return self.job(parsed.query)
         if parsed.path == "/system":
@@ -4612,7 +4809,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlsplit(self.path).path
-        if path not in FORMS and path != "/diagnostic":
+        if path not in ADMIN_POSTS + USER_POSTS:
             return self.respond(404, "Not found.\n")
         # Origin first, then the CSRF token: nothing reaches the agent before both pass.
         refusal = self.cross_site()
@@ -4627,6 +4824,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(400, f"{error}\n")
         if not self.csrf_valid(fields):
             return self.respond(403, "Refused: the form is out of date. Reload the console and try again.\n")
+        if path in ADMIN_POSTS:
+            # The agent judges each operation. The diagnostic never reaches it, so ask it first.
+            error = self.ask_role("catalog") if path == "/diagnostic" else None
+            if VIEWER.role == "user" or path == "/diagnostic" and not is_admin():
+                return self.admin_only(error)
         if path == "/diagnostic":
             if set(fields) != {"csrf"}:
                 return self.respond(400, "The form has an unexpected field.\n")
@@ -4641,7 +4843,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.archive_bulk_post(path, fields)
         requested = None
         try:
-            if path == "/create" and not self.encryption_on():
+            if path == "/create" and VIEWER.role != "user" and not self.encryption_on():
                 raise FormError(NO_ENCRYPTION_NOTICE)
             catalog, current = {}, None
             allowed = FORMS[path][1]
@@ -4652,6 +4854,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             request = build_request(path, fields, catalog, current)
             requested = request.get("persona") if path != "/create" else None
             result = self.agent(request)
+            if path in ("/grant", "/end-access"):
+                return self.respond(303, "See the persona.\n", extra=[("Location", persona_href(requested))])
             if path == "/backup-run":
                 if not isinstance(result, dict) or result.get("started") is not True:
                     return self.system(error="The admin agent sent an invalid response.", status=502)

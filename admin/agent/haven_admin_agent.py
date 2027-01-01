@@ -2677,6 +2677,22 @@ class Agent:
             return {"ok": False, "error": "audit", "message": "The audit log could not be written."}
         return response
 
+    def seen_by(self, caller):
+        """For the console: whose each persona is to this caller, a running grant and a proposed move."""
+        record, now = self.record_of_owners(), int(time.time())
+
+        def access(persona):
+            owner = declared_owner(self.cfg, persona)
+            found = {"yours": owner == caller.user}
+            grant = record and self.owners._grant(record, persona, owner, now)
+            if grant:
+                found["grant_until"] = grant["until"]
+            move = ((record or {}).get("moves") or {}).get(persona)
+            if move and found["yours"] and move["from"] == caller.user:
+                found["move_to"] = move["name"]
+            return found
+        return access
+
     def read(self, op, args, caller):
         def see(job_id):
             return self.may_see(caller, job_id)
@@ -2684,21 +2700,27 @@ class Agent:
         def own(name):
             return declared_owner(self.cfg, name) == caller.user
         keep = own if caller.role == "user" else None
+        web = caller.role != "cli"
+        viewer = {"viewer": {"role": caller.role}} if web else {}
+        access = self.seen_by(caller) if web and op in ("list", "status") else None
         if op == "list":
             personas = list_personas(self.cfg, keep)
             for entry in personas:
                 if entry.get("persona") and "error" not in entry:
                     entry["last_apply"] = self.jobs.latest(entry["persona"], see)
-            return {"personas": [p for p in personas if not keep or keep(p["persona"])]}
+                    if access:
+                        entry["access"] = access(entry["persona"])
+            return dict(viewer, personas=[p for p in personas if not keep or keep(p["persona"])])
         if op == "status":
             return dict(persona_summary(self.cfg, args["persona"]),
-                        last_apply=self.jobs.latest(args["persona"], see))
+                        last_apply=self.jobs.latest(args["persona"], see),
+                        **({"access": access(args["persona"])} if access else {}))
         if op == "list_archives":
             return {"archives": [a for a in list_archives(self.cfg)
                                  if not keep or archive_owner(self.cfg, a["archive"]) == caller.user]}
         if op == "catalog":
-            return {"apps": list(reviewed_apps(self.cfg).values()),
-                    "capabilities": list(reviewed_capabilities(self.cfg).values())}
+            return dict(viewer, apps=list(reviewed_apps(self.cfg).values()),
+                        capabilities=list(reviewed_capabilities(self.cfg).values()))
         if op == "deploy_status":
             return deploy_status(self.cfg)
         if op == "backup_status":

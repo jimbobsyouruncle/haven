@@ -4512,6 +4512,32 @@ class RoleTests(AgentTests):
         (self.cfg.secrets_dir / "github-persona-oldowner.secret").unlink()
         self.finish(self.call(op="restore_persona", archive=OLD_OWNER))
 
+    def test_list_and_status_tell_the_console_whose_each_persona_is(self):
+        def access(who, role, **request):
+            result = self.as_user(who, role, **request)["result"]
+            self.assertEqual(result.get("viewer"), {"role": role} if request["op"] == "list" else None)
+            rows = result.get("personas", [result])
+            return {row["persona"]: row["access"] for row in rows}
+
+        self.assertEqual(access(ADMIN, "admin", op="list")[BOBS], {"yours": False})
+        self.assertEqual(access(BOB, "user", op="list"), {BOBS: {"yours": True}})
+        self.assertTrue(self.as_user(BOB, op="grant_access", persona=BOBS, hours=2)["ok"])
+        self.assertEqual(self.as_user(ADMIN, "admin", op="catalog")["result"]["viewer"], {"role": "admin"})
+        record = json.loads(self.cfg.owner_record.read_text())
+        record["moves"][BOBS] = {"from": BOB, "to": CAROL, "name": "carol"}
+        self.write_record(**record)
+        until = record["grants"][BOBS]["until"]
+        # The running grant is for every admin to see; the proposed move for the owner alone.
+        self.assertEqual(access(ADMIN, "admin", op="status", persona=BOBS),
+                         {BOBS: {"yours": False, "grant_until": until}})
+        self.assertEqual(access(BOB, "user", op="status", persona=BOBS),
+                         {BOBS: {"yours": True, "grant_until": until, "move_to": "carol"}})
+        # Root on the command line is nobody's viewer, and its answers are as before.
+        self.cfg.cli_uid = os.getuid()
+        listed = self.send({"op": "list"})["result"]
+        self.assertNotIn("viewer", listed)
+        self.assertFalse([row for row in listed["personas"] if "access" in row])
+
     def test_only_the_owner_grants_and_the_grant_is_used_ended_and_never_renewed(self):
         directory = self.credential_persona()      # "test", owned by OWNER
         reveal = {"op": "app_credential_reveal", "persona": "test", "app": "files"}
