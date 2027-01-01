@@ -228,7 +228,7 @@ case "$sub" in
   image) [[ "$2" != inspect ]] || { [[ ! -e "$STUB/missing-images" ]] || ! grep -qxF "$3" "$STUB/missing-images"; }
          exit $? ;;
   logs) echo "synthetic container log at 192.0.2.9" ;;
-  ps) exit 0 ;;
+  ps) printf 'cid1\ncid2\n'; exit 0 ;;
   exec)
     case "$2" in
       haven-rehearsal-real-*)
@@ -452,6 +452,8 @@ check "the persona firewall helper never received the production socket" firewal
 check "no production key store, ledger or provisioning path was used" no_production_secrets
 check "the report is printable ASCII" ascii_only
 check "the report names no home path or repository path" no_host_details
+check "teardown removes every rehearsal container, one id per word" calls_has 'docker host=.* rm -f cid1 cid2$'
+check "a completed run does not announce an early teardown" err_lacks 'tearing down the rehearsal daemon'
 
 check "the default run has no real-image rows" out_lacks "^| IMG-"
 check "the default run loads no tar and starts no real image" calls_lacks 'docker host=.* load -i'
@@ -618,6 +620,7 @@ negatives
 touch "$STUB/dockerd-fails"
 run_harness --report "$W/report.md"
 check "a dockerd that exits stops the run with R1 FAIL" both rc_is_one result_is_r1_fail
+check "a run that stops early announces the teardown" err_has 'tearing down the rehearsal daemon'
 check "the exit is noticed at once, not after the readiness timeout" err_has 'dockerd exited during startup'
 check "the report carries the daemon's own error" grep -q 'failed to start daemon: synthetic reason' "$W/report.md"
 check "addresses in that log are masked" out_has 'at <ip> and <ip> on <host>'

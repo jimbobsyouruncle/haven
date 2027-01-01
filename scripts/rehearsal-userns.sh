@@ -262,9 +262,10 @@ teardown() {
     # Workloads first (Docker refuses to remove a network in use), then the
     # persona firewall state, while the namespace still exists.
     local personas containers
+    local -a container_ids=()
     containers="$(rd ps -aq 2>/dev/null)"
-    # shellcheck disable=SC2086 # one word per container id
-    [[ -z "$containers" ]] || rd rm -f $containers >/dev/null 2>&1
+    read -r -d '' -a container_ids <<<"$containers" # one id per line
+    [[ -z "$containers" ]] || rd rm -f "${container_ids[@]}" >/dev/null 2>&1
     personas="$(rd network ls --format '{{.Name}}' 2>/dev/null | grep -E '^haven-persona-rehearsal-' || true)"
     for p in $personas; do nsx python3 -IB "$FW_HELPER" "$SOCK" --remove "$p" >/dev/null 2>&1; done
   fi
@@ -343,12 +344,12 @@ conclude() {
   rm -rf -- "$SNAPS"
   print_report
 }
-# shellcheck disable=SC2329 # invoked by the EXIT trap
+# The EXIT trap, and the last step of a completed run ("completed": no note).
 on_exit() {
   local status=$?
   trap - EXIT INT TERM
   if [[ -n "$STARTED" ]]; then
-    note "tearing down the rehearsal daemon and everything it created"
+    [[ "${1:-}" == completed ]] || note "tearing down the rehearsal daemon and everything it created"
     STARTED=''
     conclude
     (( status != 0 )) || status=$EXIT_CODE
@@ -488,15 +489,20 @@ JSON
 # new mount would reset the host-wide cgroup2 options (nsdelegate and so on).
 # Step 2 also hides the host's /run/containerd: dockerd adopts a containerd it
 # finds there, and that is production's. Hidden, it starts its own under EXEC_ROOT.
-# shellcheck disable=SC2016 # both expand in the shells they are passed to
-DAEMON_STEP1='set -e
+# Both texts expand only in the shells they are passed to.
+DAEMON_STEP1="$(cat <<'SH'
+set -e
 mount --rbind "$3" "$4"
-exec ip netns exec "$1" bash -c "$2" _ "$4" "$3" "$5" "$6"'
-# shellcheck disable=SC2016
-DAEMON_STEP2='set -e
+exec ip netns exec "$1" bash -c "$2" _ "$4" "$3" "$5" "$6"
+SH
+)"
+DAEMON_STEP2="$(cat <<'SH'
+set -e
 mount --rbind "$1" "$2"
 if [[ -d "$3" ]]; then mount -t tmpfs -o mode=0711 tmpfs "$3"; fi
-exec dockerd --config-file "$4"'
+exec dockerd --config-file "$4"
+SH
+)"
 
 start_daemon() {
   local _ launcher
@@ -549,8 +555,13 @@ build_image() {
   echo ok > "$root/www/index.html"
   chmod 0644 "$root/www/index.html"
   # The R4 responder: reports the source address the container observed.
-  # shellcheck disable=SC2016 # the CGI script text is literal; it expands in the container
-  printf '#!/bin/busybox sh\necho "Content-Type: text/plain"\necho\necho "$REMOTE_ADDR"\n' > "$root/www/cgi-bin/ip"
+  # The quoted heredoc keeps the CGI script literal; it expands in the container.
+  cat > "$root/www/cgi-bin/ip" <<'CGI'
+#!/bin/busybox sh
+echo "Content-Type: text/plain"
+echo
+echo "$REMOTE_ADDR"
+CGI
   chmod 0755 "$root/www/cgi-bin/ip" "$root/www" "$root/www/cgi-bin"
   tar --numeric-owner --owner=0 --group=0 -C "$root" -cf - . | rd import - "$IMG" >/dev/null
   rm -rf -- "$root"
@@ -642,14 +653,17 @@ start_persona() {
 add() { detail+="${detail:+; }$1"; }
 want() { local good="$1" bad="$2"; shift 2; if "$@" >/dev/null; then add "$good"; else ok=0; add "$bad"; fi; }
 refuse() { local good="$1" bad="$2"; shift 2; if "$@" >/dev/null; then ok=0; add "$bad"; else add "$good"; fi; }
-# A probe the persona must NOT manage. Docker's own errors (125 to 127) are not a
-# denial, so an unusable image or mount can never look like a pass.
-# shellcheck disable=SC2329 # these helpers are passed by name to want and refuse
-probe_denied() { local rc=0; probe "$@" || rc=$?; (( rc > 0 && rc < 125 )); }
+# deny GOOD BAD PROBE-ARGS...: a probe the persona must NOT manage. Docker's own
+# errors (125 to 127) are not a denial, so an unusable image or mount can never
+# look like a pass.
+deny() {
+  local good="$1" bad="$2" rc=0
+  shift 2
+  probe "$@" >/dev/null || rc=$?
+  if (( rc > 0 && rc < 125 )); then add "$good"; else ok=0; add "$bad"; fi
+}
 finish() { result "$1" "$([[ $ok == 1 ]] && echo PASS || echo FAIL)" "$detail"; }
 host_uid_of() { stat -c %u "$PROC/$1" 2>/dev/null || ps -o uid= -p "$1" | tr -d ' '; }
-# shellcheck disable=SC2329
-eq() { [[ "$1" == "$2" ]]; }
 
 check_r2() {
   local ok=1 detail='' cid pid
@@ -660,7 +674,7 @@ check_r2() {
   fi
   pid="$(rd inspect -f '{{.State.Pid}}' "$cid" 2>/dev/null)"
   want "container uid $UA runs as host uid base+$UA" "container host uid is not base+$UA" \
-    eq "$(host_uid_of "$pid")" "$((REMAP_BASE + UA))"
+    test "$(host_uid_of "$pid")" = "$((REMAP_BASE + UA))"
   refuse "write outside its mounts refused" "wrote outside its mounts" rd exec "$cid" "$BB" touch /outside
   want "writable mount is writable" "writable mount not writable" rd exec "$cid" "$BB" touch /w/inside
   rd rm -f "$cid" >/dev/null 2>&1
@@ -668,7 +682,6 @@ check_r2() {
   finish R2
 }
 
-# shellcheck disable=SC2329
 persona_chains_present() { # BRIDGE: inside the rehearsal namespace only
   local rules
   rules="$(nsx iptables-save -t filter)"
@@ -680,9 +693,10 @@ check_r3() {
   bridge="$(python3 -I -c 'import hashlib,sys;print("hp"+hashlib.sha256(sys.argv[1].encode()).hexdigest()[:12])' "haven-persona-$PA")"
   want "named bridge present" "named bridge missing" nsx ip link show "$bridge"
   want "fixed address pin holds" "fixed address pin broken" \
-    eq "$(rd inspect -f '{{(index .NetworkSettings.Networks "haven-persona-'"$PA"'").IPAddress}}' "haven-rehearsal-$PA-sample-web-1" 2>/dev/null)" "$PERSONA_IP"
-  want "persona chains are in the namespace" "persona chains missing" \
-    persona_chains_present "$bridge"
+    test "$(rd inspect -f '{{(index .NetworkSettings.Networks "haven-persona-'"$PA"'").IPAddress}}' "haven-rehearsal-$PA-sample-web-1" 2>/dev/null)" = "$PERSONA_IP"
+  local chains=0
+  persona_chains_present "$bridge" || chains=$?
+  want "persona chains are in the namespace" "persona chains missing" test "$chains" = 0
   # Positive control first, so a dead network cannot pass the negatives.
   want "same-persona control reachable" "same-persona control unreachable" \
     probe r3-ctl "$UA" "$UA" --network "haven-persona-$PA" -- "$BB" wget -q -T 4 -O - "http://$PERSONA_IP:8000/index.txt"
@@ -693,8 +707,8 @@ check_r3() {
   # Its own network must get an answer, or a dead server would look like a block.
   want "second persona control reachable" "second persona control unreachable" \
     probe r3-ctl-b "$UB" "$UB" --network "haven-persona-$PB" -- "$BB" wget -q -T 4 -O - "http://$PERSONA_IP_B:8000/"
-  want "persona-to-persona blocked" "persona-to-persona REACHED" \
-    probe_denied r3-p2p "$UA" "$UA" --network "haven-persona-$PA" -- "$BB" wget -q -T 4 -O - "http://$PERSONA_IP_B:8000/"
+  deny "persona-to-persona blocked" "persona-to-persona REACHED" \
+    r3-p2p "$UA" "$UA" --network "haven-persona-$PA" -- "$BB" wget -q -T 4 -O - "http://$PERSONA_IP_B:8000/"
   gw="$(rd network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "haven-persona-$PA" 2>/dev/null)"
   mkdir -p "$RUN/www"
   echo ok > "$RUN/www/index.html"
@@ -702,8 +716,8 @@ check_r3() {
   echo $! >> "$RUN/listeners"
   sleep 1
   want "host listener up (control)" "host listener not up" nsx "$BB_HOST" wget -q -T 3 -O - "http://127.0.0.1:9099/"
-  want "host-gateway blocked" "host-gateway REACHED" \
-    probe_denied r3-gw "$UA" "$UA" --network "haven-persona-$PA" -- "$BB" wget -q -T 4 -O - "http://$gw:9099/"
+  deny "host-gateway blocked" "host-gateway REACHED" \
+    r3-gw "$UA" "$UA" --network "haven-persona-$PA" -- "$BB" wget -q -T 4 -O - "http://$gw:9099/"
   finish R3
 }
 
@@ -720,7 +734,6 @@ except ValueError:
     sys.exit(1)
 print(getattr(ip, "ipv4_mapped", None) or ip)' "$1" 2>/dev/null
 }
-# shellcheck disable=SC2329
 trusted_model() { # RANGES TRUSTED UNTRUSTED: the Caddyfile.tmpl trusted_only decision
   python3 -I -c '
 import ipaddress, sys
@@ -733,7 +746,7 @@ def trusted(a): return any(a in n for n in nets if a.version == n.version)
 sys.exit(0 if nets and trusted(t) and not trusted(u) else 1)' "$@" 2>/dev/null
 }
 check_r4() {
-  local ok=1 detail='' seen_t seen_u ranges
+  local ok=1 detail='' seen_t seen_u ranges model=0
   if ! rd run -d --pull never --name "$PROXY_STANDIN" --network haven-files-in --ip 10.239.32.2 \
       -p "$SRV_HOST:8080:80" "$IMG" "$BB" httpd -f -p 80 -h /www >/dev/null 2>&1; then
     result R4 FAIL "proxy stand-in did not start"
@@ -747,10 +760,11 @@ check_r4() {
   seen_t="$(norm_ip "$seen_t")" || seen_t=invalid
   seen_u="$(norm_ip "$seen_u")" || seen_u=invalid
   want "source address survives DNAT for a trusted and an untrusted client" "DNAT changed the source address" \
-    eq "$seen_t,$seen_u" "$CLIENT_TRUSTED,$CLIENT_UNTRUSTED"
+    test "$seen_t,$seen_u" = "$CLIENT_TRUSTED,$CLIENT_UNTRUSTED"
   ranges="$(grep -m1 'not remote_ip' "$repo_dir/status/Caddyfile.tmpl" | sed 's/.*not remote_ip//')"
+  trusted_model "$ranges" "$seen_t" "$seen_u" || model=$?
   want "trusted_only ranges of Caddyfile.tmpl admit the trusted source and refuse the other" "trusted_only ranges disagree" \
-    trusted_model "$ranges" "$seen_t" "$seen_u"
+    test "$model" = 0
   add "Caddy itself not run (no egress to pull it): this is the DNAT and range model, not the Caddy binary"
   rd rm -f "$PROXY_STANDIN" >/dev/null 2>&1
   finish R4
@@ -758,12 +772,12 @@ check_r4() {
 
 check_r5() {
   local ok=1 detail=''
-  want "0:0:700 parents hold" "parent mode differs" eq "$(stat -c %u:%g:%a "$DATA/${PA}_data" "$DATA/${PB}_data" | sort -u)" 0:0:700
+  want "0:0:700 parents hold" "parent mode differs" test "$(stat -c %u:%g:%a "$DATA/${PA}_data" "$DATA/${PB}_data" | sort -u)" = 0:0:700
   want "mapped child writable by its persona" "mapped child not writable" \
     probe r5-write "$UA" "$UA" -v "$DATA/${PA}_data/persona:/w" -- "$BB" touch /w/written
-  want "other persona's child not readable" "other persona's child READABLE" \
-    probe_denied r5-read-b "$UA" "$UA" -v "$DATA/${PB}_data/persona:/other:ro" -- "$BB" cat /other/capture-me
-  want "parent unchanged after use" "parent changed" eq "$(stat -c %u:%g:%a "$DATA/${PA}_data")" 0:0:700
+  deny "other persona's child not readable" "other persona's child READABLE" \
+    r5-read-b "$UA" "$UA" -v "$DATA/${PB}_data/persona:/other:ro" -- "$BB" cat /other/capture-me
+  want "parent unchanged after use" "parent changed" test "$(stat -c %u:%g:%a "$DATA/${PA}_data")" = 0:0:700
   finish R5
 }
 
@@ -771,8 +785,8 @@ check_r6() {
   local ok=1 detail='' marker="$RUN/firewall-ready" measured="$RUN/status-measured" rc=0
   want "repo file readable read-only as a mapped uid" "repo file unreadable as a mapped uid" \
     probe r6-repo "$UA" "$UA" -v "$repo_dir/status/Caddyfile.tmpl:/etc/c:ro" -- "$BB" cat /etc/c
-  want "read-only bind enforced" "read-only bind writable" \
-    probe_denied r6-ro "$UA" "$UA" -v "$repo_dir/status/Caddyfile.tmpl:/etc/c:ro" -- "$BB" touch /etc/c
+  deny "read-only bind enforced" "read-only bind writable" \
+    r6-ro "$UA" "$UA" -v "$repo_dir/status/Caddyfile.tmpl:/etc/c:ro" -- "$BB" touch /etc/c
   install -m 0444 /dev/null "$marker"
   want "0444 firewall-ready style marker readable" "marker unreadable" \
     probe r6-marker "$UA" "$UA" -v "$marker:/run/m:ro" -- "$BB" test -r /run/m
@@ -789,8 +803,8 @@ check_r6() {
 
 check_r7() {
   local ok=1 detail='' cid c1 c2
-  # shellcheck disable=SC2016 # expands in the container's shell
-  local ticker='i=0; while :; do i=$((i+1)); echo $i > /w/tick; sleep 1; done'
+  # Escaped: it expands in the container's shell.
+  local ticker="i=0; while :; do i=\$((i+1)); echo \$i > /w/tick; sleep 1; done"
   if [[ "$(stat -fc %T "$R/sys/fs/cgroup" 2>/dev/null || true)" != cgroup2fs ]]; then
     result R7 SKIP "host cgroup is not v2; limits not read back"
     return
@@ -805,31 +819,27 @@ check_r7() {
   c1="$(cat "$DATA/${PA}_data/persona/tick" 2>/dev/null)"
   sleep 3
   c2="$(cat "$DATA/${PA}_data/persona/tick" 2>/dev/null)"
-  want "pause freezes the workload" "pause did not freeze it" eq "${c1:+same}" "$([[ "$c1" == "$c2" ]] && echo same)"
+  want "pause freezes the workload" "pause did not freeze it" test "${c1:+same}" = "$([[ "$c1" == "$c2" ]] && echo same)"
   want "unpause accepted" "unpause refused" rd unpause "$cid"
   sleep 3
   c2="$(cat "$DATA/${PA}_data/persona/tick" 2>/dev/null)"
-  want "unpause resumes it" "unpause did not resume it" eq "${c2:+moved}" "$([[ -n "$c2" && "$c2" != "$c1" ]] && echo moved)"
-  want "memory limit effective" "memory limit not effective" eq "$(rd exec "$cid" "$BB" cat /sys/fs/cgroup/memory.max 2>/dev/null)" 67108864
-  want "pids limit effective" "pids limit not effective" eq "$(rd exec "$cid" "$BB" cat /sys/fs/cgroup/pids.max 2>/dev/null)" 32
-  want "cpu limit effective" "cpu limit not effective" eq "$(rd exec "$cid" "$BB" cat /sys/fs/cgroup/cpu.max 2>/dev/null)" "50000 100000"
+  want "unpause resumes it" "unpause did not resume it" test "${c2:+moved}" = "$([[ -n "$c2" && "$c2" != "$c1" ]] && echo moved)"
+  want "memory limit effective" "memory limit not effective" test "$(rd exec "$cid" "$BB" cat /sys/fs/cgroup/memory.max 2>/dev/null)" = 67108864
+  want "pids limit effective" "pids limit not effective" test "$(rd exec "$cid" "$BB" cat /sys/fs/cgroup/pids.max 2>/dev/null)" = 32
+  want "cpu limit effective" "cpu limit not effective" test "$(rd exec "$cid" "$BB" cat /sys/fs/cgroup/cpu.max 2>/dev/null)" = "50000 100000"
   rd rm -f "$cid" >/dev/null 2>&1
   finish R7
 }
 
-# shellcheck disable=SC2329
-as_capture() { # CMD...: an unprivileged uid holding only CAP_DAC_READ_SEARCH, like the capture unit
-  setpriv --reuid=65534 --regid=65534 --clear-groups \
-    --bounding-set=-all,+dac_read_search --inh-caps=-all,+dac_read_search \
-    --ambient-caps=-all,+dac_read_search -- "$@"
-}
-# shellcheck disable=SC2329
-as_nobody() { setpriv --reuid=65534 --regid=65534 --clear-groups -- "$@"; }
+# Command prefixes that drop to an unprivileged uid. AS_CAPTURE holds only
+# CAP_DAC_READ_SEARCH, like the capture unit.
+AS_NOBODY=(setpriv --reuid=65534 --regid=65534 --clear-groups --)
+AS_CAPTURE=(setpriv --reuid=65534 --regid=65534 --clear-groups
+  "--bounding-set=-all,+dac_read_search" "--inh-caps=-all,+dac_read_search"
+  "--ambient-caps=-all,+dac_read_search" --)
 # Shell text run as the dropped account; $1 is read-probe.sh, $2 the path. Literal here.
-# shellcheck disable=SC2016
-CAN_READ='source "$1"; probe_can_read "$2"'
-# shellcheck disable=SC2016
-WALK_CLEAN='source "$1"; [[ -z "$(find_unreadable "$2")" ]]'
+CAN_READ="source \"\$1\"; probe_can_read \"\$2\""
+WALK_CLEAN="source \"\$1\"; [[ -z \"\$(find_unreadable \"\$2\")\" ]]"
 listing() { (cd -- "$1" && find . -xdev -printf '%P %U:%G %m %y\n' | sort); }
 reown() { # DIR OFFSET LEDGER: shift every owner by OFFSET, recording old and new first
   local dir="$1" off="$2" ledger="$3" path u g new
@@ -843,11 +853,11 @@ reverse_ledger() { local path old; while IFS=$'\t' read -r path old _; do chown 
 
 check_r8() {
   local ok=1 detail='' f="$DATA/${PA}_data/persona/capture-me"
-  want "fixture is owned by a mapped id" "fixture not mapped" eq "$(stat -c %u "$f")" "$((REMAP_BASE + UA))"
-  want "capture-style account reads a mapped-owner file" "capture-style read failed" as_capture bash -c "$CAN_READ" _ "$repo_dir/scripts/lib/read-probe.sh" "$f"
-  refuse "same account without the capability is refused (control)" "control read succeeded" as_nobody bash -c "$CAN_READ" _ "$repo_dir/scripts/lib/read-probe.sh" "$f"
+  want "fixture is owned by a mapped id" "fixture not mapped" test "$(stat -c %u "$f")" = "$((REMAP_BASE + UA))"
+  want "capture-style account reads a mapped-owner file" "capture-style read failed" "${AS_CAPTURE[@]}" bash -c "$CAN_READ" _ "$repo_dir/scripts/lib/read-probe.sh" "$f"
+  refuse "same account without the capability is refused (control)" "control read succeeded" "${AS_NOBODY[@]}" bash -c "$CAN_READ" _ "$repo_dir/scripts/lib/read-probe.sh" "$f"
   want "read-probe walk of the persona tree finds nothing unreadable" "an entry is unreadable to the capture account" \
-    as_capture bash -c "$WALK_CLEAN" _ "$repo_dir/scripts/lib/read-probe.sh" "$DATA/${PA}_data"
+    "${AS_CAPTURE[@]}" bash -c "$WALK_CLEAN" _ "$repo_dir/scripts/lib/read-probe.sh" "$DATA/${PA}_data"
   add "production backup.sh not run (it writes production state and R2)"
   finish R8
 }
@@ -872,9 +882,9 @@ check_r9() {
   # Into an UNMAPPED layout: the inverse mapping gives back the original owners.
   reverse_ledger "$RUN/r9-ledger"
   after="$(listing "$dst")"
-  want "inverse mapping reproduces the original listing (owner, mode, type)" "inverse listing differs" eq "$after" "$before"
+  want "inverse mapping reproduces the original listing (owner, mode, type)" "inverse listing differs" test "$after" = "$before"
   want "unmapped restore is owned by the plain persona uid and its mode admits the owner" "unmapped owner or mode wrong" \
-    eq "$(stat -c %u:%g:%a "$dst/persona/file")" "$UA:$UA:600"
+    test "$(stat -c %u:%g:%a "$dst/persona/file")" = "$UA:$UA:600"
   add "capture is tar, not backup/restore.sh (that touches production state and R2)"
   rm -rf -- "$src" "$dst" "$cap" "$RUN/r9-ledger"
   finish R9
@@ -893,18 +903,18 @@ check_r10() {
   reown "$d/a" "$REMAP_BASE" "$d/ledger"
   n="$(wc -l < "$d/ledger")"
   want "re-ownership applied to $n ledger entries, symlink itself included" "re-ownership not applied" \
-    eq "$(stat -c %u "$d/a/b/f"):$(stat -c %u "$d/a/link" 2>/dev/null)" "$((REMAP_BASE + UA)):$((REMAP_BASE + UA))"
+    test "$(stat -c %u "$d/a/b/f"):$(stat -c %u "$d/a/link" 2>/dev/null)" = "$((REMAP_BASE + UA)):$((REMAP_BASE + UA))"
   reverse_ledger "$d/ledger"
   after="$(listing "$d/a")"
-  want "reversal listing identical to the original" "reversal listing differs" eq "$after" "$before"
+  want "reversal listing identical to the original" "reversal listing differs" test "$after" = "$before"
   rm -rf -- "$d"
   finish R10
 }
 
 check_r11() {
   local ok=1 detail='' sdir="$RUN/sockdir" lp
-  want "old docker-group arrangement fails closed under remap" "old arrangement still has socket access" \
-    probe_denied r11-old "$UA" "$DOCKER_GID" -v "$SOCK:/var/run/docker.sock:ro" -- "$BB" test -r /var/run/docker.sock
+  deny "old docker-group arrangement fails closed under remap" "old arrangement still has socket access" \
+    r11-old "$UA" "$DOCKER_GID" -v "$SOCK:/var/run/docker.sock:ro" -- "$BB" test -r /var/run/docker.sock
   chmod 0666 "$SOCK"
   want "control: the same probe succeeds when the socket is world-readable" "control probe could not read" \
     probe r11-ctl "$UA" "$DOCKER_GID" -v "$SOCK:/var/run/docker.sock:ro" -- "$BB" test -r /var/run/docker.sock
@@ -930,7 +940,7 @@ PY
       'import socket; s=socket.socket(socket.AF_UNIX); s.connect("/run/s/peer.sock"); s.send(b"x")' >/dev/null 2>&1 || true
     wait "$lp" 2>/dev/null || true
     want "SO_PEERCRED shows the mapped host uid to a root listener" "SO_PEERCRED did not show base+uid" \
-      eq "$(cat "$RUN/peer.out" 2>/dev/null)" "$((REMAP_BASE + UA))"
+      test "$(cat "$RUN/peer.out" 2>/dev/null)" = "$((REMAP_BASE + UA))"
     add "read-only status proxy not built yet (stage 2, #532)"
     finish R11
   else
@@ -952,13 +962,13 @@ check_r12_locked() {
     return
   fi
   start_persona >/dev/null 2>&1 || rc=$?
-  want "locked start refused by the guard" "locked start was ALLOWED" eq "$rc" 3
+  want "locked start refused by the guard" "locked start was ALLOWED" test "$rc" = 3
   refuse "an unguarded start also fails closed (no plaintext over ciphertext)" "an unguarded start succeeded on a locked directory" \
     compose_a up -d --pull never
   compose_a down >/dev/null 2>&1 || true
   python3 -IB "$FS_HELPER" unlock "$d" "$RUN/$PA.key" >/dev/null 2>&1 || ok=0
   after="$(listing "$d")"
-  want "no files created while locked" "the locked attempt changed the tree" eq "$after" "$before"
+  want "no files created while locked" "the locked attempt changed the tree" test "$after" = "$before"
   want "starts after unlock" "did not start after unlock" start_persona
   R12_LOCKED="$([[ $ok == 1 ]] && echo PASS || echo FAIL) $detail"
 }
@@ -1038,8 +1048,8 @@ print_report() {
     esac
     printf '\n'
     if [[ "$overall" == FAIL && -n "$DAEMON_LOG" ]]; then
-      # shellcheck disable=SC2016 # the backticks are a Markdown fence
-      printf '\nEnd of the second daemon and probe log (addresses and host name masked):\n\n```text\n%s\n```\n' "$DAEMON_LOG"
+      # Escaped backticks: a Markdown fence.
+      printf "\nEnd of the second daemon and probe log (addresses and host name masked):\n\n\`\`\`text\n%s\n\`\`\`\n" "$DAEMON_LOG"
     fi
   )"
   printf '%s\n' "$text"
@@ -1199,7 +1209,7 @@ if bring_up_networks && start_persona; then
       add "started and healthy by its own healthcheck"
       pid="$(rd inspect -f '{{.State.Pid}}' "$name" 2>/dev/null || true)"
       want "container root is host uid $REMAP_BASE" "container root is NOT the mapped host uid" \
-        eq "$(host_uid_of "$pid")" "$REMAP_BASE"
+        test "$(host_uid_of "$pid")" = "$REMAP_BASE"
       n="$(find "$d" -mindepth 1 2>/dev/null | wc -l | tr -d ' ')"
       add "the service itself created $n entries"
       if rd exec "$name" sh -c "touch '$R_MOUNT/.rehearsal-write'" >/dev/null 2>&1 &&
@@ -1225,7 +1235,4 @@ if diff_cat="$(snap_compare end)"; then
 else
   result R1 FAIL "production changed during the run ($diff_cat)"
 fi
-trap - EXIT INT TERM
-STARTED=''
-conclude
-exit "$EXIT_CODE"
+on_exit completed
