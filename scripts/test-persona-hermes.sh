@@ -117,6 +117,8 @@ files_log="$(docker logs "$files" 2>&1)"
 account() { python3 -IB "$script_dir/persona-files-account.py" "$@"; }
 secrets="$scratch/${persona}_data/.secrets"
 install -d -m 0700 "$secrets"
+# Root-only, as the earlier release wrote it: provisioning refuses any other mode.
+install -m 0600 /dev/null "$secrets/files-admin-password"
 printf 'made-up-old-password\n' > "$secrets/files-admin-password"
 status=0; account check "$scratch" || status=$?
 (( status == 1 ))
@@ -153,8 +155,10 @@ old="$archive/${persona}_data"
 install -d -m 0700 "$archive" "$old" "$old/.secrets"
 install -d -o "$expected_uid" -g "$(stat -c %g "$scratch/${persona}_data/files")" "$old/files" "$old/projects"
 printf 'key=none\n' > "$archive/ARCHIVE"
-printf 'made-up-old-password\n' > "$secrets/files-admin-password"
-printf 'made-up-old-password\n' > "$old/.secrets/files-admin-password"
+for copy in "$secrets" "$old/.secrets"; do
+  install -m 0600 /dev/null "$copy/files-admin-password"
+  printf 'made-up-old-password\n' > "$copy/files-admin-password"
+done
 deploy="$(PATH="$scratch/shim:$PATH" HAVEN_PERSONA_DECLARATIONS="$scratch/declarations" \
   "$script_dir/persona-reconcile.sh")"
 printf '%s\n' "$deploy"
