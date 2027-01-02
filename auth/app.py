@@ -1599,6 +1599,14 @@ def build_server(config):
     return ThreadingHTTPServer((config.host, config.port), handler)
 
 
+def _install_signers(server, directory):
+    """Give the request handler both signing keys."""
+    handler, sign = server.RequestHandlerClass, _files_signer(directory)
+    handler.signer = _new_signer(directory)
+    # staticmethod: a plain function on a class would be called with the handler as its first argument.
+    handler.files_signer = staticmethod(sign) if sign else None
+
+
 def main(argv=None):
     config = Config(os.environ)
     if not config.ok:
@@ -1610,8 +1618,7 @@ def main(argv=None):
     if (sys.argv[1:] if argv is None else argv) == ["check-sign-in"]:
         return _check_signin(config)
     server = build_server(config)
-    server.RequestHandlerClass.signer = _new_signer(config.statement_dir)
-    server.RequestHandlerClass.files_signer = _files_signer(config.statement_dir)
+    _install_signers(server, config.statement_dir)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
