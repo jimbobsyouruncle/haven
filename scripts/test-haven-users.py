@@ -292,10 +292,59 @@ class Changes(Base):
         self.declare('broken', 'someone')
         self.refused('owner_unreadable', 'remove', CAT, 'cat')
 
-    def test_removing_keeps_their_matrix_account_theirs(self):
+    def matrix(self, fail=()):
+        """Stands in for matrix-erase.py: what it was asked, and what cannot be confirmed."""
+        asked = []
+
+        def erasure(_users, command, account):
+            asked.append((command, account, self.fake.people.get(CAT, {}).get('account_expire')))
+            if command in fail:
+                raise H.Refused('matrix_unconfirmed' if command == 'plan' else 'matrix_not_erased')
+            return {'exists': True, 'private': 1, 'shared': 2, 'files': 3}
+
+        patched = mock.patch.object(H.Users, '_erasure', erasure)
+        patched.start()
+        self.addCleanup(patched.stop)
+        return asked
+
+    def test_removing_erases_the_recorded_account_while_they_are_disabled_and_only_then_removes_them(self):
         self.record(people={CAT: 'cat-chat'})
-        self.ok('remove', CAT, 'cat')
-        self.assertEqual(O._state()['people'], {CAT: 'cat-chat'})
+        asked = self.matrix()
+        self.assertEqual(self.ok('plan', CAT, by=ANN),
+                         {'ok': True, 'matrix': 'cat-chat', 'exists': True, 'private': 1, 'shared': 2, 'files': 3})
+        self.assertNotIn(CAT, self.published()['ended'] if os.path.exists(W + '/access/sessions.json') else {})
+        self.ok('remove', CAT, 'cat', by=ANN)
+        self.assertEqual(asked[-1], ('erase', 'cat-chat', [H.GONE]))        # disabled before anything went
+        self.assertNotIn(CAT, self.fake.people)
+        self.assertEqual((O._state()['people'], O._removals()), ({}, {}))
+
+    def test_an_unconfirmed_removal_stays_listed_and_can_only_be_finished(self):
+        self.record(people={CAT: 'cat-chat'})
+        self.matrix(fail=('erase',))
+        self.assertEqual(self.tool('remove', CAT, 'cat', by=ANN), {'ok': False, 'error': 'matrix_not_erased'})
+        self.assertIn(CAT, self.fake.people)
+        self.assertEqual((O._removals(), self.fake.people[CAT]['account_expire']), ({CAT: 'cat-chat'}, [H.GONE]))
+        row = next(row for row in self.ok('list')['people'] if row['user'] == CAT)
+        self.assertTrue(row['removing'])
+        for command in (('enable', CAT), ('reset', CAT), ('role', CAT, 'admin'), ('invite', 'cat', 'user')):
+            self.assertEqual(self.tool(*command, by=ANN), {'ok': False, 'error': 'removing'}, command)
+        self.matrix()
+        self.ok('remove', CAT, 'cat', by=ANN)
+        self.assertNotIn(CAT, self.fake.people)
+
+    def test_nothing_starts_unless_matrix_answers(self):
+        self.record(people={CAT: 'cat-chat'})
+        self.matrix(fail=('plan',))
+        for command in ('remove', 'remove-start'):
+            self.refused('matrix_unconfirmed', command, CAT, 'cat', by=ANN)
+        self.assertEqual(O._removals(), {})
+
+    def test_without_a_recorded_account_nothing_is_asked_of_matrix(self):
+        self.record(people={})
+        asked = self.matrix()
+        self.assertEqual(self.ok('plan', CAT, by=ANN), {'ok': True, 'matrix': None})
+        self.ok('remove', CAT, 'cat', by=ANN)
+        self.assertEqual(asked, [])
 
     def test_an_admin_who_lost_the_role_or_was_disabled_can_do_nothing_more(self):
         self.refused('not_admin', 'disable', BEN, by=CAT)

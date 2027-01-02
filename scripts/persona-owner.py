@@ -130,6 +130,8 @@ def _save(data):
 
 
 ENDED, RESETS, RELINKS, LOCKS = 'ended.json', 'resets.json', 'relinks.json', 'locks.json'
+REMOVALS = 'removals.json'      # people whose removal is not confirmed yet
+REMOVALS = 'removals.json'      # people whose removal is not confirmed yet
 MOST_NOTICES = 10                       # for one person; the oldest go first
 
 
@@ -169,6 +171,14 @@ def _relinks():
 
 def _locks():
     return _records(LOCKS, lambda account: ACCOUNT.fullmatch(account))
+
+
+def _removals():
+    return _records(REMOVALS, lambda account: ACCOUNT.fullmatch(account))
+
+
+def _removals():
+    return _records(REMOVALS, lambda account: ACCOUNT.fullmatch(account))
 
 
 def _lock_matrix(uid, lock):
@@ -538,6 +548,8 @@ def _link(name, account):
         data = _required()
         if uid == data['first']:
             raise _Refused('the owner of Haven uses the account marked as theirs under Accounts')
+        if uid in _removals():
+            raise _Refused(f'the removal of {name} is unfinished')
         if data['people'].get(uid) == account:
             print('Already linked.')
             return

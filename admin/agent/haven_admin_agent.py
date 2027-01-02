@@ -248,6 +248,9 @@ USER_ERRORS = {
     "reset_last_admin": "Nothing was removed: until they used the new link, no admin could sign in. Invite a "
                         "second admin first, or on the host: sudo ./scripts/kanidm.py setup-link NAME",
     "owner_unknown": "It could not be told whose account that is.",
+    "matrix_unconfirmed": "Matrix did not answer, or could not confirm their account. Nothing was removed.",
+    "matrix_not_erased": "Not everything was confirmed removed from Matrix. They stay disabled: use Finish removal.",
+    "removing": "Their removal is unfinished. Finish it first.",
     "not_removed": "Their old sign-in was not confirmed removed, and no link was made. Reset it again.",
     "not_ended": "The change was made, but their open sessions were not ended. Run a deploy, or try again.",
     "no_owners": "Personas have no owners yet, so nothing was done. On the host: "
@@ -880,6 +883,7 @@ OPERATIONS = {
     "user_disable": ("users", frozenset({"user"}), frozenset({"user"})),
     "user_enable": ("users", frozenset({"user"}), frozenset({"user"})),
     "user_remove": ("users", frozenset({"user", "typed"}), frozenset({"user", "typed"})),
+    "user_remove_plan": ("read", frozenset({"user"}), frozenset({"user"})),
     "user_link_matrix": ("users", frozenset({"user", "account"}), frozenset({"user", "account"})),
     # A changed Matrix link waits for the person themself (ADR-0016): read it, and answer it.
     "matrix_link": ("read", frozenset(), frozenset()),
@@ -903,7 +907,7 @@ RULES = {
     "grant_access": (None, OWNER, OWNER), "end_access": (YES, OWNER, OWNER), "accept_move": (None, OWNER, OWNER),
     "set_persona_limit": _ADMIN,
     "users": _ADMIN, "user_invite": _ADMIN, "user_reset": _ADMIN, "user_role": _ADMIN, "user_disable": _ADMIN,
-    "user_enable": _ADMIN, "user_remove": _ADMIN, "user_link_matrix": _ADMIN,
+    "user_enable": _ADMIN, "user_remove": _ADMIN, "user_remove_plan": _ADMIN, "user_link_matrix": _ADMIN,
     # Admins only while only they can sign in (#687). The command line has no person to answer for.
     "matrix_link": (None, YES, None), "matrix_link_answer": (None, YES, None),
     "doctor": _ADMIN, "deploy_status": _ADMIN, "deploy_log": _ADMIN, "backup_status": _ADMIN, "backup_run": _ADMIN,
@@ -2155,7 +2159,8 @@ def users_read(cfg, caller):
             "limit": row["limit"] if type(row.get("limit")) is int else None,
             "matrix": matrix_name(account, MATRIX_ACCOUNT),
             "proposed": matrix_name(row.get("proposed"), MATRIX_ACCOUNT),
-            "locked_by_haven": row.get("locked_by_haven") is True})
+            "locked_by_haven": row.get("locked_by_haven") is True,
+            "removing": row.get("removing") is True})
     matrix = matrix_server_read(cfg, "matrix_accounts")
     states = {row["name"]: row["state"] for row in matrix.get("accounts", ())}
     for person in people:       # from the server itself; None where it cannot be asked
@@ -2182,6 +2187,16 @@ def link_matrix(cfg, name, account, lock):
         if line.startswith("persona-owner: "):
             return matrix_text(line.removeprefix("persona-owner: "))
     return "the account could not be linked"
+
+
+def users_plan(cfg, caller, user):
+    """What removing a person would erase from Matrix, counted by the tool. Reads only."""
+    found = users_tool(cfg, caller, "plan", user)
+    account = matrix_name(found.get("matrix"), MATRIX_ACCOUNT)
+    counts = {key: found.get(key) for key in ("private", "shared", "files")}
+    if account and not all(type(count) is int and count >= 0 for count in counts.values()):
+        raise Refused("conflict", USER_ERRORS["matrix_unconfirmed"])
+    return {"matrix": account, **(dict(counts, exists=found.get("exists") is True) if account else {})}
 
 
 def lock_matrix(cfg, user, change, lock):
@@ -2894,11 +2909,13 @@ class Agent:
                 steps += [(persona, app) for app in (found[2]["apps"] if found else ())]
         return steps + ([("", "open-webui")] if was_admin else [])
 
-    def close_later(self, op, caller, steps, lock, record):
+    def close_later(self, op, caller, steps, lock, record, remove=None):
         """Start the job that closes those connections; it takes the apply lock with it."""
         job = self.jobs.create(op, {}, [f"restart {persona} {app}" if persona else f"restart {app}"
-                                        for persona, app in steps], by=caller.user)
-        threading.Thread(target=self.close_connections, args=(job, steps, lock, dict(record)), daemon=True).start()
+                                        for persona, app in steps]
+                               + (["erase from Matrix, then remove"] if remove else []), by=caller.user)
+        threading.Thread(target=self.close_connections, args=(job, steps, lock, dict(record), caller, remove),
+                         daemon=True).start()
         return job["id"]
 
     def user_secret(self, op, args, caller, record):
@@ -2957,6 +2974,13 @@ class Agent:
                 changed = row.get("matrix") not in (None, args["account"])
                 return {"done": True, "pending": True} if changed else {"done": True}
             words = [user] + ([args["role"]] if op == "user_role" else [args["typed"]] if op == "user_remove" else [])
+            if op == "user_remove" and user in ((self.record_of_owners() or {}).get("people") or {}):
+                # They have a Matrix account: disabled now, erased and removed in a job.
+                found = users_tool(cfg, caller, "remove-start", *words, lock=lock)
+                steps = self.closing(user, found.get("admin") is True, own=False)
+                job = self.close_later(op, caller, steps, lock, record, remove=words)
+                held = False
+                return {"done": True, "job": job}
             found = users_tool(cfg, caller, op.removeprefix("user_"), *words, lock=lock)
             done = {"done": True}
             if op in ("user_disable", "user_enable") and self.record_of_owners() is not None:
@@ -2976,9 +3000,25 @@ class Agent:
             if held:
                 os.close(lock)
 
-    def close_connections(self, job, restarts, lock, record):
-        """Restart each app of theirs. One that fails does not stop the others."""
-        failed = False
+    def erase_and_remove(self, step, caller, words, lock):
+        """haven-users.py remove, which deletes the person only once Matrix confirms. Why not, or None."""
+        self.jobs.set(step, state="running")
+        by = ["--by", caller.user] if caller.user else []
+        rc, out = run(self.cfg, ["python3", "-IB", str(self.cfg.scripts / "haven-users.py"), *by, "remove", *words],
+                      timeout=MATRIX_JOB_TIMEOUT, pass_fds=(lock,),
+                      env={"PATH": CLEAN_PATH, "LC_ALL": "C", "HAVEN_APPLY_LOCK_FD": str(lock)})
+        answer = matrix_answer(out)
+        done = rc == 0 and bool(answer) and answer.get("ok") is True
+        why = None
+        if not done:
+            code = answer.get("error") if answer else None
+            why = USER_ERRORS.get(code if isinstance(code, str) else None, USER_ERRORS["matrix_not_erased"])
+        self.jobs.set(step, state="succeeded" if done else "failed", output="Removed." if done else why)
+        return why
+
+    def close_connections(self, job, restarts, lock, record, caller=None, remove=None):
+        """Restart each app of theirs. One that fails does not stop the others, or a removal."""
+        failed, why = False, None
         try:
             for step, (persona, app) in zip(job["steps"], restarts):
                 self.jobs.set(step, state="running")
@@ -2989,14 +3029,19 @@ class Agent:
                     rc, out = run(self.cfg, ["docker", "restart", app], timeout=USERS_TIMEOUT)
                 failed = failed or rc != 0
                 self.jobs.set(step, state="succeeded" if rc == 0 else "failed", output=redact(out))
+            if remove:
+                why = self.erase_and_remove(job["steps"][-1], caller, remove, lock)
         except Exception:
             failed = True
+            why = USER_ERRORS["matrix_not_erased"] if remove else None
         finally:
             os.close(lock)
-            state = "failed" if failed else "succeeded"
+            state = "failed" if failed or why else "succeeded"
             self.jobs.set(job, state=state, finished=time.strftime(UTCNOW, time.gmtime()),
-                          message="Their sessions ended, but an app did not restart: a connection into it may "
+                          message=why if why else
+                                  "Their sessions ended, but an app did not restart: a connection into it may "
                                   "stay open. Restart or disable that app to close it." if failed else
+                                  "They were removed, from Matrix too." if remove else
                                   "The apps restarted, which closed the live connections into them.")
             record.update(time=time.strftime(UTCNOW, time.gmtime()), result=f"{state} job={job['id']}")
             try:
@@ -3169,6 +3214,8 @@ class Agent:
             return encryption_status(self.cfg)
         if op == "users":
             return users_read(self.cfg, caller)
+        if op == "user_remove_plan":
+            return users_plan(self.cfg, caller, args["user"])
         if op == "matrix_link":
             record = self.record_of_owners() or {}
             try:

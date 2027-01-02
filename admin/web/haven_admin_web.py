@@ -839,7 +839,8 @@ def users_view(result):
             "proposed": row["proposed"] if isinstance(row.get("proposed"), str)
             and MATRIX_ACCOUNT.fullmatch(row["proposed"]) else None,
             "locked": row["locked"] if isinstance(row.get("locked"), bool) else None,
-            "locked_by_haven": row.get("locked_by_haven") is True})
+            "locked_by_haven": row.get("locked_by_haven") is True,
+            "removing": row.get("removing") is True})
     matrix = result.get("matrix") if isinstance(result.get("matrix"), dict) else {}
     accounts = [name for name in matrix.get("accounts") or []
                 if isinstance(name, str) and MATRIX_ACCOUNT.fullmatch(name)]
@@ -860,6 +861,10 @@ def _person_card(person, view):
         return ('<form method="get" action="/users/confirm">'
                 f'{hidden("do", do)}{hidden("user", user)}{body}<button type="submit">{button}</button></form>')
 
+    if person["removing"]:      # nothing else may be done with them until it is finished
+        return (f'<div class="card"><h3 class="wrap"><bdi>{e(name)}</bdi> {badge("Removal not finished", "warn")}</h3>'
+                "<p>They cannot sign in. Not everything was confirmed removed from Matrix.</p>"
+                f'<p>{action("remove", "Finish removal", " danger")}</p></div>')
     state = (badge("disabled", "bad") if person["disabled"] else
              badge("enabled", "ok") if person["ready"] else badge("no sign-in set up yet", "warn"))
     facts = [("Personas", "unknown" if person["owns"] is None else str(person["owns"]))]
@@ -932,7 +937,40 @@ def render_users(domain, view, error=None, nav=()):
     return page(domain, "Haven admin: users", "".join(parts), heading="Users", active="users", personas=nav)
 
 
-def render_user_confirm(domain, do, person, fields, csrf, once, nav=()):
+def removal_plan(result):
+    """The agent's answer to `user_remove_plan`, each field checked again; or None."""
+    if not isinstance(result, dict):
+        return None
+    account = result.get("matrix")
+    if account is None:
+        return {"matrix": None}
+    counts = {key: result.get(key) for key in ("private", "shared", "files")}
+    if not (isinstance(account, str) and MATRIX_ACCOUNT.fullmatch(account)
+            and all(type(count) is int and count >= 0 for count in counts.values())):
+        return None
+    return {"matrix": account, **counts}
+
+
+def removal_text(plan):
+    """What removing a person takes with it, and what stays (#687): only what was seen on the server."""
+    kept = ("<p>Conversations with a persona are also kept by that persona itself. They go when the persona is "
+            "deleted, and its backups expire later. Other people's devices may keep what they already "
+            "received.</p>")
+    if not plan["matrix"]:
+        return ("<p>No Matrix account is recorded as theirs, so nothing is removed on Matrix.</p>" + kept)
+    return (f'<p>Their Matrix account <strong>{e(plan["matrix"])}</strong> is erased first:</p><ul>'
+            "<li>signed out everywhere, with its password, devices, profile and account data</li>"
+            f'<li>uploaded files, avatar included: <strong>{plan["files"]}</strong></li>'
+            f'<li>rooms where no other person ever was, deleted: <strong>{plan["private"]}</strong></li>'
+            f'<li>rooms shared with other people, which stay: <strong>{plan["shared"]}</strong>. Their messages '
+            "and reactions there are redacted.</li></ul>"
+            "<p><strong>What Matrix keeps:</strong> the account name, which can never be used again; the display "
+            "name they used; that they were in the shared rooms; and names and topics they gave those rooms. "
+            "Redacted content stays in the server's database for up to 7 days. In a room that everyone has "
+            "left, their reactions stay too.</p>" + kept)
+
+
+def render_user_confirm(domain, do, person, fields, csrf, once, nav=(), plan=None):
     """One change, with the person's name. `person` is from the agent, except for an invite."""
     name = person["name"]
     send = hidden("csrf", csrf) + hidden("person", name) + (hidden("user", person["user"]) if do != "invite" else "")
@@ -969,8 +1007,8 @@ def render_user_confirm(domain, do, person, fields, csrf, once, nav=()):
         body = "<p>They can sign in again. Their Matrix account is unlocked if Haven locked it.</p>"
     elif do == "remove":
         title, button, danger = f"Remove {name}?", "Remove permanently", ' class="danger"'
-        body = ('<div class="callout warn"><p><strong>This is permanent.</strong> It removes their sign-in. Their '
-                "Matrix account stays on the server; manage it on the Matrix page.</p></div>")
+        body = ('<div class="callout warn"><p><strong>This is permanent.</strong> It removes their sign-in.</p>'
+                "</div>" + removal_text(plan))
         extra = (f'<label for="typed">Type {e(name)} to confirm</label><input id="typed" name="typed" required '
                  'maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false">')
     elif do == "link":
@@ -4917,13 +4955,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise FormError("That Matrix account can no longer be linked.")
             if do == "limit" and not re.fullmatch(r"1?[0-9]|20", fields.get("max_personas", "")):
                 raise FormError("Use a number from 0 to 20.")
+            plan = None
+            if do == "remove":      # nothing is offered unless what would go can be said
+                plan = removal_plan(self.agent({"op": "user_remove_plan", "user": person["user"]}))
+                if plan is None:
+                    raise FormError("What would be removed could not be read. Nothing was changed.")
         except FormError as error:
             return self.users_page(str(error), 400)
         except AgentError as failure:
             return self.users_page(str(failure), failure.status)
         nav, once = self.nav_names(), secrets.token_urlsafe(16)
         return self.html(200, lambda token: render_user_confirm(
-            self.server.domain, do, person, fields, token, once, nav))
+            self.server.domain, do, person, fields, token, once, nav, plan))
 
     def user_post(self, path, fields):
         try:

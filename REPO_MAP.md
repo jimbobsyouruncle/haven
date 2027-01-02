@@ -325,6 +325,7 @@
 - scripts/kanidm.py - The owner's root tool for the Kanidm login server (ADR-0016, #681).
 - scripts/matrix-admin.py - Manage the private Matrix server's accounts, devices and groups, as root on the host (ADR-0015, #645
 - scripts/matrix-cleanup.py - Delete a Hermes profile's Matrix account and what it left on the server, as root (ADR-0015, #631).
+- scripts/matrix-erase.py - Erase a person from the private Matrix server, as root (#687, owner decision of 2027-01-02).
 - scripts/matrix-server.sh - FILE: scripts/matrix-server.sh
 - scripts/matrix_record.py - The root-only record of connected Matrix accounts (#631).
 - scripts/no-masked-literals-baseline.txt
@@ -399,6 +400,7 @@
 - scripts/test-kanidm.py - Tests for the Kanidm login server (ADR-0016, #681), its upgrades, restore and checks (#682), and
 - scripts/test-matrix-admin.py - Offline tests for scripts/matrix-admin.py (#645): a stub server behind the real client code. No root
 - scripts/test-matrix-cleanup.py - Offline tests for scripts/matrix-cleanup.py (#631), on the stub server of test-matrix-admin.py.
+- scripts/test-matrix-erase.py - Offline tests for scripts/matrix-erase.py (#687), on a small stand-in for the server.
 - scripts/test-matrix-route.py - Probe the path rules of the persona route to Matrix (#631) on a live Caddy.
 - scripts/test-matrix-server.sh - Offline tests for the Matrix wiring (#629): the owner script, the render
 - scripts/test-persona-access.py - Who may open what, through a real Caddy (#685): the rendered routes, the real
