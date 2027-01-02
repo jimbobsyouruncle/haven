@@ -128,6 +128,44 @@ status=0; found="$(account sweep "$scratch")" || status=$?
 files="$(container_id files)"
 account check "$scratch"
 account sweep "$scratch"
+
+# The deploy step as the host runs it: reconcile, launcher, account tool and route
+# writer, on what an earlier release left. Only the proxy, which this runner does
+# not have, is stood in for: its validate and reload, and the signed-out check.
+mkdir -p "$scratch/shim" "$scratch/declarations" "$scratch/caddy/persona-files"
+chmod 0755 "$scratch/declarations" "$scratch/caddy" "$scratch/caddy/persona-files"
+cat > "$scratch/shim/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${3:-} \${4:-}" == 'exec haven-proxy' ]]; then
+  [[ "\$5" != printenv ]] || echo haven.test
+  exit 0
+fi
+exec "$(command -v docker)" "\$@"
+EOF
+printf '#!/bin/sh\nprintf "302 https://haven.test/auth/login?next=x"\n' > "$scratch/shim/curl"
+chmod 0755 "$scratch/shim/docker" "$scratch/shim/curl"
+install -m 0600 "$declaration" "$scratch/declarations/$persona.env"
+route="$scratch/caddy/persona-files/$persona.caddy"
+printf 'import persona_app %s files 10.0.0.2 8080\n' "$persona" > "$route"
+# A running persona, and an unencrypted archive of it, each with a readable copy.
+archive="$scratch/persona-archive/$persona-20270101T000000Z"
+old="$archive/${persona}_data"
+install -d -m 0700 "$archive" "$old" "$old/.secrets"
+install -d -o "$expected_uid" -g "$(stat -c %g "$scratch/${persona}_data/files")" "$old/files" "$old/projects"
+printf 'key=none\n' > "$archive/ARCHIVE"
+printf 'made-up-old-password\n' > "$secrets/files-admin-password"
+printf 'made-up-old-password\n' > "$old/.secrets/files-admin-password"
+deploy="$(PATH="$scratch/shim:$PATH" HAVEN_PERSONA_DECLARATIONS="$scratch/declarations" \
+  "$script_dir/persona-reconcile.sh")"
+printf '%s\n' "$deploy"
+[[ "$deploy" == *'old file browser password replaced'* ]]
+[[ ! -e "$secrets/files-admin-password" && ! -e "$old/.secrets/files-admin-password" ]]
+files="$(container_id files)"
+[[ -n "$files" ]]
+address="$(docker inspect -f "{{(index .NetworkSettings.Networks \"$project\").IPAddress}}" "$files")"
+grep -qx "import persona_files_signed $persona files $address 8080" "$route"
+account check "$scratch"
+rm -rf -- "$scratch/persona-archive"
 wait_for_webui hermes-nonroot-smoke
 verify_mounts "$first"
 [[ "$(docker exec "$first" id -u)" == "$expected_uid" ]]
