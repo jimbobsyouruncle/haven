@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline tests for scripts/persona-owner.py (#684): real declarations and record files, the stub Matrix
 server and fake Hermes of test-persona-matrix.py, and a stand-in for Kanidm. No root, Docker or network."""
+import collections
+import ast
 import contextlib
 import importlib.util
 import io
@@ -320,6 +322,28 @@ class Matrix(Base):
         self.assertNotIn('uploader', pm.MC.load('writer'))
 
 
+class Earlier(Base):
+    def test_an_accepted_change_records_the_account_before_it(self):
+        self.ok('assign', 'alice')
+        self.ok('link', 'bob', 'bob-chat')
+        self.stub.users['other'] = {'admin': False}
+        self.ok('link', 'bob', 'other')
+        self.ok('answer-link', BOB, 'yes', 'other', '--restart')
+        self.assertEqual(OW._earlier(), {BOB: ['bob-chat']})
+        with self.assertRaisesRegex(OW._Refused, "another person"):
+            OW._free(OW._load_module('haven_matrix_admin', 'matrix-admin.py'), self.state(), ALICE, 'bob-chat')
+
+
+class OneDefinitionEach(unittest.TestCase):
+    def test_nothing_in_the_owner_tool_is_defined_twice(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'persona-owner.py')) as source:
+            body = ast.parse(source.read()).body
+        names = [node.name for node in body if isinstance(node, (ast.FunctionDef, ast.ClassDef))]
+        names += [target.id for node in body if isinstance(node, ast.Assign)
+                  for target in node.targets if isinstance(target, ast.Name)]
+        self.assertEqual([name for name, count in collections.Counter(names).items() if count > 1], [])
+
+
 class Move(Base):
     def setUp(self):
         super().setUp()
@@ -533,4 +557,4 @@ REAL_PERSON = OW._person
 
 
 if __name__ == '__main__':
-    unittest.main(defaultTest=['Assign', 'Matrix', 'Move', 'Map', 'Access', 'Lookup'])
+    unittest.main(defaultTest=['Assign', 'Matrix', 'Earlier', 'OneDefinitionEach', 'Move', 'Map', 'Access', 'Lookup'])

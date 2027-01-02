@@ -839,7 +839,8 @@ def users_view(result):
             "proposed": row["proposed"] if isinstance(row.get("proposed"), str)
             and MATRIX_ACCOUNT.fullmatch(row["proposed"]) else None,
             "locked": row["locked"] if isinstance(row.get("locked"), bool) else None,
-            "locked_by_haven": row.get("locked_by_haven") is True})
+            "locked_by_haven": row.get("locked_by_haven") is True,
+            "removing": row.get("removing") is True})
     matrix = result.get("matrix") if isinstance(result.get("matrix"), dict) else {}
     accounts = [name for name in matrix.get("accounts") or []
                 if isinstance(name, str) and MATRIX_ACCOUNT.fullmatch(name)]
@@ -860,6 +861,10 @@ def _person_card(person, view):
         return ('<form method="get" action="/users/confirm">'
                 f'{hidden("do", do)}{hidden("user", user)}{body}<button type="submit">{button}</button></form>')
 
+    if person["removing"]:      # nothing else may be done with them until it is finished
+        return (f'<div class="card"><h3 class="wrap"><bdi>{e(name)}</bdi> {badge("Removal not finished", "warn")}</h3>'
+                "<p>They cannot sign in. Not everything was confirmed removed from Matrix.</p>"
+                f'<p>{action("remove", "Finish removal", " danger")}</p></div>')
     state = (badge("disabled", "bad") if person["disabled"] else
              badge("enabled", "ok") if person["ready"] else badge("no sign-in set up yet", "warn"))
     facts = [("Personas", "unknown" if person["owns"] is None else str(person["owns"]))]
@@ -932,7 +937,57 @@ def render_users(domain, view, error=None, nav=()):
     return page(domain, "Haven admin: users", "".join(parts), heading="Users", active="users", personas=nav)
 
 
-def render_user_confirm(domain, do, person, fields, csrf, once, nav=()):
+def removal_plan(result):
+    """The agent's answer to `user_remove_plan`, each field checked again; or None."""
+    if not isinstance(result, dict) or not isinstance(result.get("accounts"), list):
+        return None
+    taken = result.get("taken")
+    if taken is not None and not (isinstance(taken, str) and MATRIX_ACCOUNT.fullmatch(taken)):
+        return None
+    accounts = []
+    for row in result["accounts"]:
+        row = row if isinstance(row, dict) else {}
+        account, counts = row.get("account"), {key: row.get(key) for key in ("private", "shared", "files")}
+        if not (isinstance(account, str) and MATRIX_ACCOUNT.fullmatch(account)
+                and all(type(count) is int and count >= 0 for count in counts.values())):
+            return None
+        accounts.append(dict(counts, account=account))
+    return {"accounts": accounts, "taken": taken}
+
+
+def removal_text(plan):
+    """What removing a person takes with it, and what stays (#687): only what was seen on the server."""
+    kept = ("<p>Conversations with a persona are also kept by that persona itself. They go when the persona is "
+            "deleted, and its backups expire later. Other people's devices may keep what they already "
+            "received.</p>")
+    accounts = plan["accounts"]
+    if not accounts:
+        return ("<p>No Matrix account is recorded as theirs, so nothing is removed on Matrix.</p>" + kept)
+    erased = "".join(
+        f'<p><strong>{e(row["account"])}</strong>{" (an earlier account of theirs)" if position else ""}</p><ul>'
+        f'<li>uploaded files: <strong>{row["files"]}</strong></li>'
+        f'<li>rooms that no other person is in, deleted: <strong>{row["private"]}</strong></li>'
+        f'<li>rooms other people are in, which stay: <strong>{row["shared"]}</strong></li></ul>'
+        for position, row in enumerate(accounts))
+    one = len(accounts) == 1
+    return (f'<p>Their Matrix {"account is" if one else "accounts are"} erased first: signed out everywhere, '
+            "with password, devices, profile, picture and account data. In the rooms that stay, their messages, "
+            "reactions, name and picture are removed from what the other people see. A room name or topic "
+            "they set stays, now set by Haven.</p>" + erased +
+            "<p>To do this, Haven's service account joins rooms other people are in for a moment and leaves "
+            "again, so they may see it come and go. It has no encryption keys, so it cannot read a message "
+            "sent in an encrypted room during that moment. In a room without encryption it could.</p>"
+            "<p><strong>What stays in Matrix:</strong></p><ul>"
+            "<li>The account name. It marks where their removed messages were, and nobody can take it again.</li>"
+            "<li>Read receipts: how far in a room they had read, and when.</li>"
+            "<li>In Matrix's own database only: the display name they used; that they were in those rooms; the "
+            "room names and topics they set; and for up to 28 days the address and app they last used.</li>"
+            "<li>Matrix's own database keeps the removed content for up to 7 days.</li>"
+            "<li>In a shared room that has no administrator, their reactions, room names and invitations "
+            "stay, and the name they used may still show there.</li></ul>" + kept)
+
+
+def render_user_confirm(domain, do, person, fields, csrf, once, nav=(), plan=None):
     """One change, with the person's name. `person` is from the agent, except for an invite."""
     name = person["name"]
     send = hidden("csrf", csrf) + hidden("person", name) + (hidden("user", person["user"]) if do != "invite" else "")
@@ -969,8 +1024,8 @@ def render_user_confirm(domain, do, person, fields, csrf, once, nav=()):
         body = "<p>They can sign in again. Their Matrix account is unlocked if Haven locked it.</p>"
     elif do == "remove":
         title, button, danger = f"Remove {name}?", "Remove permanently", ' class="danger"'
-        body = ('<div class="callout warn"><p><strong>This is permanent.</strong> It removes their sign-in. Their '
-                "Matrix account stays on the server; manage it on the Matrix page.</p></div>")
+        body = ('<div class="callout warn"><p><strong>This is permanent.</strong> It removes their sign-in.</p>'
+                "</div>" + removal_text(plan))
         extra = (f'<label for="typed">Type {e(name)} to confirm</label><input id="typed" name="typed" required '
                  'maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false">')
     elif do == "link":
@@ -4917,13 +4972,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise FormError("That Matrix account can no longer be linked.")
             if do == "limit" and not re.fullmatch(r"1?[0-9]|20", fields.get("max_personas", "")):
                 raise FormError("Use a number from 0 to 20.")
+            plan = None
+            if do == "remove":      # nothing is offered unless what would go can be said
+                plan = removal_plan(self.agent({"op": "user_remove_plan", "user": person["user"]}))
+                if plan is None:
+                    raise FormError("What would be removed could not be read. Nothing was changed.")
+                if plan["taken"]:
+                    raise FormError(f"The Matrix account {plan['taken']} was theirs and is now recorded as "
+                                    "somebody else's, a persona's or the owner of Haven's. It would be erased "
+                                    "with them, so they cannot be removed here. Nothing was changed.")
         except FormError as error:
             return self.users_page(str(error), 400)
         except AgentError as failure:
             return self.users_page(str(failure), failure.status)
         nav, once = self.nav_names(), secrets.token_urlsafe(16)
         return self.html(200, lambda token: render_user_confirm(
-            self.server.domain, do, person, fields, token, once, nav))
+            self.server.domain, do, person, fields, token, once, nav, plan))
 
     def user_post(self, path, fields):
         try:
@@ -4962,6 +5026,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
         if result.get("done") is not True:
             return self.users_page("The admin agent sent an invalid response. Check the list before trying again.", 502)
+        if result.get("untidy") is True:
+            return self.users_page("They were removed. Some of Haven's records about them could not be cleared "
+                                   "yet. That is done at the next change to people.")
         location = f"/job?id={job_id}" if isinstance(job_id, str) and JOB_ID.fullmatch(job_id) else "/users"
         return self.respond(303, "Done.\n", extra=[("Location", location)])
 

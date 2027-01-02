@@ -8,7 +8,10 @@
   note-matrix ACCOUNT      before the Matrix password of another person's account is reset
   role ID admin|user
   disable ID | enable ID
-  remove ID NAME           refused while they own a persona or an archive
+  remove ID NAME           their Matrix data first, then the person; refused while they own
+                           a persona or an archive
+  remove-start ID NAME     disable them and record the removal, before it is carried out
+  plan ID                  what removing them would erase; reads only
 
 ID is Kanidm's permanent user ID. Names can change and be reused. `--by ID`, which the
 agent puts first, is the signed-in admin: they must still be one, and not disabled.
@@ -151,13 +154,15 @@ class Users:
         except O._Refused:      # an unfinished archive: the list still shows
             held = None
         limits, rows, proposed, locked = O._limits(), self.people(), O._relinks(), O._locks()
+        removals = O._removals()
         for row in rows:
             row.update(name=clean(row['name']), ready=self._ready(row['user']) is not False,
                        owner_of_haven=bool(data) and data['first'] == row['user'],
                        owns=None if held is None else held.count(row['user']),
                        limit=limits.get(row['user'], O.PERSONAS),
                        matrix=data['people'].get(row['user']) if data else None,
-                       proposed=proposed.get(row['user']), locked_by_haven=row['user'] in locked)
+                       proposed=proposed.get(row['user']), locked_by_haven=row['user'] in locked,
+                       removing=row['user'] in removals)
         rows.sort(key=lambda row: row['name'])
         return {'people': rows[:MOST], 'truncated': len(rows) > MOST, 'assigned': bool(data)}
 
@@ -216,6 +221,8 @@ class Users:
         # A setup link for the owner of Haven's account goes to nobody else.
         if row and self.by not in (None, row['user']) and row['user'] == self.owner_of_haven():
             raise Refused('owner_of_haven')
+        if row and row['user'] in O._removals():
+            raise Refused('removing')
         # Run again after it stopped part way: only someone who never set up a sign-in is finished.
         if row and (self._ready(name) is not False or row['disabled'] or row['role'] not in ('none', role)):
             raise Refused('exists')
@@ -299,10 +306,8 @@ class Users:
         self._record('account_enabled', row)
         return {'changed': True}
 
-    def remove(self, user, typed):
+    def _removable(self, user):
         row = self.person(user)
-        if typed != row['name']:
-            raise Refused('wrong_name')
         if user == self.owner_of_haven():
             raise Refused('owner_of_haven')
         self.keep_an_admin(row)
@@ -311,17 +316,124 @@ class Users:
             raise Refused('owns')
         if False in owners:      # an unreadable owner line may be theirs
             raise Refused('owner_unreadable')
-        # Their Matrix link stays recorded: they know its password, so it is never given to someone else.
-        self.call('DELETE', f'/v1/person/{user}')
-        self._record('account_removed', row)
-        for name, records in ((O.RESETS, O._resets()), (O.RELINKS, O._relinks()), (O.LOCKS, O._locks())):
-            if records.pop(user, None) is not None:
-                O._keep(name, records)
+        return row
+
+    def _accounts(self, user):
+        """The accounts recorded as theirs, the current one first, never one that only has their name."""
+        data = O._state()
+        current = O._removals().get(user) or (data['people'].get(user) if data else None)
+        return list(dict.fromkeys(each for each in [current, *O._earlier().get(user, [])] if each))
+
+    def _elses(self, user):
+        """Accounts now recorded as another person's: never erased for this one."""
+        data = O._state()
+        return {account for records in (data['people'] if data else {}, O._relinks(), O._removals())
+                for who, account in records.items() if who != user}
+
+    def _erasure(self, command, account, also):
+        try:
+            tool = O._load_module('haven_matrix_erase', 'matrix-erase.py')
+            return tool.run([command, account, *also], tool.MA.Server())
+        except Exception as error:
+            if str(error) in ('persona_account', 'owner_account'):
+                raise Refused('account_taken') from None
+            raise Refused('matrix_unconfirmed' if command == 'plan' else 'matrix_not_erased') from None
+
+    def _planned(self, user):
+        """(what erasing each of their accounts would remove, None), or ([], the account that may not be)."""
+        accounts, elses, found = self._accounts(user), self._elses(user), []
+        for account in accounts:
+            if account in elses:
+                return [], account
+            try:
+                result = self._erasure('plan', account, [each for each in accounts if each != account])
+            except Refused as refused:
+                if str(refused) == 'account_taken':
+                    return [], account
+                raise
+            found.append({'account': account, **result})
+        return found, None
+
+    def plan(self, user):
+        self._removable(user)
+        found, taken = self._planned(user)
+        return {'accounts': found, 'taken': taken}
+
+    def remove_start(self, user, typed):
+        """Everything that must hold before anything is erased, then nobody can sign in as them."""
+        row = self._removable(user)
+        if typed != row['name']:
+            raise Refused('wrong_name')
+        accounts = self._accounts(user)
+        if accounts:
+            if self._elses(user).intersection(accounts):
+                raise Refused('account_taken')
+            removals = O._removals()
+            if user not in removals:
+                if self._planned(user)[1]:      # Matrix answers, and every account may be erased
+                    raise Refused('account_taken')
+                removals[user] = accounts[0]
+                O._keep(O.REMOVALS, removals)
+        self.call('PUT', f'/v1/person/{user}/_attr/account_expire', [GONE])
+        self._record('account_disabled', row)
         self._end(user)
         return {'changed': True, 'admin': row['role'] == 'admin'}
 
+    def remove(self, user, typed):
+        row = self._removable(user)
+        if typed != row['name']:
+            raise Refused('wrong_name')
+        accounts = self._accounts(user)
+        if accounts:
+            self.remove_start(user, typed)
+            for account in accounts:                # each returns only once the server confirms it
+                self._erasure('erase', account, [each for each in accounts if each != account])
+        # Noted before they are deleted: from then on nobody can ask for them by name, and what is
+        # left of their records is cleared by `sweep` if it is not cleared here.
+        untidied = O._untidied()
+        untidied[user] = int(time.time())
+        O._keep(O.UNTIDIED, untidied)
+        try:
+            self.call('DELETE', f'/v1/person/{user}')
+        except K.Refused:
+            if not self._gone(user):
+                raise
+        done = {'changed': True, 'admin': row['role'] == 'admin'}
+        self._record('account_removed', row)
+        return done if self._forget(user) else dict(done, untidy=True)
 
-CHANGES = {'invite': 2, 'reset': 1, 'role': 2, 'disable': 1, 'enable': 1, 'remove': 2, 'note-matrix': 1}
+    def _gone(self, user):
+        return self._row(self.call('GET', f'/v1/person/{user}')) is None
+
+    def _forget(self, user):
+        """Clear what is recorded of a person who is deleted. Safe to repeat; False if not all of it."""
+        try:
+            for name, records in ((O.RESETS, O._resets()), (O.RELINKS, O._relinks()), (O.LOCKS, O._locks()),
+                                  (O.REMOVALS, O._removals()), (O.EARLIER, O._earlier())):
+                if records.pop(user, None) is not None:
+                    O._keep(name, records)
+            limits = O._limits()
+            if limits.pop(user, None) is not None:
+                O._write(os.path.join(os.path.dirname(O.STATE), 'limits.json'),
+                         (json.dumps(limits, sort_keys=True) + '\n').encode(), 0o600, 0, 0)
+            data = O._state()
+            if data and data['people'].pop(user, None):
+                O._save(data)
+            self._end(user)
+            untidied = O._untidied()
+            untidied.pop(user, None)
+            O._keep(O.UNTIDIED, untidied)
+        except Exception:  # noqa: BLE001 - they are deleted: say what is left, and do it next time
+            return False
+        return True
+
+    def sweep(self):
+        for user in O._untidied():
+            if self._gone(user):
+                self._forget(user)
+
+
+CHANGES = {'invite': 2, 'reset': 1, 'role': 2, 'disable': 1, 'enable': 1, 'remove-start': 2, 'remove': 2, 'note-matrix': 1}
 
 
 def run(argv):
@@ -332,7 +444,16 @@ def run(argv):
     if command in ('list', 'ready') and not words:
         users = Users(*connect(), by)
         users.actor()
-        return users.listing() if command == 'list' else {}
+        if command != 'list':
+            return {}
+        if O._untidied():      # a removal whose records are still to be cleared, if nothing else is running
+            with contextlib.suppress(Refused, O._Refused, K.Refused), O._apply_lock(), K._lock([K.TOOL_LOCK], 'busy'):
+                users.sweep()
+        return users.listing()
+    if command == 'plan' and len(words) == 1:
+        users = Users(*connect(), by)
+        users.actor()
+        return users.plan(words[0])
     if CHANGES.get(command) != len(words) or command in ('invite', 'role') and words[1] not in GROUPS:
         raise Refused('usage')
     # The apply lock, so that no persona changes hands meanwhile; the tool lock, so that of
@@ -340,6 +461,10 @@ def run(argv):
     with O._apply_lock(), K._lock([K.TOOL_LOCK], 'busy'):
         users = Users(*connect(), by)
         users.actor()
+        with contextlib.suppress(Refused, K.Refused):
+            users.sweep()
+        if command not in ('remove', 'remove-start') and words[0] in O._removals():
+            raise Refused('removing')
         return getattr(users, command.replace('-', '_'))(*words)
 
 

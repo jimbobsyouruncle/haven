@@ -4434,6 +4434,38 @@ class UsersTests(AgentTests):
         self.assertFalse(response["ok"])
         self.assertNotIn("password-reset", json.dumps([c["argv"] for c in self.ran("matrix.log")[before:]]))
 
+    def test_removing_someone_with_a_matrix_account_is_a_job_that_reports_what_was_not_confirmed(self):
+        self.write_record(people={BOB: "bob-chat"})
+        self.answer("haven-users-remove-start", changed=True, admin=False)
+        for ok, state in ((False, "failed"), (True, "succeeded")):
+            self.answer("haven-users-remove", ok=ok, error="matrix_not_erased", changed=True)
+            job = self.wait_job(self.call(op="user_remove", user=BOB, typed="bob")["result"]["job"])
+            self.assertEqual(job["state"], state)
+            if not ok:
+                self.assertIn("Finish removal", job["message"])
+        argvs = [c["argv"] for c in self.ran()]
+        self.assertEqual([a for a in argvs if "remove-start" in a or "remove" in a][-2:],
+                         [["--by", OWNER, "remove-start", BOB, "bob"], ["--by", OWNER, "remove", BOB, "bob"]])
+
+    def test_an_earlier_account_alone_still_makes_removal_a_job_and_untidy_records_are_said(self):
+        self.write_record(people={})
+        self.answer("haven-users-remove-start", changed=True, admin=False)
+        self.answer("haven-users-remove", changed=True, untidy=True)
+        with mock.patch.object(self.server.agent.owners, "_earlier", lambda: {BOB: ["bob-old"]}):
+            job = self.wait_job(self.call(op="user_remove", user=BOB, typed="bob")["result"]["job"])
+        self.assertEqual(job["state"], "succeeded")
+        self.assertIn("could not be cleared yet", job["message"])
+
+    def test_the_removal_plan_is_rebuilt_and_a_bad_one_is_refused(self):
+        row = {"account": "bob-chat", "private": 1, "shared": 2, "files": 3}
+        self.answer("haven-users-plan", accounts=[dict(row, exists=True, extra="x")], taken=None)
+        self.assertEqual(self.call(op="user_remove_plan", user=BOB)["result"], {"accounts": [row], "taken": None})
+        self.answer("haven-users-plan", accounts=[], taken="bob-old")
+        self.assertEqual(self.call(op="user_remove_plan", user=BOB)["result"], {"accounts": [], "taken": "bob-old"})
+        for broken in ({"accounts": [dict(row, private="many")]}, {"accounts": "bob-chat"}, {"taken": "<b>"}):
+            self.answer("haven-users-plan", **broken)
+            self.assertFalse(self.call(op="user_remove_plan", user=BOB)["ok"], broken)
+
     def test_the_matrix_page_does_not_unlock_a_disabled_persons_account(self):
         self.write_record(people={BOB: "bob-chat"})
         self.answer("matrix-admin-accounts", accounts=[
@@ -4693,7 +4725,7 @@ class RoleTests(AgentTests):
         "cloudflare_rotate", "rotate_all_keys", "matrix_status", "matrix_accounts", "matrix_devices",
         "matrix_account_create", "matrix_password_reset", "matrix_account_update", "matrix_device_remove",
         "matrix_account_remove", "matrix_restart", "matrix_groups", "matrix_group_create", "matrix_group_members",
-        "matrix_group_delete", "users", "user_invite", "user_reset", "user_role", "user_disable", "user_enable",
+        "matrix_group_delete", "users", "user_remove_plan", "user_invite", "user_reset", "user_role", "user_disable", "user_enable",
         "user_remove", "user_link_matrix")
 
     def table(self):

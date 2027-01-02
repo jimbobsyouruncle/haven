@@ -130,6 +130,9 @@ def _save(data):
 
 
 ENDED, RESETS, RELINKS, LOCKS = 'ended.json', 'resets.json', 'relinks.json', 'locks.json'
+REMOVALS = 'removals.json'      # people whose removal is not confirmed yet
+EARLIER = 'earlier.json'        # Matrix accounts a person had before a change they accepted
+UNTIDIED = 'tidy.json'          # people being deleted whose records are not cleared yet
 MOST_NOTICES = 10                       # for one person; the oldest go first
 
 
@@ -169,6 +172,19 @@ def _relinks():
 
 def _locks():
     return _records(LOCKS, lambda account: ACCOUNT.fullmatch(account))
+
+
+def _removals():
+    return _records(REMOVALS, lambda account: ACCOUNT.fullmatch(account))
+
+
+def _earlier():
+    return _records(EARLIER, lambda accounts: isinstance(accounts, list)
+                    and all(ACCOUNT.fullmatch(account) for account in accounts))
+
+
+def _untidied():
+    return _records(UNTIDIED, lambda at: type(at) is int)
 
 
 def _lock_matrix(uid, lock):
@@ -538,10 +554,12 @@ def _link(name, account):
         data = _required()
         if uid == data['first']:
             raise _Refused('the owner of Haven uses the account marked as theirs under Accounts')
+        if uid in _removals():
+            raise _Refused(f'the removal of {name} is unfinished')
         if data['people'].get(uid) == account:
             print('Already linked.')
             return
-        _free(admin, data, account)
+        _free(admin, data, uid, account)
         if uid in data['people']:       # a change is theirs to accept (ADR-0016)
             pending = _relinks()
             pending[uid] = account
@@ -554,12 +572,14 @@ def _link(name, account):
     print(f'{account} is now the Matrix account of {name}.')
 
 
-def _free(admin, data, account):
-    """Refuse an account that is not an active person's, or is already somebody's."""
+def _free(admin, data, uid, account):
+    """Refuse an account that is not an active person's, or is already somebody's. One that somebody
+    else had before stays theirs: they know its password, and removing them erases it."""
+    earlier = [held for who, accounts_held in _earlier().items() if who != uid for held in accounts_held]
     try:
         accounts = admin.Accounts(admin.Server())
         accounts.target(account, change=False)
-        if account in (accounts.owner(), *data['people'].values()):
+        if account in (accounts.owner(), *data['people'].values(), *earlier):
             raise _Refused('that account is another person\'s')
     except admin.Refused as error:
         raise _Refused(f'Matrix refused that account: {error}') from None
@@ -578,11 +598,19 @@ def _answer_link(uid, answer, seen, restart):
         if account != seen:
             raise _Refused(f'{seen} is no longer the one waiting for you. Look at the new one and answer again')
         if answer == 'yes':
-            _free(_load_module('haven_matrix_admin', 'matrix-admin.py'), data, account)
+            _free(_load_module('haven_matrix_admin', 'matrix-admin.py'), data, uid, account)
             # Their personas obey the old account until the pairing is ended; the new one needs a new code.
             for persona, path in sorted(_live().items()):
                 if _owner(path) == uid:
                     _release_matrix(persona, restart)
+            # Recorded before the link moves, so that removing them still erases the old account.
+            earlier, old = _earlier(), data['people'].get(uid)
+            held = [each for each in dict.fromkeys([*earlier.get(uid, []), old]) if each and each != account]
+            if held:
+                earlier[uid] = held
+            else:
+                earlier.pop(uid, None)
+            _keep(EARLIER, earlier)
             data['people'][uid] = account
             _save(data)
         _keep(RELINKS, pending)

@@ -53,7 +53,7 @@ WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disab
           "matrix_account_remove", "matrix_restart",
           "matrix_group_create", "matrix_group_members", "matrix_group_delete", "set_persona_limit",
           "user_invite", "user_reset", "user_role", "user_disable", "user_enable", "user_remove", "user_link_matrix",
-          "matrix_link_answer"}
+          "matrix_link_answer"}      # user_remove_plan only reads
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
     "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
@@ -4822,6 +4822,7 @@ class UsersTests(ConsoleTests):
     def setUp(self):
         super().setUp()
         self.users(account())
+        self.answer("user_remove_plan", accounts=[], taken=None)
 
     def users(self, *people, state="ok", matrix=True, assigned=True, message=""):
         self.agent.replies["users"] = {"ok": True, "result": {
@@ -5036,6 +5037,43 @@ class UsersTests(ConsoleTests):
     def test_the_reset_and_disable_pages_say_what_goes(self):
         self.assertIn("password and code are removed", self.get(f"/users/confirm?do=reset&user={UID}")[2])
         self.assertIn("Matrix account is locked", self.get(f"/users/confirm?do=disable&user={UID}")[2])
+
+
+    def test_the_remove_page_lists_what_goes_and_what_stays_and_offers_nothing_unless_it_can(self):
+        page = f"/users/confirm?do=remove&user={UID}"
+        row = {"account": "old", "private": 2, "shared": 3, "files": 5}
+        self.answer("user_remove_plan", accounts=[row], taken=None)
+        body = self.get(page)[2]
+        for words in ("account is erased first", "<strong>old</strong>", "uploaded files: <strong>5</strong>",
+                      "Read receipts", "see it come and go", "no encryption keys",
+                      "deleted: <strong>2</strong>", "stay: <strong>3</strong>", "What stays in Matrix", "up to 7 days", "nobody can take it",
+                      "kept by that persona itself", 'name="typed"'):
+            self.assertIn(words, body)
+        self.assertNotIn("Matrix chats", body)
+        self.answer("user_remove_plan", accounts=[row, dict(row, account="older")], taken=None)
+        body = self.get(page)[2]
+        self.assertIn("<strong>older</strong> (an earlier account of theirs)", body)
+        self.assertIn('action="/user-remove"', body)
+        self.answer("user_remove_plan", accounts=[], taken="older")
+        body = self.get(page)[2]
+        self.assertIn("older was theirs and is now recorded", body)
+        self.assertNotIn('action="/user-remove"', body)
+        self.answer("user_remove_plan", accounts=[], taken=None)
+        self.assertIn("nothing is removed on Matrix", self.get(page)[2])
+        for broken in ({"matrix": "old"}, {"accounts": [dict(row, account="<b>")]}, {"accounts": [{}]}):
+            self.answer("user_remove_plan", **broken)
+            self.assertNotIn('action="/user-remove"', self.get(page)[2])
+        self.agent.replies["user_remove_plan"] = {"ok": False, "error": "conflict", "message": "Matrix is off."}
+        body = self.get(page)[2]
+        self.assertIn("Matrix is off.", body)
+        self.assertNotIn('action="/user-remove"', body)
+        self.assertEqual(self.writes(), [])
+
+    def test_an_unfinished_removal_offers_only_to_finish_it(self):
+        self.users(account(disabled=True, matrix="old", removing=True))
+        body = self.get("/users")[2]
+        self.assertIn("Finish removal", body)
+        self.assertEqual(set(re.findall(r"do=([a-z]+)&", body)), {"remove"})
 
 
 class ConfigTests(unittest.TestCase):
