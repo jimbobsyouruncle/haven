@@ -395,8 +395,11 @@ check "a group-writable declaration is named" grep -q 'persona gamma: declaratio
 chmod 0644 "$decl/gamma.env"
 check "root-controlled declarations reconcile" "$root/scripts/persona-reconcile.sh"
 # #695: a route file from an earlier release is rewritten by the deploy, once.
-printf '#!/usr/bin/env bash\necho routes >> "$(dirname "$0")/calls.log"\nexit "$(cat "$(dirname "$0")/routes-rc" 2>/dev/null || echo 0)"\n' \
-  > "$root/scripts/persona-routes.sh"
+cat > "$root/scripts/persona-routes.sh" <<'EOF'
+#!/usr/bin/env bash
+echo routes >> "$(dirname "$0")/calls.log"
+exit "$(cat "$(dirname "$0")/routes-rc" 2>/dev/null || echo 0)"
+EOF
 chmod +x "$root/scripts/persona-routes.sh"
 mkdir -p "$scratch/data/caddy/persona-files"
 printf 'HAVEN_DATA_DIR=%s\n' "$scratch/data" > "$scratch/stack.env"

@@ -110,7 +110,8 @@ for guess in admin '' password; do
 done
 # No readable password in the persona's data, and none generated in the log.
 [[ ! -e "$scratch/${persona}_data/.secrets" ]]
-if docker logs "$files" 2>&1 | grep -q 'Generated initial'; then exit 1; fi
+files_log="$(docker logs "$files" 2>&1)"
+[[ "$files_log" != *'Generated initial'* ]]
 wait_for_webui hermes-nonroot-smoke
 verify_mounts "$first"
 [[ "$(docker exec "$first" id -u)" == "$expected_uid" ]]
@@ -222,7 +223,8 @@ for _ in {1..30}; do
 done
 docker exec "$earlier" curl --fail --silent --max-time 2 http://127.0.0.1:8080/health >/dev/null
 generated=0
-! docker logs "$earlier" 2>&1 | grep -q 'Generated initial' || generated=1
+earlier_log="$(docker logs "$earlier" 2>&1)"
+[[ "$earlier_log" != *'Generated initial'* ]] || generated=1
 docker rm --force "$earlier" >/dev/null
 (( generated == 0 ))
 printf 'The file browser sign-in checks passed.\n'
