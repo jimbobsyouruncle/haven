@@ -170,6 +170,12 @@ address="$(docker inspect -f "{{(index .NetworkSettings.Networks \"$project\").I
 grep -qx "import persona_files_signed $persona files $address 8080" "$route"
 account check "$scratch"
 rm -rf -- "$scratch/persona-archive"
+# The reconcile rebuilds from cache and may replace the containers, as a deploy
+# does. The checks below go on with the ones that run now.
+first="$(container_id hermes)"
+sample="$(container_id sample-web)"
+[[ -n "$first" && -n "$sample" ]]
+wait_for_webui "$first"
 wait_for_webui hermes-nonroot-smoke
 verify_mounts "$first"
 [[ "$(docker exec "$first" id -u)" == "$expected_uid" ]]
