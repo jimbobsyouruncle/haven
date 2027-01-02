@@ -390,7 +390,9 @@ class FileBrowserStatements(AccessCase):
         self.keys = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.keys)
         self.key = OpenSSLFilesKey(self.keys)
-        self.server.RequestHandlerClass.files_signer = staticmethod(self.key)
+        # Through the wiring main() uses, with a plain function as _files_signer returns.
+        with mock.patch.object(app, "_files_signer", lambda directory: lambda data: self.key(data)):
+            app._install_signers(self.server, self.keys)
         self.host = "bob-files." + DOMAIN
 
     def told(self, host, cookie=None):
@@ -468,6 +470,21 @@ try:
     from cryptography.hazmat.primitives import serialization
 except ImportError:         # the image pins it; CI's host tests run without it
     serialization = None
+
+
+@unittest.skipUnless(serialization and shutil.which("openssl"), "cryptography is in the image")
+class FileBrowserAsInstalled(AccessCase):
+    def test_the_service_answers_with_its_own_key(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory)
+        app._install_signers(self.server, directory)
+        status, headers, _ = self.ask("bob-files." + DOMAIN, self.person(BOB))
+        self.assertEqual(status, 200)
+        elsewhere = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, elsewhere)
+        checker = OpenSSLFilesKey(elsewhere)
+        checker.public = os.path.join(directory, "files.pub")
+        self.assertEqual(checker.claims(headers["X-Haven-Files"])["sub"], BOB)
 
 
 @unittest.skipUnless(serialization, "cryptography is in the image")
