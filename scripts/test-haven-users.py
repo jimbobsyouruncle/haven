@@ -296,8 +296,10 @@ class Changes(Base):
         """Stands in for matrix-erase.py: what it was asked, and what cannot be confirmed."""
         asked = []
 
-        def erasure(_users, command, account):
+        def erasure(_users, command, account, also):
             asked.append((command, account, self.fake.people.get(CAT, {}).get('account_expire')))
+            if account in fail:
+                raise H.Refused('account_taken')
             if command in fail:
                 raise H.Refused('matrix_unconfirmed' if command == 'plan' else 'matrix_not_erased')
             return {'exists': True, 'private': 1, 'shared': 2, 'files': 3}
@@ -310,8 +312,8 @@ class Changes(Base):
     def test_removing_erases_the_recorded_account_while_they_are_disabled_and_only_then_removes_them(self):
         self.record(people={CAT: 'cat-chat'})
         asked = self.matrix()
-        self.assertEqual(self.ok('plan', CAT, by=ANN),
-                         {'ok': True, 'matrix': 'cat-chat', 'exists': True, 'private': 1, 'shared': 2, 'files': 3})
+        self.assertEqual(self.ok('plan', CAT, by=ANN), {'ok': True, 'taken': None, 'accounts': [
+            {'account': 'cat-chat', 'exists': True, 'private': 1, 'shared': 2, 'files': 3}]})
         self.assertNotIn(CAT, self.published()['ended'] if os.path.exists(W + '/access/sessions.json') else {})
         self.ok('remove', CAT, 'cat', by=ANN)
         self.assertEqual(asked[-1], ('erase', 'cat-chat', [H.GONE]))        # disabled before anything went
@@ -342,9 +344,48 @@ class Changes(Base):
     def test_without_a_recorded_account_nothing_is_asked_of_matrix(self):
         self.record(people={})
         asked = self.matrix()
-        self.assertEqual(self.ok('plan', CAT, by=ANN), {'ok': True, 'matrix': None})
+        self.assertEqual(self.ok('plan', CAT, by=ANN), {'ok': True, 'taken': None, 'accounts': []})
         self.ok('remove', CAT, 'cat', by=ANN)
         self.assertEqual(asked, [])
+
+    def test_accounts_they_had_before_are_erased_too(self):
+        self.record(people={CAT: 'cat-chat'})
+        O._keep(O.EARLIER, {CAT: ['cat-old']})
+        asked = self.matrix()
+        self.assertEqual([row['account'] for row in self.ok('plan', CAT, by=ANN)['accounts']],
+                         ['cat-chat', 'cat-old'])
+        self.ok('remove', CAT, 'cat', by=ANN)
+        self.assertEqual([account for command, account, _ in asked if command == 'erase'], ['cat-chat', 'cat-old'])
+        self.assertEqual(O._earlier(), {})
+
+    def test_an_earlier_account_that_is_now_somebody_elses_stops_the_removal(self):
+        for elses, refused in (({'people': {CAT: 'cat-chat', BEN: 'cat-old'}}, ()),
+                               ({'people': {CAT: 'cat-chat'}}, ('cat-old',))):   # a persona's, or the owner's
+            with self.subTest(refused=refused):
+                self.record(**elses)
+                O._keep(O.EARLIER, {CAT: ['cat-old']})
+                asked = self.matrix(fail=refused)
+                self.assertEqual(self.ok('plan', CAT, by=ANN), {'ok': True, 'taken': 'cat-old', 'accounts': []})
+                self.refused('account_taken', 'remove', CAT, 'cat', by=ANN)
+                self.assertNotIn('erase', [command for command, _account, _ in asked])
+                self.assertNotIn('account_expire', self.fake.people[CAT])
+
+    def test_records_not_cleared_after_the_delete_are_cleared_at_the_next_run(self):
+        self.record(people={CAT: 'cat-chat'})
+        self.matrix()
+        keep = O._keep
+
+        def fails(name, records):
+            if name == O.REMOVALS and CAT not in records:
+                raise OSError('disk full')
+            keep(name, records)
+
+        with mock.patch.object(O, '_keep', fails):
+            self.assertEqual(self.ok('remove', CAT, 'cat', by=ANN)['untidy'], True)
+        self.assertNotIn(CAT, self.fake.people)
+        self.assertIn(CAT, O._removals())
+        self.ok('list')
+        self.assertEqual((O._removals(), O._untidied(), O._state()['people']), ({}, {}, {}))
 
     def test_an_admin_who_lost_the_role_or_was_disabled_can_do_nothing_more(self):
         self.refused('not_admin', 'disable', BEN, by=CAT)

@@ -4447,12 +4447,24 @@ class UsersTests(AgentTests):
         self.assertEqual([a for a in argvs if "remove-start" in a or "remove" in a][-2:],
                          [["--by", OWNER, "remove-start", BOB, "bob"], ["--by", OWNER, "remove", BOB, "bob"]])
 
+    def test_an_earlier_account_alone_still_makes_removal_a_job_and_untidy_records_are_said(self):
+        self.write_record(people={})
+        self.answer("haven-users-remove-start", changed=True, admin=False)
+        self.answer("haven-users-remove", changed=True, untidy=True)
+        with mock.patch.object(self.server.agent.owners, "_earlier", lambda: {BOB: ["bob-old"]}):
+            job = self.wait_job(self.call(op="user_remove", user=BOB, typed="bob")["result"]["job"])
+        self.assertEqual(job["state"], "succeeded")
+        self.assertIn("could not be cleared yet", job["message"])
+
     def test_the_removal_plan_is_rebuilt_and_a_bad_one_is_refused(self):
-        self.answer("haven-users-plan", matrix="bob-chat", exists=True, private=1, shared=2, files=3, extra="x")
-        self.assertEqual(self.call(op="user_remove_plan", user=BOB)["result"],
-                         {"matrix": "bob-chat", "exists": True, "private": 1, "shared": 2, "files": 3})
-        self.answer("haven-users-plan", matrix="bob-chat", private="many")
-        self.assertFalse(self.call(op="user_remove_plan", user=BOB)["ok"])
+        row = {"account": "bob-chat", "private": 1, "shared": 2, "files": 3}
+        self.answer("haven-users-plan", accounts=[dict(row, exists=True, extra="x")], taken=None)
+        self.assertEqual(self.call(op="user_remove_plan", user=BOB)["result"], {"accounts": [row], "taken": None})
+        self.answer("haven-users-plan", accounts=[], taken="bob-old")
+        self.assertEqual(self.call(op="user_remove_plan", user=BOB)["result"], {"accounts": [], "taken": "bob-old"})
+        for broken in ({"accounts": [dict(row, private="many")]}, {"accounts": "bob-chat"}, {"taken": "<b>"}):
+            self.answer("haven-users-plan", **broken)
+            self.assertFalse(self.call(op="user_remove_plan", user=BOB)["ok"], broken)
 
     def test_the_matrix_page_does_not_unlock_a_disabled_persons_account(self):
         self.write_record(people={BOB: "bob-chat"})

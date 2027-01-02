@@ -939,16 +939,20 @@ def render_users(domain, view, error=None, nav=()):
 
 def removal_plan(result):
     """The agent's answer to `user_remove_plan`, each field checked again; or None."""
-    if not isinstance(result, dict):
+    if not isinstance(result, dict) or not isinstance(result.get("accounts"), list):
         return None
-    account = result.get("matrix")
-    if account is None:
-        return {"matrix": None}
-    counts = {key: result.get(key) for key in ("private", "shared", "files")}
-    if not (isinstance(account, str) and MATRIX_ACCOUNT.fullmatch(account)
-            and all(type(count) is int and count >= 0 for count in counts.values())):
+    taken = result.get("taken")
+    if taken is not None and not (isinstance(taken, str) and MATRIX_ACCOUNT.fullmatch(taken)):
         return None
-    return {"matrix": account, **counts}
+    accounts = []
+    for row in result["accounts"]:
+        row = row if isinstance(row, dict) else {}
+        account, counts = row.get("account"), {key: row.get(key) for key in ("private", "shared", "files")}
+        if not (isinstance(account, str) and MATRIX_ACCOUNT.fullmatch(account)
+                and all(type(count) is int and count >= 0 for count in counts.values())):
+            return None
+        accounts.append(dict(counts, account=account))
+    return {"accounts": accounts, "taken": taken}
 
 
 def removal_text(plan):
@@ -956,22 +960,31 @@ def removal_text(plan):
     kept = ("<p>Conversations with a persona are also kept by that persona itself. They go when the persona is "
             "deleted, and its backups expire later. Other people's devices may keep what they already "
             "received.</p>")
-    if not plan["matrix"]:
+    accounts = plan["accounts"]
+    if not accounts:
         return ("<p>No Matrix account is recorded as theirs, so nothing is removed on Matrix.</p>" + kept)
-    return (f'<p>Their Matrix account <strong>{e(plan["matrix"])}</strong> is erased first:</p><ul>'
-            "<li>signed out everywhere, with its password, devices, profile, picture and account data</li>"
-            f'<li>uploaded files: <strong>{plan["files"]}</strong></li>'
-            f'<li>rooms that no other person is in, deleted: <strong>{plan["private"]}</strong></li>'
-            f'<li>rooms other people are in, which stay: <strong>{plan["shared"]}</strong>. Their messages, '
-            "reactions, name and picture are removed from what those people see. A room name or topic they set "
-            "stays, now set by Haven.</li></ul>"
+    erased = "".join(
+        f'<p><strong>{e(row["account"])}</strong>{" (an earlier account of theirs)" if position else ""}</p><ul>'
+        f'<li>uploaded files: <strong>{row["files"]}</strong></li>'
+        f'<li>rooms that no other person is in, deleted: <strong>{row["private"]}</strong></li>'
+        f'<li>rooms other people are in, which stay: <strong>{row["shared"]}</strong></li></ul>'
+        for position, row in enumerate(accounts))
+    one = len(accounts) == 1
+    return (f'<p>Their Matrix {"account is" if one else "accounts are"} erased first: signed out everywhere, '
+            "with password, devices, profile, picture and account data. In the rooms that stay, their messages, "
+            "reactions, name and picture are removed from what the other people see. A room name or topic "
+            "they set stays, now set by Haven.</p>" + erased +
+            "<p>To do this, Haven's service account joins rooms other people are in for a moment and leaves "
+            "again, so they may see it come and go. It has no encryption keys, so it cannot read a message "
+            "sent in an encrypted room during that moment. In a room without encryption it could.</p>"
             "<p><strong>What stays in Matrix:</strong></p><ul>"
             "<li>The account name. It marks where their removed messages were, and nobody can take it again.</li>"
+            "<li>Read receipts: how far in a room they had read, and when.</li>"
             "<li>In Matrix's own database only: the display name they used; that they were in those rooms; the "
             "room names and topics they set; and for up to 28 days the address and app they last used.</li>"
             "<li>Matrix's own database keeps the removed content for up to 7 days.</li>"
             "<li>In a shared room that has no administrator, their reactions, room names and invitations "
-            "stay.</li></ul>" + kept)
+            "stay, and the name they used may still show there.</li></ul>" + kept)
 
 
 def render_user_confirm(domain, do, person, fields, csrf, once, nav=(), plan=None):
@@ -4964,6 +4977,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 plan = removal_plan(self.agent({"op": "user_remove_plan", "user": person["user"]}))
                 if plan is None:
                     raise FormError("What would be removed could not be read. Nothing was changed.")
+                if plan["taken"]:
+                    raise FormError(f"The Matrix account {plan['taken']} was theirs and is now recorded as "
+                                    "somebody else's, a persona's or the owner of Haven's. It would be erased "
+                                    "with them, so they cannot be removed here. Nothing was changed.")
         except FormError as error:
             return self.users_page(str(error), 400)
         except AgentError as failure:
@@ -5009,6 +5026,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
         if result.get("done") is not True:
             return self.users_page("The admin agent sent an invalid response. Check the list before trying again.", 502)
+        if result.get("untidy") is True:
+            return self.users_page("They were removed. Some of Haven's records about them could not be cleared "
+                                   "yet. That is done at the next change to people.")
         location = f"/job?id={job_id}" if isinstance(job_id, str) and JOB_ID.fullmatch(job_id) else "/users"
         return self.respond(303, "Done.\n", extra=[("Location", location)])
 

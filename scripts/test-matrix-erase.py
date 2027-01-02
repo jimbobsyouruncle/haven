@@ -12,6 +12,7 @@ import re
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 from urllib.parse import parse_qs, unquote, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -43,6 +44,7 @@ class Server:
         self.users = {name: {'deactivated': False, 'locked': False} for name in ('zed', 'pal', MA.ADMIN)}
         self.rooms, self.closed, self.admins, self.media = {}, set(), {}, {'m1': ZED, 'm2': PAL}
         self.log, self.broken, self.count, self.powerless = [], set(), 0, set()
+        self.joins_meanwhile = None      # (room, user) who joins while the redactions run
 
     # What the tool asks of matrix-admin's Server.
     def facts(self):
@@ -81,6 +83,7 @@ class Server:
         for member in members:
             self.event(room, member, 'm.room.member', {'membership': 'join', 'displayname': 'n'}, member)
         self.admins[room] = {admin}
+        self.event(room, admin, 'm.room.power_levels', {'users': {admin: 100}}, '')
         if closed:
             self.closed.add(room)
 
@@ -94,6 +97,16 @@ class Server:
     def present(self, room):
         return room not in self.closed and any(
             self.member(room, user) == 'join' for user in (ZED, PAL, BOT, ADMIN))
+
+    def levels(self, room):
+        found = [row for row in self.rooms[room] if row['type'] == 'm.room.power_levels']
+        return dict(found[-1]['content']['users']) if found else {}
+
+    def set_level(self, room, user, level):
+        users = self.levels(room)
+        if users.get(user) != level:
+            self.event(room, self.admins and next(iter(self.admins[room])), 'm.room.power_levels',
+                       {'users': dict(users, **{user: level})}, '')
 
     def redact(self, row):
         kept = {'membership': row['content']['membership']} if row['type'] == 'm.room.member' else {}
@@ -126,17 +139,17 @@ class Server:
                       'content': {'membership': self.member(room, user)}} for user in users]
             latest = {}
             for row in self.rooms[room]:
-                if row['type'] in erase.RESTATED:
+                if row['type'] in (*erase.RESTATED, 'm.room.power_levels'):
                     latest[row['type']] = row
             state += [dict(row) for row in latest.values()]
-            levels = {user: 100 for user in self.admins.get(room, ())}
-            return 200, {'state': state + [{'type': 'm.room.power_levels', 'content': {'users': levels}}]}
+            return 200, {'state': state}
         if parts[-1] == 'make_room_admin':
             room, user = parts[-2], body['user_id']
             if not self.present(room) or room in self.powerless:
                 return 400, {'errcode': 'M_UNKNOWN', 'error': 'No local admin user in room'}
             self.admins.setdefault(room, set()).add(user)
-            if user == ADMIN:       # the server invites it in the name of a member with the right to
+            self.set_level(room, user, 100)
+            if user == ADMIN and self.member(room, ADMIN) != 'join':       # the server invites it in the name of a member with the right to
                 sender = ZED if self.member(room, ZED) == 'join' else PAL
                 self.event(room, sender, 'm.room.member', {'membership': 'invite', 'displayname': 'a'}, ADMIN)
             return 200, {}
@@ -148,6 +161,8 @@ class Server:
             return 200, {}
         if len(parts) > 2 and parts[-2] == 'state':
             self.event(parts[-3], ADMIN, parts[-1], body, '')
+            if parts[-1] == 'm.room.power_levels':
+                self.admins[parts[-3]] = {user for user, level in body['users'].items() if level >= 100}
             return 200, {}
         if len(parts) > 3 and parts[-3] == 'redact':
             for row in self.rooms[parts[-4]]:
@@ -172,6 +187,10 @@ class Server:
                 for row in self.rooms[room]:
                     if row['sender'] == user and row['type'] in erase.BULK and 'bulk' not in self.broken:
                         self.redact(row)
+            if self.joins_meanwhile:
+                room, who = self.joins_meanwhile
+                self.event(room, who, 'm.room.member', {'membership': 'join'}, who)
+                self.joins_meanwhile = None
             return 200, {'redact_id': 'r1'}
         if parts[-1] == 'memberships':
             return 200, {'memberships': {}}
@@ -332,6 +351,66 @@ class Erase(Base):
         with self.assertRaisesRegex(MA.Refused, 'matrix_off'):
             self.run_tool('erase')
         self.assertEqual([entry for entry in self.server.log if entry[0] != 'GET'], [])
+
+    def test_a_room_somebody_joined_during_the_redactions_is_kept_and_cleaned(self):
+        self.server.joins_meanwhile = ('!mine', PAL)
+        self.assertEqual(self.run_tool('erase'), {'erased': True})
+        self.assertIn('!mine', self.server.rooms)
+        self.assertEqual(self.theirs(), [])
+        self.assertNotIn(('DELETE', '/_synapse/admin/v2/rooms/%21mine'), self.server.log)
+
+    def test_the_service_account_stays_where_it_was_and_keeps_only_the_power_it_had(self):
+        self.server.room('!persona', ADMIN, ZED, BOT, PAL, admin=ADMIN)       # tidy() keeps it here
+        self.server.event('!persona', ZED, 'm.reaction', {'m.relates_to': {'key': 'secret'}})
+        self.run_tool('erase')
+        self.assertEqual(self.server.member('!persona', ADMIN), 'join')
+        self.assertEqual(self.server.levels('!persona'), {ADMIN: 100})
+        self.assertEqual(self.theirs(), [])
+        for room in ('!ours', '!past'):
+            self.assertNotEqual(self.server.member(room, ADMIN), 'join')
+            self.assertNotIn(ADMIN, self.server.levels(room), room)
+
+    def test_an_account_deactivated_before_is_still_erased(self):
+        self.server.users['zed']['deactivated'] = True
+        for room in list(self.server.rooms):
+            if room not in self.server.closed and self.server.member(room, ZED) == 'join':
+                self.server.leave(room, ZED)
+        self.assertEqual(self.run_tool('erase'), {'erased': True})
+        self.assertEqual(self.theirs(), [])
+        self.assertIn(('POST', '/_synapse/admin/v1/deactivate/%40zed%3Aexample.test'), self.server.log)
+
+    def test_the_user_tool_runs_this_tool_as_it_is(self):
+        tool = load('haven_users_tool', 'haven-users.py')
+        real = tool.O._load_module
+
+        def loaded(name, file):      # the real module, with only the server and its records stood in
+            module = real(name, file)
+            module.MA.Server = lambda: self.server
+            module.MA.profile_accounts = MA.profile_accounts
+            module.MA.Accounts.owner = MA.Accounts.owner
+            return module
+
+        users = tool.Users(None, None)
+        with mock.patch.object(tool.O, '_load_module', loaded):
+            self.assertEqual(users._erasure('plan', 'zed', [])['private'], 4)
+            users._erasure('erase', 'zed', [])
+            with self.assertRaisesRegex(tool.Refused, 'account_taken'):
+                users._erasure('plan', 'pal', [])
+        self.assertTrue(self.server.users['zed']['deactivated'])
+
+    def test_a_name_shown_with_the_membership_before_goes_too(self):
+        # Seen on v1.167.1: an account deactivated earlier still showed its name beside its leave.
+        self.server.leave('!ours', ZED)
+        row = self.server.rooms['!ours'][-1]
+        row['unsigned'] = {'prev_content': {'membership': 'join', 'displayname': 'zed'}}
+        self.run_tool('erase')
+        self.assertNotIn('prev_content', row['unsigned'])
+
+    def test_their_other_accounts_are_not_another_person_in_a_room(self):
+        self.server.users['zed-old'] = {'deactivated': False, 'locked': False}
+        self.server.room('!selves', ZED, full('zed-old'))
+        self.assertEqual(erase.run(['erase', 'zed', 'zed-old'], self.server), {'erased': True})
+        self.assertNotIn('!selves', self.server.rooms)
 
 
 if __name__ == '__main__':

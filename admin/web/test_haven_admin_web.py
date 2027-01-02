@@ -4822,6 +4822,7 @@ class UsersTests(ConsoleTests):
     def setUp(self):
         super().setUp()
         self.users(account())
+        self.answer("user_remove_plan", accounts=[], taken=None)
 
     def users(self, *people, state="ok", matrix=True, assigned=True, message=""):
         self.agent.replies["users"] = {"ok": True, "result": {
@@ -5040,16 +5041,26 @@ class UsersTests(ConsoleTests):
 
     def test_the_remove_page_lists_what_goes_and_what_stays_and_offers_nothing_unless_it_can(self):
         page = f"/users/confirm?do=remove&user={UID}"
-        self.answer("user_remove_plan", matrix="old", exists=True, private=2, shared=3, files=5)
+        row = {"account": "old", "private": 2, "shared": 3, "files": 5}
+        self.answer("user_remove_plan", accounts=[row], taken=None)
         body = self.get(page)[2]
-        for words in ("<strong>old</strong> is erased", "uploaded files: <strong>5</strong>",
+        for words in ("account is erased first", "<strong>old</strong>", "uploaded files: <strong>5</strong>",
+                      "Read receipts", "see it come and go", "no encryption keys",
                       "deleted: <strong>2</strong>", "stay: <strong>3</strong>", "What stays in Matrix", "up to 7 days", "nobody can take it",
                       "kept by that persona itself", 'name="typed"'):
             self.assertIn(words, body)
         self.assertNotIn("Matrix chats", body)
-        self.answer("user_remove_plan", matrix=None)
+        self.answer("user_remove_plan", accounts=[row, dict(row, account="older")], taken=None)
+        body = self.get(page)[2]
+        self.assertIn("<strong>older</strong> (an earlier account of theirs)", body)
+        self.assertIn('action="/user-remove"', body)
+        self.answer("user_remove_plan", accounts=[], taken="older")
+        body = self.get(page)[2]
+        self.assertIn("older was theirs and is now recorded", body)
+        self.assertNotIn('action="/user-remove"', body)
+        self.answer("user_remove_plan", accounts=[], taken=None)
         self.assertIn("nothing is removed on Matrix", self.get(page)[2])
-        for broken in ({"matrix": "old"}, {"matrix": "<b>", "private": 1, "shared": 1, "files": 1}):
+        for broken in ({"matrix": "old"}, {"accounts": [dict(row, account="<b>")]}, {"accounts": [{}]}):
             self.answer("user_remove_plan", **broken)
             self.assertNotIn('action="/user-remove"', self.get(page)[2])
         self.agent.replies["user_remove_plan"] = {"ok": False, "error": "conflict", "message": "Matrix is off."}

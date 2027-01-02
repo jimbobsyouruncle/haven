@@ -251,6 +251,8 @@ USER_ERRORS = {
     "matrix_unconfirmed": "Matrix did not answer, or could not confirm their account. Nothing was removed.",
     "matrix_not_erased": "Not everything was confirmed removed from Matrix. They stay disabled: use Finish removal.",
     "removing": "Their removal is unfinished. Finish it first.",
+    "account_taken": "One of their Matrix accounts is now recorded as somebody else's, a persona's or the "
+                     "owner of Haven's, so nothing was removed.",
     "not_removed": "Their old sign-in was not confirmed removed, and no link was made. Reset it again.",
     "not_ended": "The change was made, but their open sessions were not ended. Run a deploy, or try again.",
     "no_owners": "Personas have no owners yet, so nothing was done. On the host: "
@@ -2189,14 +2191,28 @@ def link_matrix(cfg, name, account, lock):
     return "the account could not be linked"
 
 
+UNTIDY = ("Some of Haven's records about them could not be cleared yet. That is done at the next change "
+          "to people.")
+
+
 def users_plan(cfg, caller, user):
-    """What removing a person would erase from Matrix, counted by the tool. Reads only."""
+    """What removing a person would erase from Matrix, counted by the tool for each of their accounts.
+    Reads only."""
     found = users_tool(cfg, caller, "plan", user)
-    account = matrix_name(found.get("matrix"), MATRIX_ACCOUNT)
-    counts = {key: found.get(key) for key in ("private", "shared", "files")}
-    if account and not all(type(count) is int and count >= 0 for count in counts.values()):
-        raise Refused("conflict", USER_ERRORS["matrix_unconfirmed"])
-    return {"matrix": account, **(dict(counts, exists=found.get("exists") is True) if account else {})}
+    if found.get("taken") is not None:
+        taken = matrix_name(found["taken"], MATRIX_ACCOUNT)
+        if not taken:
+            raise Refused("conflict", USER_ERRORS["matrix_unconfirmed"])
+        return {"accounts": [], "taken": taken}
+    accounts = []
+    for row in found.get("accounts") if isinstance(found.get("accounts"), list) else [None]:
+        row = row if isinstance(row, dict) else {}
+        account = matrix_name(row.get("account"), MATRIX_ACCOUNT)
+        counts = {key: row.get(key) for key in ("private", "shared", "files")}
+        if not account or not all(type(count) is int and count >= 0 for count in counts.values()):
+            raise Refused("conflict", USER_ERRORS["matrix_unconfirmed"])
+        accounts.append(dict(counts, account=account))
+    return {"accounts": accounts, "taken": None}
 
 
 def lock_matrix(cfg, user, change, lock):
@@ -2974,7 +2990,7 @@ class Agent:
                 changed = row.get("matrix") not in (None, args["account"])
                 return {"done": True, "pending": True} if changed else {"done": True}
             words = [user] + ([args["role"]] if op == "user_role" else [args["typed"]] if op == "user_remove" else [])
-            if op == "user_remove" and user in ((self.record_of_owners() or {}).get("people") or {}):
+            if op == "user_remove" and self.has_matrix(user):
                 # They have a Matrix account: disabled now, erased and removed in a job.
                 found = users_tool(cfg, caller, "remove-start", *words, lock=lock)
                 steps = self.closing(user, found.get("admin") is True, own=False)
@@ -2983,6 +2999,8 @@ class Agent:
                 return {"done": True, "job": job}
             found = users_tool(cfg, caller, op.removeprefix("user_"), *words, lock=lock)
             done = {"done": True}
+            if found.get("untidy") is True:
+                done["untidy"] = True
             if op in ("user_disable", "user_enable") and self.record_of_owners() is not None:
                 why = lock_matrix(cfg, user, "lock" if op == "user_disable" else "unlock", lock)
                 if why is not None:     # the person's own change stands; this can be tried again
@@ -3000,8 +3018,18 @@ class Agent:
             if held:
                 os.close(lock)
 
+    def has_matrix(self, user):
+        """Whether any Matrix account is recorded as theirs, now or before. A damaged record says yes:
+        haven-users.py then refuses, as it must."""
+        try:
+            return bool(((self.record_of_owners() or {}).get("people") or {}).get(user)
+                        or self.owners._earlier().get(user) or self.owners._removals().get(user))
+        except Exception:
+            return True
+
     def erase_and_remove(self, step, caller, words, lock):
-        """haven-users.py remove, which deletes the person only once Matrix confirms. Why not, or None."""
+        """haven-users.py remove, which deletes the person only once Matrix confirms. (why not or None,
+        whether records of theirs are still to be cleared)."""
         self.jobs.set(step, state="running")
         by = ["--by", caller.user] if caller.user else []
         rc, out = run(self.cfg, ["python3", "-IB", str(self.cfg.scripts / "haven-users.py"), *by, "remove", *words],
@@ -3014,11 +3042,11 @@ class Agent:
             code = answer.get("error") if answer else None
             why = USER_ERRORS.get(code if isinstance(code, str) else None, USER_ERRORS["matrix_not_erased"])
         self.jobs.set(step, state="succeeded" if done else "failed", output="Removed." if done else why)
-        return why
+        return why, done and answer.get("untidy") is True
 
     def close_connections(self, job, restarts, lock, record, caller=None, remove=None):
         """Restart each app of theirs. One that fails does not stop the others, or a removal."""
-        failed, why = False, None
+        failed, why, untidy = False, None, False
         try:
             for step, (persona, app) in zip(job["steps"], restarts):
                 self.jobs.set(step, state="running")
@@ -3030,7 +3058,7 @@ class Agent:
                 failed = failed or rc != 0
                 self.jobs.set(step, state="succeeded" if rc == 0 else "failed", output=redact(out))
             if remove:
-                why = self.erase_and_remove(job["steps"][-1], caller, remove, lock)
+                why, untidy = self.erase_and_remove(job["steps"][-1], caller, remove, lock)
         except Exception:
             failed = True
             why = USER_ERRORS["matrix_not_erased"] if remove else None
@@ -3041,7 +3069,8 @@ class Agent:
                           message=why if why else
                                   "Their sessions ended, but an app did not restart: a connection into it may "
                                   "stay open. Restart or disable that app to close it." if failed else
-                                  "They were removed, from Matrix too." if remove else
+                                  "They were removed, from Matrix too." + (" " + UNTIDY if untidy else "")
+                                  if remove else
                                   "The apps restarted, which closed the live connections into them.")
             record.update(time=time.strftime(UTCNOW, time.gmtime()), result=f"{state} job={job['id']}")
             try:

@@ -762,11 +762,11 @@ assert "case l: stage-only loaded no credentials" bash -c "! grep -q 'No credent
 
 # Case l3: the owner record and the files beside it are staged, private (#684, #687).
 rm -rf "$STAGE"; mkdir -p "$TMPROOT/owners"
-for name in state limits resets ended relinks locks removals; do printf '{"file": "%s"}\n' "$name" > "$TMPROOT/owners/$name.json"; done
+for name in state limits resets ended relinks locks removals earlier tidy; do printf '{"file": "%s"}\n' "$name" > "$TMPROOT/owners/$name.json"; done
 run_backup_env BACKUP_CONF_DIR="$EMPTYCONF" HAVEN_WORK_DIR="$STAGE_WORK" BACKUP_NO_PAUSE=1 \
   HAVEN_OWNER_TEST=1 HAVEN_OWNER_STATE="$TMPROOT/owners/state.json" -- --non-interactive --stage-only
 check "case l3: exit code" 0 "$RUN_RC"
-for pair in state:owners limits:limits resets:resets ended:ended relinks:relinks locks:locks removals:removals; do
+for pair in state:owners limits:limits resets:resets ended:ended relinks:relinks locks:locks removals:removals earlier:earlier tidy:tidy; do
   assert "case l3: ${pair%:*}.json is staged" cmp -s "$TMPROOT/owners/${pair%:*}.json" "$STAGE/env/persona-${pair#*:}.json"
   assert "case l3: ${pair%:*}.json is private" test "$(stat -c %a "$STAGE/env/persona-${pair#*:}.json")" = 600
 done
