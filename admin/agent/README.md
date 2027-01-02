@@ -110,6 +110,13 @@ lets a standard user sign in.
   their own sign-in.
 - A person who owns a persona or an archive is not removed. A removed person's
   Matrix account stays recorded as theirs, so it is never linked to someone else.
+- Removing a person with a linked Matrix account disables them, then runs as a
+  job: `matrix-erase.py` erases what is theirs on the Matrix server, and the
+  person is deleted from Kanidm only once the server confirms it. An unfinished
+  removal stays on the Users page. Rooms no other person is in are purged; in
+  the others their messages, reactions, name and picture are redacted, and a
+  room name or topic they set is set again by the service account. What cannot
+  be erased is listed on the confirm page. `user_remove_plan` only counts.
 - Reset, disable, remove and a changed role end their Haven sessions at once,
   and the next sign-in asks Kanidm for them again.
 - A reset removes their passkeys, attested passkeys, password and code before it

@@ -959,15 +959,19 @@ def removal_text(plan):
     if not plan["matrix"]:
         return ("<p>No Matrix account is recorded as theirs, so nothing is removed on Matrix.</p>" + kept)
     return (f'<p>Their Matrix account <strong>{e(plan["matrix"])}</strong> is erased first:</p><ul>'
-            "<li>signed out everywhere, with its password, devices, profile and account data</li>"
-            f'<li>uploaded files, avatar included: <strong>{plan["files"]}</strong></li>'
-            f'<li>rooms where no other person ever was, deleted: <strong>{plan["private"]}</strong></li>'
-            f'<li>rooms shared with other people, which stay: <strong>{plan["shared"]}</strong>. Their messages '
-            "and reactions there are redacted.</li></ul>"
-            "<p><strong>What Matrix keeps:</strong> the account name, which can never be used again; the display "
-            "name they used; that they were in the shared rooms; and names and topics they gave those rooms. "
-            "Redacted content stays in the server's database for up to 7 days. In a room that everyone has "
-            "left, their reactions stay too.</p>" + kept)
+            "<li>signed out everywhere, with its password, devices, profile, picture and account data</li>"
+            f'<li>uploaded files: <strong>{plan["files"]}</strong></li>'
+            f'<li>rooms that no other person is in, deleted: <strong>{plan["private"]}</strong></li>'
+            f'<li>rooms other people are in, which stay: <strong>{plan["shared"]}</strong>. Their messages, '
+            "reactions, name and picture are removed from what those people see. A room name or topic they set "
+            "stays, now set by Haven.</li></ul>"
+            "<p><strong>What stays in Matrix:</strong></p><ul>"
+            "<li>The account name. It marks where their removed messages were, and nobody can take it again.</li>"
+            "<li>In Matrix's own database only: the display name they used; that they were in those rooms; the "
+            "room names and topics they set; and for up to 28 days the address and app they last used.</li>"
+            "<li>Matrix's own database keeps the removed content for up to 7 days.</li>"
+            "<li>In a shared room that has no administrator, their reactions, room names and invitations "
+            "stay.</li></ul>" + kept)
 
 
 def render_user_confirm(domain, do, person, fields, csrf, once, nav=(), plan=None):

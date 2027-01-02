@@ -42,7 +42,7 @@ class Server:
     def __init__(self):
         self.users = {name: {'deactivated': False, 'locked': False} for name in ('zed', 'pal', MA.ADMIN)}
         self.rooms, self.closed, self.admins, self.media = {}, set(), {}, {'m1': ZED, 'm2': PAL}
-        self.log, self.broken, self.count = [], set(), 0
+        self.log, self.broken, self.count, self.powerless = [], set(), 0, set()
 
     # What the tool asks of matrix-admin's Server.
     def facts(self):
@@ -111,30 +111,43 @@ class Server:
             return 200, {'rooms': [{'room_id': room} for room in sorted(self.rooms)]}
         if parts[-1] == 'messages':
             room, wanted = parts[-2], json.loads(query['filter'])
+            if 'history' in self.broken:
+                return 200, {}
             chunk = [dict(row) for row in self.rooms.get(room, ())
                      if row['type'] in wanted.get('types', [row['type']])
                      and row['sender'] in wanted.get('senders', [row['sender']])]
-            return 200, {'chunk': chunk}
+            return 200, {'chunk': chunk[::-1]}      # newest first
         if parts[-1] == 'state':
             room = parts[-2]
             if not self.present(room):
                 return (200, {'state': []}) if room in self.rooms else (404, {'errcode': 'M_NOT_FOUND'})
             users = {row['state_key'] for row in self.rooms[room] if row['type'] == 'm.room.member'}
-            state = [{'type': 'm.room.member', 'state_key': user, 'content': {'membership': self.member(room, user)}}
-                     for user in users]
+            state = [{'type': 'm.room.member', 'state_key': user, 'sender': user,
+                      'content': {'membership': self.member(room, user)}} for user in users]
+            latest = {}
+            for row in self.rooms[room]:
+                if row['type'] in erase.RESTATED:
+                    latest[row['type']] = row
+            state += [dict(row) for row in latest.values()]
             levels = {user: 100 for user in self.admins.get(room, ())}
             return 200, {'state': state + [{'type': 'm.room.power_levels', 'content': {'users': levels}}]}
         if parts[-1] == 'make_room_admin':
             room, user = parts[-2], body['user_id']
-            if not self.present(room):
-                return 400, {'errcode': 'M_UNKNOWN', 'error': 'Server not in room'}
+            if not self.present(room) or room in self.powerless:
+                return 400, {'errcode': 'M_UNKNOWN', 'error': 'No local admin user in room'}
             self.admins.setdefault(room, set()).add(user)
+            if user == ADMIN:       # the server invites it in the name of a member with the right to
+                sender = ZED if self.member(room, ZED) == 'join' else PAL
+                self.event(room, sender, 'm.room.member', {'membership': 'invite', 'displayname': 'a'}, ADMIN)
             return 200, {}
         if parts[-1] == 'join':
             self.event(parts[-2], ADMIN, 'm.room.member', {'membership': 'join'}, ADMIN)
             return 200, {}
         if parts[-1] == 'leave':
             self.leave(parts[-2], ADMIN)
+            return 200, {}
+        if len(parts) > 2 and parts[-2] == 'state':
+            self.event(parts[-3], ADMIN, parts[-1], body, '')
             return 200, {}
         if len(parts) > 3 and parts[-3] == 'redact':
             for row in self.rooms[parts[-4]]:
@@ -214,6 +227,10 @@ class Base(unittest.TestCase):
         server.event('!ours', ZED, 'm.room.name', {'name': 'secret'}, '')
         server.event('!ours', ZED, 'm.reaction', {'m.relates_to': {'key': 'secret'}})
         server.event('!past', ZED, 'm.reaction', {'m.relates_to': {'key': 'secret'}})
+        server.room('!dead', PAL, ZED)                      # everybody has left this one
+        server.event('!dead', ZED, 'm.room.message', {'body': 'secret'})
+        server.leave('!dead', PAL)
+        server.leave('!dead', ZED)
         server.event('!ours', ZED, 'm.room.member', {'membership': 'invite', 'displayname': 'pal'}, PAL)
         server.event('!ours', PAL, 'm.room.member', {'membership': 'join'}, PAL)
         server.event('!ours', PAL, 'm.room.message', {'body': 'kept'})
@@ -222,13 +239,17 @@ class Base(unittest.TestCase):
         return erase.run([command, name], self.server)
 
     def theirs(self):
+        # Not the invitations the tool's own admin step makes: they are made after their name is cleared.
         return [row for rows in self.server.rooms.values() for row in rows
-                if row['sender'] == ZED and erase.content_left(row, ZED)]
+                if erase.content_left(row, ZED) and row.get('state_key') != ADMIN]
+
+    def name_of(self, room):
+        return [(row['sender'], row['content']) for row in self.server.rooms[room] if row['type'] == 'm.room.name'][-1]
 
 
 class Erase(Base):
     def test_the_plan_counts_and_changes_nothing(self):
-        self.assertEqual(self.run_tool('plan'), {'exists': True, 'private': 3, 'shared': 2, 'files': 1})
+        self.assertEqual(self.run_tool('plan'), {'exists': True, 'private': 4, 'shared': 2, 'files': 1})
         self.assertEqual({method for method, _ in self.server.log}, {'GET'})
         self.assertEqual(self.run_tool('plan', 'nobody'), {'exists': False, 'private': 0, 'shared': 0, 'files': 0})
 
@@ -239,6 +260,7 @@ class Erase(Base):
         self.assertIn('kept', json.dumps(self.server.rooms))
         self.assertEqual(self.server.media, {'m2': PAL})
         self.assertTrue(self.server.users['zed']['deactivated'])
+        self.assertEqual(self.name_of('!ours'), (ADMIN, {'name': 'secret'}))        # the others keep the name
         self.assertIn(PAL, self.server.admins['!ours'])             # not left without an admin
         self.assertNotIn('!past', [room for room, users in self.server.admins.items() if ZED in users])
         for room in self.server.rooms:
@@ -268,13 +290,39 @@ class Erase(Base):
                 self.assertEqual(self.run_tool('erase'), {'erased': True})
                 self.assertEqual(self.theirs(), [])
 
-    def test_a_room_everyone_left_is_kept_and_does_not_block_the_removal(self):
-        self.server.leave('!past', PAL)
+    def test_their_name_and_picture_go_from_memberships_others_wrote_too(self):
+        row = self.server.event('!ours', PAL, 'm.room.member', {'membership': 'invite', 'displayname': 'zed'}, ZED)
+        self.run_tool('erase')
+        self.assertEqual(row['content'], {'membership': 'invite'})
+        self.assertNotIn('"displayname": "n"', json.dumps([
+            event for rows in self.server.rooms.values() for event in rows if event.get('state_key') == ZED]))
+
+    def test_invitations_they_sent_are_redacted_for_the_copy_of_their_name_they_carry(self):
+        row = self.server.event('!ours', ZED, 'm.room.member', {'membership': 'invite', 'displayname': 'pal'}, PAL)
+        self.server.event('!ours', PAL, 'm.room.member', {'membership': 'join'}, PAL)
+        self.run_tool('erase')
+        self.assertEqual(row['content'], {'membership': 'invite'})
+
+    def test_a_room_with_only_personas_or_service_accounts_left_is_purged(self):
+        self.server.room('!bots', BOT, ADMIN, PAL, ZED)
+        self.server.leave('!bots', PAL)
+        self.run_tool('erase')
+        self.assertNotIn('!bots', self.server.rooms)
+        self.assertNotIn('!dead', self.server.rooms)
+        self.assertIn('!past', self.server.rooms)       # pal is still there
+
+    def test_an_unreadable_history_purges_nothing(self):
+        before = sorted(self.server.rooms)
+        self.server.broken.add('history')
+        with self.assertRaises(KeyError):
+            self.run_tool('erase')
+        self.assertEqual(sorted(self.server.rooms), before)
+        self.assertFalse(self.server.users['zed']['deactivated'])
+
+    def test_where_nobody_may_let_the_service_account_in_only_messages_go(self):
+        self.server.powerless.add('!ours')
         self.assertEqual(self.run_tool('erase'), {'erased': True})
-        self.assertIn('!past', self.server.rooms)
-        left = self.theirs()
-        # Their message still goes; nobody can join to redact the reaction.
-        self.assertEqual({row['type'] for row in left}, {'m.reaction'})
+        self.assertEqual({row['type'] for row in self.theirs()}, {'m.room.name', 'm.reaction', 'm.room.member'})
 
     def test_the_owner_of_haven_a_persona_and_a_server_that_is_off_are_refused(self):
         for name, error in (('pal', 'owner_account'), ('helper', 'persona_account'), (MA.ADMIN, 'persona_account')):

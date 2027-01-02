@@ -5042,8 +5042,8 @@ class UsersTests(ConsoleTests):
         page = f"/users/confirm?do=remove&user={UID}"
         self.answer("user_remove_plan", matrix="old", exists=True, private=2, shared=3, files=5)
         body = self.get(page)[2]
-        for words in ("<strong>old</strong> is erased", "avatar included: <strong>5</strong>",
-                      "deleted: <strong>2</strong>", "stay: <strong>3</strong>", "What Matrix keeps",
+        for words in ("<strong>old</strong> is erased", "uploaded files: <strong>5</strong>",
+                      "deleted: <strong>2</strong>", "stay: <strong>3</strong>", "What stays in Matrix", "up to 7 days", "nobody can take it",
                       "kept by that persona itself", 'name="typed"'):
             self.assertIn(words, body)
         self.assertNotIn("Matrix chats", body)
