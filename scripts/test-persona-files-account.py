@@ -11,6 +11,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SPEC = importlib.util.spec_from_file_location('account', os.path.join(HERE, 'persona-files-account.py'))
 account = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(account)
+LOCKED = account.locked
 
 OLD = 'synthetic-old-password-000000000'
 
@@ -248,6 +249,21 @@ class AccountTest(unittest.TestCase):
         runs = len(self.docker.runs())
         self.assertTrue(account.sweep(self.data, lines.append))
         self.assertEqual(len(self.docker.runs()), runs, 'a second sweep has nothing to do')
+
+    def test_the_folders_of_shared_services_are_not_personas(self):
+        # With the real persona-keys.py, which refuses these names: #735, a failed deploy.
+        account.locked = LOCKED
+        self.state()
+        for name in account.RESERVED:
+            os.mkdir(os.path.join(self.data, f'{name}_data'))
+        lines = []
+        self.assertTrue(account.sweep(self.data, lines.append), lines)
+        self.assertEqual(account.check(self.data, lines.append), 0, lines)
+        self.assertEqual([line.split(':')[0] for line in lines], ['alpha'])
+        spec = importlib.util.spec_from_file_location('keys', os.path.join(HERE, 'persona-keys.py'))
+        keys = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(keys)
+        self.assertEqual(account.RESERVED, keys.RESERVED)
 
     def test_sweep_leaves_a_running_file_browser_alone(self):
         state = self.state('alpha')

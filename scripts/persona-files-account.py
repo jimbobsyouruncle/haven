@@ -38,6 +38,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.join(HERE, '..', 'persona-apps', 'files')
 DOCKER = ['docker', '--host', 'unix:///var/run/docker.sock']
 PERSONA = re.compile(r'[a-z][a-z0-9-]{0,25}')
+# `<name>_data` also belongs to shared services. persona-keys.py refuses these names as personas.
+RESERVED = {'backup', 'deploy', 'hermes', 'ollama', 'webui'}
 ARCHIVE = re.compile(r'([a-z][a-z0-9-]{0,25})-[0-9]{8}T[0-9]{6}Z')
 IMAGE = re.compile(r'^\s*image:\s*(\S+@sha256:[0-9a-f]{64})\s*$', re.M)
 # The record and the rendered configuration, and staging files a crash left behind.
@@ -238,7 +240,8 @@ def targets(data):
     """(label, persona, data directory, live) of everything a sweep looks at."""
     for name in sorted(os.listdir(data)):
         persona = name.removesuffix('_data').removesuffix('_data.plaintext').removesuffix('_data.encrypting')
-        if persona != name and PERSONA.fullmatch(persona) and os.path.isdir(os.path.join(data, name)):
+        if (persona != name and PERSONA.fullmatch(persona) and persona not in RESERVED
+                and os.path.isdir(os.path.join(data, name))):
             yield persona, persona, os.path.join(data, f'{persona}_data'), True
     archives = os.path.join(data, 'persona-archive')
     if os.path.isdir(archives) and not os.path.islink(archives):
