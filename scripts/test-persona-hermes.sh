@@ -112,6 +112,22 @@ done
 [[ ! -e "$scratch/${persona}_data/.secrets" ]]
 files_log="$(docker logs "$files" 2>&1)"
 [[ "$files_log" != *'Generated initial'* ]]
+# The account tool as the deploy, doctor and the launcher call it, unstubbed, with
+# real Docker and the real key tool, on a made-up leftover of an earlier release.
+account() { python3 -IB "$script_dir/persona-files-account.py" "$@"; }
+secrets="$scratch/${persona}_data/.secrets"
+install -d -m 0700 "$secrets"
+printf 'made-up-old-password\n' > "$secrets/files-admin-password"
+status=0; account check "$scratch" || status=$?
+(( status == 1 ))
+status=0; found="$(account sweep "$scratch")" || status=$?
+(( status == 1 )) && [[ "$found" == *'its file browser is running'* ]]
+# The start stops the running container by its Compose labels before it acts.
+"$script_dir/persona-hermes.sh" restart files < "$declaration"
+[[ ! -e "$secrets/files-admin-password" && -n "$(container_id files)" && "$(container_id files)" != "$files" ]]
+files="$(container_id files)"
+account check "$scratch"
+account sweep "$scratch"
 wait_for_webui hermes-nonroot-smoke
 verify_mounts "$first"
 [[ "$(docker exec "$first" id -u)" == "$expected_uid" ]]

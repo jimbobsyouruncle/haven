@@ -7,9 +7,15 @@ Caddy comes from CADDY_BIN, then `caddy` on PATH, then docker (the pinned stock
 image, host networking). Without one of them, or without bcrypt, the tests are
 skipped; without Caddy, REQUIRE_CADDY=1 fails instead. test-same-origin-guard.sh
 runs this file.
+
+Where the cryptography library is here, the auth service signs with its own keys,
+attached by the function that main() uses, and one run starts the service as its
+own process, as the deploy does (#695). Without it OpenSSL stand-ins sign, and
+REQUIRE_CADDY=1 fails instead.
 """
 import http.client
 import http.server
+import importlib.util
 import json
 import os
 import re
@@ -22,13 +28,14 @@ import threading
 import time
 import unittest
 import urllib.parse
+from types import SimpleNamespace
 
 APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [os.path.join(APP, 'auth'), os.path.join(APP, 'scripts')]
 try:
     import app
     import haven_statement
-    from test_auth import DOMAIN, OWNER as ALICE, base_env, write_map
+    from test_auth import DOMAIN, OWNER as ALICE, PASSWORD, USER, base_env, write_map
     from test_access import BOB, CAROL, OpenSSLFilesKey, OpenSSLKey, rows
 except ImportError as error:
     if error.name != 'bcrypt':
@@ -43,6 +50,23 @@ IMAGE = 'caddy@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e
 LIMIT = 3                                   # seconds, for the 4 minutes
 OPENING = {'Sec-Fetch-Dest': 'document', 'Sec-Fetch-Mode': 'navigate'}
 SOCKET = {'Connection': 'Upgrade', 'Upgrade': 'websocket', 'Sec-Fetch-Site': 'same-origin'}
+REAL_KEYS = importlib.util.find_spec('cryptography') is not None
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(APP, path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def compose_environment(path, service):
+    """{NAME: value as written} of one service's environment, from a compose file."""
+    with open(os.path.join(APP, path)) as handle:
+        text = handle.read()
+    block = re.search(r'^  %s:\n((?:    .*\n|\n)+)' % service, text, re.M).group(1)
+    block = re.search(r'^    environment:\n((?:      .*\n)+)', block, re.M).group(1)
+    return dict(re.findall(r'^      ([A-Z_]+): (.*)$', block, re.M))
 
 
 def find_caddy():
@@ -168,17 +192,11 @@ class Running(unittest.TestCase):
         return ports['app']
 
     @classmethod
-    def setUpClass(cls):
-        caddy = find_caddy()
-        cls.work = tempfile.mkdtemp()
-        cls.addClassCleanup(shutil.rmtree, cls.work)
-        signin, cls.access = (os.path.join(cls.work, name) for name in ('signin', 'access'))
-        for directory in (signin, cls.access, cls.work + '/routes', cls.work + '/events'):
-            os.mkdir(directory)
+    def start_auth(cls, signin):
+        """The handler inside this process, so that a test can plant a signed-in person."""
         for name in ('client', 'ca.pem'):
             with open(os.path.join(signin, name), 'w') as handle:
                 handle.write('stub\n')
-
         config = app.Config(base_env(HAVEN_AUTH_ACCESS_DIR=cls.access, HAVEN_AUTH_SIGNIN_DIR=signin,
                                      HOST='127.0.0.1', HAVEN_AUTH_EVENTS_DIR=cls.work + '/events'))   # #686
         config.port = 0
@@ -188,11 +206,30 @@ class Running(unittest.TestCase):
         cls.addClassCleanup(cls.auth.shutdown)
         cls.handler = cls.auth.RequestHandlerClass
         cls.handler.log_message = lambda *args: None
-        cls.key = OpenSSLKey(cls.work)
-        cls.handler.signer = cls.key
-        cls.files_key = OpenSSLFilesKey(cls.work)
-        cls.handler.files_signer = staticmethod(cls.files_key)
-        ports = {'auth': cls.auth.server_address[1], 'caddy': free_port(), 'hop': free_port(), 'dead': free_port()}
+        if REAL_KEYS:
+            app._install_signers(cls.auth, cls.statement)       # as main() does
+            cls.key = SimpleNamespace(public=os.path.join(cls.statement, 'console.pub'))
+            cls.files_key = OpenSSLFilesKey(cls.work)           # only to check what was signed
+            cls.files_key.public = os.path.join(cls.statement, 'files.pub')
+        else:
+            if os.environ.get('REQUIRE_CADDY') == '1':
+                raise RuntimeError('no cryptography, but REQUIRE_CADDY=1')
+            cls.key = OpenSSLKey(cls.work)
+            cls.handler.signer = cls.key
+            cls.files_key = OpenSSLFilesKey(cls.work)
+            cls.handler.files_signer = staticmethod(cls.files_key)
+        return cls.auth.server_address[1]
+
+    @classmethod
+    def setUpClass(cls):
+        caddy = find_caddy()
+        cls.work = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.work)
+        signin, cls.access, cls.statement = (os.path.join(cls.work, name) for name in ('signin', 'access', 'statement'))
+        for directory in (signin, cls.access, cls.statement, cls.work + '/routes', cls.work + '/events'):
+            os.mkdir(directory)
+        auth_port = cls.start_auth(signin)
+        ports = {'auth': auth_port, 'caddy': free_port(), 'hop': free_port(), 'dead': free_port()}
         for role in ('app', 'console', 'webui', 'status'):
             stub = serve(http.server.ThreadingHTTPServer(('127.0.0.1', 0), Stub))
             stub.role = role
@@ -253,16 +290,16 @@ class Running(unittest.TestCase):
             'checked': time.monotonic() + 600, 'tried': time.monotonic(), 'lock': threading.Lock()}
         return 'haven_auth=' + sid
 
-    def connect(self, host, cookie=None, method='GET', path='/x', headers=None):
+    def connect(self, host, cookie=None, method='GET', path='/x', headers=None, body=None):
         sent = dict(headers or {}, Host=host)
         if cookie:
             sent['Cookie'] = cookie
         link = http.client.HTTPConnection('127.0.0.1', self.port, timeout=LIMIT * 6)
-        link.request(method, path, headers=sent)
+        link.request(method, path, body=body, headers=sent)
         return link
 
-    def ask(self, host, cookie=None, method='GET', path='/x', headers=None):
-        link = self.connect(host, cookie, method, path, headers)
+    def ask(self, host, cookie=None, method='GET', path='/x', headers=None, body=None):
+        link = self.connect(host, cookie, method, path, headers, body)
         try:
             reply = link.getresponse()
             answer = {name.lower(): value for name, value in reply.getheaders() if name.lower() != 'date'}
@@ -577,18 +614,37 @@ class RealFileBrowser(Running):
     def files_port(cls, ports):
         with open(APP + '/persona-apps/files/compose.yml') as handle:
             image = re.search(r'image: (\S+@sha256:[0-9a-f]{64})', handle.read()).group(1)
-        port, name = free_port(), 'haven-files-test-%d' % os.getpid()
         with open(cls.files_key.public) as handle:
-            public = handle.read()
+            public = handle.read().rstrip('\n')                 # as the launcher's $(cat) does
+        environment = {'FILEBROWSER_CONFIG': '/etc/haven-filebrowser.yaml', 'HAVEN_PERSONA': 'bob',
+                       'HAVEN_FILES_KEY': public}
+        assert set(environment) == set(compose_environment('persona-apps/files/compose.yml', 'files'))
+
+        # The database is made as the launcher makes it before the app starts.
+        uid, gid = os.getuid() or 1000, os.getgid() or 1000
+        data = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, data, True)
+        state = os.path.join(data, 'bob_data')
+        for path in (data, state, state + '/projects', state + '/files'):
+            if path != data:
+                os.mkdir(path)
+            if os.getuid() == 0:
+                os.chown(path, uid, gid)
+        with open(data + '/.persona-identities', 'w') as handle:
+            handle.write('bob:%d:%d\n' % (uid, gid))
+        account = load('persona_files_account', 'scripts/persona-files-account.py')
+        assert account.handle(data, 'bob', state, True, always=True)
+
+        port, name = free_port(), 'haven-files-test-%d-%s' % (os.getpid(), cls.__name__.lower())
         cls.addClassCleanup(subprocess.run, ['docker', 'rm', '-f', name], capture_output=True, check=False)
-        # Made-up files and an empty database, both in memory.
-        subprocess.run(['docker', 'run', '-d', '--name', name, '--user', '1000:1000', '--cap-drop', 'ALL',
-                        '-p', '127.0.0.1:%d:8080' % port, '--tmpfs', '/folder:mode=1777',
-                        '--tmpfs', '/home/filebrowser/data:mode=1777',
-                        '-e', 'FILEBROWSER_CONFIG=/etc/haven-filebrowser.yaml', '-e', 'HAVEN_PERSONA=bob',
-                        '-e', 'HAVEN_FILES_KEY=' + public, '-v',
-                        APP + '/persona-apps/files/filebrowser.yaml:/etc/haven-filebrowser.yaml:ro,z', image],
-                       check=True, capture_output=True, timeout=600)
+        command = ['docker', 'run', '-d', '--name', name, '--user', '%d:%d' % (uid, gid), '--cap-drop', 'ALL',
+                   '-p', '127.0.0.1:%d:8080' % port]
+        for source, target in ((state + '/projects', '/folder'), (state + '/files', '/home/filebrowser/data'),
+                               (APP + '/persona-apps/files/filebrowser.yaml', '/etc/haven-filebrowser.yaml:ro,z')):
+            command += ['-v', source + ':' + target]
+        for key, value in environment.items():
+            command += ['-e', key + '=' + value]
+        subprocess.run(command + [image], check=True, capture_output=True, timeout=600)
         cls.direct = port
         return port
 
@@ -617,6 +673,64 @@ class RealFileBrowser(Running):
         self.assertEqual(self.ask(host, self.person(CAROL, 'user'), path='/api/users?username=self')[0], 404)
         self.assertEqual(self.direct_status({}), 401)
         self.assertEqual(self.direct_status({'X-Password': 'admin'}), 401)
+
+
+@unittest.skipUnless(REAL_KEYS or os.environ.get('REQUIRE_CADDY') == '1', 'needs cryptography')
+class RealService(RealFileBrowser):
+    """#695: the auth service as the deploy starts it: its own process, laid out as in its image,
+    with the environment of the compose file and nothing attached or replaced by the test.
+    The sign-in is the password login, which needs no Kanidm."""
+
+    @classmethod
+    def start_auth(cls, signin):
+        image = os.path.join(cls.work, 'image')                 # auth/Dockerfile and the log.py mount
+        os.mkdir(image)
+        shutil.copy(APP + '/auth/app.py', image + '/app.py')
+        shutil.copy(APP + '/kanidm/log.py', image + '/haven_log.py')
+        given = base_env()
+        environment = {}
+        for name, written in compose_environment('docker-compose.yml.tmpl', 'auth').items():
+            default = re.fullmatch(r'\$\{%s:-(.*)\}' % name, written).group(1)
+            environment[name] = given.get(name, default)
+        port = free_port()
+        environment.update(PATH=os.environ['PATH'], PYTHONUNBUFFERED='1', HOST='127.0.0.1', PORT=str(port),
+                           HAVEN_AUTH_SIGNIN_DIR=signin, HAVEN_AUTH_ACCESS_DIR=cls.access,   # the volumes
+                           HAVEN_AUTH_EVENTS_DIR=cls.work + '/events', HAVEN_AUTH_STATEMENT_DIR=cls.statement)
+        cls.service_log = cls.work + '/auth.log'
+        with open(cls.service_log, 'w') as log:
+            process = subprocess.Popen([sys.executable, image + '/app.py'], env=environment, cwd=image,
+                                       stdout=log, stderr=log)
+        cls.addClassCleanup(process.wait, timeout=30)
+        cls.addClassCleanup(process.terminate)
+        for _ in range(240):
+            with socket.socket() as probe:
+                if not probe.connect_ex(('127.0.0.1', port)):
+                    break
+            time.sleep(0.25)
+        cls.files_key = SimpleNamespace(public=os.path.join(cls.statement, 'files.pub'))
+        return port
+
+    def test_the_haven_sign_in_opens_the_files_and_nothing_else_does(self):
+        self.publish({'alice': ALICE, 'bob': ALICE})
+        form = urllib.parse.urlencode({'username': USER, 'password': PASSWORD})
+        status, headers, _ = self.ask(DOMAIN, None, 'POST', '/auth/login',
+                                      {'Content-Type': 'application/x-www-form-urlencoded'}, form)
+        self.assertEqual(status, 302)
+        cookie = headers['set-cookie'].split(';')[0]
+        host = 'bob-files.' + DOMAIN
+        for _ in range(120):
+            if self.ask(host, cookie, path='/health')[0] == 200:
+                break
+            time.sleep(0.5)
+        status, _, page = self.ask(host, cookie, path='/', headers=OPENING)
+        self.assertEqual(status, 200)
+        self.assertIn(b'<html', page.lower())
+        status, _, body = self.ask(host, cookie, path='/api/users?username=self')
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)['username'], 'haven-owner')
+        self.assertEqual(self.direct_status({}), 401)
+        with open(self.service_log) as handle:
+            self.assertNotIn('Traceback', handle.read())
 
 
 if __name__ == '__main__':
