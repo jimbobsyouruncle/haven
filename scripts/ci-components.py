@@ -26,7 +26,7 @@ SMOKE_IMAGE_INPUTS = re.compile(r"""
 SMOKE_PERSONA_INPUTS = re.compile(r"""
     persona-apps/(?!canvas/).+
   | scripts/test-persona-hermes\.sh
-  | scripts/(?:provision-persona|persona-hermes)\.sh
+  | scripts/(?:provision-persona|persona-hermes|persona-reconcile|persona-routes)\.sh
   | scripts/(?:bridge_firewall|matrix_record|persona-app-check|persona-files-account|persona-firewall|persona-keys|persona-matrix-hermes)\.py
   | scripts/lib/(?:haven-env|userns-base|persona-reservations)\.sh
 """, re.X)
