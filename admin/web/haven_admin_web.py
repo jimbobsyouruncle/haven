@@ -164,12 +164,15 @@ FORMS = {
     "/user-remove": ("user_remove", frozenset({"csrf", "user", "person", "typed"})),
     "/user-link": ("user_link_matrix", frozenset({"csrf", "user", "person", "account"})),
     "/user-limit": ("set_persona_limit", frozenset({"csrf", "user", "person", "max_personas"})),
+    # The signed-in person's own answer to a changed Matrix link (ADR-0016).
+    "/matrix-link-answer": ("matrix_link_answer", frozenset({"csrf", "accept", "account"})),
 }
 USER_MANAGEMENT_PATHS = ("/user-invite", "/user-reset", "/user-role", "/user-disable", "/user-enable",
-                         "/user-remove", "/user-link", "/user-limit")
+                         "/user-remove", "/user-link", "/user-limit", "/matrix-link-answer")
 PERSON_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 PERSON_RESERVED = re.compile(r"(admin|idm_.*|haven.*|anonymous)")
 USER_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+USER_JOB_OPS = ("user_reset", "user_role", "user_disable", "user_remove", "matrix_link_answer")
 ROLES = {"admin": "Admin", "user": "Standard user", "none": "No access"}
 SETUP_LINK = re.compile(r"https://id\.[a-z0-9.-]{1,253}/ui/reset\?token=[A-Za-z0-9._~-]{1,200}")
 # The agent's name rules for Matrix (#632).
@@ -477,7 +480,7 @@ def closed(entry):
 # Every page and form, for everyone or for admins only. A path in neither does not exist (404).
 ADMIN_PAGES = ("/", "/status", "/system", "/backup-run", "/deploy-log", "/encryption", "/secrets", "/rotate-all",
                "/matrix/group", "/matrix/group-delete", "/matrix/account", "/matrix/account-remove",
-               "/users", "/users/confirm") + ENCRYPTION_PATHS
+               "/users", "/users/confirm", "/matrix-link") + ENCRYPTION_PATHS
 USER_PAGES = ("/healthz", "/job", "/archives", "/restore", "/delete", "/delete-archive", "/matrix",
               "/matrix/connect", "/matrix/disconnect", "/matrix/remove", "/matrix/code", "/credential-set", "/bulk",
               "/archives-bulk", "/persona", "/create", "/hub", "/personas") + CONFIRM
@@ -779,7 +782,13 @@ def build_user_request(path, fields):
     if set(fields) - allowed:
         raise FormError("The form has an unexpected field.")
     request = {"op": op}
-    if op == "user_invite":
+    if op == "matrix_link_answer":
+        if one(fields, "accept") not in ("yes", "no"):
+            raise FormError("Choose Accept or Decline.")
+        request.update(accept=one(fields, "accept") == "yes", account=one(fields, "account"))
+        if not MATRIX_ACCOUNT.fullmatch(request["account"]):
+            raise FormError("That is not a Matrix account.")
+    elif op == "user_invite":
         request.update(person=one(fields, "person"), role=one(fields, "role"))
         if not PERSON_NAME.fullmatch(request["person"]) or PERSON_RESERVED.fullmatch(request["person"]):
             raise FormError("A name is lowercase letters, digits, - or _, starts with a letter, and is not "
@@ -826,7 +835,11 @@ def users_view(result):
             "owner_of_haven": row.get("owner_of_haven") is True,
             "owns": row["owns"] if type(row.get("owns")) is int else None,
             "limit": row["limit"] if type(row.get("limit")) is int else None,
-            "matrix": account if isinstance(account, str) and MATRIX_ACCOUNT.fullmatch(account) else None})
+            "matrix": account if isinstance(account, str) and MATRIX_ACCOUNT.fullmatch(account) else None,
+            "proposed": row["proposed"] if isinstance(row.get("proposed"), str)
+            and MATRIX_ACCOUNT.fullmatch(row["proposed"]) else None,
+            "locked": row["locked"] if isinstance(row.get("locked"), bool) else None,
+            "locked_by_haven": row.get("locked_by_haven") is True})
     matrix = result.get("matrix") if isinstance(result.get("matrix"), dict) else {}
     accounts = [name for name in matrix.get("accounts") or []
                 if isinstance(name, str) and MATRIX_ACCOUNT.fullmatch(name)]
@@ -863,10 +876,20 @@ def _person_card(person, view):
         actions.append(action("enable", "Enable") if person["disabled"] else action("disable", "Disable"))
         actions.append(action("remove", "Remove", " danger"))
     forms = []
-    if view["matrix"] and view["accounts"] and not person["matrix"] and not person["owner_of_haven"]:
+    if person["disabled"] and person["matrix"] and person["locked"] is not True:
+        words = ("Their Matrix account is <strong>not</strong> locked." if person["locked"] is False else
+                 "Matrix cannot be asked whether their account is locked.")
+        forms.append(f'<div class="callout warn"><p>{words}</p><p>{action("disable", "Lock it")}</p></div>')
+    elif not person["disabled"] and person["locked"] and person["locked_by_haven"]:
+        forms.append('<div class="callout warn"><p>Their Matrix account is still locked.</p>'
+                     f'<p>{action("enable", "Unlock it")}</p></div>')
+    if person["proposed"]:
+        forms.append(f'<p class="hint">Waiting for them to accept the Matrix account {e(person["proposed"])}.</p>')
+    if view["matrix"] and view["accounts"] and not person["owner_of_haven"]:
         options = "".join(f'<option value="{e(account)}">{e(account)}</option>' for account in view["accounts"])
-        forms.append(small("link", f'<label for="link-{user}">Link their Matrix account</label>'
-                           f'<select id="link-{user}" name="account" required>{options}</select> ', "Link"))
+        words = "Change" if person["matrix"] else "Link"
+        forms.append(small("link", f'<label for="link-{user}">{words} their Matrix account</label>'
+                           f'<select id="link-{user}" name="account" required>{options}</select> ', words))
     if person["role"] == "user" and person["limit"] is not None:
         forms.append(small("limit", f'<label for="limit-{user}">Personas they may have</label><input type="number" '
                            f'id="limit-{user}" name="max_personas" min="0" max="20" required '
@@ -886,7 +909,8 @@ def render_users(domain, view, error=None, nav=()):
         parts.append(f'<p class="banner" role="alert">{e(view["message"] or "Nothing can be changed now.")}</p>')
     elif view is not None:
         parts.append('<div class="callout"><p>Standard users cannot sign in to Haven yet. They can set up their '
-                     'passkey or code now, with their setup link.</p></div>')
+                     'passkey or code now, with their setup link.</p></div>'
+                     '<p><a href="/matrix-link">Check for a Matrix account change waiting for you</a></p>')
         offer = view["matrix"] and view["assigned"]
         box = ('<label class="check"><input type="checkbox" name="matrix" value="yes" checked> Also make their Matrix '
                'account</label>' if offer else
@@ -925,21 +949,24 @@ def render_user_confirm(domain, do, person, fields, csrf, once, nav=()):
     elif do == "reset":
         title, button = f"Reset the sign-in of {name}?", "Make a new setup link"
         send += hidden("once", once)
-        body = ("<p>You get a new setup link, shown once and valid for 1 hour. Their old passkey or code keeps "
-                "working until they remove it. Sessions that are open now are <strong>not</strong> ended.</p>")
+        body = ('<div class="callout warn"><p><strong>Their passkeys, password and code are removed.</strong> '
+                "They cannot sign in until they use the new setup link, shown once and valid for 1 hour. If it "
+                "runs out, reset again.</p></div><p>Their sessions end at once and the apps of their personas "
+                "restart. At their next sign-in they see that you did this. If this is your own name, you are "
+                "signed out, and only the link lets you back in.</p>")
     elif do == "role":
         title, button = f"Make {name} {'an admin' if role == 'admin' else 'a standard user'}?", "Change role"
         send += hidden("role", role)
-        body = ("<p>An admin manages every persona and person.</p>" if role == "admin" else
-                "<p>Their admin session ends within a minute. Standard users cannot sign in to Haven yet.</p>")
+        body = ("<p>An admin manages every persona and person. Their sessions end at once.</p>" if role == "admin" else
+                "<p>Their sessions end at once. Standard users cannot sign in to Haven yet.</p>")
     elif do == "disable":
         title, button, danger = f"Disable {name}?", "Disable", ' class="danger"'
-        body = ("<p>They can no longer sign in, and their open sessions end within a minute. The apps of their "
-                "personas restart, which closes live connections into them. Their data and Matrix account are "
-                "not changed.</p>")
+        body = ("<p>They can no longer sign in, and their sessions end at once. The apps of their personas "
+                "restart, which closes live connections into them. Their linked Matrix account is locked. "
+                "Their data is kept.</p>")
     elif do == "enable":
         title, button = f"Enable {name}?", "Enable"
-        body = "<p>They can sign in again.</p>"
+        body = "<p>They can sign in again. Their Matrix account is unlocked if Haven locked it.</p>"
     elif do == "remove":
         title, button, danger = f"Remove {name}?", "Remove permanently", ' class="danger"'
         body = ('<div class="callout warn"><p><strong>This is permanent.</strong> It removes their sign-in. Their '
@@ -949,9 +976,12 @@ def render_user_confirm(domain, do, person, fields, csrf, once, nav=()):
     elif do == "link":
         title, button = "Link this Matrix account?", "Link"
         send += hidden("account", fields["account"])
+        then = (f"<p>They have {e(person['matrix'])} now. Nothing changes until {e(name)} accepts this one in "
+                "their own sign-in.</p>" if person.get("matrix") else
+                f"<p>Personas of {e(name)} will obey this Matrix account. Changing it later needs their "
+                "acceptance.</p>")
         body = (f'<dl class="facts"><dt>Haven name</dt><dd><strong>{e(name)}</strong></dd><dt>Matrix account</dt>'
-                f'<dd><strong>{e(fields["account"])}</strong></dd></dl><p>Personas of {e(name)} will obey this Matrix '
-                "account. It cannot be changed here afterwards.</p>")
+                f'<dd><strong>{e(fields["account"])}</strong></dd></dl>{then}')
     else:
         title, button = f"Change the persona limit of {name}?", "Set limit"
         send += hidden("max_personas", fields["max_personas"])
@@ -962,7 +992,24 @@ def render_user_confirm(domain, do, person, fields, csrf, once, nav=()):
         heading="Users", active="users", personas=nav)
 
 
-def render_user_link(domain, name, link, matrix=None, nav=()):
+def render_matrix_link(domain, waiting, current, csrf, error=None, nav=()):
+    """GET /matrix-link: a changed Matrix link waiting for the signed-in person."""
+    if waiting:
+        body = (f'<p>An admin wants to change your Matrix account.</p><dl class="facts"><dt>Now</dt><dd>'
+                f'{e(current or "none")}</dd><dt>Proposed</dt><dd><strong>{e(waiting)}</strong></dd></dl>'
+                "<p>If you accept, your personas obey the new account. Their Matrix pairing ends, so connect them "
+                "again with a new code.</p>"
+                f'<form method="post" action="/matrix-link-answer" class="card">{hidden("csrf", csrf)}'
+                f'{hidden("account", waiting)}<p>'
+                '<button type="submit" name="accept" value="yes">Accept</button> '
+                '<button type="submit" name="accept" value="no">Decline</button></p></form>')
+    else:
+        body = '<p class="empty">No change is waiting for you.</p>'
+    return page(domain, "Haven admin: Matrix account", banner_html(error) + body, heading="Your Matrix account",
+                active="users", personas=nav)
+
+
+def render_user_link(domain, name, link, matrix=None, nav=(), job=None):
     """The one page that holds a setup link and a new Matrix password: the answer to a POST, never cached."""
     def once_shown(ident, label, value):
         return (f'<h3>{label}</h3><p><code class="secret wrap" id="{ident}" data-secret>{e(value)}</code></p>'
@@ -979,6 +1026,9 @@ def render_user_link(domain, name, link, matrix=None, nav=()):
         if note:
             tone = "ok" if matrix.get("linked") else "warn"
             parts.append(f'<div class="callout {tone}" role="status"><p>{e(note)}</p></div>')
+    if job:
+        parts.append(f'<p class="hint">The apps of their personas are restarting to close live connections. '
+                     f'<a href="/job?id={job}">See the job</a> after you have copied the link.</p>')
     return page(domain, "Haven admin: setup link", (
         f'<div data-once="/users">{"".join(parts)}<p><a href="/users">Back to Users</a></p></div>'),
         heading="Users", active="users", personas=nav)
@@ -1338,7 +1388,8 @@ def access_card(entry, csrf):
         restart = restart_box(name) if "hermes" in (entry.get("apps") or []) else ""
         move = (f'<div class="callout warn"><p><strong>An admin proposed moving {e(name)} to '
                 f'{e(access["move_to"])}.</strong> Nothing changes unless you accept. If you accept, it belongs to '
-                "them, with its chats and files. <strong>This ends its Matrix pairing.</strong></p></div>"
+                "them, with its chats and files. <strong>They will be able to read your past conversations with it, and "
+                "what it remembers about you.</strong> <strong>This ends its Matrix pairing.</strong></p></div>"
                 f'<form method="post" action="/accept-move" class="panel">{fields}'
                 f'<label for="typed-move">Type {e(name)} to accept the move</label>'
                 '<input id="typed-move" name="typed" required maxlength="26" autocomplete="off" autocapitalize="none" '
@@ -2479,7 +2530,7 @@ def render_job(domain, job, entry=None, error=None, nav=()):
         back, label = "/archives", "Back to Archived personas"
     if encryption:
         back, label = "/encryption", "Back to Encryption"
-    if job.get("op") == "user_disable":
+    if job.get("op") in USER_JOB_OPS:
         back, label = "/users", "Back to Users"
     if job.get("op") in SECRET_JOB_OPS:
         back, label = "/secrets", "Back to Secrets"
@@ -2490,7 +2541,7 @@ def render_job(domain, job, entry=None, error=None, nav=()):
     if job.get("op") in SECRET_JOB_OPS:
         return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
                     active="secrets", personas=nav)
-    if job.get("op") == "user_disable":
+    if job.get("op") in USER_JOB_OPS:
         return page(domain, "Haven admin: job", "".join(parts), refresh=state == "running", heading="Job",
                     active="users", personas=nav)
     # A persona's job belongs to that persona's sidebar item while it is listed.
@@ -4825,6 +4876,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             error, status = error or str(failure), failure.status
         return self.respond(status, render_users(self.server.domain, view, error, nav), "text/html; charset=utf-8")
 
+    def matrix_link_page(self):
+        nav, found, error, status = self.nav_names(), {}, None, 200
+        try:
+            found = self.agent({"op": "matrix_link"})
+        except AgentError as failure:
+            error, status = str(failure), failure.status
+        found = found if isinstance(found, dict) else {}
+
+        def account(key):
+            value = found.get(key)
+            return value if isinstance(value, str) and MATRIX_ACCOUNT.fullmatch(value) else None
+
+        return self.html(status, lambda token: render_matrix_link(
+            self.server.domain, account("account"), account("current"), token, error, nav))
+
     def user_confirm(self, query):
         """GET: one change, spelled out. Changes nothing. The person's name comes from the agent."""
         params = urllib.parse.parse_qs(query, max_num_fields=5)
@@ -4887,12 +4953,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                                  and MATRIX_ACCOUNT.fullmatch(account)):
                     matrix = dict(matrix, password=None,
                                   message="Its password could not be shown. Reset it on the Matrix page.")
+            job = result.get("job")
             return self.respond(200, render_user_link(
-                self.server.domain, request.get("person") or one(fields, "person"), link, matrix,
-                self.nav_names()), "text/html; charset=utf-8")
+                self.server.domain, request.get("person") or one(fields, "person"), link, matrix, self.nav_names(),
+                job if isinstance(job, str) and JOB_ID.fullmatch(job) else None), "text/html; charset=utf-8")
+        job_id = result.get("job")
+        if path == "/matrix-link-answer" and isinstance(job_id, str) and JOB_ID.fullmatch(job_id):
+            return self.respond(303, "See the job.\n", extra=[("Location", f"/job?id={job_id}")])
         if result.get("done") is not True:
             return self.users_page("The admin agent sent an invalid response. Check the list before trying again.", 502)
-        job_id = result.get("job")
         location = f"/job?id={job_id}" if isinstance(job_id, str) and JOB_ID.fullmatch(job_id) else "/users"
         return self.respond(303, "Done.\n", extra=[("Location", location)])
 
@@ -5030,6 +5099,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.users_page()
         if parsed.path == "/users/confirm":
             return self.user_confirm(parsed.query)
+        if parsed.path == "/matrix-link":
+            return self.matrix_link_page()
         if parsed.path in ("/matrix/group", "/matrix/group-delete"):
             return self._group_page(self.single(parsed.query, "id"), parsed.path.endswith("-delete"))
         if parsed.path in ("/matrix/account", "/matrix/account-remove"):
