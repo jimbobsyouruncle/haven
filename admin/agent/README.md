@@ -93,11 +93,13 @@ lets a standard user sign in.
 | --- | --- | --- | --- |
 | `users` | read | none | `haven-users.py list`, and `matrix-admin.py accounts` for the accounts that can be linked |
 | `user_invite` | secret | `person`, `role` (`admin` or `user`), `matrix` | `haven-users.py invite`, and with `matrix`, `matrix-admin.py account-add` and `persona-owner.py link` for an account named as the person |
-| `user_reset` | secret | `user` | `haven-users.py reset` |
-| `user_role`, `user_enable` | users | `user`, `role` | `haven-users.py role` or `enable` |
-| `user_disable` | users | `user` | `haven-users.py disable`, then a job that restarts the apps of their personas, which closes live connections |
-| `user_remove` | users | `user`, `typed` (their name) | `haven-users.py remove` |
-| `user_link_matrix` | users | `user`, `account` | `persona-owner.py link` |
+| `user_reset` | secret | `user` | `haven-users.py reset`, then the closing job |
+| `user_role`, `user_enable` | users | `user`, `role` | `haven-users.py role` or `enable`; a changed role then runs the closing job |
+| `user_disable` | users | `user` | `haven-users.py disable`, then the closing job |
+| `user_remove` | users | `user`, `typed` (their name) | `haven-users.py remove`, then the closing job |
+| `user_link_matrix` | users | `user`, `account` | `persona-owner.py link`. A change for someone who has an account only proposes it |
+| `matrix_link` | read | none | The signed-in person's own proposed account. Not for the command line |
+| `matrix_link_answer` | write | `accept`, `account` (the one their page showed) | A job: `persona-owner.py answer-link` with their own user ID |
 
 - A setup link lasts one hour. It and a new Matrix password are only in the
   response: never in a job, the audit log, an argument or the environment.
@@ -105,12 +107,24 @@ lets a standard user sign in.
 - The tool asks Kanidm again that the signed-in admin is still an enabled admin.
 - The last enabled admin who can sign in is never disabled, demoted or removed.
   The owner of Haven is never disabled, demoted or removed, and only they reset
-  their own sign-in. Another admin's working sign-in is reset only with
-  `kanidm.py setup-link` on the host, until the notice at next sign-in exists.
+  their own sign-in.
 - A person who owns a persona or an archive is not removed. A removed person's
   Matrix account stays recorded as theirs, so it is never linked to someone else.
-- Disabling ends their sessions when the auth service next asks Kanidm, within
-  a minute of their next request. A reset does not end open sessions yet.
+- Reset, disable, remove and a changed role end their Haven sessions at once,
+  and the next sign-in asks Kanidm for them again.
+- A reset removes their passkeys, attested passkeys, password and code before it
+  gives the link, which also ends Kanidm's own sessions. It is refused where no
+  admin could sign in until the link is used: `kanidm.py setup-link` on the host.
+- Disabling also locks their linked Matrix account (`persona-owner.py
+  lock-matrix`); enabling unlocks it only if Haven locked it. The person is
+  changed even if Matrix does not confirm; the Users page shows that and it can
+  be tried again.
+- The closing job restarts what holds live connections: after a disable or reset
+  the apps of their personas, and for an admin also the apps of personas a grant
+  has open, and Open WebUI.
+- Whoever resets another person's sign-in, or the password of their linked Matrix
+  account, is told to that person at sign-in and on the hub until they dismiss it.
+  A Matrix password is not reset if that cannot be recorded.
 
 ## Operations
 

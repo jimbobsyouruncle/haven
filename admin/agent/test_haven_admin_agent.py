@@ -3853,6 +3853,8 @@ class AgentTests(unittest.TestCase):
     MTYPED, MADE = "typed Passw0rd canary!", "Gen3rated_canary-Passw0r"
 
     def matrix_accounts_setup(self, **status):
+        # Another person's password is reset: haven-users.py is asked to tell them (#687).
+        (self.scripts / "haven-users.py").write_text('print(\'{"ok": true}\')')
         self.matrix_setup()
         rows = [{"name": name, "user_id": f"@{name}:x.test", "display_name": name, "state": state, "kind": kind,
                  "persona": None, "profile": None} for name, kind, state in
@@ -4365,6 +4367,91 @@ class UsersTests(AgentTests):
         self.assertEqual(self.call(op="user_reset", user=BOB)["result"], {"name": "bob", "link": LINK})
         self.nothing_kept("LINK-CANARY")
 
+    def test_a_reset_or_demotion_closes_their_live_connections(self):
+        self.persona("bobs", BOB, apps="hermes")
+        self.persona("theirs", OWNER, apps="files")
+        now = int(time.time())
+        self.write_record(grants={"theirs": {"by": OWNER, "from": now - 10, "until": now + 3600}})
+        for op, more, was_admin, steps in (
+                ("user_reset", {}, False, ["restart bobs hermes"]),
+                ("user_reset", {}, True, ["restart bobs hermes", "restart theirs files", "restart open-webui"]),
+                ("user_disable", {}, True, ["restart bobs hermes", "restart theirs files", "restart open-webui"]),
+                ("user_role", {"role": "user"}, True, ["restart theirs files", "restart open-webui"]),
+                ("user_remove", {"typed": "bob"}, True, ["restart theirs files", "restart open-webui"]),
+                ("user_role", {"role": "admin"}, False, [])):
+            with self.subTest(op=op, admin=was_admin):
+                found = {"link": LINK, "name": "bob"} if op == "user_reset" else {}
+                (self.scripts / f"haven-users-{op.removeprefix('user_')}.out").write_text(
+                    json.dumps(dict(found, ok=True, admin=was_admin)))
+                with mock.patch.object(agent, "run", wraps=agent.run) as ran:
+                    result = self.call(op=op, user=BOB, **more)["result"]
+                    self.assertEqual("job" in result, bool(steps))
+                    if steps:
+                        job = self.wait_job(result["job"])
+                        self.assertEqual([step["name"] for step in job["steps"]], steps)
+                    self.assertEqual(any(call.args[1] == ["docker", "restart", "open-webui"]
+                                         for call in ran.call_args_list), "restart open-webui" in steps)
+
+    def test_disabling_locks_their_matrix_account_and_stays_done_if_matrix_does_not_confirm(self):
+        self.write_record(people={BOB: "bob-chat"})
+        self.assertEqual(self.call(op="user_disable", user=BOB)["result"], {"done": True})
+        last = self.ran()[-1]
+        self.assertEqual((last["tool"], last["argv"], last["lock"]),
+                         ("persona-owner", ["lock-matrix", BOB], str(self.cfg.lock_path)))
+        self.call(op="user_enable", user=BOB)
+        self.assertEqual(self.ran()[-1]["argv"], ["unlock-matrix", BOB])
+        (self.scripts / "persona-owner-lock-matrix.out").write_text("persona-owner: Matrix did not confirm it: off")
+        self.assertEqual(self.call(op="user_disable", user=BOB)["result"],
+                         {"done": True, "matrix": "Matrix did not confirm it: off"})
+        self.assertIn(["disable", BOB], self.commands())
+
+    def test_a_matrix_password_reset_of_someone_else_is_noted_first_or_not_done(self):
+        self.write_record(people={BOB: "bob-chat"})
+        self.answer("matrix-admin-accounts", accounts=[
+            {"name": "bob-chat", "display_name": "B", "kind": "person", "state": "active"}])
+        self.answer("matrix-admin-password-reset", name="bob-chat", sample=True)
+        self.assertTrue(self.call(op="matrix_password_reset", account="bob-chat")["ok"])
+        self.assertIn(["note-matrix", "bob-chat"], self.commands())
+        before = len(self.ran("matrix.log"))
+        self.answer("haven-users-note-matrix", ok=False, error="not_answering")
+        response = self.call(op="matrix_password_reset", account="bob-chat")
+        self.assertFalse(response["ok"])
+        self.assertIn("The password was not reset.", response["message"])
+        self.assertNotIn("password-reset", json.dumps([c["argv"] for c in self.ran("matrix.log")[before:]]))
+        self.answer("haven-users-note-matrix", ok=False, error="password_login")
+        self.assertTrue(self.call(op="matrix_password_reset", account="bob-chat")["ok"])
+
+    def test_a_matrix_password_is_not_reset_while_the_record_of_people_cannot_be_read(self):
+        def damaged():
+            raise ValueError("damaged")
+
+        self.answer("matrix-admin-accounts", accounts=[
+            {"name": "bob-chat", "display_name": "B", "kind": "person", "state": "active"}])
+        self.answer("matrix-admin-password-reset", name="bob-chat", sample=True)
+        before = len(self.ran("matrix.log"))
+        with mock.patch.object(self.server.agent.owners, "_state", damaged):
+            response = self.call(op="matrix_password_reset", account="bob-chat")
+        self.assertFalse(response["ok"])
+        self.assertNotIn("password-reset", json.dumps([c["argv"] for c in self.ran("matrix.log")[before:]]))
+
+    def test_the_matrix_page_does_not_unlock_a_disabled_persons_account(self):
+        self.write_record(people={BOB: "bob-chat"})
+        self.answer("matrix-admin-accounts", accounts=[
+            {"name": "bob-chat", "display_name": "B", "kind": "person", "state": "disabled"}])
+        with mock.patch.object(self.server.agent.owners, "_locks", lambda: {BOB: "bob-chat"}):
+            response = self.call(op="matrix_account_update", account="bob-chat", enabled=True)
+        self.assertFalse(response["ok"])
+        self.assertIn("Users page", response["message"])
+
+    def test_a_changed_matrix_link_is_read_and_answered_by_that_person_only(self):
+        self.write_record(people={OWNER: "sam"})
+        with mock.patch.object(self.server.agent.owners, "_relinks", lambda: {OWNER: "other", BOB: "bobs"}):
+            self.assertEqual(self.call(op="matrix_link")["result"], {"account": "other", "current": "sam"})
+        self.assertFalse(self.call(op="matrix_link_answer", accept=True)["ok"])      # which one did they see?
+        job = self.wait_job(self.call(op="matrix_link_answer", accept=True, account="other")["result"]["job"])
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual(self.ran()[-1]["argv"], ["answer-link", OWNER, "yes", "other", "--restart"])
+
     def test_invite_with_a_matrix_account_makes_it_and_links_it_to_that_person(self):
         result = self.call(op="user_invite", person="bob", role="user", matrix=True)["result"]
         self.assertEqual(result["matrix"], {"account": "bob", "made": True, "linked": True,
@@ -4596,6 +4683,7 @@ class RoleTests(AgentTests):
         "grant_access": ({"persona": BOBS, "hours": 1}, "ffoon"),
         "end_access": ({"persona": BOBS}, "ofoon"),
         "accept_move": ({"persona": BOBS, "confirm": BOBS}, "ffoon"),
+        "matrix_link": ({}, "fooff"), "matrix_link_answer": ({"accept": False, "account": "sam"}, "fooff"),
     }
     ADMIN_ONLY = (
         "set_persona_limit", "doctor", "deploy_status", "deploy_log", "backup_status", "backup_run",

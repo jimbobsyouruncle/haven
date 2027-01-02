@@ -52,7 +52,8 @@ WRITES = {"create_persona", "set_apps", "set_internet", "reapply_routes", "disab
           "matrix_account_create", "matrix_password_reset", "matrix_account_update", "matrix_device_remove",
           "matrix_account_remove", "matrix_restart",
           "matrix_group_create", "matrix_group_members", "matrix_group_delete", "set_persona_limit",
-          "user_invite", "user_reset", "user_role", "user_disable", "user_enable", "user_remove", "user_link_matrix"}
+          "user_invite", "user_reset", "user_role", "user_disable", "user_enable", "user_remove", "user_link_matrix",
+          "matrix_link_answer"}
 SECRETS = ("hunter2", "supersecretvalue123", "abcdefghijklmnop0123", "A1" * 20)
 DOCTOR_RESULT = {
     "exit": 2, "overall": "fail", "summary": {"pass": 1, "warn": 1, "fail": 1}, "truncated": False,
@@ -4755,6 +4756,7 @@ class RoleTests(ConsoleTests):
     def test_the_owner_accepts_a_move_by_typing_the_name(self):
         self.personas(owned("mine", move_to="bob"))
         _, _, body = self.get("/persona?name=mine")
+        self.assertIn("read your past conversations with it, and what it remembers about you", body)
         self.assertIn("This ends its Matrix pairing.", body)
         self.assertIn('name="restart" value="yes" required', body)
         self.agent.replies["accept_move"] = {"ok": True, "result": {"job": JOB}}
@@ -4982,6 +4984,58 @@ class UsersTests(ConsoleTests):
         status, _, body = self.post("/user-reset", named + [("once", self.once())])
         self.assertEqual(status, 502)
         self.assertNotIn("elsewhere.test", body)
+
+
+    def test_a_reset_says_what_happens_and_links_its_job(self):
+        body = self.get(f"/users/confirm?do=reset&user={UID}")[2]
+        self.assertIn("they see that you did this", body)
+        self.answer("user_reset", name="bob", link=LINK, job=JOB)
+        status, _, body = self.post("/user-reset", [("once", self.once()), ("user", UID), ("person", "bob")])
+        self.assertEqual(status, 200)
+        self.assertIn(f"/job?id={JOB}", body)
+
+    def test_changing_a_matrix_account_waits_for_them(self):
+        self.users(account(matrix="old", proposed="sam"))
+        body = self.get("/users")[2]
+        self.assertIn("Waiting for them to accept the Matrix account sam", body)
+        self.assertIn("Change their Matrix account", body)
+        self.assertIn("until bob accepts", self.get(f"/users/confirm?do=link&account=sam&user={UID}")[2])
+
+    def test_the_signed_in_person_accepts_or_declines_their_own(self):
+        self.answer("matrix_link", account="new", current="old")
+        status, _, body = self.get("/matrix-link")
+        self.assertEqual(status, 200)
+        self.assertIn('value="no">Decline', body)
+        self.assertIn('name="account" value="new"', body)
+        self.assertEqual(self.writes(), [])
+        self.answer("matrix_link_answer", job=JOB)
+        for choice in ("yes", "no"):
+            status, headers, _ = self.post("/matrix-link-answer", [("accept", choice), ("account", "new")])
+            self.assertEqual((status, headers["Location"]), (303, f"/job?id={JOB}"))
+            self.assertEqual({k: v for k, v in self.writes()[-1].items() if k != "client"},
+                             {"op": "matrix_link_answer", "accept": choice == "yes", "account": "new"})
+        self.assertEqual(self.post("/matrix-link-answer", [("accept", "perhaps"), ("account", "new")])[0], 400)
+        self.assertEqual(self.post("/matrix-link-answer", [("accept", "yes")])[0], 400)
+        self.answer("matrix_link", account=None, current=None)
+        self.assertNotIn("<form", self.get("/matrix-link")[2].split("<main")[1])
+
+
+    def test_a_matrix_account_that_is_not_locked_or_still_locked_is_said_and_can_be_retried(self):
+        for person, words, do in (
+                (account(disabled=True, matrix="old", locked=False), "is <strong>not</strong> locked", "disable"),
+                (account(disabled=True, matrix="old", locked=None), "cannot be asked", "disable"),
+                (account(matrix="old", locked=True, locked_by_haven=True), "is still locked", "enable")):
+            with self.subTest(do=do, words=words):
+                self.users(person)
+                body = self.get("/users")[2]
+                self.assertIn(words, body)
+                self.assertRegex(body, f'class="callout warn"><p>[^/]*.*?do={do}&')
+        self.users(account(disabled=True, matrix="old", locked=True))
+        self.assertNotRegex(self.get("/users")[2], "not</strong> locked|still locked")
+
+    def test_the_reset_and_disable_pages_say_what_goes(self):
+        self.assertIn("password and code are removed", self.get(f"/users/confirm?do=reset&user={UID}")[2])
+        self.assertIn("Matrix account is locked", self.get(f"/users/confirm?do=disable&user={UID}")[2])
 
 
 class ConfigTests(unittest.TestCase):

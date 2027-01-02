@@ -1487,13 +1487,18 @@ def signing_in(directory, secret):
     os.makedirs(statement)
     K._own(statement, K.AUTH_UID, K.AUTH_UID, 0o755)
 
+    access = W + '/access'               # root publishes sessions.json here (#687)
+    os.makedirs(access, exist_ok=True)
+    K._own(access, 0, K.AUTH_UID, 0o750)
+
     def deploy_auth():
         docker('rm', '-f', 'haven-auth', good=False)
         docker('run', '-d', '--name', 'haven-auth', '--network', 'haven-kanidm', '--ip', '172.28.252.4',
                '--read-only', '--cap-drop', 'ALL', '-e', 'TLS_DOMAIN=haven.test', '-e', 'HAVEN_AUTH_USER=owner',
                '-e', 'HAVEN_AUTH_HASH=' + hashed, '-e', 'HAVEN_AUTH_COOKIE_SECRET=dummy-cookie-secret',
                '-e', 'HAVEN_AUTH_RATE_LIMIT=50', '-v', signin + ':/signin:ro,z', '-v', events + ':/events:z',
-               '-v', APP + '/kanidm/log.py:/app/haven_log.py:ro,z', '-v', statement + ':/statement:z', AUTH_IMAGE)
+               '-v', APP + '/kanidm/log.py:/app/haven_log.py:ro,z', '-v', statement + ':/statement:z',
+               '-v', access + ':/access:ro,z', AUTH_IMAGE)
         for _ in range(30):
             with contextlib.suppress(OSError, http.client.HTTPException):
                 if ann.auth('/healthz')[0] == 200:
@@ -1561,6 +1566,28 @@ def signing_in(directory, secret):
     time.sleep(31)      # a one-time code cannot be used twice
     check('made an admin, the same person signs in', bob.visit('/auth/login') == 302 and bob.auth('/verify')[0] == 200)
 
+    # #687: what a reset, disable, removal or changed role publishes.
+    bob_id = api.call('GET', '/v1/person/bob', token)['attrs']['uuid'][0]
+
+    def publish(ended):
+        with open(access + '/sessions.json', 'w') as out:
+            json.dump({'version': 1, 'ended': ended, 'notices': {}, 'links': {}}, out)
+        K._own(access + '/sessions.json', 0, K.AUTH_UID, 0o640)
+
+    time.sleep(31)      # a one-time code cannot be used twice
+    publish({bob_id: int(time.time())})
+    check('an ended session is refused on its next request', bob.auth('/verify')[0] == 302)
+    time.sleep(2)
+    del bob.asked[:]
+    first = bob.at_kanidm(bob.auth('/auth/login')[1])
+    again = bob.auth(first[len('https://haven.test'):])[1] if first else ''
+    check('Kanidm\'s open session alone does not sign them in again: Haven asks for a fresh sign-in',
+          'max_age=0' in again and 'haven_auth' not in bob.haven or bob.auth('/verify')[0] == 302)
+    second = bob.at_kanidm(again) if again else None
+    check('and a fresh sign-in with the factors opens a new session',
+          bool(second) and {'totp', 'pw'} <= set(bob.asked)
+          and bob.auth(second[len('https://haven.test'):])[0] == 302 and bob.auth('/verify')[0] == 200)
+
     gone = ['1970-01-01T00:00:00+00:00']
     api.call('DELETE', f'/v1/group/{K.ADMINS}/_attr/member', token, ['bob'])
     api.call('PUT', '/v1/person/ann/_attr/account_expire', token, gone)
@@ -1571,6 +1598,10 @@ def signing_in(directory, secret):
     check('the auth log holds no code, state or token',
           'GET /auth/oidc/callback' in logs and not re.search(r'code=|state=|eyJ', logs))
     check('so does a person removed from the admin group', bob.auth('/verify')[0] == 302)
+    for attribute in ('passkeys', 'attested_passkeys', 'primary_credential'):      # as a reset does (#687)
+        api.call('DELETE', f'/v1/person/bob/_attr/{attribute}', token)
+    check('the service token removes a person\'s passkeys, password and code',
+          K.Kanidm.has_sign_in(lambda method, path: api.call(method, path, token), 'bob') is False)
     api.call('DELETE', '/v1/person/ann/_attr/account_expire', token, gone)
 
     time.sleep(1)

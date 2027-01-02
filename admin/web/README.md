@@ -345,7 +345,8 @@ agent must never be a 404.
   enable, remove, link a Matrix account and set a persona limit. Every change is confirmed on `GET /users/confirm`, which
   takes the person's name from the agent; removal also needs it typed. A setup link, and a new Matrix password, are shown
   once, in the answer to a `POST` with a one-use form token. While the agent says nothing can be changed, the page has no
-  form. Standard users have no page or menu entry. The console never holds the login server's token.
+  form. Standard users have no page or menu entry. The console never holds the login server's token. `GET /matrix-link` shows
+  the signed-in person a changed Matrix account proposed for them, and `POST /matrix-link-answer` accepts or declines it.
 
 ## Tests
 

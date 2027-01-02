@@ -406,6 +406,107 @@ class SignInTests(SignInCase):
         self.assertEqual(app._check_signin(self.config), 1)
 
 
+class EndedSessionTests(SignInCase):
+    """#687: root's sessions.json ends sessions and says what to tell a person."""
+
+    def setUp(self):
+        super().setUp()
+        self.published = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.published)
+        config = self.server.RequestHandlerClass.config
+        config.access_dir = config.statement_dir = self.published
+        self.kanidm.access_dir = self.published
+        self.now = int(time.time())
+
+    def publish(self, ended=None, notices=None, links=None, text=None):
+        Path(self.published, "sessions.json").write_text(text or json.dumps(
+            {"version": 1, "ended": ended or {}, "notices": notices or {}, "links": links or {}}))
+
+    def test_an_end_ends_the_open_session_at_once_and_wants_a_fresh_sign_in(self):
+        cookie = self.session(auth_time=self.now - 100)
+        self.assertEqual(self.check(cookie), 200)
+        self.publish(ended={"uuid-ann": self.now - 50})
+        self.assertEqual(self.check(cookie), 302)       # no wait for the next check with Kanidm
+        self.assertEqual(self.kanidm._rows, {})
+        # A browser still signed in at Kanidm is sent back there to sign in again.
+        status, new, headers, _ = self.sign_in(auth_time=self.now - 100)
+        self.assertEqual((status, new), (302, None))
+        self.assertIn("max_age=0", headers["Location"])
+        status, new, _, _ = self.sign_in(auth_time=int(time.time()), path="/auth/login")
+        self.assertEqual(status, 302)
+        self.assertEqual(self.check(new), 200)
+
+    def test_a_kanidm_that_does_not_sign_in_again_is_refused(self):
+        self.publish(ended={"uuid-ann": self.now + 100})
+        location, browser = self.begin()
+        status, headers, _ = self.finish(*self.fake.authorize(location, "ann"), browser)
+        again = headers["Location"]
+        self.assertIn("max_age=0", again)
+        status, headers, body = self.finish(*self.fake.authorize(again, "ann"), browser)
+        self.assertEqual(status, 403)                   # once, not a loop
+        self.assertEqual(self.kanidm._rows, {})
+
+    def test_another_persons_session_stays(self):
+        cookie = self.session()
+        self.publish(ended={"uuid-bob": self.now + 100})
+        self.assertEqual(self.check(cookie), 200)
+
+    def test_a_file_that_cannot_be_read_opens_nothing_and_signs_nobody_in(self):
+        cookie = self.session()
+        self.publish(text="not json")
+        self.assertEqual(self.check(cookie), 302)
+        status, new, _, _ = self.sign_in()
+        self.assertEqual((status, new), (503, None))
+        self.publish()
+        self.assertEqual(self.check(cookie), 200)
+
+    def test_the_notice_is_shown_at_sign_in_until_dismissed(self):
+        self.publish(notices={"uuid-ann": [{"at": self.now, "name": "<b>eve</b>", "what": "sign-in"}]},
+                     links={"uuid-ann": "other"})
+        status, cookie, headers, _ = self.sign_in()
+        self.assertTrue(headers["Location"].startswith(APEX + "/auth/notice?next="), headers["Location"])
+        for _ in range(2):      # reading it does not dismiss it
+            status, _, body = self.get("/auth/notice?next=" + urllib.parse.quote(ROOT + "welcome"), cookie)
+            self.assertEqual(status, 200)
+            self.assertIn(b"&lt;b&gt;eve&lt;/b&gt;</strong> reset your sign-in", body)
+            self.assertIn(b'name="viewport"', body)      # readable on a phone
+            self.assertIn(b"/matrix-link", body)
+        form = urllib.parse.urlencode({"next": ROOT + "welcome", "through": str(self.now)})
+        for origin, who in (("https://evil." + DOMAIN, cookie), (APEX, "haven_auth=nothing")):
+            status = self.request("POST", "/auth/notice", body=form, headers={"Origin": origin, "Cookie": who})[0]
+            self.assertEqual(status, 403)
+        status, headers, _ = self.request("POST", "/auth/notice", body=form,
+                                          headers={"Origin": APEX, "Cookie": cookie})
+        self.assertEqual((status, headers["Location"]), (302, ROOT + "welcome"))
+        body = self.get("/auth/notice", cookie)[2]
+        self.assertNotIn(b"reset your", body)
+        self.assertIn(b"/matrix-link", body)        # a change waits until it is answered
+        # A later reset is shown again; another person's is never shown.
+        self.publish(notices={"uuid-ann": [{"at": self.now + 5, "name": "eve", "what": "Matrix password"}],
+                              "uuid-bob": [{"at": self.now + 9, "name": "zed", "what": "sign-in"}]})
+        body = self.get("/auth/notice", cookie)[2]
+        self.assertIn(b"reset your Matrix password", body)
+        self.assertNotIn(b"zed", body)
+
+
+    def test_dismissing_never_hides_a_notice_that_is_not_there_yet(self):
+        row = lambda at: {"at": at, "name": "eve", "what": "sign-in"}
+        self.publish(notices={"uuid-ann": [row(self.now - 20), row(self.now - 10)]})
+        cookie = self.sign_in()[1]
+        headers = {"Origin": APEX, "Cookie": cookie}
+        for through in ("999999999999", str(self.now), str(self.now - 15)):     # none is a published time
+            form = urllib.parse.urlencode({"next": ROOT, "through": through})
+            self.assertEqual(self.request("POST", "/auth/notice", body=form, headers=headers)[0], 403, through)
+        self.assertIn(b"reset your", self.get("/auth/notice", cookie)[2])
+        # A value from the future that is already stored hides nothing.
+        with open(os.path.join(self.published, "dismissed.json"), "w") as out:
+            json.dump({"uuid-ann": 999999999999}, out)
+        self.assertIn(b"reset your", self.get("/auth/notice", cookie)[2])
+        form = urllib.parse.urlencode({"next": ROOT, "through": str(self.now - 10)})
+        self.assertEqual(self.request("POST", "/auth/notice", body=form, headers=headers)[0], 302)
+        self.assertEqual(self.get("/auth/notice", cookie)[0], 302)
+
+
 class OpenWebuiTests(SignInCase):
     """#693: Open WebUI keeps its own token in the browser, and opens without a form."""
 

@@ -242,11 +242,14 @@ USER_ERRORS = {
                   "Another admin must set up a sign-in first.",
     "owner_of_haven": "Only the owner of Haven can reset their own sign-in, and they cannot be disabled, "
                       "demoted or removed.",
-    "reset_admin": "Another admin's working sign-in cannot be reset here yet. "
-                   "On the host: sudo ./scripts/kanidm.py setup-link NAME",
     "owns": "They own a persona or an archive. Move or delete those first.",
     "owner_unreadable": "A persona or archive has an unreadable owner, which may be them. Nothing was changed.",
     "owner_record": "The record of persona owners could not be read. Nothing more was changed.",
+    "reset_last_admin": "Nothing was removed: until they used the new link, no admin could sign in. Invite a "
+                        "second admin first, or on the host: sudo ./scripts/kanidm.py setup-link NAME",
+    "owner_unknown": "It could not be told whose account that is.",
+    "not_removed": "Their old sign-in was not confirmed removed, and no link was made. Reset it again.",
+    "not_ended": "The change was made, but their open sessions were not ended. Run a deploy, or try again.",
     "no_owners": "Personas have no owners yet, so nothing was done. On the host: "
                  "sudo ./scripts/persona-owner.py assign NAME",
     "timeout": "It did not finish in time. Check the Users page before trying again.",
@@ -751,6 +754,7 @@ def make_validators(cfg):
             "app": credential_app, "archive": archive, "personas": bulk(valid_persona), "confirms": bulk(confirm),
             "archives": bulk(archive), "confirm_archives": bulk(confirm_archive), "remove_from_backups": flag, "pair_again": flag,
             "profile": profile, "account": account, "restart": restart, "hours": bounded(1, 24), "user": user_id, "max_personas": bounded(0, 20), "confirm_account": account,
+            "accept": flag,
             "display_name": text, "device": device, "all": flag, "enabled": flag, "owner": flag,
             "matrix_password": matrix_password}
 
@@ -877,6 +881,9 @@ OPERATIONS = {
     "user_enable": ("users", frozenset({"user"}), frozenset({"user"})),
     "user_remove": ("users", frozenset({"user", "typed"}), frozenset({"user", "typed"})),
     "user_link_matrix": ("users", frozenset({"user", "account"}), frozenset({"user", "account"})),
+    # A changed Matrix link waits for the person themself (ADR-0016): read it, and answer it.
+    "matrix_link": ("read", frozenset(), frozenset()),
+    "matrix_link_answer": ("write", frozenset({"accept", "account"}), frozenset({"accept", "account"})),
 }
 # Who may run each operation (ADR-0016): (root on the command line, admin, standard user). None is never.
 # YES: no condition. OWN: a standard user only on their own personas and archives, and sees only those.
@@ -897,6 +904,8 @@ RULES = {
     "set_persona_limit": _ADMIN,
     "users": _ADMIN, "user_invite": _ADMIN, "user_reset": _ADMIN, "user_role": _ADMIN, "user_disable": _ADMIN,
     "user_enable": _ADMIN, "user_remove": _ADMIN, "user_link_matrix": _ADMIN,
+    # Admins only while only they can sign in (#687). The command line has no person to answer for.
+    "matrix_link": (None, YES, None), "matrix_link_answer": (None, YES, None),
     "doctor": _ADMIN, "deploy_status": _ADMIN, "deploy_log": _ADMIN, "backup_status": _ADMIN, "backup_run": _ADMIN,
     "reapply_routes": _ADMIN, "encryption_status": _ADMIN, "enable_persona_encryption": _ADMIN,
     "encrypt_persona": _ADMIN, "remove_persona_plaintext": _ADMIN,
@@ -2144,8 +2153,13 @@ def users_read(cfg, caller):
             "owner_of_haven": row.get("owner_of_haven") is True,
             "owns": row["owns"] if type(row.get("owns")) is int else None,
             "limit": row["limit"] if type(row.get("limit")) is int else None,
-            "matrix": matrix_name(account, MATRIX_ACCOUNT)})
+            "matrix": matrix_name(account, MATRIX_ACCOUNT),
+            "proposed": matrix_name(row.get("proposed"), MATRIX_ACCOUNT),
+            "locked_by_haven": row.get("locked_by_haven") is True})
     matrix = matrix_server_read(cfg, "matrix_accounts")
+    states = {row["name"]: row["state"] for row in matrix.get("accounts", ())}
+    for person in people:       # from the server itself; None where it cannot be asked
+        person["locked"] = states[person["matrix"]] == "disabled" if person["matrix"] in states else None
     taken = {person["matrix"] for person in people}
     return {"state": "ok", "people": people, "truncated": found.get("truncated") is True,
             "assigned": found.get("assigned") is True,
@@ -2168,6 +2182,19 @@ def link_matrix(cfg, name, account, lock):
         if line.startswith("persona-owner: "):
             return matrix_text(line.removeprefix("persona-owner: "))
     return "the account could not be linked"
+
+
+def lock_matrix(cfg, user, change, lock):
+    """persona-owner.py lock-matrix or unlock-matrix. None, or why the server did not confirm it."""
+    rc, out = run(cfg, ["python3", "-IB", str(cfg.scripts / "persona-owner.py"), f"{change}-matrix", user],
+                  timeout=MATRIX_CHANGE_TIMEOUT, pass_fds=(lock,),
+                  env={"PATH": CLEAN_PATH, "LC_ALL": "C", "HAVEN_APPLY_LOCK_FD": str(lock)})
+    if rc == 0:
+        return None
+    for line in out.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("persona-owner: "):
+            return matrix_text(line.removeprefix("persona-owner: "))
+    return "Matrix did not answer"
 
 
 def invite_matrix(cfg, name, linked, lock):
@@ -2825,17 +2852,72 @@ class Agent:
             if owned + max(1, len(archives)) > most:
                 raise Refused("limit", f"You can have at most {most} personas. Archive or delete one first.")
 
-    def user_secret(self, op, args, caller):
+    def note_matrix_reset(self, caller, account):
+        """Another person whose Matrix password is about to be reset is told at their next sign-in.
+        Refused where that cannot be recorded: a reset is never unnoticed."""
+        try:
+            record = self.owners._state()
+        except Exception:
+            raise Refused("conflict", "The password was not reset. The record of people could not be read, so it "
+                                      "cannot be told whose account that is.") from None
+        if caller.role == "cli" or not record or record["people"].get(caller.user) == account:
+            return
+        try:
+            users_tool(self.cfg, caller, "note-matrix", account)
+        except Refused as refused:
+            # On the old password, or without the login server, nobody else can sign in to Haven.
+            if refused.args[1] not in (USER_ERRORS["kanidm_off"], USER_ERRORS["password_login"]):
+                raise Refused(refused.args[0], f"The password was not reset. {refused.args[1]}") from None
+
+    def not_locked_for_a_person(self, account):
+        """A lock Haven put on a disabled person's account is lifted by enabling the person."""
+        try:
+            locked = self.owners._locks()
+        except Exception:
+            raise Refused("conflict", "The record of locked accounts could not be read. Nothing was changed.") from None
+        if account in locked.values():
+            raise Refused("conflict", "Haven locked this account because its person is disabled. Enable them on the "
+                                      "Users page.")
+
+    def closing(self, user, was_admin, own):
+        """(persona, app) steps that close the live connections of a person whose sessions just ended:
+        the apps of their own personas, and for an admin also of those an owner's grant opens to admins,
+        and Open WebUI (persona "")."""
+        cfg, record, now, steps = self.cfg, self.record_of_owners(), int(time.time()), []
+        for persona in persona_names(cfg):
+            if not PERSONA_NAME.fullmatch(persona):
+                continue
+            owner = declared_owner(cfg, persona)
+            granted = was_admin and record and owner != user and self.owners._grant(record, persona, owner, now)
+            if (own and owner == user) or granted:
+                found = read_declaration(cfg, persona)
+                steps += [(persona, app) for app in (found[2]["apps"] if found else ())]
+        return steps + ([("", "open-webui")] if was_admin else [])
+
+    def close_later(self, op, caller, steps, lock, record):
+        """Start the job that closes those connections; it takes the apply lock with it."""
+        job = self.jobs.create(op, {}, [f"restart {persona} {app}" if persona else f"restart {app}"
+                                        for persona, app in steps], by=caller.user)
+        threading.Thread(target=self.close_connections, args=(job, steps, lock, dict(record)), daemon=True).start()
+        return job["id"]
+
+    def user_secret(self, op, args, caller, record):
         """Invite and reset. The setup link and any password are in this response only."""
         cfg = self.cfg
         lock = try_lock(cfg.lock_path)
         if lock is None:
             raise Refused("busy", "Another persona change is running. Try again later.")
+        held = True
         try:
             self.authorize(caller, op, args)
             if op == "user_reset":
                 found = users_tool(cfg, caller, "reset", args["user"], lock=lock)
-                return {"name": matrix_text(found.get("name")), "link": found["link"]}
+                result = {"name": matrix_text(found.get("name")), "link": found["link"]}
+                steps = self.closing(args["user"], found.get("admin") is True, own=True)
+                if steps:
+                    result["job"] = self.close_later(op, caller, steps, lock, record)
+                    held = False
+                return result
             name, wanted = args["person"], args.get("matrix", False)
             if wanted:      # both must be possible before anything is made
                 if matrix_server_read(cfg, "matrix_accounts")["state"] not in ("ok", "not_set_up"):
@@ -2849,11 +2931,12 @@ class Agent:
                 result["matrix"] = invite_matrix(cfg, name, matrix_name(made.get("matrix"), MATRIX_ACCOUNT), lock)
             return result
         finally:
-            os.close(lock)
+            if held:
+                os.close(lock)
 
     def user_change(self, op, args, caller, record):
-        """Role, disable, enable, remove and the Matrix link. Disabling also restarts the apps of their
-        personas, as a job, which closes the live connections into them."""
+        """Role, disable, enable, remove and the Matrix link. A change that ends sessions also restarts
+        what holds live connections of theirs, as a job."""
         cfg = self.cfg
         lock = try_lock(cfg.lock_path)
         if lock is None:
@@ -2864,41 +2947,46 @@ class Agent:
             user = args["user"]
             if op == "user_link_matrix":
                 people = users_tool(cfg, caller, "list", lock=lock).get("people") or []
-                name = next((row.get("name") for row in people if row.get("user") == user), None)
+                row = next((row for row in people if row.get("user") == user), {})
+                name = row.get("name")
                 if not isinstance(name, str) or not USER_NAME.fullmatch(name):
                     raise Refused("conflict", USER_ERRORS["unknown_person"])
                 why = link_matrix(cfg, name, args["account"], lock)
                 if why is not None:
                     raise Refused("conflict", f"Nothing was linked: {why}.")
-                return {"done": True}
+                changed = row.get("matrix") not in (None, args["account"])
+                return {"done": True, "pending": True} if changed else {"done": True}
             words = [user] + ([args["role"]] if op == "user_role" else [args["typed"]] if op == "user_remove" else [])
-            users_tool(cfg, caller, op.removeprefix("user_"), *words, lock=lock)
-            if op != "user_disable":
-                return {"done": True}
-            restarts = []
-            for persona in persona_names(cfg):
-                if PERSONA_NAME.fullmatch(persona) and declared_owner(cfg, persona) == user:
-                    found = read_declaration(cfg, persona)
-                    restarts += [(persona, app) for app in (found[2]["apps"] if found else ())]
-            if not restarts:
-                return {"done": True}
-            job = self.jobs.create(op, {}, [f"restart {persona} {app}" for persona, app in restarts], by=caller.user)
-            threading.Thread(target=self.close_connections,
-                             args=(job, restarts, lock, dict(record)), daemon=True).start()
+            found = users_tool(cfg, caller, op.removeprefix("user_"), *words, lock=lock)
+            done = {"done": True}
+            if op in ("user_disable", "user_enable") and self.record_of_owners() is not None:
+                why = lock_matrix(cfg, user, "lock" if op == "user_disable" else "unlock", lock)
+                if why is not None:     # the person's own change stands; this can be tried again
+                    done["matrix"] = why
+            if op == "user_enable" or found.get("changed") is False:
+                return done
+            # Disabling closes the connections into their own personas; a demoted admin keeps those.
+            steps = self.closing(user, found.get("admin") is True, own=op == "user_disable")
+            if not steps:
+                return done
+            done["job"] = self.close_later(op, caller, steps, lock, record)
             held = False
-            return {"done": True, "job": job["id"]}
+            return done
         finally:
             if held:
                 os.close(lock)
 
     def close_connections(self, job, restarts, lock, record):
-        """Restart each app of a disabled person's personas. One that fails does not stop the others."""
+        """Restart each app of theirs. One that fails does not stop the others."""
         failed = False
         try:
             for step, (persona, app) in zip(job["steps"], restarts):
                 self.jobs.set(step, state="running")
-                rc, out = run(self.cfg, [str(self.cfg.scripts / "persona-hermes.sh"), "restart", app],
-                              stdin_path=declarations_dir(self.cfg, persona))
+                if persona:
+                    rc, out = run(self.cfg, [str(self.cfg.scripts / "persona-hermes.sh"), "restart", app],
+                                  stdin_path=declarations_dir(self.cfg, persona))
+                else:
+                    rc, out = run(self.cfg, ["docker", "restart", app], timeout=USERS_TIMEOUT)
                 failed = failed or rc != 0
                 self.jobs.set(step, state="succeeded" if rc == 0 else "failed", output=redact(out))
         except Exception:
@@ -2907,9 +2995,9 @@ class Agent:
             os.close(lock)
             state = "failed" if failed else "succeeded"
             self.jobs.set(job, state=state, finished=time.strftime(UTCNOW, time.gmtime()),
-                          message="They are disabled, but an app did not restart: a connection into it may stay "
-                                  "open. Disable that persona to close it." if failed else
-                                  "Their apps restarted, which closed the live connections into them.")
+                          message="Their sessions ended, but an app did not restart: a connection into it may "
+                                  "stay open. Restart or disable that app to close it." if failed else
+                                  "The apps restarted, which closed the live connections into them.")
             record.update(time=time.strftime(UTCNOW, time.gmtime()), result=f"{state} job={job['id']}")
             try:
                 self.audit(record)
@@ -2980,7 +3068,7 @@ class Agent:
                     # Fail closed: the request is on record before any secret is read or changed.
                     record["result"] = "accepted"
                     self.audit(record)
-                    response = {"ok": True, "result": self.credential(op, args, caller)}
+                    response = {"ok": True, "result": self.credential(op, args, caller, record)}
                 elif kind == "secrets":
                     # Fail closed, as for credentials. A pasted value is never in the record.
                     record["result"] = "accepted"
@@ -3081,6 +3169,14 @@ class Agent:
             return encryption_status(self.cfg)
         if op == "users":
             return users_read(self.cfg, caller)
+        if op == "matrix_link":
+            record = self.record_of_owners() or {}
+            try:
+                waiting = self.owners._relinks().get(caller.user)
+            except Exception:
+                waiting = None
+            return {"account": matrix_name(waiting, MATRIX_ACCOUNT),
+                    "current": matrix_name((record.get("people") or {}).get(caller.user), MATRIX_ACCOUNT)}
         if op == "secrets_list":
             return self.secrets_list()
         if op == "matrix_profiles":
@@ -3179,10 +3275,10 @@ class Agent:
             raise Refused("failed", "The change was refused. Nothing was changed.")
         return {"done": True}
 
-    def credential(self, op, args, caller):
+    def credential(self, op, args, caller, record=None):
         """Reveal or reset FileBrowser's admin password. The value is only returned, never stored here."""
         if op in ("user_invite", "user_reset"):
-            return self.user_secret(op, args, caller)
+            return self.user_secret(op, args, caller, record)
         if op in MATRIX_ACCOUNT_CHANGES:
             # Add or reset (#646): a generated password is in this response only; a typed one goes to the tool
             # on standard input and is not sent back. The tool takes the Matrix lock itself.
@@ -3192,6 +3288,7 @@ class Agent:
             else:
                 matrix_changeable(self.cfg, account, keep_owner=False)
                 argv = ["password-reset", account]
+                self.note_matrix_reset(caller, account)
             argv = matrix_argv(self.cfg, "matrix-admin.py", *argv, *(["--password-stdin"] if typed else []))
             rc, out = run(self.cfg, argv, timeout=MATRIX_CHANGE_TIMEOUT,
                           stdin_data=typed.encode() + b"\n" if typed else None)
@@ -3472,6 +3569,11 @@ class Agent:
     def plan(self, op, args, caller=Caller("cli", None)):
         """Check preconditions under the lock and stage any new declaration."""
         cfg = self.cfg
+        if op == "matrix_link_answer":
+            argv = ["python3", "-IB", str(cfg.scripts / "persona-owner.py"), "answer-link", caller.user,
+                    "yes" if args["accept"] else "no", args["account"], "--restart"]
+            return {"steps": [("link", argv, False)], "stage": None, "live": None, "inherit_lock": True,
+                    "timeout": MATRIX_JOB_TIMEOUT}
         if op == "accept_move":
             persona = args["persona"]
             move = ((self.record_of_owners() or {}).get("moves") or {}).get(persona)
@@ -3740,6 +3842,8 @@ class Agent:
             else:
                 disable = args.get("enabled") is False
                 matrix_changeable(cfg, account, keep_owner=disable or op == "matrix_account_remove")
+                if args.get("enabled") is True:
+                    self.not_locked_for_a_person(account)
                 if op == "matrix_account_remove":
                     argv = ["account-remove", account, "--confirm", args["confirm"]]
                 elif op == "matrix_device_remove":

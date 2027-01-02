@@ -76,6 +76,14 @@ While `signin/webui` exists ([Open WebUI through Kanidm](../docs/haven/kanidm-lo
 apex origin's storage, so nobody is handed another person's chats. `/verify` sends a page load of
 `https://<TLS_DOMAIN>/` without an Open WebUI `token` cookie to its `/oauth/oidc/login`.
 
+## Changes to people (#687)
+
+Root publishes `sessions.json` beside the map: when each person's sessions were ended, notices of resets, and who has a
+changed Matrix link to accept. A Kanidm session whose sign-in (`auth_time`) is not newer than the end is refused on its
+next request, and the next sign-in asks Kanidm again with `max_age=0`. An unreadable file refuses every Kanidm session;
+the password login is not affected. `GET /auth/notice` shows what the person has not dismissed, and `POST /auth/notice`
+(exact `Origin`) records the dismissal in `dismissed.json` in the statement folder.
+
 ## Who may open what (#685)
 
 `/verify` answers for the one hostname in `X-Forwarded-Host`, which Caddy sets itself.
