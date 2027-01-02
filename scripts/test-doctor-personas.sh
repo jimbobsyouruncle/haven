@@ -692,6 +692,33 @@ OWNER_RC=1 OWNER_OUT='persona alpha' run_doctor owner-bad "$DECL"; hs_has owner-
 OWNER_RC=2 run_doctor owner-unread "$DECL"; hs_has owner-unread "Persona owners could not be read"
 unset HAVEN_OWNER_TEST OWNER_OUT OWNER_RC
 
+# #695: a declared file browser needs the sign-in's public key; nothing else does.
+export HAVEN_FILES_KEY_FILE="$WORK/files.pub"
+declare_alpha '' '4 hours ago'
+run_doctor key-unused "$DECL"; hs_lacks key-unused "key of the Haven sign-in"
+sed -i 's/^PERSONA_APPS=.*/PERSONA_APPS=hermes,files/' "$DECL/alpha.env"
+run_doctor key-missing "$DECL"; hs_has key-missing "File browsers stay closed: the key of the Haven sign-in"
+printf -- '-----BEGIN PUBLIC KEY-----\nsynthetic\n-----END PUBLIC KEY-----\n' > "$HAVEN_FILES_KEY_FILE"
+run_doctor key-there "$DECL"; hs_has key-there "The file browsers have the key of the Haven sign-in"
+unset HAVEN_FILES_KEY_FILE
+
+# #695: a readable password fails; a locked persona, which cannot be opened, only warns.
+printf 'import os, sys\nprint(os.environ["FILES_OUT"])\nsys.exit(int(os.environ["FILES_RC"]))\n' \
+  > "$APPD/scripts/persona-files-account.py"
+export HAVEN_PERSONA_FILES_TEST=1 FILES_OUT='' FILES_RC=0
+declare_alpha '' '4 hours ago'
+run_doctor files-clean "$DECL"; hs_has files-clean "No readable file browser password is stored"
+files_warned="$WARNED" files_failed="$FAILED"
+FILES_RC=3 FILES_OUT='alpha: locked' run_doctor files-locked "$DECL"
+hs_has files-locked "Old file browser passwords: alpha: locked"; hs_has files-locked "Unlock the persona"
+if (( WARNED == files_warned + 1 && FAILED == files_failed )); then pass "a locked persona is one warning"
+else fail "a locked persona: warnings ${WARNED}/${files_warned}, failures ${FAILED}/${files_failed}"; fi
+FILES_RC=1 FILES_OUT='alpha: stored' run_doctor files-stored "$DECL"
+hs_has files-stored "Reconcile the personas"
+if (( FAILED == files_failed + 1 )); then pass "a readable password is one failure"
+else fail "a readable password: failures ${FAILED}/${files_failed}"; fi
+unset HAVEN_PERSONA_FILES_TEST FILES_OUT FILES_RC
+
 echo "---"
 if (( FAILURES != 0 )); then
   echo "FAILURES: ${FAILURES}" >&2

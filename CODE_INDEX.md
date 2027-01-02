@@ -808,6 +808,8 @@
 ## persona-apps/files/filebrowser.yaml
 - http
 - server
+- userDefaults
+- auth
 
 ## persona-apps/hermes/compose.yml
 - hermes
@@ -1529,6 +1531,25 @@
 - stage_ours()
 - cleanup()
 
+## scripts/persona-files-account.py
+- class Failed(Exception)
+- def copies(state)
+- def remove_copies(state)
+- def siblings(data, persona)
+- def identity(data, persona)
+- def image()
+- def docker(args, **kwargs)
+- def running(persona)
+- def stop(persona)
+- def set_account(state, persona, uid, gid)
+- def handle(data, persona, state, live, always)
+- def locked(persona, state)
+- def archived_plain(archive)
+- def targets(data)
+- def sweep(data, out)
+- def check(data, out)
+- def main(argv)
+
 ## scripts/persona-firewall.py
 - def egress(mode)
 - def matrix_client(name, subnet, routes)
@@ -1547,6 +1568,9 @@
 
 ## scripts/persona-hermes.sh
 - prepare_network()
+- prepare_files()
+- startable()
+- held_back()
 
 ## scripts/persona-import-hermes-profile.py
 - class Stop(Exception)

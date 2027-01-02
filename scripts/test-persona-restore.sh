@@ -27,7 +27,7 @@ tree="$scratch/tree"
 mkdir -p "$tree/scripts" "$scratch/bin" "$scratch/nss" "$data/caddy/persona-files" "$scratch/personas"
 chmod 0755 "$data" "$data/caddy" "$data/caddy/persona-files" "$scratch/personas"
 cp -R "$scripts/lib" "$tree/scripts/lib"
-cp "$scripts/"{persona-archive.sh,persona-restore.sh,provision-persona.sh,persona-routes.sh,persona-app-check.py} \
+cp "$scripts/"{persona-archive.sh,persona-restore.sh,provision-persona.sh,persona-routes.sh,persona-app-check.py,persona-files-account.py} \
   "$tree/scripts/"
 cp "$scripts/persona-keys.py" "$tree/scripts/persona-keys.py"
 cp -R "$scripts/../persona-apps" "$tree/persona-apps"
@@ -174,16 +174,27 @@ put_key() {
   chmod 0600 "$keys/$1.key"
 }
 
-# alpha: two apps, FileBrowser secrets, an encrypted-persona key file.
+# The password copies an earlier release left (#695): provisioning makes none now.
+old_copies() {  # NAME
+  local state="$data/$1_data" uid gid
+  IFS=: read -r _ uid gid < <(awk -F: -v n="$1" '$1 == n' "$data/.persona-identities")
+  mkdir -m 0700 "$state/.secrets"
+  printf 'synthetic-old-password-of-%s\n' "$1" > "$state/.secrets/files-admin-password"
+  printf 'synthetic: config\n' > "$state/.secrets/files-config.yaml"
+  chmod 600 "$state/.secrets/files-admin-password"
+  chmod 400 "$state/.secrets/files-config.yaml"
+  chown "$uid:$gid" "$state/.secrets/files-config.yaml"
+}
+# alpha: two apps, old FileBrowser copies, an encrypted-persona key file.
 declare_persona alpha hermes,files
 # #684: the owner stays with the persona through archive and restore.
 echo 'PERSONA_OWNER=11111111-0000-4000-8000-000000000000' >> "$scratch/personas/alpha.env"
 provision --declaration < "$scratch/personas/alpha.env" >/dev/null
+old_copies alpha
 printf 'keep this\n' > "$data/alpha_data/projects/notes.md"
 chown -R --reference="$data/alpha_data/projects" "$data/alpha_data/projects/notes.md"
 IFS=: read -r _ alpha_uid alpha_gid < <(grep '^alpha:' "$data/.persona-identities")
 [[ "$(stat -c '%u:%g:%a' "$data/alpha_data/.secrets" "$data/alpha_data/.secrets/files-admin-password")" == $'0:0:700\n0:0:600' ]]
-secret_sum="$(sha256sum < "$data/alpha_data/.secrets/files-admin-password")"
 secret_text="$(cat "$data/alpha_data/.secrets/files-admin-password")"
 declaration_alpha="$(cat "$scratch/personas/alpha.env")"
 declare_persona alpha ''
@@ -337,12 +348,14 @@ grep -qF 'resuming the restore' "$scratch/output"
 grep -qF 'alpha_data is already back' "$scratch/output"
 grep -qF 'persona alpha: restored.' "$scratch/output"
 gone "$archives/$a"
-# Same inodes, owners and modes, including the root-only .secrets directory.
-[[ "$(listing "$data/alpha_data")" == "$alpha_before" ]]
-[[ "$(stat -c '%u:%g:%a' "$data/alpha_data" "$data/alpha_data/.secrets" \
-   "$data/alpha_data/.secrets/files-admin-password")" == $'0:0:700\n0:0:700\n0:0:600' ]]
-[[ "$(stat -c '%u:%g:%a' "$data/alpha_data/.secrets/files-config.yaml")" == "$alpha_uid:$alpha_gid:400" ]]
-[[ "$(sha256sum < "$data/alpha_data/.secrets/files-admin-password")" == "$secret_sum" ]]
+# Everything but the removed copies is as it was: same inodes, owners and modes.
+[[ "$(listing "$data/alpha_data" | grep -v secrets)" == "$(grep -v secrets <<< "$alpha_before")" ]]
+# The same data directory, and the old file browser password replaced before its
+# readable copies are removed (#695).
+[[ "$(stat -c '%u:%g:%a' "$data/alpha_data" "$data/alpha_data/.secrets")" == $'0:0:700\n0:0:700' ]]
+gone "$data/alpha_data/.secrets/files-admin-password"
+gone "$data/alpha_data/.secrets/files-config.yaml"
+grep -q -- ' run .*--network none .*user set admin --admin --password$' "$log"
 [[ "$(cat "$data/alpha_data/projects/notes.md")" == 'keep this' ]]
 [[ "$(stat -c '%u:%g' "$data/alpha_data/projects/notes.md")" == "$alpha_uid:$alpha_gid" ]]
 # The secret is never printed or logged.

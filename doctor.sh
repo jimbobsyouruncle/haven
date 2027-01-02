@@ -1869,6 +1869,33 @@ if (( ${#PERSONA_FILES[@]} )); then
     esac
   fi
 
+  # #695: the file browser has no password. An earlier release kept a readable
+  # copy of one; only names are looked at, never what a file holds.
+  if { (( EUID == 0 )) || [[ "${HAVEN_PERSONA_FILES_TEST:-}" == 1 ]]; } &&
+     [[ -f "$SCRIPT_DIR/scripts/persona-files-account.py" ]]; then
+    PF_RC=0
+    PF_OUT="$(python3 -IB "$SCRIPT_DIR/scripts/persona-files-account.py" check "$HAVEN_DATA_DIR" 2>/dev/null)" || PF_RC=$?
+    case "$PF_RC" in
+      0) pass "No readable file browser password is stored" ;;
+      3) warn "Old file browser passwords: ${PF_OUT}" \
+              "Unlock the persona, then start it or run: sudo ${SCRIPT_DIR}/scripts/persona-reconcile.sh" ;;
+      *) fail "Old file browser passwords: ${PF_OUT:-the check did not run}" \
+              "Reconcile the personas: sudo ${SCRIPT_DIR}/scripts/persona-reconcile.sh" ;;
+    esac
+  fi
+
+  # #695: a file browser checks the Haven sign-in with this public key. Without it
+  # the launcher leaves that app stopped; it never asks for a password instead.
+  if grep -qsE '^PERSONA_APPS=(.*,)?files(,|$)' "${PERSONA_FILES[@]}"; then
+    PF_KEY="${HAVEN_FILES_KEY_FILE:-/etc/haven/statement/files.pub}"
+    if [[ -f "$PF_KEY" && ! -L "$PF_KEY" && "$(head -n 1 -- "$PF_KEY" 2>/dev/null)" == '-----BEGIN PUBLIC KEY-----' ]]; then
+      pass "The file browsers have the key of the Haven sign-in"
+    else
+      fail "File browsers stay closed: the key of the Haven sign-in (${PF_KEY}) is missing or unusable" \
+           "Deploy again so the auth service writes it; check: docker logs haven-auth"
+    fi
+  fi
+
   # ADR-0011: encryption state per declared persona. Only fixed state words are
   # printed, never key material. The root key tool does the reading; without
   # root the state is not checked. Without the host marker every persona is

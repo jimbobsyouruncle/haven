@@ -94,7 +94,9 @@ while read -r app host slot address port; do
   route_env+=("PERSONA_${app_var//-/_}_IP=$address")
   route_args+=("$slot:$port")
   expected_backends+="$address $port"$'\n'
-  caddy_routes+=("import persona_app $persona $host $address $port")
+  snippet=persona_app
+  [[ "$app" != files ]] || snippet=persona_files_signed
+  caddy_routes+=("import $snippet $persona $host $address $port")
 done <<< "$route_list"
 (( ${#route_args[@]} == 0 )) || route_args=("$uid" "${route_args[@]}")
 
@@ -118,11 +120,29 @@ for app in "${services[@]}"; do
   done
 done
 
+# #695: the files app checks statements that the auth service signs, with this
+# public key. Without a usable key its container is left as it is and not started.
+files_key='' files_held=''
+if [[ ",$apps," == *,files,* ]]; then
+  key_file="${HAVEN_FILES_KEY_FILE:-/etc/haven/statement/files.pub}"
+  if [[ -f "$key_file" && ! -L "$key_file" ]] && (( $(stat -c '%s' -- "$key_file") <= 1024 )) &&
+     [[ "$(head -n 1 -- "$key_file")" == '-----BEGIN PUBLIC KEY-----' ]]; then
+    files_key="$(cat -- "$key_file")"
+  elif [[ "$1" != down ]]; then
+    files_held=1
+    printf 'The file browser of persona %s is not started: the key of the Haven sign-in (%s) is missing or unusable. Deploy the auth service first.\n' \
+      "$persona" "$key_file" >&2
+  fi
+fi
+
 exec {lock}>/run/haven-persona-network.lock
 flock -x "$lock"
 compose=(
   PERSONA_UID="$uid" PERSONA_GID="$gid" PERSONA_DATA_DIR="$data_dir" PERSONA_NETWORK="$network"
   "${route_env[@]}" "${secret_env[@]}"
+  # Read by the files definition only. Compose needs a value even for a command
+  # that does not start that app; the account step and the key check decide that.
+  PERSONA_NAME="$persona" PERSONA_FILES_KEY="${files_key:-unavailable}"
   # Read by the Hermes build only.
   PERSONA_CAPABILITIES="$capabilities"
   # Interpolate only verified persona values. The legacy stack env holds credentials.
@@ -160,6 +180,26 @@ prepare_network() {
     { printf 'Persona firewall reserved an unexpected address.\n' >&2; return 1; }
 }
 
+# #695: before the files app starts, its local `admin` account gets a random
+# password nobody keeps, and old readable copies of one are removed. A failure
+# leaves that app stopped; the other apps still start.
+prepare_files() {
+  [[ ",$apps," == *,files,* && -z "$files_held" ]] || return 0
+  "${local_env[@]}" python3 -IB "$script_dir/persona-files-account.py" start "${data_dir%/*}" "$persona" ||
+    files_held=1
+}
+# The services to start: all of them, without a files app that is held back.
+startable() {
+  started=()
+  local app
+  for app in "$@"; do
+    [[ "$app" == files && -n "$files_held" ]] || started+=("$app")
+  done
+}
+held_back() {
+  [[ -z "$files_held" ]] || { printf 'Persona %s: the file browser was not started.\n' "$persona" >&2; exit 1; }
+}
+
 case "$1" in
   down)
     # Removing a disabled app's container never deletes its persona directory.
@@ -175,6 +215,7 @@ case "$1" in
     # firewall in place first, as up does before an app starts. Never stop the
     # other apps or replace the network: if the check fails, nothing starts.
     prepare_network
+    [[ "$restart_app" != files ]] || { prepare_files; held_back; }
     "${local_env[@]}" "${compose[@]}" up --detach --no-deps --force-recreate "$restart_app"
     exit
     ;;
@@ -188,8 +229,14 @@ case "$1" in
     fi
     ;;
 esac
+prepare_files
+startable "${services[@]}"
 # Compose recreates only changed services and removes disabled apps' containers.
-"${local_env[@]}" "${compose[@]}" up --build --detach --remove-orphans "${services[@]}"
+# With nothing to start, no service is named to it: that would mean every one.
+if (( ${#started[@]} )); then
+  "${local_env[@]}" "${compose[@]}" up --build --detach --remove-orphans "${started[@]}"
+fi
 for route in "${caddy_routes[@]}"; do
   printf 'Caddy route: %s\n' "$route"
 done
+held_back

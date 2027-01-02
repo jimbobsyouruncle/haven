@@ -148,10 +148,22 @@ declare_persona() { printf 'PERSONA_ID=%s\nPERSONA_APPS=%s\n' "$1" "$2" > "$scra
 # Names, inodes' owners, modes, sizes, mtimes and link targets, no contents.
 listing() { (cd -- "$1" && find . -printf '%p %y %U:%G %m %s %T@ %l\n' | sort); }
 listing_files() { (cd -- "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum); }
+# The password copies an earlier release left (#695): provisioning makes none now.
+old_copies() {  # NAME
+  local state="$data/$1_data" uid gid
+  IFS=: read -r _ uid gid < <(awk -F: -v n="$1" '$1 == n' "$data/.persona-identities")
+  mkdir -m 0700 "$state/.secrets"
+  printf 'synthetic-old-password-of-%s\n' "$1" > "$state/.secrets/files-admin-password"
+  printf 'synthetic: config\n' > "$state/.secrets/files-config.yaml"
+  chmod 600 "$state/.secrets/files-admin-password"
+  chmod 400 "$state/.secrets/files-config.yaml"
+  chown "$uid:$gid" "$state/.secrets/files-config.yaml"
+}
 fixture_persona() {
   local name="$1" uid gid
   declare_persona "$name" hermes,files
   provision --declaration < "$scratch/personas/$name.env" >/dev/null
+  old_copies "$name"
   IFS=: read -r _ uid gid < <(awk -F: -v n="$name" '$1 == n' "$data/.persona-identities")
   printf 'note of %s\n' "$name" > "$data/${name}_data/persona/note.txt"
   mkdir -p "$data/${name}_data/projects/deep/er"

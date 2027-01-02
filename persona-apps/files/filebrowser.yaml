@@ -6,3 +6,25 @@ server:
     - path: /folder
       config:
         defaultEnabled: true
+        # What a signed-in person may do with the files: no shares, no API tokens,
+        # no settings.
+        defaultPermissions: {view: true, download: true, modify: true, create: true, delete: true}
+userDefaults:
+  account:
+    permissions:
+      realtime: true
+# #695: people open this app with their Haven sign-in. Caddy passes on a statement
+# that the auth service signed for this persona's file browser. There is no password.
+auth:
+  tokenExpirationHours: 1
+  methods:
+    password:
+      enabled: false
+    jwt:
+      enabled: true
+      header: X-Haven-Files
+      algorithm: ES384
+      userIdentifier: sub
+      groupsClaim: groups
+      userGroups: ["files-${HAVEN_PERSONA}"]
+      secret: ${HAVEN_FILES_KEY}

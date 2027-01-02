@@ -1672,6 +1672,11 @@ elif [[ "$identity_capture" == complete ]]; then
       persona_owner="$(( persona_uid + userns_base )):$(( persona_gid + userns_base ))"
       [[ "$persona_child" != .secrets ]] || persona_owner=0:0
       persona_excludes=()
+      # #695: a readable file browser password, left by an earlier release until
+      # persona-files-account.py removes it, never enters a new backup.
+      if [[ "$persona_child" == .secrets ]]; then
+        persona_excludes+=(--exclude=/files-admin-password --exclude=/files-config.yaml '--exclude=/.new.*')
+      fi
       if [[ "$persona_child" == persona ]]; then
         # Fail closed: nothing of this Hermes home is copied until the link is gone.
         if matrix_keys_linked "$persona_root/$persona_child"; then

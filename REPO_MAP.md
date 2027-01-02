@@ -284,7 +284,7 @@
 ## persona-apps/files
 
 - persona-apps/files/compose.yml - Haven persona app: FileBrowser Quantum. Paths are relative to persona-apps/.
-- persona-apps/files/filebrowser.yaml
+- persona-apps/files/filebrowser.yaml - What a signed-in person may do with the files: no shares, no API tokens,
 - persona-apps/files/route
 ## persona-apps/hermes
 
@@ -332,6 +332,7 @@
 - scripts/persona-archive.sh - Archive a disabled persona as root (ADR-0009 archive_persona, issue #402).
 - scripts/persona-delete.sh - Delete a persona's archive as root (ADR-0009 delete_persona, issue #410).
 - scripts/persona-encrypt.sh - Encrypt one existing persona in place as root (ADR-0011 migration, issue #417).
+- scripts/persona-files-account.py - The file browser's local account, and the old readable copies of its password (#695).
 - scripts/persona-firewall.py - Apply Haven's existing bridge-firewall model to a persona network.
 - scripts/persona-hermes.sh - Manage one provisioned persona Compose project from a trusted operator declaration.
 - scripts/persona-import-hermes-profile.py - Copy one named Hermes profile from the shared hermes_data into a persona (#563).
@@ -409,6 +410,7 @@
 - scripts/test-persona-delete.sh - Offline fixture for persona-delete.sh (#410). Run as root in a disposable
 - scripts/test-persona-encrypt.sh - Real fscrypt fixture for persona-encrypt.sh (ADR-0011 migration, #417) on a
 - scripts/test-persona-encryption.sh - Real fscrypt fixture for ADR-0011 on a scratch ext4 image. Run as root in a
+- scripts/test-persona-files-account.py - Offline checks of scripts/persona-files-account.py. Docker is a stand-in; the data is made up.
 - scripts/test-persona-firewall.py - Offline checks for persona route addressing and rules (scripts/persona-firewall.py).
 - scripts/test-persona-hermes.sh - Run on the disposable ARM runner beside the existing Hermes smoke container.
 - scripts/test-persona-import-hermes-image.sh - #563 acceptance: with the PINNED Hermes image, a copied job fires once from the

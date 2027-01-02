@@ -151,9 +151,12 @@ class SelectionTests(unittest.TestCase):
     def test_hermes_smoke_inputs_cover_the_scripts_it_runs(self):
         # Scripts named only in messages or docstrings of a smoke script. Systemd
         # units are skipped too: haven-env.sh holds their names, not their files.
+        # The reconcile and route writer only warn when the owner map fails, so
+        # the smoke cannot check persona-owner.py.
         not_run = {
+            'scripts/persona-owner.py',
             'scripts/persona-import-hermes-profile.sh',
-            'scripts/persona-archive.sh', 'scripts/persona-restore.sh', 'scripts/persona-routes.sh',
+            'scripts/persona-archive.sh', 'scripts/persona-restore.sh',
         }
         references = self.repository_references()
         smoke = (ROOT / '.github/workflows/sast-checks.yml').read_text().split(

@@ -262,6 +262,10 @@ if [[ "$key_state" == archived ]]; then
 fi
 "$script_dir/provision-persona.sh" "$persona" || die "Provisioning failed. The archive is kept. Run the command again."
 "$script_dir/provision-persona.sh" "$persona" --check || die "The provisioning check failed. The archive is kept."
+# #695: an archive made by an earlier release may hold a readable file browser
+# password. It is replaced and removed now; on failure the next start does it.
+python3 -IB "$script_dir/persona-files-account.py" clean "$data" "$persona" ||
+  printf 'WARNING: an old file browser password is still stored for %s. It is removed when the persona starts.\n' "$persona" >&2
 # Before the archive goes, so that a failure here can be run again.
 if matrix_recorded; then
   matrix_accounts "$script_dir" restore "$name" ||

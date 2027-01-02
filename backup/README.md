@@ -789,9 +789,11 @@ afterwards. The manifest's `persona_capture` line and the
 whether the copy was `paused` or `online`. Unexpected names, symlinks or
 ownership mark the run incomplete. The copy omits `node_modules/`,
 `__pycache__/` and `.cache/` directories. Snapshot files do not record owners.
-The root-owned `.secrets` directory (for example FileBrowser's generated admin
-password and Canvas's settings-encryption key) is captured too, as
-`files/personas/<persona>/.secrets`. Restore it as
+The root-owned `.secrets` directory (for example Canvas's settings-encryption key)
+is captured too, as `files/personas/<persona>/.secrets`. The FileBrowser password
+copies that earlier releases kept there are left out
+([#695](https://github.com/jimbobsyouruncle/haven/issues/695)); snapshots made before
+that keep theirs until they expire, and the password in them no longer works. Restore it as
 root-owned, not as the persona (see the loop below).
 `env/persona-identities` supplies the UID/GID for a restore. Secrets an app
 keeps in its own directory, such as Hermes's `.env`, are inside the encrypted
@@ -832,18 +834,16 @@ sudo install -d -m 0700 -o 0 -g 0 -- "$SCRATCH"
 restic restore SNAPSHOT_ID --target "$SCRATCH" --include '/**/files/personas/research'
 sudo ./scripts/persona-hermes.sh down < /etc/haven/personas/research.env
 src=$(find "$SCRATCH" -type d -path '*/files/personas/research' -print -quit)
-# Root-only secrets: restore only the root-owned records (FileBrowser's password
-# and Canvas's settings-encryption key), owned by root. The provisioner below
-# re-renders the persona-owned files from them. Without the Canvas key record,
-# stored Canvas provider credentials cannot be read.
+# Root-only secrets: restore only the root-owned record (Canvas's settings-encryption
+# key), owned by root. The provisioner below re-renders the persona-owned file from
+# it. Without the Canvas key record, stored Canvas provider credentials cannot be
+# read. An old FileBrowser password record in a snapshot is not needed.
 if [ -d "$src/.secrets" ]; then
   install -d -m 0700 -o 0 -g 0 -- "$HAVEN_DATA_DIR/research_data/.secrets"
-  for record in files-admin-password canvas-settings-key; do
-    if [ -f "$src/.secrets/$record" ]; then
-      rsync -a --chown=0:0 --chmod=Du=rwx,Dgo=,Fu=rw,Fgo= -- \
-        "$src/.secrets/$record" "$HAVEN_DATA_DIR/research_data/.secrets/"
-    fi
-  done
+  if [ -f "$src/.secrets/canvas-settings-key" ]; then
+    rsync -a --chown=0:0 --chmod=Du=rwx,Dgo=,Fu=rw,Fgo= -- \
+      "$src/.secrets/canvas-settings-key" "$HAVEN_DATA_DIR/research_data/.secrets/"
+  fi
 fi
 for dir in "$src"/*/; do
   name=$(basename "$dir")
