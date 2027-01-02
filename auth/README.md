@@ -136,6 +136,22 @@ to `console.pub`. Caddy logs the headers of a request it could not proxy, so its
 `scripts/haven_statement.py` checks a statement for the root agent (#686). A statement for another
 purpose needs its own key (#695).
 
+### File browser statement (#695)
+
+On `<persona>-files.<TLS_DOMAIN>`, and nowhere else, an allowed `/verify` also
+answers `X-Haven-Files`: an ES384 JWT with `sub` (the person's Kanidm ID, or
+`haven-owner` for the password login), `groups` (`files-<persona>`), `iat` and
+`exp`, 60 seconds apart. An admin gets it only with the owner's grant, after the
+use of the grant is on record. Caddy drops a browser's copy and passes it to that
+persona's file browser only. It is never logged.
+
+Its key is not the console's. `files.key` (mode 0600) and `files.pub` are kept in
+the statement folder and survive a restart, because a running file browser reads
+the public key only when it starts. A `files.key` that is not a private regular
+file holding a P-384 key signs nothing and removes `files.pub`: delete it,
+restart the auth service, then reconcile the personas. The public key, not the
+private one, is what the file browser gets.
+
 ## Password re-entry (#411)
 
 Since #492 the only use of this proof is opening the console: `GET
